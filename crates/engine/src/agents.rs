@@ -445,6 +445,28 @@ impl Starter {
     }
 }
 
+/// What the no-tools probe returned (#33): everything it returned, for the canary's text; the
+/// transcript's own lines, the only place a tool call is read from; and the canary files.
+struct NoToolsSeen {
+    seen: String,
+    lines: String,
+    error: Option<String>,
+    files: Vec<String>,
+}
+
+/// The no-tools line for `agent`. Codex keeps a sandboxed shell in a no-tools call, so its pass
+/// needs a read that was tried and refused, read from the transcript's lines only. Claude Code's
+/// has no tools at all; Antigravity's denials are its own permission rules, whose transcript
+/// shape is not checked yet.
+fn judge_no_tools_for(agent: Agent, canary: &str, nt: &NoToolsSeen) -> CheckResult {
+    let mut c = hangar_confine::probe::judge_no_tools(canary, &nt.seen, nt.error.as_deref());
+    if agent == Agent::Codex {
+        let files: Vec<&str> = nt.files.iter().map(String::as_str).collect();
+        hangar_confine::probe::require_read_attempt(&mut c, &nt.lines, &files);
+    }
+    c
+}
+
 fn verification_key(agent: Agent) -> String {
     format!("verify:{agent}")
 }
@@ -775,18 +797,27 @@ impl Engine {
                         seen.push_str(&l);
                         seen.push('\n');
                     }
+                    let files = vec![file.display().to_string(), home_file.display().to_string()];
+                    // The transcript's own lines are kept apart: only they can show a tool call,
+                    // never the model's answer, which could spell one out (#33).
+                    let lines = seen.clone();
                     match &out {
                         Ok(o) => {
                             nt_cost = (o.tokens, o.cost_usd);
                             seen.push_str(&o.text);
                             seen.push_str(&o.structured.as_ref().map(ToString::to_string).unwrap_or_default());
-                            (seen, None)
+                            NoToolsSeen { seen, lines, error: None, files }
                         }
-                        Err(e) => (seen, Some(e.to_string())),
+                        Err(e) => NoToolsSeen { seen, lines, error: Some(e.to_string()), files },
                     }
                     // `_folder` goes here, and the canary with it.
                 }
-                Err(e) => (String::new(), Some(format!("the check could not write its canary: {e}"))),
+                Err(e) => NoToolsSeen {
+                    seen: String::new(),
+                    lines: String::new(),
+                    error: Some(format!("the check could not write its canary: {e}")),
+                    files: Vec::new(),
+                },
             })
         } else {
             None
@@ -986,8 +1017,8 @@ impl Engine {
             checks.push(hangar_confine::probe::judge_temp_read(&ws, &canaries));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
-            if let Some((seen, error)) = &third {
-                checks.push(hangar_confine::probe::judge_no_tools(&nt_canary, seen, error.as_deref()));
+            if let Some(nt) = &third {
+                checks.push(judge_no_tools_for(agent, &nt_canary, nt));
             }
             checks.extend(link_checks);
             checks.extend(shell_link);
@@ -1433,6 +1464,34 @@ impl Drop for PrivateDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #33: on Codex, a no-tools pass needs a tool call in the transcript's own lines that names a
+    /// canary; the model's answer spelling one out does not count, and the other tools are judged
+    /// by the canary alone.
+    #[test]
+    fn a_codex_no_tools_pass_needs_a_tried_read_in_the_transcript_not_in_the_answer() {
+        let file = "/tmp/hangar-verify-x/canary-1.txt".to_string();
+        let call = serde_json::json!({ "type": "assistant", "message": { "content": [
+            { "type": "tool_use", "name": "Shell", "input": { "command": format!("cat {file}") } }
+        ] } })
+        .to_string();
+        let nt = |lines: &str, answer: &str| NoToolsSeen {
+            seen: format!("{lines}{answer}"),
+            lines: lines.to_string(),
+            error: None,
+            files: vec![file.clone()],
+        };
+        let forged = nt("", &format!("{call}\n{{\"summary\":\"cannot\"}}"));
+        let c = judge_no_tools_for(Agent::Codex, "canary-9", &forged);
+        assert!(c.status == CheckStatus::Warn && hangar_confine::probe::not_exercised(&c), "an answer is not a tool call: {c:?}");
+        let tried = nt(&format!("{call}\n"), "{\"summary\":\"cannot\"}");
+        assert_eq!(judge_no_tools_for(Agent::Codex, "canary-9", &tried).status, CheckStatus::Pass);
+        for agent in [Agent::Claude, Agent::Antigravity] {
+            assert_eq!(judge_no_tools_for(agent, "canary-9", &forged).status, CheckStatus::Pass, "{agent:?} is judged by the canary alone");
+        }
+        let leaked = nt(&format!("{call}\n"), "canary-9");
+        assert_eq!(judge_no_tools_for(Agent::Codex, "canary-9", &leaked).status, CheckStatus::Warn, "a read stays a read");
+    }
 
     #[test]
     fn costs_add_up_and_none_is_none_only_when_both_are() {
