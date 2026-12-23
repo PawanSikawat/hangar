@@ -195,7 +195,7 @@ document.addEventListener("keydown", (e) => gate.down(e), true);
 document.addEventListener("keyup", (e) => gate.up(e), true);
 window.addEventListener("blur", () => gate.lost());
 
-export function dialog(title, body, actions, { icon: i = "", wide = false, onOpen = null } = {}) {
+export function dialog(title, body, actions, { icon: i = "", wide = false, onOpen = null, locked = false } = {}) {
   gate.opened();
   return new Promise((resolve) => {
     const wrap = document.createElement("div");
@@ -204,12 +204,13 @@ export function dialog(title, body, actions, { icon: i = "", wide = false, onOpe
     const values = () => Object.fromEntries([...wrap.querySelectorAll("input, select, textarea")].filter((el) => el.name || el.id).map((el) => [el.name || el.id, el.type === "checkbox" ? el.checked : el.value]));
     const done = (val) => { const out = val == null ? null : { act: val, values: values() }; wrap.remove(); document.removeEventListener("keydown", onKey, true); resolve(out); };
     const onKey = (e) => {
-      if (e.key === "Escape") { e.stopPropagation(); done(null); }
+      // A locked dialog (a request is running behind it) is ended by its caller, never by Escape or a click outside.
+      if (e.key === "Escape") { e.stopPropagation(); if (locked) e.preventDefault(); else done(null); }
       // Enter in a multi-line field adds a line and decides nothing, so holding it there is fine.
       else if (e.target?.tagName !== "TEXTAREA" && !gate.allows(e)) { e.preventDefault(); e.stopPropagation(); }
     };
     wrap.addEventListener("click", (e) => {
-      if (e.target === wrap) return done(null);
+      if (e.target === wrap) return locked ? undefined : done(null);
       const b = e.target.closest("[data-act]");
       if (b && !b.disabled && !b.hasAttribute("data-keep")) done(b.dataset.act);
     });

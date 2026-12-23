@@ -234,7 +234,12 @@ pub fn widening(old: &AutomationSpec, new: &AutomationSpec) -> Vec<Widen> {
     }
     for (a, n) in &new.autopilot {
         match old.autopilot.get(a) {
-            None => out.push(Widen::new("autopilot", a.as_str(), format!("{a} autopilot"), format!("let {a} send on its own, with an undo window"))),
+            None => out.push(Widen::new(
+                "autopilot",
+                a.as_str(),
+                format!("{a} autopilot"),
+                format!("let {a} send on its own, with an undo window"),
+            )),
             Some(o) => {
                 contract_looser(a, &format!("{a}'s autopilot"), &o.contract, &n.contract, &mut out);
                 if n.replies && !o.replies {
@@ -253,7 +258,12 @@ pub fn widening(old: &AutomationSpec, new: &AutomationSpec) -> Vec<Widen> {
     }
     for (a, n) in &new.send_after {
         match old.send_after.get(a) {
-            None => out.push(Widen::new("send_after", a.as_str(), format!("{a} send"), format!("let {a} go out after a delay unless you stop it"))),
+            None => out.push(Widen::new(
+                "send_after",
+                a.as_str(),
+                format!("{a} send"),
+                format!("let {a} go out after a delay unless you stop it"),
+            )),
             Some(o) => {
                 contract_looser(a, &format!("{a}'s send-after"), &o.contract, &n.contract, &mut out);
                 if n.delay_secs < o.delay_secs {
@@ -265,7 +275,12 @@ pub fn widening(old: &AutomationSpec, new: &AutomationSpec) -> Vec<Widen> {
                     ));
                 }
                 if n.replies && !o.replies {
-                    out.push(Widen::new("send_after", a.as_str(), format!("{a} replies"), format!("let {a}'s send-after reply in threads")));
+                    out.push(Widen::new(
+                        "send_after",
+                        a.as_str(),
+                        format!("{a} replies"),
+                        format!("let {a}'s send-after reply in threads"),
+                    ));
                 }
             }
         }
@@ -280,9 +295,9 @@ pub fn widening(old: &AutomationSpec, new: &AutomationSpec) -> Vec<Widen> {
 /// around it. A leading `.`, `~` or `/` stays: `~/.ssh` is not `ssh`, and `.env` is not `env`.
 fn norm(t: &str) -> String {
     let t = t.to_lowercase();
-    let t = t.trim_start_matches(|c: char| matches!(c, '"' | '\'' | '(' | '[' | '{' | '<'));
+    let t = t.trim_start_matches(['"', '\'', '(', '[', '{', '<']);
     let t = t.strip_prefix("*.").unwrap_or(t);
-    t.trim_end_matches(|c: char| matches!(c, '.' | ':' | '/' | ',' | ';' | '"' | '\'' | ')' | ']' | '}' | '>' | '*')).to_string()
+    t.trim_end_matches(['.', ':', '/', ',', ';', '"', '\'', ')', ']', '}', '>', '*']).to_string()
 }
 
 /// The whole normalised tokens of `text`; an address or a link also gives its host, so `https://hooks.example.org/x`

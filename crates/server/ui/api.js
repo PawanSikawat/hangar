@@ -6,10 +6,12 @@
 import { noteRequest } from "./friction.js";
 
 export class ApiError extends Error {
-  constructor(status, message, auth = false) {
+  constructor(status, message, auth = false, kind = null) {
     super(message || `HTTP ${status}`);
     this.status = status;
     this.auth = auth;
+    // Why a step of Change… refused, in a word from the server (`stale`, `no_load`, …); never read from the message.
+    this.kind = kind;
   }
 }
 
@@ -83,7 +85,7 @@ async function request(path, { method = "GET", body, seen }) {
     const auth = resp.status === 403 && data?.auth === true;
     if (auth && path !== "/session") { keep(""); lockedHandler?.(); }
     if (resp.status === 409 && /changed since you looked/.test(data?.error || "")) for (const h of [...changedHandlers]) h();
-    throw new ApiError(resp.status, (data && data.error) || text || resp.statusText, auth);
+    throw new ApiError(resp.status, (data && data.error) || text || resp.statusText, auth, (data && data.kind) || null);
   }
   return data;
 }

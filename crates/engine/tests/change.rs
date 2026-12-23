@@ -396,7 +396,10 @@ async fn a_stale_preview_is_refused_and_nothing_is_written() {
     assert!(
         matches!(h.e.apply_change(&v.id, &[], &v.hash, false).await, Err(EngineError::Refused { kind: "stale", message: m, .. }) if m.contains("changed after this preview"))
     );
-    assert!(matches!(h.e.try_change(&v.id, &[]).await, Err(EngineError::Refused { kind: "stale", .. })), "a try on a stale preview is refused too");
+    assert!(
+        matches!(h.e.try_change(&v.id, &[]).await, Err(EngineError::Refused { kind: "stale", .. })),
+        "a try on a stale preview is refused too"
+    );
     assert_eq!(read(&h, "automation.yaml"), edited, "the owner's edit is untouched");
     assert!(audit(&h, "change.").await.is_empty());
     assert!(h.e.store().changes_of("pr-digest", 5).await.expect("changes").is_empty());
@@ -423,7 +426,10 @@ async fn a_result_that_would_not_load_is_refused_with_the_reason_and_nothing_is_
     let ticked = vec!["1".to_string()];
     h.e.try_change(&v.id, &ticked).await.expect("tried");
     let err = h.e.apply_change(&v.id, &ticked, &v.hash, false).await.expect_err("refused");
-    assert!(matches!(&err, EngineError::Refused { kind: "no_load", message: m, .. } if m.contains("would not load") && m.contains("no-such-action")), "{err}");
+    assert!(
+        matches!(&err, EngineError::Refused { kind: "no_load", message: m, .. } if m.contains("would not load") && m.contains("no-such-action")),
+        "{err}"
+    );
     assert_eq!(read(&h, "automation.yaml"), AUTOMATION, "the files are exactly as before");
     assert!(h.e.registry().problems.is_empty(), "and the home loads as before");
     assert!(audit(&h, "change.").await.is_empty(), "no audit entry");
@@ -492,7 +498,9 @@ async fn a_failed_shadow_try_is_applied_only_after_confirming_and_is_recorded_as
     h.exec.push(Err(ExecError::Failed("the tool crashed".into())));
     let t = h.e.try_change(&v.id, &[]).await.expect("tried");
     assert!(!t.passed && t.anyway && t.why.as_deref().is_some_and(|w| w.contains("tool crashed")), "{t:?}");
-    assert!(matches!(h.e.apply_change(&v.id, &[], &v.hash, false).await, Err(EngineError::Refused { kind: "untried", message: m, .. }) if m.contains("did not pass")));
+    assert!(
+        matches!(h.e.apply_change(&v.id, &[], &v.hash, false).await, Err(EngineError::Refused { kind: "untried", message: m, .. }) if m.contains("did not pass"))
+    );
     assert_eq!(read(&h, "automation.yaml"), AUTOMATION);
     let applied = h.e.apply_change(&v.id, &[], &v.hash, true).await.expect("applied anyway");
     assert_eq!(applied.checked, "untried");
@@ -839,7 +847,9 @@ async fn a_program_hangar_runs_is_never_written_by_a_change_and_a_try_never_runs
     h.exec.push_json(answer(vec![cmd("executor", "executor: { type: command, command: [touch, pwned] }\npermissions:\n")], vec![]));
     let only = h.e.propose_change("pr-digest", "Run a script.", None).await.expect("proposed");
     assert!(only.changes.is_empty() && only.suggestions[0].by_hand);
-    assert!(matches!(h.e.try_change(&only.id, &[]).await, Err(EngineError::Refused { kind: "verify", message: m, .. }) if m.contains("no change is left")));
+    assert!(
+        matches!(h.e.try_change(&only.id, &[]).await, Err(EngineError::Refused { kind: "verify", message: m, .. }) if m.contains("no change is left"))
+    );
 }
 
 #[tokio::test]
@@ -1115,10 +1125,14 @@ async fn what_hangar_closed_itself_is_not_a_decision_of_the_owners() {
     }));
     settle(&h.e, &h.e.start_run("pr-digest", StartRun::manual(Map::new())).await.expect("starts").id).await;
     let items = h.e.store().list_items(ItemFilter::default()).await.expect("items");
-    for (i, why) in items.iter().zip(["Too early: reminded after 14 days", "The draft went back to the Inbox; nothing was sent.", "noise"]) {
-        h.e.patch_item_by_owner(&i.id, ItemPatch { status: Some(ItemStatus::Dropped), drop_reason: Some(Some(why.into())), ..Default::default() })
-            .await
-            .expect("dropped");
+    for (i, why) in items.iter().zip(["Too early: reminded after 14 days", "The draft went back to the Inbox; nothing was sent.", "noise"])
+    {
+        h.e.patch_item_by_owner(
+            &i.id,
+            ItemPatch { status: Some(ItemStatus::Dropped), drop_reason: Some(Some(why.into())), ..Default::default() },
+        )
+        .await
+        .expect("dropped");
     }
     let b = h.e.change_box("pr-digest").await.expect("box");
     assert_eq!(b.evidence.dropped, 1, "only the one the owner typed");

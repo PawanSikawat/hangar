@@ -427,7 +427,11 @@ async fn change_proposes_ticks_tries_applies_and_undoes_an_edit_to_the_automatio
     // Not tried: refused. A try with no recent run cannot pass, so applying needs the owner's confirmation.
     let hash = p["hash"].clone();
     let (s, untried) = a.send("POST", &format!("/api/change/{pid}/apply"), Some(json!({ "ticked": [], "hash": hash }))).await;
-    assert_eq!((s, untried["kind"].clone()), (StatusCode::CONFLICT, json!("untried")), "the page reads why from the kind, not from the words");
+    assert_eq!(
+        (s, untried["kind"].clone()),
+        (StatusCode::CONFLICT, json!("untried")),
+        "the page reads why from the kind, not from the words"
+    );
     let (s, t) = a.send("POST", &format!("/api/change/{pid}/try"), Some(json!({ "ticked": ["3"] }))).await;
     assert_eq!((s, t["passed"].clone(), t["anyway"].clone()), (StatusCode::OK, json!(false), json!(false)), "{t}");
     let (s, e) = a.send("POST", &format!("/api/change/{pid}/apply"), Some(json!({ "ticked": ["3"], "hash": hash, "anyway": true }))).await;
@@ -461,7 +465,11 @@ async fn change_proposes_ticks_tries_applies_and_undoes_an_edit_to_the_automatio
     let (s, p3) =
         a.send("POST", &format!("/api/change/{}/refine", p2["id"].as_str().expect("id")), Some(json!({ "suggestions": [0] }))).await;
     assert_eq!(s, StatusCode::OK, "{p3}");
-    assert_eq!((p3["sentence"].clone(), p3["added"].clone()), (json!("Be brief."), json!(["Run on weekdays"])), "the ticked suggestion is kept apart from the owner's sentence");
+    assert_eq!(
+        (p3["sentence"].clone(), p3["added"].clone()),
+        (json!("Be brief."), json!(["Run on weekdays"])),
+        "the ticked suggestion is kept apart from the owner's sentence"
+    );
 }
 
 #[tokio::test]

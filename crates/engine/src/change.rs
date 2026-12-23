@@ -1285,7 +1285,10 @@ impl Engine {
             return Err(refuse(
                 kind,
                 false,
-                format!("{e}; and these could not be put back, fix them by hand (Hangar tries again at its next start): {}", stuck.join("; ")),
+                format!(
+                    "{e}; and these could not be put back, fix them by hand (Hangar tries again at its next start): {}",
+                    stuck.join("; ")
+                ),
             ));
         }
         // Finished: the journal row becomes the change, and only then is it audited.
@@ -1406,7 +1409,10 @@ impl Engine {
                     Ok(t) => state.push((f, path, Some(t))),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => state.push((f, path, None)),
                     Err(e) => {
-                        tracing::warn!("a change from before a stop was left alone: {} cannot be read ({e}); the next start tries again", f.file);
+                        tracing::warn!(
+                            "a change from before a stop was left alone: {} cannot be read ({e}); the next start tries again",
+                            f.file
+                        );
                         continue 'rows;
                     }
                 }

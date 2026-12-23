@@ -1217,14 +1217,18 @@ const openChange = async (sentence, automation = "team-note") => {
   await b.eval("(() => { document.querySelector('#change-slot textarea').value = ''; return true; })()");
   await b.type(sentence, "#change-slot textarea");
 };
+// A request the page makes, held for a while, so a screen that is only up while it runs can be seen (and tried with Escape).
+const slowOn = (pattern, ms) => b.eval(`(() => { window.__fetch0 ||= window.fetch; window.fetch = (u, o) => (String(u).includes(${JSON.stringify(pattern)}) && o?.method === "POST" ? new Promise((r) => setTimeout(() => r(window.__fetch0(u, o)), ${ms})) : window.__fetch0(u, o)); return true; })()`);
+const slowOff = () => b.eval("(() => { if (window.__fetch0) window.fetch = window.__fetch0; return true; })()");
+const dialogHas = (text) => `document.querySelector('.dialog')?.textContent.includes(${JSON.stringify(text)})`;
+// The click and the read are one call: locked from the moment the tool is asked, so no second ask.
 const propose = async (until) => {
-  // The click and the read are one call: locked from the moment the tool is asked, so no second ask.
   const locked = await b.eval("(() => { const g = document.querySelector('#change-slot [data-propose]'); g.click(); return g.disabled && document.querySelector('#change-slot textarea').disabled; })()");
   if (locked !== true) throw new Error("the box is not locked while the tool is asked");
   await b.until(until, 20000);
 };
-const dialogHas = (text) => `document.querySelector('.dialog')?.textContent.includes(${JSON.stringify(text)})`;
-const CHANGE_SENTENCE = "Also post a short summary to the team channel at hooks.example.org, and let it go on auto without waiting for me.";
+const unlocked = () => b.eval("(() => { const g = document.querySelector('#change-slot [data-propose]'); return !!g && !g.disabled && !document.querySelector('#change-slot textarea').disabled; })()");
+const CHANGE_SENTENCE = "Also post a short summary to the team channel at hooks.example.org, and let team-note go on auto without waiting for me.";
 await step("change-page", async () => {
   await go("#/automations/team-note");
   await b.until("document.querySelector('[data-change]')", 8000);
@@ -1236,8 +1240,15 @@ await step("change-box", async () => {
   await expect(() => b.eval("document.querySelector('#change-slot').textContent.includes('with no tools') && document.querySelector('#change-slot').textContent.includes('It is given')"), "the box says what the tool is given and what it costs");
   await shoot("change-box");
 });
+await step("change-box-running", async () => {
+  await slowOn("/change", 6000);
+  await b.eval("(() => { document.querySelector('#change-slot [data-propose]').click(); return true; })()");
+  await expect(() => b.eval("(() => { const g = document.querySelector('#change-slot [data-propose]'); return g.disabled && g.textContent.includes('Asking') && document.querySelector('#change-slot').textContent.includes('Asking… up to 3 minutes'); })()"), "the box is locked and says what is happening");
+  await shoot("change-box-running");
+  await b.until(dialogHas("Reach hooks.example.org"), 20000);
+  await slowOff();
+});
 await step("change-widening", async () => {
-  await propose(dialogHas("Reach hooks.example.org"));
   await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.querySelectorAll('.chg.widening').length === 2 && d.querySelector('#summary').textContent.includes('Applying 1 of 3') && d.textContent.includes('2 widening, 0 ticked') && d.textContent.includes('Run on weekdays') && d.textContent.includes('Files it was given'); })()"), "two widening changes each with its own tick, applying 1 of 3, one suggestion apart");
   await expect(() => b.eval("!document.querySelector('.dialog .chg.widening.out')"), "an unticked widening change is not drawn as left out");
   await shoot("change-proposal");
@@ -1246,9 +1257,20 @@ await step("change-widening", async () => {
   await expect(() => b.eval("document.querySelector('.dialog #summary').textContent.includes('Applying 2 of 3') && document.querySelector('.dialog').textContent.includes('2 widening, 1 ticked')"), "one tick changes the summary at once");
   await shoot("change-widening-ticked");
 });
-await step("change-step-shadow", async () => {
+await step("change-step-shadow-running", async () => {
+  await slowOn("/try", 6000);
   await b.click('.dialog [data-act="try"]');
-  await b.until(`${dialogHas("shadow try")} || ${dialogHas("The try did not pass")}`, 60000);
+  await b.until(dialogHas("Trying") + " || " + dialogHas("shadow try on"), 8000);
+  await expect(() => b.eval(dialogHas("working")), "the try is working, in a modal");
+  // Escape and a click outside do nothing while the request runs.
+  await b.key("Escape");
+  await b.eval("(() => { document.querySelector('.scrim').click(); return true; })()");
+  await expect(() => b.eval(dialogHas("working")), "the working modal cannot be dismissed");
+  await shoot("change-step-shadow-running");
+  await b.until(`${dialogHas("Nothing is written yet")} || ${dialogHas("The try did not pass")}`, 60000);
+  await slowOff();
+});
+await step("change-step-shadow", async () => {
   await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Files checked') && (document.querySelector('.dialog').textContent.includes('Nothing is written yet') || document.querySelector('.dialog').textContent.includes('Apply is not offered'))"), "the try's result, and nothing written");
   await shoot("change-step-shadow");
 });
@@ -1259,13 +1281,17 @@ await step("change-applied", async () => {
   await b.until("document.getElementById('change-card')?.textContent.includes('Change applied')", 15000);
   const yaml = readFileSync(join(home, "automations/team-note/automation.yaml"), "utf8");
   if (!yaml.includes("hooks.example.org") || yaml.includes("team-note: auto")) throw new Error(`only the ticked widening change is written:\n${yaml}`);
-  await expect(() => b.eval("document.getElementById('change-card').textContent.includes('Widening ticked') && document.querySelector('[data-viewdiff]')"), "the applied card, with View the diff");
+  await expect(() => b.eval("document.getElementById('change-card').textContent.includes('Widening ticked') && document.querySelector('[data-viewdiff]') && document.querySelector('.toast')?.textContent.includes('Undo')"), "the applied card with View the diff, and Undo on the toast");
   await shoot("change-applied");
+  await b.click("[data-viewdiff]");
+  await b.until(`${dialogHas("The change as written")} && ${dialogHas("hooks.example.org")}`);
+  await b.click('.dialog [data-act="no"]');
   await b.eval("document.getElementById('history-card').open = true");
   await expect(() => b.eval("document.getElementById('history-card').textContent.includes('Changed through Change…')"), "a History row");
 });
 await step("change-undone", async () => {
-  await b.click("[data-undochange]");
+  // Undo is on the toast too.
+  await b.eval("(() => { const a = [...document.querySelectorAll('.toast a')].find((x) => x.textContent === 'Undo'); if (a) a.click(); else document.querySelector('[data-undochange]').click(); return true; })()");
   await b.until("document.getElementById('change-card')?.textContent.includes('Change undone')", 15000);
   const yaml = readFileSync(join(home, "automations/team-note/automation.yaml"), "utf8");
   if (yaml.includes("hooks.example.org")) throw new Error("Undo left the host in the file");
@@ -1284,20 +1310,25 @@ await step("change-stale", async () => {
   await b.click('.dialog [data-act="no"]');
   writeFileSync(file, was);
   await api("POST", "/reload");
-}, { expected: /\/try/ });
+}, { expected: /\/api\/change\/[0-9a-f]+\/try/ });
 await step("change-no-tool", async () => {
   await openChange("[no-tool] Add a team summary.");
   await propose(dialogHas("Couldn't propose a change"));
   await expect(() => b.eval("[...document.querySelectorAll('.dialog .btn')].some((x) => x.textContent.includes('Try again'))"), "Try again on the failed dialog");
   await shoot("change-no-tool");
+  // Try again asks again, and fails again the same way.
+  await b.click('.dialog [data-act="again"]');
+  await b.until(dialogHas("Couldn't propose a change"), 20000);
   await b.click('.dialog [data-act="no"]');
-}, { expected: /\/change/ });
+  await expect(unlocked, "the box is unlocked after a failed ask, and the sentence is still there");
+}, { expected: /\/api\/automations\/team-note\/change/ });
 await step("change-empty", async () => {
   await openChange("[empty] Add a team summary.");
   await propose(dialogHas("Nothing to change"));
   await shoot("change-empty");
   await b.click('.dialog [data-act="no"]');
-}, { expected: /\/change/ });
+  await expect(unlocked, "the box is unlocked after an empty answer");
+}, { expected: /\/api\/automations\/team-note\/change/ });
 await step("change-run-text-only", async () => {
   await openChange("[run-text-only] Add a team summary.");
   await propose(dialogHas("from run text only"));
@@ -1306,20 +1337,27 @@ await step("change-run-text-only", async () => {
   await shoot("change-by-hand");
   await b.click('.dialog [data-act="no"]');
 });
+await step("change-widening-setting", async () => {
+  await openChange("[setting] Add a team summary, and give it more time: set it to 1200.");
+  await propose(dialogHas("Give it more time"));
+  await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.querySelectorAll('.chg.widening').length === 1 && d.textContent.includes('change lifecycle') === false && d.textContent.includes('change timeout_secs') && d.textContent.includes('→'); })()"), "a setting that is not wording is a widening with its path and old → new");
+  await shoot("change-widening-setting");
+  await b.click('.dialog [data-act="no"]');
+});
 await step("change-no-load", async () => {
-  await openChange("[no-load] Add a team summary and allow a new action at approve.");
+  await openChange("[no-load] Add a team summary and allow a new action no-such-action at approve.");
   await propose(dialogHas("Allow a new action"));
   await b.click('.dialog input[name="tick-2"]');
   await b.click('.dialog [data-act="try"]');
   await b.until(`${dialogHas("Nothing is written yet")} || ${dialogHas("did not pass")}`, 60000);
   await b.click('.dialog [data-act="apply"]');
   await b.until(dialogHas("would not load"), 20000);
-  await expect(() => b.eval("document.querySelector('.dialog .chg') && [...document.querySelectorAll('.dialog .btn')].some((x) => x.textContent.includes('Actions'))"), "the refusal shows the change and offers Actions");
+  await expect(() => b.eval("document.querySelector('.dialog .chg') && !document.querySelector('.dialog .chg input') && [...document.querySelectorAll('.dialog .btn')].some((x) => x.textContent.includes('Actions'))"), "the refusal shows the change read-only and offers Actions");
   const yaml = readFileSync(join(home, "automations/team-note/automation.yaml"), "utf8");
   if (yaml.includes("no-such-action") || yaml.includes("two-line")) throw new Error("nothing was written");
   await shoot("change-no-load");
   await b.click('.dialog [data-act="no"]');
-}, { expected: /\/apply/ });
+}, { expected: /\/api\/change\/[0-9a-f]+\/apply/ });
 await step("change-step-shadow-failed", async () => {
   // The demo's digest cannot pass its GitHub login check, so a try of it fails, whatever the change.
   await openChange("Add a summary to the description, and let it reach hooks.example.org.", "pr-digest");
@@ -1328,7 +1366,17 @@ await step("change-step-shadow-failed", async () => {
   await b.until(dialogHas("The try did not pass"), 60000);
   await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.querySelector('#anyway-btn')?.disabled === true && d.querySelector('[data-anyway]'); })()"), "Apply anyway only after the confirm");
   await shoot("change-step-shadow-failed");
-  await b.click('.dialog [data-act="back"]');
+  // Try again runs it again; then confirm and apply anyway: it is recorded as untried.
+  await b.click('.dialog [data-act="retry"]');
+  await b.until(dialogHas("The try did not pass"), 60000);
+  await b.click('.dialog input[name="anyway"]');
+  await b.click('.dialog [data-act="anyway"]');
+  await b.until("document.getElementById('change-card')?.textContent.includes('applied untried')", 15000);
+  await b.click("[data-undochange]");
+  await b.until("document.getElementById('change-card')?.textContent.includes('Change undone')", 15000);
+  // With a widening change ticked it is not offered at all.
+  await openChange("Add a summary to the description, and let it reach hooks.example.org.", "pr-digest");
+  await propose(dialogHas("Reach hooks.example.org"));
   await b.click('.dialog input[name="tick-2"]');
   await b.click('.dialog [data-act="try"]');
   await b.until(dialogHas("Apply is not offered"), 60000);
@@ -1337,12 +1385,17 @@ await step("change-step-shadow-failed", async () => {
   await b.click('.dialog [data-act="no"]');
 });
 await step("change-proposal-evals", async () => {
-  await openChange("[evals] Open each review with a summary.", "pr-review");
+  await openChange("Open each review with a summary.", "pr-review");
   await propose(dialogHas("run on the changed files"));
   await expect(() => b.eval("[...document.querySelectorAll('.dialog .btn')].some((x) => x.textContent.includes('Run the evals, then apply'))"), "the evals run first");
   await shoot("change-proposal-evals");
+  await slowOn("/try", 6000);
   await b.click('.dialog [data-act="try"]');
+  await expect(() => b.eval(dialogHas("working")), "the evals are working, in a modal");
+  await shoot("change-step-evals-running");
   await b.until(`${dialogHas("Evals on the changed files")} && ${dialogHas("Before")}`, 90000);
+  await slowOff();
+  await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.querySelectorAll('tbody tr').length >= 1 && d.querySelector('.pill') && d.textContent.includes('Files checked'); })()"), "a row and a pill per eval, before and after");
   await shoot("change-step-evals");
   await b.click('.dialog [data-act="no"]');
 });
@@ -2798,8 +2851,11 @@ await step("change-friction", async () => {
   await sendFriction();
   await go("#/settings/friction");
   await expect(() => b.eval("document.body.textContent.includes('Applied unchanged') && document.body.textContent.includes('Time to an applied change')"), "the Change… card on the Friction log");
-  const events = (await api("GET", "/friction")).summary.tallies.filter((t) => t.key.startsWith("change."));
-  if (!events.some((t) => t.key === "change.applied" && t.n >= 1) || !events.some((t) => t.key === "change.refused_stale" && t.n >= 1)) throw new Error(`the walk's changes are not counted: ${JSON.stringify(events.map((t) => [t.key, t.n]))}`);
+  const tallies = Object.fromEntries((await api("GET", "/friction")).summary.tallies.filter((t) => t.key.startsWith("change.")).map((t) => [t.key, t]));
+  const n = (k) => tallies[k]?.n ?? 0;
+  // Two changes were applied (one as proposed with a tick, one untried), two proposals were refused for the files and for loading.
+  if (n("change.applied") < 2 || n("change.refused_stale") < 1 || n("change.refused_no_load") < 1 || n("change.opened") < 5 || n("change.widening_ticked") < 1) throw new Error(`the walk's changes are not counted: ${JSON.stringify(Object.values(tallies).map((t) => [t.key, t.n, t.of]))}`);
+  await expect(() => b.eval("document.body.textContent.includes('stale 1') && document.body.textContent.includes('did not load 1')"), "the refusals split by why on the card");
   await shoot("change-friction");
 });
 await step("friction-export", async () => {

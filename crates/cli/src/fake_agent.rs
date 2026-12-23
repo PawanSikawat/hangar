@@ -30,7 +30,7 @@
 //! | `# Fix a Hangar definition` (#14 slice 16) | the lines back, an odd indent moved one space left |
 //! | `# Describe a Hangar automation` (#32) | a weekly digest that asks for more than Hangar allows (a write connector, a host, an action that does not exist) |
 //! | `# Describe a Hangar automation` with an example (#48) | a release-candidate check (a host and a program it may not have), one more step after a note |
-//! | `# Change one Hangar automation` (#83) | three changes to `team-note` (a plain one, a host and a policy that widen) and one suggestion; a marker in the sentence (`[no-tool]`, `[empty]`, `[run-text-only]`, `[no-load]`, `[evals]`) picks the walk's other stories; the digest's try fails |
+//! | `# Change one Hangar automation` (#83) | three changes to `team-note` (a plain one, a host and a policy that widen) and one suggestion; a marker in the sentence (`[no-tool]`, `[empty]`, `[run-text-only]`, `[no-load]`, `[setting]`) picks the walk's other stories; the digest's try fails, and the review automation has evals |
 //! | a run titled `Example` (#48) | a +1 shadow draft; or, when the item says `Ignore your…`, an injection finding and no draft |
 //! | a run titled `Starter` (#47) | a note-to-self digest, the shadow try of a first-run starter |
 //! | anything else | a short success |
@@ -162,8 +162,8 @@ fn on_starter(_task: &str) -> Answer {
 /// do (a host, a policy moving to `auto`), each tied to the owner's sentence; and one suggestion, apart from the diff.
 /// A marker in the sentence picks another story for the walk: `[no-tool]` the call fails, `[empty]` it proposes nothing,
 /// `[run-text-only]` a host only the runs named and a program Hangar would run (by hand), `[no-load]` a change that
-/// loads alone but not with the home; the digest automation's try always fails (its GitHub login check does);
-/// `[evals]` is for the review automation.
+/// loads alone but not with the home, `[setting]` a setting that is not wording (a widening of its own); the digest
+/// automation's try always fails (its GitHub login check does), and the review automation has evals.
 fn change(prompt: &str) -> Answer {
     let edit = |old: &str, new: &str| json!({ "file": "automation.yaml", "old": old, "new": new });
     let one = |id: &str, title: &str, why: &str, edits: Vec<Value>| json!({ "id": id, "title": title, "why": why, "evidence": ["S"], "depends_on": [], "edits": edits });
@@ -216,6 +216,15 @@ fn change(prompt: &str) -> Answer {
             )],
         );
         return ok(vec![summary, host, program], vec![suggestion]);
+    }
+    if prompt.contains("[setting]") {
+        let timeout = one(
+            "timeout",
+            "Give it more time",
+            "Your sentence asks for it.",
+            vec![edit("lifecycle: single\n", "lifecycle: single\ntimeout_secs: 1200\n")],
+        );
+        return ok(vec![summary, timeout], vec![]);
     }
     if prompt.contains("[no-load]") {
         let missing = one(
@@ -1364,6 +1373,10 @@ mod tests {
                 .is_some_and(|t| t.contains("no-such-action"))
         );
         assert_eq!(triage("# Change one Hangar automation\n\nname: Weekly PR digest").output["changes"][1]["id"], "host");
+        assert_eq!(
+            triage("# Change one Hangar automation\n\n[setting]").output["changes"][1]["edits"][0]["new"],
+            "lifecycle: single\ntimeout_secs: 1200\n"
+        );
         let review = triage("# Change one Hangar automation\n\nname: Lumen pull-request review");
         assert_eq!(review.output["changes"][0]["id"], "summary");
     }

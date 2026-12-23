@@ -202,7 +202,11 @@ mod tests {
         store.add_change(ChangeRecord { state: "applying".into(), ..record("q", now) }).await.expect("adds");
         assert!(store.roll_back_change("q").await.expect("rolls back"));
         assert!(!store.roll_back_change("q").await.expect("again"), "once");
-        assert_eq!(store.change("q").await.expect("reads").map(|c| (c.state, c.files.len())), Some(("rolled_back".to_string(), 0)), "the file texts go");
+        assert_eq!(
+            store.change("q").await.expect("reads").map(|c| (c.state, c.files.len())),
+            Some(("rolled_back".to_string(), 0)),
+            "the file texts go"
+        );
         assert!(store.add_change(ChangeRecord { state: "bogus".into(), ..record("z", now) }).await.is_err(), "only the four states exist");
         store.add_change(ChangeRecord { state: "rolled_back".into(), ..record("r", now) }).await.expect("adds");
         assert_eq!(store.changes_of("pr-digest", 5).await.expect("lists").len(), 1, "a rolled back change never took effect");

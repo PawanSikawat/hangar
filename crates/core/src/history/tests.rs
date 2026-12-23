@@ -142,7 +142,12 @@ fn a_change_through_change_is_a_row_in_words_owned_by_its_automation() {
 
 #[test]
 fn a_change_rolled_back_after_a_stop_names_the_files_it_kept() {
-    let e = e("hangar", "change.rolled_back", "automation:pr-digest", json!({ "automation": "pr-digest", "kept": ["automation.yaml", "skills/x/SKILL.md"] }));
+    let e = e(
+        "hangar",
+        "change.rolled_back",
+        "automation:pr-digest",
+        json!({ "automation": "pr-digest", "kept": ["automation.yaml", "skills/x/SKILL.md"] }),
+    );
     assert_eq!(words(&e), "Change rolled back after a stop; kept because you had edited them: automation.yaml, skills/x/SKILL.md");
     assert_eq!((owner(&e), by(&e)), (Owner::Element("automation:pr-digest".into()), "hangar"));
     assert!(SHOWN.contains(&"change.rolled_back"));

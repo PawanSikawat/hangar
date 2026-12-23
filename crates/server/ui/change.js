@@ -21,17 +21,21 @@ const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 const evidenceLine = (e) => html`<b>${plural(e.runs, "run")}</b> from the last ${e.days} days: your decisions on them first (${plural(e.edited, "draft")} edited, ${e.rejected} rejected with a reason, ${plural(e.dropped, "finding")} dropped, ${plural(e.rerun_notes, "re-run")} with a note), then ${plural(e.failures + e.refused, "failure")} and refused command${e.refused === 1 ? "" : "s"}, then their summaries as outside data.`;
 
-/** The page the flow started on: a flow that is left does not open a dialog or redraw another page. */
-function here() {
-  const start = location.hash.split("?")[0];
-  return () => location.hash.split("?")[0] === start;
-}
+/** The page instance a flow started on: the view's own `.detail` host (drawn anew each time the page is entered, so a
+ *  page that was left and entered again is another one) and the address it showed (selecting another automation in
+ *  the same list is another page too). A live redraw of the same page keeps both, so the flow goes on; one that was
+ *  left opens nothing over whatever is there now, and the old page is never redrawn by it. */
+const here = (el) => {
+  const host = el.closest(".detail");
+  const at = location.hash.split("?")[0];
+  return () => !!host?.isConnected && location.hash.split("?")[0] === at;
+};
 
 /** A modal that says what is happening, with nothing to click; `close()` ends it. */
 function working(title, body) {
   let close = () => {};
   // The one hidden button is how it ends, so the dialog's own listeners are released the way every dialog's are.
-  dialog(title, body, html`<span hidden><button type="button" data-act="done"></button></span>`, { icon: "sparkle", wide: true, onOpen: (dlg) => { close = () => dlg.querySelector('[data-act="done"]')?.click(); } });
+  dialog(title, body, html`<span hidden><button type="button" data-act="done"></button></span>`, { icon: "sparkle", wide: true, locked: true, onOpen: (dlg) => { close = () => dlg.querySelector('[data-act="done"]')?.click(); } });
   return () => close();
 }
 
@@ -65,7 +69,7 @@ export async function openChangeBox(slot, a, done) {
     note.hidden = false;
     note.textContent = "Asking… up to 3 minutes. The box stays as it is until the answer comes; nothing is written.";
     const unlock = () => { go.disabled = stop.disabled = area.disabled = false; go.lastChild.textContent = " Propose the change"; note.hidden = true; };
-    const stillHere = here();
+    const stillHere = here(slot);
     await propose(a, sentence, flow, done, stillHere, () => { slot.innerHTML = ""; }, unlock);
   };
 }
@@ -98,28 +102,28 @@ async function failed(a, message, sentence, flow, done, stillHere) {
 }
 
 const FOLD = raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>');
-const evidenceFold = (e, files) => html`<details class="card fold"><summary class="h">${FOLD}<b>What Hangar looked at</b><span class="muted">${e.runs} runs · ${e.days} days</span></summary><div class="pad stack">
+const evidenceFold = (e, files, isNew) => html`<details class="card fold"><summary class="h">${FOLD}<b>What Hangar looked at</b><span class="muted">${e.runs} runs · ${e.days} days</span></summary><div class="pad stack">
   ${tbl(["Order", "Evidence", "Count"], e.rows.map(([o, w, n]) => [o, w, String(n)]))}
   <div class="muted">Sent to the tool as one prompt; the call has no tools and cannot read anything else. Run summaries and event text may be cited as a reason; never as the cause of a change.</div>
   <div><b>Files it was given</b> <span class="muted">· this automation's own files, nothing else</span></div>
-  <div class="muted">${files.map((f, i) => html`${i ? ", " : ""}${mono(f)}`)}</div></div></details>`;
+  <div class="muted">${files.map((f, i) => html`${i ? ", " : ""}${mono(f)}${isNew.includes(f) ? " (does not exist yet: it may create it)" : ""}`)}</div></div></details>`;
 
 /** The header's pill for a change: widening always, and "left out" for one left out with another. */
 const pillFor = (c, left) => html`${c.widening.length ? pill("widening", "warn") : ""}${left?.why === "needs" ? pill("left out", "") : ""}`;
 const needsLine = (c, left) => (left?.why === "needs" ? html`<div class="why warn">Left out with change ${left.needs}: it only makes sense with it. The model marked it ${mono(`depends_on: [${c.depends_on.join(", ")}]`)}.</div>` : "");
 
-function changeCard(c, ticked, left) {
+function changeCard(c, ticked, left, readonly = false) {
   return html`<div class="chg${c.widening.length ? " widening" : ""}${left?.why === "needs" ? " out" : ""}" data-chg="${c.id}"${c.widening.length ? raw(` id="widen-${c.id}"`) : ""}>
     <div class="hd"><b>${c.id}. ${c.title}</b><span data-pillbox>${pillFor(c, left)}</span></div>
     ${diff(c.diff)}
     <div class="why"><b>Why</b> ${c.why || "—"}${c.evidence.length ? html` <span class="muted">· ${c.evidence.map((e) => (e === "S" ? "your sentence" : e)).join(" · ")}</span>` : ""}</div>
     <div data-needs>${needsLine(c, left)}</div>
-    ${c.widening.map((w) => html`<div class="widen-tick">${check(html`<b>I allow this:</b> ${w.words}`, ticked.has(c.id), { name: `tick-${c.id}`, a: { "data-tick": c.id } })}</div>`)}
+    ${c.widening.map((w) => (readonly ? html`<div class="widen-tick"><b>${ticked.has(c.id) ? "You allowed this" : "Not allowed"}:</b> ${w.words}</div>` : html`<div class="widen-tick">${check(html`<b>I allow this:</b> ${w.words}`, ticked.has(c.id), { name: `tick-${c.id}`, a: { "data-tick": c.id } })}</div>`))}
   </div>`;
 }
 
 const suggestionRow = (s) => s.by_hand
-  ? html`<div class="sugg by-hand"><div><b>${s.text}</b> ${pill("by hand", "warn")}</div><div class="sub2 muted">${s.why}</div></div>`
+  ? html`<div class="sugg by-hand"><div><b>${s.text}</b> ${pill("by hand", "warn")}</div><div class="sub2 muted">${s.why} <span class="warn">· edit this in the file yourself: Change… never writes a program Hangar runs (${s.by_hand_what})</span></div></div>`
   : html`<div class="sugg">${check(s.text, false, { name: `sugg-${s.index}`, a: { "data-sugg": String(s.index) } })}<div class="sub2 muted">${s.why}${s.run_text_only ? html` <span class="warn">· from run text only: never in the diff</span>` : ""}</div></div>`;
 
 function proposalBody(p, ticked) {
@@ -137,7 +141,7 @@ function proposalBody(p, ticked) {
     <div class="stack"><div><b>Suggestions</b> <span class="muted">· noticed, not asked for. Never part of the diff above. Tick one and Hangar asks again with it added.</span></div>
       ${p.suggestions.length ? p.suggestions.map(suggestionRow) : html`<div class="muted">None.</div>`}
     </div>
-    ${evidenceFold(p.evidence, p.files)}
+    ${evidenceFold(p.evidence, p.files, p.files_new)}
     <div class="muted">${p.check.kind === "evals" ? html`Before it is applied, its <b>${plural(p.check.evals, "eval")}</b> run on the changed files${p.check.max_usd != null ? ` (at most ${money(p.check.max_usd)} on ${p.tool})` : ""}.`
       : p.check.event ? html`It has <b>no evals</b>. Before it is applied, Hangar tries the change once on a recent real event: <b>${p.check.event}</b>. It only drafts; nothing is sent.`
       : html`It has <b>no evals</b> and no recent run to try the change on, so applying it will be untried, and only after you confirm.`} Preview ${mono(p.hash.slice(0, 8))} of the files as they are now.</div>
@@ -236,30 +240,36 @@ async function tryStep(a, p, ticked, flow, done, stillHere) {
 
 async function applyStep(a, p, ticked, flow, done, stillHere, anyway) {
   const w = working(`Change: ${p.name}`, html`<div class="stack"><div class="muted">Writing the change: the files are checked once more, written together, and put back if anything would not load.</div></div>`);
+  let r;
   try {
-    const r = await post(`/change/${p.id}/apply`, { ticked: [...ticked], hash: p.hash, anyway });
-    w();
-    const files = `${plural(r.files.length, "file")}`;
-    toast(`Changed ${p.name}: ${files}. ${r.checked === "untried" ? "Applied untried." : r.checked}`, "ok", { label: "Undo", onClick: async () => {
-      try { await post(`/change/${r.change_id}/undo`); toast("Undid the change: the files are as before.", "ok"); if (stillHere()) done?.(); } catch (e) { toast(`Not undone: ${e.message}`, "bad"); }
-    } });
-    if (stillHere()) done?.();
-  } catch (e) { w(); if (stillHere()) await refused(a, p, ticked, flow, done, stillHere, e); }
+    r = await post(`/change/${p.id}/apply`, { ticked: [...ticked], hash: p.hash, anyway });
+  } catch (e) { w(); if (stillHere()) await refused(a, p, ticked, flow, done, stillHere, e); return; }
+  w();
+  // What follows the write is never a reason to say the change was not applied.
+  toast(`Changed ${p.name}: ${plural(r.files.length, "file")}. ${r.checked === "untried" ? "Applied untried." : r.checked}`, "ok", { label: "Undo", onClick: () => undo(r.change_id, stillHere, done) });
+  if (stillHere()) done?.();
 }
 
-/** A refusal, with its reason: the files changed (which, and the hashes), the result would not load, or the server said no. */
+/** Undo a change: only the request is inside the try. */
+async function undo(id, stillHere, done) {
+  try { await post(`/change/${id}/undo`); } catch (e) { toast(`Not undone: ${e.message}`, "bad"); return; }
+  toast("Undid the change: the files are as before.", "ok");
+  if (stillHere()) done?.();
+}
+
+/** A refusal, with its reason from the server's kind: the files changed (which, and the hashes), the result would not load, or anything else. */
 async function refused(a, p, ticked, flow, done, stillHere, e) {
-  const stale = /changed after/.test(e.message);
-  const noLoad = /would not load/.test(e.message);
-  const named = stale ? e.message.split(" changed after")[0] : "";
-  const title = stale ? "The files changed after this preview, so nothing was applied." : noLoad ? "With this change the automation would not load, so nothing was written." : "Not applied.";
+  const stale = e.kind === "stale";
+  const noLoad = e.kind === "no_load";
   const sel = select(p.changes, ticked);
-  const text = stale ? html`${named}: the proposal was made against the first, and the file is now the second. Nothing was written.`
-    : html`<div>${e.message}</div>${noLoad ? html`<div class="muted">The files on disk are exactly as before. No audit entry, no History row.</div>` : ""}`;
+  const named = e.message.split(" changed after")[0];
+  const [title, text] = stale ? ["The files changed after this preview, so nothing was applied.", html`${named}: the proposal was made against the first, and the file is now the second. Nothing was written.`]
+    : noLoad ? [e.message.replace(/\.? ?Nothing was written\.?$/, "").replace(/, so nothing was written$/, "") + ", so nothing was written.", "The files on disk are exactly as before. No audit entry, no History row."]
+    : ["Not applied.", e.message];
   const d = await dialog(`Change: ${p.name}`, html`<div class="stack">
     ${alert(title, text, noLoad ? "bad" : "warn")}
     ${stale ? html`<div class="muted">Propose again to base the change on the files as they are now. Your sentence is kept.</div>` : ""}
-    ${noLoad ? html`${p.changes.filter((c) => sel.included.includes(c.id)).map((c) => changeCard(c, ticked, null))}<div class="muted">Propose again with a sentence that names something that exists, or add it first (an action under Actions).</div>` : ""}
+    ${noLoad ? html`${p.changes.filter((c) => sel.included.includes(c.id)).map((c) => changeCard(c, ticked, null, true))}<div class="muted">Propose again with a sentence that names something that exists, or add it first (an action under Actions).</div>` : ""}
     ${echo(p.sentence)}</div>`,
     html`${cancel()}${noLoad ? btn("Actions", { icon: "send", href: "#/actions", data: { act: "no" } }) : ""}${stale || noLoad ? btn("Propose again", { kind: "primary", icon: "refresh", data: { act: "again" } }) : btn("Back to the change", { kind: "quiet", data: { act: "back" } })}`, { icon: "sparkle", wide: true });
   if (!stillHere()) return;
@@ -292,12 +302,7 @@ export function lastChangeCard(c) {
 
 /** Wire the buttons of [`lastChangeCard`]. */
 export function wireUndo(root, c, done) {
-  root.querySelectorAll("[data-undochange]").forEach((b) => (b.onclick = async () => {
-    try {
-      await post(`/change/${b.dataset.undochange}/undo`);
-      toast("Undid the change: the files are as before.", "ok");
-      done?.();
-    } catch (e) { toast(`Not undone: ${e.message}`, "bad"); }
-  }));
+  const live = here(root);
+  root.querySelectorAll("[data-undochange]").forEach((b) => (b.onclick = () => undo(b.dataset.undochange, live, done)));
   root.querySelectorAll("[data-viewdiff]").forEach((b) => (b.onclick = () => viewDiff(c)));
 }

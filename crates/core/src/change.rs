@@ -202,7 +202,8 @@ pub fn file_ok(file: &str) -> Result<(), String> {
 
 /// Whether text from the model has a hidden or control character (a newline and a tab are fine).
 fn hidden(text: &str) -> bool {
-    text.chars().any(|c| !matches!(c, '\n' | '\t') && (crate::deffix::bad_char(c) || crate::kindex::hidden_char(c) || crate::compose::hidden(c)))
+    text.chars()
+        .any(|c| !matches!(c, '\n' | '\t') && (crate::deffix::bad_char(c) || crate::kindex::hidden_char(c) || crate::compose::hidden(c)))
 }
 
 /// What is shown as one edit's place in its file: where `old` is, once.
@@ -334,7 +335,9 @@ fn front_matter_extra(old: Option<&str>, new: &str) -> Option<String> {
         Err(e) => return Some(format!("front matter: {e}")),
     };
     let o = old.and_then(|t| front_matter(t).ok().flatten()).unwrap_or_default();
-    n.iter().find(|(k, v)| !FRONT_KEYS.contains(&k.as_str()) && o.get(*k) != Some(*v)).map(|(k, _)| format!("a `{k}` entry in its front matter"))
+    n.iter()
+        .find(|(k, v)| !FRONT_KEYS.contains(&k.as_str()) && o.get(*k) != Some(*v))
+        .map(|(k, _)| format!("a `{k}` entry in its front matter"))
 }
 
 /// A changed file Change… refuses to write: a skill or guideline whose front matter has a key beyond [`FRONT_KEYS`].

@@ -139,6 +139,22 @@ Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not lo
 - writes with `create_dir` and `create_new`, and reloads;
 - undoes only what it made if anything stops loading.
 
+## Change… (#83)
+
+`hangar_core::change` is the pure part: what the AI tool answers (`Answer`) becomes `Proposal`s only after Hangar's checks (`build`): own files, exact edits, never a program Hangar runs (`widen::by_hand_only`), the widening allow-list (`widen::widening`), only the owner's words widen (`widen::owner_covers`), run text to suggestions. `select` leaves out what is unticked and what depends on it; `verify` checks the whole result again against the ticks.
+
+`Engine::propose_change`:
+- asks the default AI tool with no tools (capped at $0.15 on Claude Code, by its timeout on Codex and Antigravity), metered as Analyse, given the sentence, the automation's own files and the evidence in capped classes;
+- keeps the proposal (8, 30 minutes) bound to the hash of the files it was made on.
+
+`try_change` runs the evals, or one shadow try, on a candidate automation built from the changed files (`shadow_trial_of`). `apply_change`:
+- holds the edits lock and checks the previewed hash and the ticks again;
+- writes a `changes` row `applying` with every file's before and after text, then the files, then reloads and checks that nothing it touched has a new problem;
+- puts everything back if it does (the row becomes `rolled_back`, or stays `applying` when a put-back fails, so the next start retries);
+- otherwise flips the row to `applied` and audits `change.applied`.
+
+`revert_change` is idempotent and resumable; `settle_applying_changes` (in `recover`) settles a row a stop caught from the files.
+
 ## First-run setup (#47)
 
 `Engine::setup_detect` (`engine/src/setup.rs`) finds and proposes, and writes nothing. `Engine::setup_start` is the one confirmation: Verify safety on the chosen tool, then (only if trusted) the default tool and the fixed starters of `hangar_core::setup`, written paused through `write_paused` (the writer Describe it's Save uses), each checked by `verify_starter` and its health, then tried through `shadow_trial_of`, the shared shadow try also used by an example's draft (#48). A try needs `agent_ready` for the tool that would run it before any run exists. Progress (`Progress`) is an `app_state` value, so setup resumes after a restart; what a try drafted stays in memory.

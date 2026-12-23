@@ -358,7 +358,10 @@ fn the_owners_words_are_matched_as_whole_tokens_never_as_substrings() {
     let level = answer(vec![change("a", &["S"], vec![edit("automation.yaml", "github: read", "github: write")])]);
     assert!(build(&level, &files(), &[], "comment on github").expect("builds").changes.is_empty());
     assert_eq!(build(&level, &files(), &[], "let github write").expect("builds").changes.len(), 1);
-    assert!(build(&level, &files(), &[], "write a shorter summary").expect("builds").changes.is_empty(), "the connector is part of what is added");
+    assert!(
+        build(&level, &files(), &[], "write a shorter summary").expect("builds").changes.is_empty(),
+        "the connector is part of what is added"
+    );
     // What is added counts, and nothing it could not tell does: a removed constraint must be named.
     assert!(!widen_tokens_cover("", "anything"));
 }
@@ -397,7 +400,10 @@ fn a_program_hangar_runs_is_never_written_it_is_a_suggestion_to_do_by_hand() {
     assert_eq!(p.changes.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Change plain"], "none of them is in the diff");
     assert_eq!(p.suggestions.iter().filter(|s| s.by_hand).count(), 4);
     assert_eq!(p.suggestions[0].by_hand_what, Some("an executor"));
-    assert!(p.suggestions[1].by_hand_what.is_some_and(|w| w.contains("event source")) && p.suggestions[2].by_hand_what.is_some_and(|w| w.contains("health check")));
+    assert!(
+        p.suggestions[1].by_hand_what.is_some_and(|w| w.contains("event source"))
+            && p.suggestions[2].by_hand_what.is_some_and(|w| w.contains("health check"))
+    );
     // verify() refuses it too, whatever a proposal says.
     let mut forged = p.clone();
     forged.changes[0].edits = vec![edit("automation.yaml", "permissions:\n", "executor: { type: codex }\npermissions:\n")];
@@ -606,7 +612,10 @@ fn every_field_of_an_autopilot_a_send_after_and_a_contract_that_loosens_is_a_wid
     // The fields Hangar knows: if one is added to a spec, this list (and `widening`) must learn it.
     assert_eq!(keys(&v["autopilot"]["team-note"]), ["contract", "replies", "undo_secs"]);
     assert_eq!(keys(&v["send_after"]["team-note"]), ["contract", "delay", "replies"]);
-    assert_eq!(keys(&v["autopilot"]["team-note"]["contract"]), ["links", "max_chars", "must_contain", "must_not_contain", "only_for", "targets", "to"]);
+    assert_eq!(
+        keys(&v["autopilot"]["team-note"]["contract"]),
+        ["links", "max_chars", "must_contain", "must_not_contain", "only_for", "targets", "to"]
+    );
     let loosened = [
         ("to", "to: [a@example.org]", "to: [a@example.org, b@example.org]"),
         ("targets", "targets: [\"t#*\"]", "targets: [\"t#*\", \"u#*\"]"),
@@ -646,7 +655,11 @@ fn a_program_hangar_runs_for_the_automation_is_never_written_by_a_change() {
     let (base, added) = (spec(YAML), spec(&with_tool(tool)));
     assert_eq!(widen::by_hand_only(&base, &added), Some("a program Hangar runs for it"));
     assert_eq!(widen::by_hand_only(&added, &added), None, "one the automation already had is not blamed");
-    for changed in [tool.replace("reviewed: true", "reviewed: false"), tool.replace("[GH_TOKEN]", "[GH_TOKEN, AWS_SECRET]"), tool.replace("[pr, view]", "[pr, merge]")] {
+    for changed in [
+        tool.replace("reviewed: true", "reviewed: false"),
+        tool.replace("[GH_TOKEN]", "[GH_TOKEN, AWS_SECRET]"),
+        tool.replace("[pr, view]", "[pr, merge]"),
+    ] {
         assert_eq!(widen::by_hand_only(&added, &spec(&with_tool(&changed))), Some("a program Hangar runs for it"), "{changed}");
     }
     let a = answer(vec![change("a", &["S"], vec![edit("automation.yaml", "capabilities:\n", &format!("capabilities:\n{tool}"))])]);
@@ -683,7 +696,8 @@ fn front_matter_is_read_the_way_the_ai_tools_read_it_and_anything_else_is_refuse
     }
     // A horizontal rule in the body, not at the very start, is body for everyone.
     let body = format!("{SKILL}\n---\nMore.\n");
-    let p = build(&answer(vec![change("a", &["S"], vec![edit("skills/classify/SKILL.md", &SKILL.to_string(), &body)])]), &files(), &[], "x").expect("builds");
+    let p = build(&answer(vec![change("a", &["S"], vec![edit("skills/classify/SKILL.md", SKILL, &body)])]), &files(), &[], "x")
+        .expect("builds");
     assert_eq!(p.changes.len(), 1);
 }
 
@@ -714,7 +728,10 @@ fn a_leading_dot_tilde_or_slash_is_part_of_what_the_owner_wrote() {
     assert!(!widen::owner_covers(".env", &own("read env")) && widen::owner_covers(".env", &own("read the .env file.")));
     assert!(!widen::owner_covers("/etc/hosts", &own("read etc hosts")) && widen::owner_covers("/etc/hosts", &own("read /etc/hosts")));
     // Trailing punctuation, quotes and brackets still go, and so does a leading wildcard of a host.
-    assert!(widen::owner_covers("hooks.example.org", &own("(post to \"hooks.example.org\"),")) && widen::owner_covers("*.example.org", &own("any of example.org")));
+    assert!(
+        widen::owner_covers("hooks.example.org", &own("(post to \"hooks.example.org\"),"))
+            && widen::owner_covers("*.example.org", &own("any of example.org"))
+    );
 }
 
 #[test]
