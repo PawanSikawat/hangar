@@ -2211,12 +2211,15 @@ await step("alerts-desktop-decide", async () => {
     "alerts-desktop-decide-config-off": [{ on: false, state: "off", detail: "desktop notifications are off (notifications: false in hangar.yaml)", last_press: null }, "Approve from notifications: not available. There is nothing to put buttons on: desktop notifications are off"],
     // Text from outside is text: nothing in these becomes an element.
     "alerts-desktop-decide-hostile": [{ on: true, state: "available", detail: "<b>x</b>", last_press: null, answered_by: "<img src=x onerror=\"window.__pwn=1\">", held_back: "<b>x</b> <i>muted</i>" }, "Answered by <img src=x onerror=\"window.__pwn=1\">."],
+    // The state's own reason, and the names of the tools to verify, are text too.
+    "alerts-desktop-decide-hostile-detail": [{ on: false, state: "no_actions", detail: "<b>x</b><img src=x onerror=\"window.__pwn=1\">", last_press: null }, "Not available: <b>x</b><img src=x onerror=\"window.__pwn=1\">"],
+    "alerts-desktop-decide-hostile-verify": [{ on: false, state: "available", detail: "ok", last_press: null, verify_first: ["<b>x</b>"], answered_by: null }, "Buttons stay off until Verify safety has passed its session bus line for <b>x</b>"],
     "alerts-desktop-decide-no-actions": [{ on: false, state: "no_actions", detail: "the notification server has no buttons (it does not list `actions`)", last_press: null }, "Not available: the notification server has no buttons"],
     "alerts-desktop-decide-no-bus": [{ on: false, state: "unavailable", detail: "no session bus (no desktop session): alerts reach your chats only", last_press: null }, "Not available: no session bus"],
     "alerts-desktop-decide-macos": [{ on: false, state: "macos", detail: "macOS notifications cannot carry buttons", last_press: null }, "not on this Mac. A notification from a script cannot carry buttons"],
   };
   // Each state asks for a different filter, so the router draws the page again for each.
-  const filters = ["held", "budget", "limits", "learning", "run_failed", "delivery", "system", "evals", "knowledge", "source", "disk", "deadline", "approval", "run_blocked"];
+  const filters = ["held", "budget", "limits", "learning", "run_failed", "delivery", "system", "evals", "knowledge", "source", "disk", "deadline", "approval", "run_blocked", "limits", "budget"];
   for (const [n, [name, [d, text]]] of Object.entries(states).entries()) {
     const view = JSON.stringify({ ...off, desktop_decide: d });
     await b.eval(`(() => { window.__real ??= window.fetch; window.fetch = (u, o) => (/\\/api\\/alerts\\/settings$/.test(String(u)) ? Promise.resolve(new Response(${JSON.stringify(view)}, { headers: { "content-type": "application/json" } })) : window.__real(u, o)); location.hash = "#/alerts?kind=${filters[n]}"; return true; })()`);
@@ -2226,13 +2229,13 @@ await step("alerts-desktop-decide", async () => {
     if (d.on) {
       await b.click("#channel-macos [data-preview]");
       await b.until("document.querySelector('.dialog')?.textContent.includes('Only the notification server')");
-      await expect(() => b.eval("['Approve', 'Reject', 'Open'].every((l) => [...document.querySelectorAll('.dialog button')].some((x) => x.textContent === l)) && document.querySelector('.dialog').textContent.includes('Longer than 400 characters or 8 lines')"), "the notification's buttons, and what a long draft gets");
+      await expect(() => b.eval("['Approve', 'Reject', 'Open'].every((l) => [...document.querySelectorAll('.dialog button')].some((x) => x.textContent === l)) && document.querySelector('.dialog').textContent.includes('Too long for a banner to show whole')"), "the notification's buttons, and what a long draft gets");
       await shoot("alerts-desktop-decide-preview");
       await b.click('.dialog [data-act="no"]');
     }
-    if (name === "alerts-desktop-decide-hostile") {
+    if (name.startsWith("alerts-desktop-decide-hostile")) {
       await expect(() => b.eval("window.__pwn === undefined && !document.querySelector('#channel-macos img') && ![...document.querySelectorAll('#channel-macos b, #channel-macos i')].some((e) => ['x', 'muted'].includes(e.textContent))"), "hostile text from the server stays text: nothing was injected");
-      await expect(() => b.eval("document.getElementById('channel-macos').textContent.includes('<b>x</b> <i>muted</i>')"), "and it shows literally");
+      await expect(() => b.eval("document.getElementById('channel-macos').textContent.includes('<b>x</b>')"), "and it shows literally");
     }
     await b.eval("document.getElementById('channel-macos').scrollIntoView({ block: 'center' }); true");
     await shoot(name);
