@@ -79,8 +79,9 @@ pub(crate) struct Kept {
     /// The suggestions they ticked: text noticed in the runs, given to the tool as outside text and never counted as
     /// the owner's words.
     added: Vec<String>,
-    /// Every file the tool was given.
+    /// Every file the tool was given, and which of them do not exist yet.
     given: Vec<String>,
+    given_new: Vec<String>,
     /// The files the changes touch, and `automation.yaml`, as previewed.
     files: Files,
     hash: String,
@@ -146,6 +147,8 @@ pub struct SuggestionView {
     pub run_text_only: bool,
     /// Something Change… never writes: the owner edits the file.
     pub by_hand: bool,
+    /// What it is (`an executor`…), for a by-hand suggestion.
+    pub by_hand_what: Option<&'static str>,
 }
 
 /// How the change is tried before it is written.
@@ -195,6 +198,8 @@ pub struct ProposalView {
     pub added: Vec<String>,
     /// Every file the tool was given.
     pub files: Vec<String>,
+    /// Those of them that do not exist yet (it may create them).
+    pub files_new: Vec<String>,
     pub changes: Vec<ChangeView>,
     pub suggestions: Vec<SuggestionView>,
     /// Changes the tool proposed that Hangar did not offer, each with the reason.
@@ -301,6 +306,12 @@ fn outside_word(text: &str) -> String {
 
 /// A line of evidence with the part the owner typed (empty when nothing in it is theirs).
 type Typed = Vec<(String, String)>;
+
+/// A drop reason Hangar wrote itself (a reminder that came too early, a draft that went back to the Inbox): not a
+/// decision of the owner's, so not evidence of one, and never labelled as their words.
+fn system_reason(reason: &str) -> bool {
+    reason.starts_with(crate::cases::TOO_EARLY_REASON) || reason.starts_with("The draft went back to the Inbox")
+}
 
 fn one_line(s: &str, max: usize) -> String {
     hangar_core::analyse::cut(&s.split_whitespace().collect::<Vec<_>>().join(" "), max)
@@ -506,7 +517,7 @@ impl<S: crate::Scope> Engine<S> {
                 ..Default::default()
             })
             .await?;
-        for i in items.iter().filter(|i| i.updated_at >= since) {
+        for i in items.iter().filter(|i| i.updated_at >= since && !system_reason(i.drop_reason.as_deref().unwrap_or_default())) {
             let why = clean_line(i.drop_reason.as_deref().unwrap_or_default(), 160);
             dropped.push((format!("The owner dropped a finding. {} {}", outside("its title", &i.title, 120), owner_wrote(&why)), why));
         }
@@ -730,7 +741,7 @@ impl<S: crate::Scope> Engine<S> {
     fn selection_view(k: &Kept, ticked: &BTreeSet<String>) -> (Selection, SelectionView) {
         let sel = core::select(&k.proposal, ticked);
         let widening = |id: &String| k.proposal.changes.iter().any(|c| &c.id == id && !c.widening.is_empty());
-        let problem = if sel.included.is_empty() { None } else { core::verify(&k.proposal, &k.files, &sel).err() };
+        let problem = if sel.included.is_empty() { None } else { core::verify(&k.proposal, &k.files, &sel).err().map(|r| r.message) };
         let view = SelectionView {
             included: sel.included.clone(),
             left_out: sel
@@ -774,6 +785,7 @@ impl<S: crate::Scope> Engine<S> {
             sentence: k.sentence.clone(),
             added: k.added.clone(),
             files: k.given.clone(),
+            files_new: k.given.iter().filter(|f| k.given_new.contains(*f)).cloned().collect(),
             changes: k
                 .proposal
                 .changes
@@ -799,6 +811,7 @@ impl<S: crate::Scope> Engine<S> {
                     why: s.why.clone(),
                     run_text_only: s.run_text_only,
                     by_hand: s.by_hand,
+                    by_hand_what: s.by_hand_what,
                 })
                 .collect(),
             notes: k.proposal.notes.clone(),
@@ -864,6 +877,7 @@ impl Engine {
             sentence,
             added,
             given: files.keys().cloned().collect(),
+            given_new: files.iter().filter(|(_, t)| t.is_none()).map(|(f, _)| f.clone()).collect(),
             hash: core::files_hash(&files),
             files,
             proposal,
@@ -973,16 +987,20 @@ impl Engine {
         let k = self.kept(pid)?;
         let set = Self::ticked_set(&k, ticked)?;
         let (sel, view) = Self::selection_view(&k, &set);
-        if let Some(p) = view.problem.or_else(|| sel.included.is_empty().then(|| "no change is left to try".to_string())) {
-            return Err(EngineError::Invalid(p));
+        let refused = |kind: &'static str, conflict: bool, message: String| {
+            self.change_friction(hangar_core::friction::Kind::ChangeRefused, k.flow.as_deref(), None, None, Some(kind));
+            EngineError::Refused { kind, conflict, message }
+        };
+        if sel.included.is_empty() {
+            return Err(refused("verify", false, "no change is left to try".into()));
         }
         let a = self.automation_of(&k.automation_id)?;
         let (now, _) = read_files(&a, k.files.keys())?;
         if core::files_hash(&now) != k.hash {
-            self.change_friction(hangar_core::friction::Kind::ChangeRefused, k.flow.as_deref(), None, None, Some("stale"));
-            return Err(EngineError::Conflict(stale_message(&k.files, &now)));
+            return Err(refused("stale", true, stale_message(&k.files, &now)));
         }
-        let new = core::verify(&k.proposal, &k.files, &sel).map_err(EngineError::Invalid)?;
+        let new =
+            core::verify(&k.proposal, &k.files, &sel).map_err(|e| refused(if e.load { "no_load" } else { "verify" }, false, e.message))?;
         let (candidate, scratch) = self.candidate(&a, &new)?;
         if let Err(e) = self.refuse_if_held(&k.automation_id).await {
             let _ = std::fs::remove_dir_all(&scratch);
@@ -1129,9 +1147,9 @@ impl Engine {
         use hangar_core::friction::Kind;
         let _one_at_a_time = self.inner.edits.lock().await;
         let k = self.kept(pid)?;
-        let refuse = |why: &str, e: EngineError| {
-            self.change_friction(Kind::ChangeRefused, k.flow.as_deref(), None, None, Some(why));
-            e
+        let refuse = |kind: &'static str, conflict: bool, message: String| {
+            self.change_friction(Kind::ChangeRefused, k.flow.as_deref(), None, None, Some(kind));
+            EngineError::Refused { kind, conflict, message }
         };
         let set = Self::ticked_set(&k, ticked)?;
         let a = self.automation_of(&k.automation_id)?;
@@ -1142,11 +1160,11 @@ impl Engine {
             } else {
                 stale_message(&k.files, &now)
             };
-            return Err(refuse("stale", EngineError::Conflict(why)));
+            return Err(refuse("stale", true, why));
         }
         let (sel, view) = Self::selection_view(&k, &set);
         let new = core::verify(&k.proposal, &k.files, &sel)
-            .map_err(|e| refuse("no_load", EngineError::Invalid(format!("{e}. Nothing was written."))))?;
+            .map_err(|e| refuse(if e.load { "no_load" } else { "verify" }, false, format!("{e}. Nothing was written.")))?;
         let key = selection_key(&sel.included, &k.hash);
         let checked = match &k.tried {
             Some(t) if t.key == key && t.passed => t.what.clone(),
@@ -1154,18 +1172,17 @@ impl Engine {
                 if view.widening_ticked > 0 {
                     return Err(refuse(
                         "widening",
-                        EngineError::Invalid(
-                            "a change that widens what the automation may do needs a passing try or passing evals: untick it, or try again"
-                                .into(),
-                        ),
+                        false,
+                        "a change that widens what the automation may do needs a passing try or passing evals: untick it, or try again"
+                            .into(),
                     ));
                 }
                 "untried".to_string()
             }
             Some(t) if t.key == key => {
-                return Err(refuse("untried", EngineError::Conflict("the try did not pass: apply anyway only after confirming it".into())));
+                return Err(refuse("untried", true, "the try did not pass: apply anyway only after confirming it".into()));
             }
-            _ => return Err(refuse("untried", EngineError::Conflict("try the change first: nothing is applied untried".into()))),
+            _ => return Err(refuse("untried", true, "try the change first: nothing is applied untried".into())),
         };
         // The whole write is planned first: every file's text before and after, in the shape it keeps on disk.
         struct Plan {
@@ -1210,15 +1227,7 @@ impl Engine {
         self.inner.store.add_change(rec.clone()).await?;
         let before_reg = self.registry();
         let mut written: Vec<Written> = Vec::new();
-        let fail = |written: &[Written], e: EngineError| {
-            let stuck = put_back(written);
-            if stuck.is_empty() {
-                e
-            } else {
-                EngineError::Invalid(format!("{e}; and these could not be put back, fix them by hand: {}", stuck.join("; ")))
-            }
-        };
-        let mut failure: Option<EngineError> = None;
+        let mut failure: Option<(&'static str, EngineError)> = None;
         for p in &plan {
             let r = match &p.before {
                 Some(original) => write_atomic(&p.path, &p.after, original).map(|()| vec![]),
@@ -1247,7 +1256,7 @@ impl Engine {
                     written.push(Written { path: p.path.clone(), before: p.before.clone(), after: p.after.clone(), made_dirs })
                 }
                 Err(e) => {
-                    failure = Some(file_error(&p.rel, e));
+                    failure = Some(("io", file_error(&p.rel, e)));
                     break;
                 }
             }
@@ -1258,15 +1267,26 @@ impl Engine {
             let fresh: Vec<String> = problems_under(&after, &k.automation_id).into_iter().filter(|p| !old.contains(p)).collect();
             if !fresh.is_empty() || !after.automations.contains_key(&k.automation_id) {
                 let why = fresh.first().cloned().unwrap_or_else(|| "the automation no longer loads".into());
-                failure =
-                    Some(EngineError::Invalid(format!("With this change the automation would not load ({why}), so nothing was written")));
+                failure = Some((
+                    "no_load",
+                    EngineError::Invalid(format!("With this change the automation would not load ({why}), so nothing was written")),
+                ));
             }
         }
-        if let Some(e) = failure {
-            let e = fail(&written, e);
+        if let Some((kind, e)) = failure {
+            let stuck = put_back(&written);
             self.reload();
-            let _ = self.inner.store.move_change(&id, "applying", "rolled_back").await;
-            return Err(refuse(if matches!(e, EngineError::Invalid(ref m) if m.contains("would not load")) { "no_load" } else { "io" }, e));
+            if stuck.is_empty() {
+                let _ = self.inner.store.roll_back_change(&id).await;
+                return Err(refuse(kind, false, e.to_string()));
+            }
+            // Something could not be put back: the row stays `applying`, so the next start tries the guarded put-back again.
+            tracing::warn!("a change could not be put back after it failed: {}", stuck.join("; "));
+            return Err(refuse(
+                kind,
+                false,
+                format!("{e}; and these could not be put back, fix them by hand (Hangar tries again at its next start): {}", stuck.join("; ")),
+            ));
         }
         // Finished: the journal row becomes the change, and only then is it audited.
         if !self.inner.store.move_change(&id, "applying", "applied").await? {
@@ -1363,24 +1383,35 @@ impl Engine {
     }
 
     /// At startup: a change whose journal row still says `applying` was caught by a stop. Every file at its new text:
-    /// the change took effect (it is finished and audited). Every file at its old text: it never did. A mix: what
-    /// is at its new text is put back, guarded by that text, and the change never took effect. Returns how many.
+    /// the change took effect (it is finished and audited). Every file at its old text: it never did. A mix: what is at
+    /// its new text is put back, guarded by that text; a file that is neither (edited by hand since) is kept, and
+    /// the audit entry `change.rolled_back` names it. A file that cannot be read, or a put-back that fails, leaves the
+    /// row `applying` with a warning: the next start tries again. Returns how many rows were settled.
     pub async fn settle_applying_changes(&self) -> usize {
         let Ok(rows) = self.inner.store.applying_changes().await else { return 0 };
         let mut settled = 0;
-        for rec in rows {
+        'rows: for rec in rows {
             let dir = self.layout().root().join(hangar_core::layout::AUTOMATIONS_DIR).join(&rec.automation_id);
-            let state: Vec<(&ChangeFile, PathBuf, Option<String>)> = rec
-                .files
-                .iter()
-                .filter_map(|f| safe_path(&dir, &f.file).ok().map(|p| (f, p)))
-                .map(|(f, p)| {
-                    let now = std::fs::read_to_string(&p).ok();
-                    (f, p, now)
-                })
-                .collect();
-            let all_after = state.len() == rec.files.len() && state.iter().all(|(f, _, now)| now.as_deref() == Some(f.after.as_str()));
-            if all_after {
+            let mut state: Vec<(&ChangeFile, PathBuf, Option<String>)> = Vec::new();
+            for f in &rec.files {
+                let path = match safe_path(&dir, &f.file) {
+                    Ok(p) => p,
+                    // The automation or its folder is gone: nothing there to settle.
+                    Err(_) => {
+                        state.push((f, dir.join(&f.file), None));
+                        continue;
+                    }
+                };
+                match std::fs::read_to_string(&path) {
+                    Ok(t) => state.push((f, path, Some(t))),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => state.push((f, path, None)),
+                    Err(e) => {
+                        tracing::warn!("a change from before a stop was left alone: {} cannot be read ({e}); the next start tries again", f.file);
+                        continue 'rows;
+                    }
+                }
+            }
+            if state.iter().all(|(f, _, now)| now.as_deref() == Some(f.after.as_str())) {
                 if self.inner.store.move_change(&rec.id, "applying", "applied").await.unwrap_or(false) {
                     self.audit(
                         "me",
@@ -1395,19 +1426,35 @@ impl Engine {
                 }
                 continue;
             }
+            let (mut kept, mut stuck) = (Vec::new(), Vec::new());
             for (f, p, now) in &state {
-                if now.as_deref() != Some(f.after.as_str()) {
-                    continue;
-                }
-                let r = match &f.before {
-                    Some(b) => write_atomic(p, b, &f.after),
-                    None => std::fs::remove_file(p),
-                };
-                if let Err(e) = r {
-                    tracing::warn!("could not put {} back after a stop: {e}", f.file);
+                let at_before = now.as_deref() == f.before.as_deref();
+                if now.as_deref() == Some(f.after.as_str()) {
+                    let r = match &f.before {
+                        Some(b) => write_atomic(p, b, &f.after),
+                        None => std::fs::remove_file(p),
+                    };
+                    if let Err(e) = r {
+                        stuck.push(format!("{}: {e}", f.file));
+                    }
+                } else if !at_before {
+                    kept.push(f.file.clone());
                 }
             }
-            if self.inner.store.move_change(&rec.id, "applying", "rolled_back").await.unwrap_or(false) {
+            if !stuck.is_empty() {
+                tracing::warn!("a change from before a stop could not be put back, the next start tries again: {}", stuck.join("; "));
+                continue;
+            }
+            if self.inner.store.roll_back_change(&rec.id).await.unwrap_or(false) {
+                if !kept.is_empty() {
+                    self.audit(
+                        "hangar",
+                        "change.rolled_back",
+                        format!("automation:{}", rec.automation_id),
+                        json!({ "change": rec.id, "automation": rec.automation_id, "kept": kept }),
+                    )
+                    .await;
+                }
                 settled += 1;
             }
         }

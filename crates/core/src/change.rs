@@ -165,6 +165,8 @@ pub struct Suggestion {
     pub run_text_only: bool,
     /// Something Change… never writes (a program Hangar runs): the owner edits the file themselves.
     pub by_hand: bool,
+    /// What it is that is never written (`an executor`…), for a by-hand suggestion.
+    pub by_hand_what: Option<&'static str>,
 }
 
 /// What a proposal holds after Hangar's checks.
@@ -200,7 +202,7 @@ pub fn file_ok(file: &str) -> Result<(), String> {
 
 /// Whether text from the model has a hidden or control character (a newline and a tab are fine).
 fn hidden(text: &str) -> bool {
-    text.chars().any(|c| !matches!(c, '\n' | '\t') && (crate::deffix::bad_char(c) || crate::kindex::hidden_char(c)))
+    text.chars().any(|c| !matches!(c, '\n' | '\t') && (crate::deffix::bad_char(c) || crate::kindex::hidden_char(c) || crate::compose::hidden(c)))
 }
 
 /// What is shown as one edit's place in its file: where `old` is, once.
@@ -294,21 +296,52 @@ fn owner_words(sentence: &str, evidence: &[Evidence]) -> (BTreeSet<String>, Stri
 /// The front matter keys a skill or guideline may carry; any other (`allowed-tools`, `hooks`…) can change what a run may do.
 const FRONT_KEYS: &[&str] = &["name", "description", "tags"];
 
-/// The first front matter key a changed skill or guideline adds or alters beyond [`FRONT_KEYS`].
-fn front_matter_extra(old: Option<&str>, new: &str) -> Option<String> {
-    let keys = |t: &str| -> Option<serde_json::Map<String, serde_json::Value>> {
-        let (front, _) = crate::tag_edit::split_front(t).ok().flatten()?;
-        serde_json::to_value(crate::yaml::from_str::<crate::yaml::Value>(front).ok()?).ok()?.as_object().cloned()
+/// A Markdown document's front matter as Hangar reads it, with the same rules the AI tools apply, failing closed:
+/// `Ok(None)` when there is none, `Ok(Some(map))` for a string-keyed mapping, and an error for anything a tool might
+/// read as front matter and Hangar cannot (a fence with something after `---`, a block after blank lines, a key that is
+/// not a string, a block that does not parse).
+fn front_matter(text: &str) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let first = text.trim_start();
+    if !first.starts_with("---") {
+        return Ok(None);
+    }
+    let strict = text.strip_prefix("---").is_some_and(|r| r.starts_with('\n') || r.starts_with("\r\n"));
+    if !strict {
+        return Err("its first fence is not a plain `---` line at the very start, which the AI tools read differently".into());
+    }
+    let (front, _) = crate::tag_edit::split_front(text)?.ok_or("its front matter cannot be read")?;
+    let value: crate::yaml::Value = crate::yaml::from_str(front).map_err(|e| format!("its front matter does not parse: {e}"))?;
+    let mapping = match value {
+        crate::yaml::Value::Mapping(m) => m,
+        crate::yaml::Value::Null => return Ok(Some(Default::default())),
+        _ => return Err("its front matter is not a mapping".into()),
     };
-    let (n, o) = (keys(new)?, old.and_then(keys).unwrap_or_default());
-    n.iter().find(|(k, v)| !FRONT_KEYS.contains(&k.as_str()) && o.get(*k) != Some(*v)).map(|(k, _)| k.clone())
+    let mut out = serde_json::Map::new();
+    for (k, v) in mapping {
+        let crate::yaml::Value::String(k) = k else { return Err("its front matter has a key that is not a word".into()) };
+        out.insert(k, serde_json::to_value(v).map_err(|e| format!("its front matter holds a value Hangar cannot read: {e}"))?);
+    }
+    Ok(Some(out))
+}
+
+/// Why a changed skill or guideline is refused for its front matter: unreadable by Hangar's own rules, or a key
+/// beyond [`FRONT_KEYS`] that the change adds or alters.
+fn front_matter_extra(old: Option<&str>, new: &str) -> Option<String> {
+    let n = match front_matter(new) {
+        Ok(Some(n)) => n,
+        Ok(None) => return None,
+        Err(e) => return Some(format!("front matter: {e}")),
+    };
+    let o = old.and_then(|t| front_matter(t).ok().flatten()).unwrap_or_default();
+    n.iter().find(|(k, v)| !FRONT_KEYS.contains(&k.as_str()) && o.get(*k) != Some(*v)).map(|(k, _)| format!("a `{k}` entry in its front matter"))
 }
 
 /// A changed file Change… refuses to write: a skill or guideline whose front matter has a key beyond [`FRONT_KEYS`].
 fn file_refusal(files: &Files, new: &Files) -> Option<String> {
     new.iter().filter(|(f, t)| f.as_str() != "automation.yaml" && files.get(*f) != Some(*t)).find_map(|(f, t)| {
         let key = front_matter_extra(files.get(f).and_then(|o| o.as_deref()), t.as_deref()?)?;
-        Some(format!("{f} would have a `{key}` entry in its front matter, which Change… never writes"))
+        Some(format!("{f} would have {key}, which Change… never writes"))
     })
 }
 
@@ -405,10 +438,11 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
             if p.suggestions.len() < MAX_SUGGESTIONS {
                 p.suggestions.push(Suggestion {
                     text: change.title,
-                    why: format!("Edit this in the file yourself: Change… never writes a program Hangar runs ({what})."),
+                    why: change.why,
                     evidence: change.evidence,
                     run_text_only: false,
                     by_hand: true,
+                    by_hand_what: Some(what),
                 });
             }
             continue;
@@ -441,6 +475,7 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
                         evidence: change.evidence,
                         run_text_only: run_text,
                         by_hand: false,
+                        by_hand_what: None,
                     });
                 }
             }
@@ -462,6 +497,7 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
             evidence: cited,
             run_text_only,
             by_hand: false,
+            by_hand_what: None,
         });
     }
     // A change that needs one that was not offered is left out with it, however the owner ticks.
@@ -519,29 +555,54 @@ pub fn select(p: &Proposal, ticked: &BTreeSet<String>) -> Selection {
 /// The files with the selected changes applied, after the last checks: they apply together, every file
 /// loads, and nothing is widened that no included change was offered as widening (so a tick covers what it
 /// says and nothing else). Returns the new files.
-pub fn verify(p: &Proposal, files: &Files, sel: &Selection) -> Result<Files, String> {
+pub fn verify(p: &Proposal, files: &Files, sel: &Selection) -> Result<Files, Refusal> {
     let chosen: Vec<&Change> = p.changes.iter().filter(|c| sel.included.contains(&c.id)).collect();
     if chosen.is_empty() {
-        return Err("no change is left to apply".into());
+        return Err("no change is left to apply".to_string().into());
     }
     let new = apply(files, &chosen)?;
     if let Some(bad) =
         new.iter().filter(|(f, t)| files.get(*f) != Some(*t)).filter_map(|(f, t)| t.as_deref().and_then(|t| file_problem(f, t))).next()
     {
-        return Err(format!("it would not load: {bad}"));
+        return Err(Refusal { load: true, message: format!("it would not load: {bad}") });
     }
     if let Some(why) = file_refusal(files, &new) {
-        return Err(why);
+        return Err(why.into());
     }
     let (old_spec, new_spec) = (spec_of(files)?, spec_of(&new)?);
     if let Some(what) = widen::by_hand_only(&old_spec, &new_spec) {
-        return Err(format!("it would write {what}, which Change… never writes"));
+        return Err(format!("it would write {what}, which Change… never writes").into());
     }
     let offered: BTreeSet<String> = chosen.iter().flat_map(|c| c.widening.iter().map(Widen::key)).collect();
     if let Some(w) = widening(&old_spec, &new_spec).into_iter().find(|w| !offered.contains(&w.key())) {
-        return Err(format!("together the changes would also {}, which no ticked change offered", w.words));
+        return Err(format!("together the changes would also {}, which no ticked change offered", w.words).into());
     }
     Ok(new)
+}
+
+/// Why the selected changes cannot be written: the result would not load (`load`), or something else the checks refuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub load: bool,
+    pub message: String,
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Refusal {
+        Refusal { load: false, message }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Refusal {
+    pub fn contains(&self, what: &str) -> bool {
+        self.message.contains(what)
+    }
 }
 
 /// The hash of the files a proposal was made on: what a preview checks again, inside the edit lock.

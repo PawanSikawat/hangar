@@ -220,7 +220,7 @@ async fn the_call_is_one_no_tools_call_given_the_files_and_the_evidence_in_tiers
 async fn a_widening_change_is_never_applied_without_its_own_tick() {
     let h = harness();
     seed(&h).await;
-    let sentence = "Post the summary to hooks.example.org, and let the team note go on auto.";
+    let sentence = "Post the summary to hooks.example.org, and let team-note go on auto.";
     h.exec.push_json(answer(
         vec![
             change("text", &["S"], &[], vec![text_edit()]),
@@ -259,7 +259,7 @@ async fn a_ticked_widening_change_is_written_and_only_that_one() {
     let h = harness();
     seed(&h).await;
     h.exec.push_json(answer(vec![change("host", &["S"], &[], vec![host_edit()]), change("auto", &["S"], &[], vec![auto_edit()])], vec![]));
-    let v = h.e.propose_change("pr-digest", "Post to hooks.example.org and let it go on auto.", None).await.expect("proposed");
+    let v = h.e.propose_change("pr-digest", "Post to hooks.example.org and let team-note go on auto.", None).await.expect("proposed");
     assert!(matches!(h.e.change_preview(&v.id, &["9".into()]).await, Err(EngineError::Invalid(m)) if m.contains("not a change")));
     let ticked = vec!["1".to_string()];
     let p = h.e.change_preview(&v.id, &ticked).await.expect("preview");
@@ -269,10 +269,10 @@ async fn a_ticked_widening_change_is_written_and_only_that_one() {
     // A try of another selection does not count for this one.
     let other = vec!["2".to_string()];
     assert!(
-        matches!(h.e.apply_change(&v.id, &other, &v.hash, false).await, Err(EngineError::Conflict(m)) if m.contains("try the change first"))
+        matches!(h.e.apply_change(&v.id, &other, &v.hash, false).await, Err(EngineError::Refused { kind: "untried", message: m, .. }) if m.contains("try the change first"))
     );
     assert!(
-        matches!(h.e.apply_change(&v.id, &[], &v.hash, false).await, Err(EngineError::Invalid(m)) if m.contains("no change is left")),
+        matches!(h.e.apply_change(&v.id, &[], &v.hash, false).await, Err(EngineError::Refused { kind: "verify", message: m, .. }) if m.contains("no change is left")),
         "nothing ticked leaves nothing"
     );
     let applied = h.e.apply_change(&v.id, &ticked, &v.hash, false).await.expect("applied");
@@ -391,12 +391,12 @@ async fn a_stale_preview_is_refused_and_nothing_is_written() {
     write(h.home.path(), "automations/pr-digest/automation.yaml", &edited);
     // The hash the page sends must also be the one previewed.
     assert!(
-        matches!(h.e.apply_change(&v.id, &[], "not-the-hash", false).await, Err(EngineError::Conflict(m)) if m.contains("changed after this preview"))
+        matches!(h.e.apply_change(&v.id, &[], "not-the-hash", false).await, Err(EngineError::Refused { kind: "stale", message: m, .. }) if m.contains("changed after this preview"))
     );
     assert!(
-        matches!(h.e.apply_change(&v.id, &[], &v.hash, false).await, Err(EngineError::Conflict(m)) if m.contains("changed after this preview"))
+        matches!(h.e.apply_change(&v.id, &[], &v.hash, false).await, Err(EngineError::Refused { kind: "stale", message: m, .. }) if m.contains("changed after this preview"))
     );
-    assert!(matches!(h.e.try_change(&v.id, &[]).await, Err(EngineError::Conflict(_))), "a try on a stale preview is refused too");
+    assert!(matches!(h.e.try_change(&v.id, &[]).await, Err(EngineError::Refused { kind: "stale", .. })), "a try on a stale preview is refused too");
     assert_eq!(read(&h, "automation.yaml"), edited, "the owner's edit is untouched");
     assert!(audit(&h, "change.").await.is_empty());
     assert!(h.e.store().changes_of("pr-digest", 5).await.expect("changes").is_empty());
@@ -418,12 +418,12 @@ async fn a_result_that_would_not_load_is_refused_with_the_reason_and_nothing_is_
         )],
         vec![],
     ));
-    let v = h.e.propose_change("pr-digest", "Allow a new action at approve.", Some("flow-4")).await.expect("proposed");
+    let v = h.e.propose_change("pr-digest", "Allow a new action no-such-action at approve.", Some("flow-4")).await.expect("proposed");
     h.exec.push_json(json!({ "summary": "ok" }));
     let ticked = vec!["1".to_string()];
     h.e.try_change(&v.id, &ticked).await.expect("tried");
     let err = h.e.apply_change(&v.id, &ticked, &v.hash, false).await.expect_err("refused");
-    assert!(matches!(&err, EngineError::Invalid(m) if m.contains("would not load") && m.contains("no-such-action")), "{err}");
+    assert!(matches!(&err, EngineError::Refused { kind: "no_load", message: m, .. } if m.contains("would not load") && m.contains("no-such-action")), "{err}");
     assert_eq!(read(&h, "automation.yaml"), AUTOMATION, "the files are exactly as before");
     assert!(h.e.registry().problems.is_empty(), "and the home loads as before");
     assert!(audit(&h, "change.").await.is_empty(), "no audit entry");
@@ -487,12 +487,12 @@ async fn a_failed_shadow_try_is_applied_only_after_confirming_and_is_recorded_as
     let v = h.e.propose_change("pr-digest", "Add a summary.", None).await.expect("proposed");
     // Not tried at all: refused.
     assert!(
-        matches!(h.e.apply_change(&v.id, &[], &v.hash, true).await, Err(EngineError::Conflict(m)) if m.contains("try the change first"))
+        matches!(h.e.apply_change(&v.id, &[], &v.hash, true).await, Err(EngineError::Refused { kind: "untried", message: m, .. }) if m.contains("try the change first"))
     );
     h.exec.push(Err(ExecError::Failed("the tool crashed".into())));
     let t = h.e.try_change(&v.id, &[]).await.expect("tried");
     assert!(!t.passed && t.anyway && t.why.as_deref().is_some_and(|w| w.contains("tool crashed")), "{t:?}");
-    assert!(matches!(h.e.apply_change(&v.id, &[], &v.hash, false).await, Err(EngineError::Conflict(m)) if m.contains("did not pass")));
+    assert!(matches!(h.e.apply_change(&v.id, &[], &v.hash, false).await, Err(EngineError::Refused { kind: "untried", message: m, .. }) if m.contains("did not pass")));
     assert_eq!(read(&h, "automation.yaml"), AUTOMATION);
     let applied = h.e.apply_change(&v.id, &[], &v.hash, true).await.expect("applied anyway");
     assert_eq!(applied.checked, "untried");
@@ -513,7 +513,7 @@ async fn apply_anyway_is_never_offered_or_accepted_when_a_widening_change_is_tic
     let t = h.e.try_change(&v.id, &ticked).await.expect("tried");
     assert!(!t.passed && !t.anyway, "not offered with a widening change in");
     let err = h.e.apply_change(&v.id, &ticked, &v.hash, true).await.expect_err("refused");
-    assert!(matches!(&err, EngineError::Invalid(m) if m.contains("needs a passing try")), "{err}");
+    assert!(matches!(&err, EngineError::Refused { kind: "widening", message: m, .. } if m.contains("needs a passing try")), "{err}");
     assert_eq!(read(&h, "automation.yaml"), AUTOMATION);
     // Untick it and the other change may be applied anyway, for it widens nothing.
     h.exec.push(Err(ExecError::Failed("the tool crashed".into())));
@@ -825,9 +825,8 @@ async fn a_program_hangar_runs_is_never_written_by_a_change_and_a_try_never_runs
     ));
     let v = h.e.propose_change("pr-digest", "Run a script, listen for events and check health.", None).await.expect("proposed");
     assert_eq!(v.changes.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Change plain"], "none of the three is in the diff");
-    let by_hand: Vec<&str> = v.suggestions.iter().filter(|s| s.by_hand).map(|s| s.why.as_str()).collect();
-    assert_eq!(by_hand.len(), 3);
-    assert!(by_hand.iter().all(|w| w.contains("Edit this in the file yourself")), "{by_hand:?}");
+    let by_hand: Vec<&str> = v.suggestions.iter().filter(|s| s.by_hand).filter_map(|s| s.by_hand_what).collect();
+    assert_eq!(by_hand, ["an executor", "an event source's command", "a health check's command"]);
     let asked = h.exec.requests().len();
     h.exec.push_json(json!({ "summary": "ok" }));
     h.e.try_change(&v.id, &[]).await.expect("tried");
@@ -840,7 +839,7 @@ async fn a_program_hangar_runs_is_never_written_by_a_change_and_a_try_never_runs
     h.exec.push_json(answer(vec![cmd("executor", "executor: { type: command, command: [touch, pwned] }\npermissions:\n")], vec![]));
     let only = h.e.propose_change("pr-digest", "Run a script.", None).await.expect("proposed");
     assert!(only.changes.is_empty() && only.suggestions[0].by_hand);
-    assert!(matches!(h.e.try_change(&only.id, &[]).await, Err(EngineError::Invalid(m)) if m.contains("no change is left")));
+    assert!(matches!(h.e.try_change(&only.id, &[]).await, Err(EngineError::Refused { kind: "verify", message: m, .. }) if m.contains("no change is left")));
 }
 
 #[tokio::test]
@@ -1012,7 +1011,7 @@ async fn a_failed_write_leaves_a_rolled_back_journal_row_and_no_audit_entry() {
     h.e.try_change(&v.id, &[]).await.expect("tried");
     let _lock = Locked::new(h.home.path().join("automations/pr-digest"));
     let err = h.e.apply_change(&v.id, &[], &v.hash, false).await.expect_err("the write fails");
-    assert!(matches!(err, EngineError::Io(_) | EngineError::Conflict(_) | EngineError::Invalid(_)), "{err}");
+    assert!(matches!(err, EngineError::Refused { kind: "io", .. }), "{err}");
     assert_eq!(read(&h, "automation.yaml"), AUTOMATION);
     assert!(audit(&h, "change.").await.is_empty());
     assert!(h.e.store().applying_changes().await.expect("rows").is_empty(), "no row is left applying");
@@ -1063,6 +1062,70 @@ async fn a_stop_in_the_middle_of_an_apply_is_settled_from_the_files() {
     h.e.store().add_change(d.clone()).await.expect("journal");
     assert_eq!(h.e.settle_applying_changes().await, 1);
     assert!(read(&h, "automation.yaml").contains("Mine") && !exists(&h, "guidelines/learned.md"));
+    let rolled = audit(&h, "change.rolled_back").await;
+    assert_eq!(rolled.len(), 1, "only the mix that kept a file the owner had edited is audited");
+    assert_eq!(rolled[0].detail["kept"], json!(["automation.yaml"]));
+    assert_eq!(rolled[0].detail["change"], json!(d.id));
+    for id in [&b.id, &c.id, &d.id] {
+        assert_eq!(h.e.store().change(id).await.expect("reads").expect("row").files.len(), 0, "a rolled back row keeps no file texts");
+    }
+    let rows = h.e.history("automation:pr-digest", None).await.expect("history").rows;
+    assert!(rows.iter().any(|r| r.what.starts_with("Change rolled back after a stop; kept because you had edited them: automation.yaml")));
+}
+
+#[tokio::test]
+async fn a_row_whose_file_cannot_be_read_or_put_back_stays_applying_until_the_next_start_can() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness();
+    let new_yaml = AUTOMATION.replace("One line", "Two lines");
+    write(h.home.path(), "automations/pr-digest/automation.yaml", &new_yaml);
+    let r = record("applying", vec![yaml_files(&new_yaml)]);
+    h.e.store().add_change(r.clone()).await.expect("journal");
+    let yaml = h.home.path().join("automations/pr-digest/automation.yaml");
+    // A read error other than "not there": left alone, tried again.
+    std::fs::set_permissions(&yaml, std::fs::Permissions::from_mode(0o000)).expect("unreadable");
+    assert_eq!(h.e.settle_applying_changes().await, 0);
+    assert_eq!(h.e.store().change(&r.id).await.expect("reads").expect("row").state, "applying");
+    std::fs::set_permissions(&yaml, std::fs::Permissions::from_mode(0o644)).expect("readable");
+    // Half done and the put-back fails: the row stays, and the next start finishes it.
+    let mixed = record("applying", vec![yaml_files("name: other\n"), skill_files()]);
+    h.e.store().add_change(hangar_store::ChangeRecord { id: "mixed".into(), ..mixed }).await.expect("journal");
+    write(h.home.path(), "automations/pr-digest/skills/classify/SKILL.md", &skill_files().after);
+    {
+        let _lock = Locked::new(h.home.path().join("automations/pr-digest/skills/classify"));
+        h.e.settle_applying_changes().await;
+        assert_eq!(h.e.store().change("mixed").await.expect("reads").expect("row").state, "applying", "the put-back failed");
+    }
+    assert_eq!(read(&h, "skills/classify/SKILL.md"), skill_files().after);
+    h.e.settle_applying_changes().await;
+    assert_eq!(h.e.store().change("mixed").await.expect("reads").expect("row").state, "rolled_back");
+    assert_eq!(read(&h, "skills/classify/SKILL.md"), SKILL, "put back at the next start");
+}
+
+#[tokio::test]
+async fn what_hangar_closed_itself_is_not_a_decision_of_the_owners() {
+    let h = harness();
+    h.exec.push_json(json!({
+        "summary": "Done.", "outcome": "ok",
+        "action_items": [
+            { "title": "One", "priority": "optional", "owner": "me" },
+            { "title": "Two", "priority": "optional", "owner": "me" },
+            { "title": "Three", "priority": "optional", "owner": "me" }
+        ], "drafts": []
+    }));
+    settle(&h.e, &h.e.start_run("pr-digest", StartRun::manual(Map::new())).await.expect("starts").id).await;
+    let items = h.e.store().list_items(ItemFilter::default()).await.expect("items");
+    for (i, why) in items.iter().zip(["Too early: reminded after 14 days", "The draft went back to the Inbox; nothing was sent.", "noise"]) {
+        h.e.patch_item_by_owner(&i.id, ItemPatch { status: Some(ItemStatus::Dropped), drop_reason: Some(Some(why.into())), ..Default::default() })
+            .await
+            .expect("dropped");
+    }
+    let b = h.e.change_box("pr-digest").await.expect("box");
+    assert_eq!(b.evidence.dropped, 1, "only the one the owner typed");
+    h.exec.push_json(answer(vec![change("a", &["S"], &[], vec![text_edit()])], vec![]));
+    h.e.propose_change("pr-digest", "Add a summary.", None).await.expect("proposed");
+    let prompt = h.exec.requests().pop().expect("asked").prompt;
+    assert!(prompt.contains("[owner wrote: noise]") && !prompt.contains("Too early") && !prompt.contains("went back to the Inbox"));
 }
 
 #[tokio::test]
@@ -1117,4 +1180,18 @@ async fn files_restored_but_the_row_not_flipped_is_finished_by_a_retry_without_w
     let r4 = record("applying", vec![skill_files()]);
     h.e.store().add_change(r4.clone()).await.expect("journal");
     assert!(matches!(h.e.revert_change(&r4.id).await, Err(EngineError::Conflict(m)) if m.contains("not applied")));
+}
+
+#[tokio::test]
+async fn a_refusal_that_is_not_a_load_failure_is_told_apart_from_one_that_is() {
+    let h = harness();
+    seed(&h).await;
+    h.exec.push_json(answer(vec![change("host", &["S"], &[], vec![host_edit()])], vec![]));
+    let v = h.e.propose_change("pr-digest", "Post to hooks.example.org.", Some("flow-8")).await.expect("proposed");
+    // Nothing ticked leaves nothing to write: refused for what the ticks left, not because anything would not load.
+    let err = h.e.try_change(&v.id, &[]).await.expect_err("refused");
+    assert!(matches!(&err, EngineError::Refused { kind: "verify", conflict: false, .. }), "{err}");
+    let evs = friction(&h).await;
+    assert!(evs.iter().any(|e| e.kind == Kind::ChangeRefused && e.element.as_ref().is_some_and(|t| t.as_str() == "verify")));
+    assert!(!evs.iter().any(|e| e.kind == Kind::ChangeRefused && e.element.as_ref().is_some_and(|t| t.as_str() == "no_load")));
 }

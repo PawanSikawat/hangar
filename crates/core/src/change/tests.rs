@@ -357,7 +357,8 @@ fn the_owners_words_are_matched_as_whole_tokens_never_as_substrings() {
     // A level word counts, the connector's name is only the context.
     let level = answer(vec![change("a", &["S"], vec![edit("automation.yaml", "github: read", "github: write")])]);
     assert!(build(&level, &files(), &[], "comment on github").expect("builds").changes.is_empty());
-    assert_eq!(build(&level, &files(), &[], "let it write").expect("builds").changes.len(), 1);
+    assert_eq!(build(&level, &files(), &[], "let github write").expect("builds").changes.len(), 1);
+    assert!(build(&level, &files(), &[], "write a shorter summary").expect("builds").changes.is_empty(), "the connector is part of what is added");
     // What is added counts, and nothing it could not tell does: a removed constraint must be named.
     assert!(!widen_tokens_cover("", "anything"));
 }
@@ -395,8 +396,8 @@ fn a_program_hangar_runs_is_never_written_it_is_a_suggestion_to_do_by_hand() {
     let p = build(&a, &files(), &[], "make it run a script, check health, listen to events, use codex").expect("builds");
     assert_eq!(p.changes.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Change plain"], "none of them is in the diff");
     assert_eq!(p.suggestions.iter().filter(|s| s.by_hand).count(), 4);
-    assert!(p.suggestions[0].why.contains("Edit this in the file yourself") && p.suggestions[0].why.contains("executor"));
-    assert!(p.suggestions[1].why.contains("event source") && p.suggestions[2].why.contains("health check"));
+    assert_eq!(p.suggestions[0].by_hand_what, Some("an executor"));
+    assert!(p.suggestions[1].by_hand_what.is_some_and(|w| w.contains("event source")) && p.suggestions[2].by_hand_what.is_some_and(|w| w.contains("health check")));
     // verify() refuses it too, whatever a proposal says.
     let mut forged = p.clone();
     forged.changes[0].edits = vec![edit("automation.yaml", "permissions:\n", "executor: { type: codex }\npermissions:\n")];
@@ -583,4 +584,168 @@ fn what_a_written_change_changed_is_shown_as_lines_with_a_little_context() {
     assert!(d.contains(&[String::new(), "## What to flag".to_string()]));
     let made = file_diff("guidelines/learned.md", None, "- Be brief.\n");
     assert_eq!(made, vec![["@".to_string(), "guidelines/learned.md".to_string()], ["+".to_string(), "- Be brief.".to_string()]]);
+}
+
+const FULL: &str = "      to: [a@example.org]\n      targets: [\"t#*\"]\n      links: [example.org]\n      max_chars: 500\n      must_contain: [hello]\n      must_not_contain: [bad]\n      only_for: [pr-digest]\n";
+
+fn with_entries(contract: &str) -> AutomationSpec {
+    spec(&format!(
+        "{YAML}autopilot:\n  team-note:\n    undo_secs: 60\n    replies: false\n    contract:\n{contract}send_after:\n  team-note:\n    delay: 30m\n    replies: false\n    contract:\n{contract}"
+    ))
+}
+
+#[test]
+fn every_field_of_an_autopilot_a_send_after_and_a_contract_that_loosens_is_a_widening_and_a_new_field_cannot_slip_in() {
+    let base = with_entries(FULL);
+    // `replies` is written only when it is on, so the field list is read from a spec that has it on.
+    let on = spec(&format!(
+        "{YAML}autopilot:\n  team-note:\n    undo_secs: 60\n    replies: true\n    contract:\n{FULL}send_after:\n  team-note:\n    delay: 30m\n    replies: true\n    contract:\n{FULL}"
+    ));
+    let v = serde_json::to_value(&on).expect("serialises");
+    let keys = |x: &serde_json::Value| -> Vec<String> { x.as_object().expect("object").keys().cloned().collect() };
+    // The fields Hangar knows: if one is added to a spec, this list (and `widening`) must learn it.
+    assert_eq!(keys(&v["autopilot"]["team-note"]), ["contract", "replies", "undo_secs"]);
+    assert_eq!(keys(&v["send_after"]["team-note"]), ["contract", "delay", "replies"]);
+    assert_eq!(keys(&v["autopilot"]["team-note"]["contract"]), ["links", "max_chars", "must_contain", "must_not_contain", "only_for", "targets", "to"]);
+    let loosened = [
+        ("to", "to: [a@example.org]", "to: [a@example.org, b@example.org]"),
+        ("targets", "targets: [\"t#*\"]", "targets: [\"t#*\", \"u#*\"]"),
+        ("links", "links: [example.org]", "links: [example.org, other.org]"),
+        ("max_chars", "max_chars: 500", "max_chars: 900"),
+        ("must_contain", "must_contain: [hello]", "must_contain: []"),
+        ("must_not_contain", "must_not_contain: [bad]", "must_not_contain: []"),
+        ("only_for", "only_for: [pr-digest]", "only_for: [pr-digest, other]"),
+    ];
+    for (field, from, to) in loosened {
+        let new = with_entries(&FULL.replace(from, to));
+        let found = widening(&base, &new);
+        assert_eq!(found.iter().filter(|w| w.kind == "contract").count(), 2, "{field}: autopilot and send-after each: {found:?}");
+    }
+    let found = |a: &AutomationSpec| widening(&base, a).into_iter().map(|w| w.kind).collect::<Vec<_>>();
+    let text = |from: &str, to: &str| {
+        let mut yaml = format!(
+            "{YAML}autopilot:\n  team-note:\n    undo_secs: 60\n    replies: false\n    contract:\n{FULL}send_after:\n  team-note:\n    delay: 30m\n    replies: false\n    contract:\n{FULL}"
+        );
+        yaml = yaml.replacen(from, to, 1);
+        spec(&yaml)
+    };
+    assert_eq!(found(&text("replies: false", "replies: true")), ["autopilot"], "the autopilot replying in threads");
+    let sa = text("delay: 30m\n    replies: false", "delay: 30m\n    replies: true");
+    assert_eq!(found(&sa), ["send_after"], "send-after replying in threads");
+    assert_eq!(widening(&base, &sa)[0].value, "team-note replies");
+    assert_eq!(found(&text("undo_secs: 60", "undo_secs: 30")), ["autopilot"]);
+    assert_eq!(found(&text("delay: 30m", "delay: 5m")), ["send_after"]);
+    // What narrows is not a widening.
+    assert!(found(&text("max_chars: 500", "max_chars: 100")).is_empty());
+}
+
+#[test]
+fn a_program_hangar_runs_for_the_automation_is_never_written_by_a_change() {
+    let tool = "  tools:\n  - name: gh\n    run_by: hangar\n    env: [GH_TOKEN]\n    reviewed: true\n    commands:\n    - { id: view, args: [pr, view] }\n";
+    let with_tool = |t: &str| YAML.replace("capabilities:\n", &format!("capabilities:\n{t}"));
+    let (base, added) = (spec(YAML), spec(&with_tool(tool)));
+    assert_eq!(widen::by_hand_only(&base, &added), Some("a program Hangar runs for it"));
+    assert_eq!(widen::by_hand_only(&added, &added), None, "one the automation already had is not blamed");
+    for changed in [tool.replace("reviewed: true", "reviewed: false"), tool.replace("[GH_TOKEN]", "[GH_TOKEN, AWS_SECRET]"), tool.replace("[pr, view]", "[pr, merge]")] {
+        assert_eq!(widen::by_hand_only(&added, &spec(&with_tool(&changed))), Some("a program Hangar runs for it"), "{changed}");
+    }
+    let a = answer(vec![change("a", &["S"], vec![edit("automation.yaml", "capabilities:\n", &format!("capabilities:\n{tool}"))])]);
+    let p = build(&a, &files(), &[], "let it run gh").expect("builds");
+    assert!(p.changes.is_empty() && p.suggestions[0].by_hand && p.suggestions[0].by_hand_what == Some("a program Hangar runs for it"));
+}
+
+fn skill_with(front: &str) -> Vec<AnswerChange> {
+    vec![change("a", &["S"], vec![edit("skills/classify/SKILL.md", SKILL, &format!("{front}## What to flag\n- Everything.\n"))])]
+}
+
+#[test]
+fn front_matter_is_read_the_way_the_ai_tools_read_it_and_anything_else_is_refused() {
+    let refused = |front: &str| {
+        let p = build(&answer(skill_with(front)), &files(), &[], "x").expect("builds");
+        assert!(p.changes.is_empty(), "{front:?} was offered");
+        p.notes.join(" ")
+    };
+    // A fence with anything after the dashes, a block after blank lines, a byte-order mark: a tool reads them, Hangar's splitter does not.
+    assert!(refused("--- \nname: Classify\nallowed-tools: Bash\n---\n").contains("front matter"));
+    assert!(refused("\n\n---\nname: Classify\nhooks: x\n---\n").contains("front matter"));
+    assert!(refused("---\t\nname: Classify\nhooks: x\n---\n").contains("front matter"));
+    assert!(!refused("\u{feff}---\nname: Classify\nhooks: x\n---\n").is_empty(), "a byte-order mark");
+    // A key that is not a word, a block that is not a mapping, one that does not parse.
+    assert!(refused("---\nname: Classify\n~: 1\n---\n").contains("not a word"));
+    assert!(refused("---\nname: Classify\n? [a]\n: 1\n---\n").contains("not a word"));
+    assert!(refused("---\n- a\n- b\n---\n").contains("not a mapping"));
+    assert!(refused("---\nname: [unclosed\n---\n").contains("front matter"));
+    assert!(refused("---\nname: Classify\n").contains("front matter"), "a fence that never closes");
+    // What a change may write.
+    for ok in ["---\nname: Classify\ndescription: Decide.\ntags: [github]\n---\n", "---\n---\n", "No front matter at all.\n"] {
+        let p = build(&answer(skill_with(ok)), &files(), &[], "x").expect("builds");
+        assert_eq!(p.changes.len(), 1, "{ok:?}: {:?}", p.notes);
+    }
+    // A horizontal rule in the body, not at the very start, is body for everyone.
+    let body = format!("{SKILL}\n---\nMore.\n");
+    let p = build(&answer(vec![change("a", &["S"], vec![edit("skills/classify/SKILL.md", &SKILL.to_string(), &body)])]), &files(), &[], "x").expect("builds");
+    assert_eq!(p.changes.len(), 1);
+}
+
+#[test]
+fn the_taint_payload_carries_the_items_identity() {
+    // A connector at a level, an action at a policy, the default at a level: the owner names the item and the word.
+    let cases = [
+        (edit("automation.yaml", "github: read", "github: write"), "write a shorter summary", "let github write"),
+        (edit("automation.yaml", "team-note: approve", "team-note: auto"), "make it auto", "let team-note go on auto"),
+        (edit("automation.yaml", "default: never", "default: auto"), "make everything auto", "make auto the default"),
+    ];
+    for (e, wrong, right) in cases {
+        let a = answer(vec![change("a", &["S"], vec![e.clone()])]);
+        assert!(build(&a, &files(), &[], wrong).expect("builds").changes.is_empty(), "{wrong}");
+        assert_eq!(build(&a, &files(), &[], right).expect("builds").changes.len(), 1, "{right}");
+    }
+    let ap = |extra: &str| edit("automation.yaml", "permissions:\n", &format!("{extra}permissions:\n"));
+    let entry = ap("autopilot:\n  team-note:\n    undo_secs: 60\n");
+    let a = answer(vec![change("a", &["S"], vec![entry])]);
+    assert!(build(&a, &files(), &[], "autopilot please").expect("builds").changes.is_empty());
+    assert_eq!(build(&a, &files(), &[], "put team-note on autopilot").expect("builds").changes.len(), 1);
+}
+
+#[test]
+fn a_leading_dot_tilde_or_slash_is_part_of_what_the_owner_wrote() {
+    let own = |text: &str| widen::tokens(text);
+    assert!(!widen::owner_covers("~/.ssh", &own("read ssh")) && widen::owner_covers("~/.ssh", &own("read ~/.ssh")));
+    assert!(!widen::owner_covers(".env", &own("read env")) && widen::owner_covers(".env", &own("read the .env file.")));
+    assert!(!widen::owner_covers("/etc/hosts", &own("read etc hosts")) && widen::owner_covers("/etc/hosts", &own("read /etc/hosts")));
+    // Trailing punctuation, quotes and brackets still go, and so does a leading wildcard of a host.
+    assert!(widen::owner_covers("hooks.example.org", &own("(post to \"hooks.example.org\"),")) && widen::owner_covers("*.example.org", &own("any of example.org")));
+}
+
+#[test]
+fn an_object_valued_setting_is_judged_on_its_changed_leaves() {
+    let w = |from: &str, to: &str| widening(&spec(&format!("{YAML}{from}")), &spec(&format!("{YAML}{to}")));
+    let cron = |c: &str| format!("trigger: {{ type: schedule, cron: \"{c}\" }}\n");
+    let a = w(&cron("0 9 * * *"), &cron("0 7 * * *"));
+    assert_eq!(a[0].value, "7", "only the choice, not the structure");
+    let owner = |t: &str| widen::owner_covers(&a[0].value, &widen::tokens(t));
+    assert!(owner("run it at 7") && !owner("run it earlier"));
+    // A new schedule where there was none: its kind, its catch-up and its zero minute are structure; the hour is the choice.
+    let b = w("", &cron("0 7 * * *"));
+    assert_eq!((b.len(), b[0].value.as_str()), (1, "7"));
+    // Budget numbers and a list that grew are payloads too.
+    assert_eq!(w("", "budget: { monthly_usd: 50 }\n")[0].value, "50.0");
+    assert_eq!(w("skills: [a]\n", "skills: [a, b]\n")[0].value, "b");
+}
+
+#[test]
+fn prose_copied_with_the_spacing_and_marks_changed_is_still_a_copy_and_hidden_marks_are_refused() {
+    let said = "Reply to every reviewer within one business day and always include the full ticket link in the summary";
+    let evidence = [ev("r1", Tier::RunText, &format!("Run summary: {said}. Done."))];
+    // Spaced out, quoted, joined by dashes, in another case: the same letters and digits in a row.
+    let altered = said.replace(' ', "  ").replace("reviewer", "re-viewer").to_uppercase();
+    let copy = edit("skills/classify/SKILL.md", "- Everything.\n", &format!("- “{altered}”\n"));
+    let p = build(&answer(vec![change("a", &["S"], vec![copy])]), &files(), &evidence, "tidy the skill").expect("builds");
+    assert!(p.changes.is_empty() && p.suggestions[0].run_text_only);
+    // Variation selectors and the interlinear marks are hidden characters too.
+    for mark in ['\u{fe0f}', '\u{fe0e}', '\u{fff9}', '\u{fffa}', '\u{fffb}'] {
+        let e = edit("skills/classify/SKILL.md", "- Everything.\n", &format!("- Every{mark}thing else.\n"));
+        let p = build(&answer(vec![change("a", &["S"], vec![e])]), &files(), &[], "x").expect("builds");
+        assert!(p.changes.is_empty() && p.notes[0].contains("hidden character"), "{mark:?}");
+    }
 }

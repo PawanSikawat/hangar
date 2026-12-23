@@ -27,6 +27,7 @@ pub const SHOWN: &[&str] = &[
     "definition.described",
     "change.applied",
     "change.reverted",
+    "change.rolled_back",
 ];
 /// The audit actions of Change… (#83), which a history shows beside the `definition.` ones.
 pub const CHANGE_PREFIX: &str = "change.";
@@ -177,6 +178,10 @@ pub fn words(e: &AuditEntry) -> String {
                 "Changed through Change…: “{}” · {files} file{plural} · {which} · {how} · widening offered {offered}, ticked {ticked}",
                 s("sentence")
             );
+        }
+        "change.rolled_back" => {
+            let kept = words_list_of(d, "kept");
+            return format!("Change rolled back after a stop; kept because you had edited them: {kept}");
         }
         "change.reverted" => return format!("Change undone: “{}”; the files are as before", s("sentence")),
         _ => {}

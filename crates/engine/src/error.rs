@@ -17,6 +17,10 @@ pub enum EngineError {
     Store(StoreError),
     #[error("{0}")]
     Io(String),
+    /// A Change… step was refused, and why in a word the page can read: `stale` (the files changed), `no_load` (the result
+    /// would not load), `verify` (the ticks leave nothing it may write), `untried`, `widening` or `io`.
+    #[error("{message}")]
+    Refused { kind: &'static str, conflict: bool, message: String },
 }
 
 impl From<StoreError> for EngineError {

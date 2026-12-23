@@ -123,6 +123,16 @@ impl Store {
         self.call(move |c| Ok(c.execute("UPDATE changes SET state = ?3 WHERE id = ?1 AND state = ?2", params![id, from, to])? == 1)).await
     }
 
+    /// A change that never took effect: its row is `rolled_back` and its file texts, which only recovery needed, are
+    /// cleared. True when this call did it, from `applying`.
+    pub async fn roll_back_change(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            Ok(c.execute("UPDATE changes SET state = 'rolled_back', files = '[]' WHERE id = ?1 AND state = 'applying'", params![id])? == 1)
+        })
+        .await
+    }
+
     /// Mark a change undone, once: true when this call did it (a compare-and-set on its state).
     pub async fn revert_change(&self, id: &str, at: DateTime<Utc>) -> Result<bool> {
         let id = id.to_string();
@@ -189,6 +199,11 @@ mod tests {
         assert!(!store.move_change("j", "applying", "applied").await.expect("again"), "once");
         assert_eq!(store.changes_of("pr-digest", 5).await.expect("lists").len(), 1);
         assert!(store.applying_changes().await.expect("lists").is_empty());
+        store.add_change(ChangeRecord { state: "applying".into(), ..record("q", now) }).await.expect("adds");
+        assert!(store.roll_back_change("q").await.expect("rolls back"));
+        assert!(!store.roll_back_change("q").await.expect("again"), "once");
+        assert_eq!(store.change("q").await.expect("reads").map(|c| (c.state, c.files.len())), Some(("rolled_back".to_string(), 0)), "the file texts go");
+        assert!(store.add_change(ChangeRecord { state: "bogus".into(), ..record("z", now) }).await.is_err(), "only the four states exist");
         store.add_change(ChangeRecord { state: "rolled_back".into(), ..record("r", now) }).await.expect("adds");
         assert_eq!(store.changes_of("pr-digest", 5).await.expect("lists").len(), 1, "a rolled back change never took effect");
     }

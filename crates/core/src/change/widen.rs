@@ -20,6 +20,11 @@ use crate::spec::automation::{AutomationSpec, NetworkSpec, ToolSpec, TriggerSpec
 
 /// Why Change… never writes this change, when it adds or alters a program Hangar runs outside the sandbox.
 pub fn by_hand_only(old: &AutomationSpec, new: &AutomationSpec) -> Option<&'static str> {
+    // A tool Hangar runs for it (its commands, its `env`, `reviewed`) runs outside the sandbox: any one that is not
+    // byte for byte one the automation already had is the owner's to write.
+    if new.capabilities.tools.iter().any(|t| matches!(t, ToolSpec::Hangar(_)) && !old.capabilities.tools.contains(t)) {
+        return Some("a program Hangar runs for it");
+    }
     if old.executor != new.executor {
         return Some("an executor");
     }
@@ -67,11 +72,11 @@ fn tool_covered(old: &[ToolSpec], new: &ToolSpec) -> bool {
     }
 }
 
-fn contract_looser(what: &str, old: &crate::contract::ContractSpec, new: &crate::contract::ContractSpec, out: &mut Vec<Widen>) {
+fn contract_looser(id: &str, what: &str, old: &crate::contract::ContractSpec, new: &crate::contract::ContractSpec, out: &mut Vec<Widen>) {
     let added = |old: &[String], new: &[String]| new.iter().filter(|x| !old.contains(x)).cloned().collect::<Vec<_>>();
     let dropped = |old: &[String], new: &[String]| old.iter().filter(|x| !new.contains(x)).cloned().collect::<Vec<_>>();
     let mut push = |name: &str, payload: String| {
-        out.push(Widen::new("contract", what, payload, format!("loosen the contract of {what}: {name}")));
+        out.push(Widen::new("contract", what, format!("{id} {payload}"), format!("loosen the contract of {what}: {name}")));
     };
     let mut more = |name: &str, old: &[String], new: &[String]| {
         let a = added(old, new);
@@ -125,9 +130,43 @@ fn string_items(a: &Value, b: &Value) -> Option<String> {
     diff.map(|d| d.join(" "))
 }
 
+/// Leaf keys that only name a kind and carry no choice of the owner's.
+const STRUCTURAL: &[&str] = &["type", "catch_up", "first_poll"];
+
+/// What a scalar leaf adds, as words the owner could have written: a cron schedule is its non-zero, non-wildcard fields.
+fn scalar_words(key: &str, v: &Value) -> String {
+    match v {
+        Value::String(s) if key == "cron" => s.split_whitespace().filter(|f| *f != "*" && *f != "0").collect::<Vec<_>>().join(" "),
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items.iter().map(|i| scalar_words(key, i)).collect::<Vec<_>>().join(" "),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// The scalar leaves that differ (the new value, or the old one for a leaf that was taken away).
+fn changed_leaves(key: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+    let object = |v: &Value| v.as_object().cloned().unwrap_or_default();
+    match (a, b) {
+        (Value::Object(_), _) | (_, Value::Object(_)) => {
+            let (x, y) = (object(a), object(b));
+            let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            for k in keys.into_iter().filter(|k| !STRUCTURAL.contains(&k.as_str())) {
+                changed_leaves(k, x.get(k).unwrap_or(&Value::Null), y.get(k).unwrap_or(&Value::Null), out);
+            }
+        }
+        _ if a != b => out.push(scalar_words(key, if b.is_null() { a } else { b })),
+        _ => {}
+    }
+}
+
 /// Every difference that is not wording and not covered by a specific rule: a generic widening, with its own tick.
 fn settings(old: &AutomationSpec, new: &AutomationSpec, out: &mut Vec<Widen>) {
-    let (Ok(Value::Object(o)), Ok(Value::Object(n))) = (serde_json::to_value(old), serde_json::to_value(new)) else { return };
+    let (Ok(Value::Object(o)), Ok(Value::Object(n))) = (serde_json::to_value(old), serde_json::to_value(new)) else {
+        // Never silence: what cannot be compared is a widening nothing the owner wrote can cover.
+        out.push(Widen::new("setting", "settings", "", "change settings Hangar could not compare"));
+        return;
+    };
     let keys: BTreeSet<&String> = o.keys().chain(n.keys()).collect();
     for path in keys {
         let (a, b) = (o.get(path).cloned().unwrap_or(Value::Null), n.get(path).cloned().unwrap_or(Value::Null));
@@ -135,10 +174,11 @@ fn settings(old: &AutomationSpec, new: &AutomationSpec, out: &mut Vec<Widen>) {
             continue;
         }
         // A list of names (skills, guidelines, knowledge): the payload is what was added, or what was taken away.
-        let payload = string_items(&b, &a)
-            .filter(|s| !s.is_empty())
-            .or_else(|| string_items(&a, &b))
-            .unwrap_or_else(|| show(if b.is_null() { &a } else { &b }));
+        let payload = string_items(&b, &a).filter(|s| !s.is_empty()).or_else(|| string_items(&a, &b)).unwrap_or_else(|| {
+            let mut leaves = Vec::new();
+            changed_leaves(path, &a, &b, &mut leaves);
+            leaves.join(" ")
+        });
         out.push(Widen::new("setting", path.as_str(), payload, format!("change {path}: {} → {}", show(&a), show(&b))));
     }
 }
@@ -174,8 +214,8 @@ pub fn widening(old: &AutomationSpec, new: &AutomationSpec) -> Vec<Widen> {
     for (c, l) in &nc.connectors {
         match oc.connectors.get(c) {
             Some(o) if level(*l) <= level(*o) => {}
-            Some(o) => out.push(Widen::new("connector", c.as_str(), l.to_string(), format!("raise {c} from {o} to {l}"))),
-            None => out.push(Widen::new("connector", c.as_str(), l.to_string(), format!("give it {c} at {l}"))),
+            Some(o) => out.push(Widen::new("connector", c.as_str(), format!("{c} {l}"), format!("raise {c} from {o} to {l}"))),
+            None => out.push(Widen::new("connector", c.as_str(), format!("{c} {l}"), format!("give it {c} at {l}"))),
         }
     }
     // A policy moving up: to `auto`, or from `never` to `approve`, for every action either file names.
@@ -183,28 +223,28 @@ pub fn widening(old: &AutomationSpec, new: &AutomationSpec) -> Vec<Widen> {
     for a in actions {
         let (o, n) = (old.permissions.policy_for(a), new.permissions.policy_for(a));
         if n == Policy::Auto && o != Policy::Auto {
-            out.push(Widen::new("policy", a.as_str(), "auto", format!("let {a} go without waiting for you (auto)")));
+            out.push(Widen::new("policy", a.as_str(), format!("{a} auto"), format!("let {a} go without waiting for you (auto)")));
         } else if rank(n) > rank(o) {
-            out.push(Widen::new("policy", a.as_str(), "approve", format!("let {a} be drafted again: from never to approve")));
+            out.push(Widen::new("policy", a.as_str(), format!("{a} approve"), format!("allow a new action {a}, at approve")));
         }
     }
     if rank(new.permissions.default) > rank(old.permissions.default) {
         let to = new.permissions.default.to_string();
-        out.push(Widen::new("policy", "default", to.clone(), format!("raise the default for every action to {to}")));
+        out.push(Widen::new("policy", "default", format!("default {to}"), format!("raise the default for every action to {to}")));
     }
     for (a, n) in &new.autopilot {
         match old.autopilot.get(a) {
-            None => out.push(Widen::new("autopilot", a.as_str(), "autopilot", format!("let {a} send on its own, with an undo window"))),
+            None => out.push(Widen::new("autopilot", a.as_str(), format!("{a} autopilot"), format!("let {a} send on its own, with an undo window"))),
             Some(o) => {
-                contract_looser(&format!("{a}'s autopilot"), &o.contract, &n.contract, &mut out);
+                contract_looser(a, &format!("{a}'s autopilot"), &o.contract, &n.contract, &mut out);
                 if n.replies && !o.replies {
-                    out.push(Widen::new("autopilot", a.as_str(), "replies", format!("let {a}'s autopilot reply in threads")));
+                    out.push(Widen::new("autopilot", a.as_str(), format!("{a} replies"), format!("let {a}'s autopilot reply in threads")));
                 }
                 if n.undo_secs != o.undo_secs {
                     out.push(Widen::new(
                         "autopilot",
                         a.as_str(),
-                        n.undo_secs.to_string(),
+                        format!("{a} {}", n.undo_secs),
                         format!("change {a}'s undo window: {} s → {} s", o.undo_secs, n.undo_secs),
                     ));
                 }
@@ -213,16 +253,19 @@ pub fn widening(old: &AutomationSpec, new: &AutomationSpec) -> Vec<Widen> {
     }
     for (a, n) in &new.send_after {
         match old.send_after.get(a) {
-            None => out.push(Widen::new("send_after", a.as_str(), "send", format!("let {a} go out after a delay unless you stop it"))),
+            None => out.push(Widen::new("send_after", a.as_str(), format!("{a} send"), format!("let {a} go out after a delay unless you stop it"))),
             Some(o) => {
-                contract_looser(&format!("{a}'s send-after"), &o.contract, &n.contract, &mut out);
+                contract_looser(a, &format!("{a}'s send-after"), &o.contract, &n.contract, &mut out);
                 if n.delay_secs < o.delay_secs {
                     out.push(Widen::new(
                         "send_after",
                         a.as_str(),
-                        n.delay_secs.to_string(),
+                        format!("{a} {}", n.delay_secs),
                         format!("shorten {a}'s delay before it goes out"),
                     ));
+                }
+                if n.replies && !o.replies {
+                    out.push(Widen::new("send_after", a.as_str(), format!("{a} replies"), format!("let {a}'s send-after reply in threads")));
                 }
             }
         }
@@ -233,14 +276,13 @@ pub fn widening(old: &AutomationSpec, new: &AutomationSpec) -> Vec<Widen> {
     out
 }
 
-/// A token as it is compared: lowercase, a wildcard host without its `*.`, no punctuation around it.
+/// A token as it is compared: lowercase, a wildcard host without its `*.`, no quote, bracket or sentence punctuation
+/// around it. A leading `.`, `~` or `/` stays: `~/.ssh` is not `ssh`, and `.env` is not `env`.
 fn norm(t: &str) -> String {
     let t = t.to_lowercase();
-    let t = t.strip_prefix("*.").unwrap_or(&t);
-    t.trim_matches(|c: char| {
-        matches!(c, '.' | ':' | '/' | ',' | ';' | '-' | '_' | '*' | '~' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}')
-    })
-    .to_string()
+    let t = t.trim_start_matches(|c: char| matches!(c, '"' | '\'' | '(' | '[' | '{' | '<'));
+    let t = t.strip_prefix("*.").unwrap_or(t);
+    t.trim_end_matches(|c: char| matches!(c, '.' | ':' | '/' | ',' | ';' | '"' | '\'' | ')' | ']' | '}' | '>' | '*')).to_string()
 }
 
 /// The whole normalised tokens of `text`; an address or a link also gives its host, so `https://hooks.example.org/x`
@@ -272,8 +314,9 @@ pub fn owner_covers(payload: &str, owner: &BTreeSet<String>) -> bool {
 
 /// Windows of `n` characters of `text` read as words in lowercase.
 fn windows(text: &str, n: usize) -> BTreeSet<String> {
-    let words: String = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
-    let flat: Vec<char> = words.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
+    // Everything that is not a letter or a digit is dropped, not spaced out: a changed space, a quote or a hidden
+    // character cannot break a copied run.
+    let flat: Vec<char> = text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
     if flat.len() < n {
         return BTreeSet::new();
     }

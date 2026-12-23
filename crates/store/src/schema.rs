@@ -715,7 +715,7 @@ const MIGRATIONS: &[&str] = &[
         automation_id    TEXT NOT NULL,
         applied_at       TEXT NOT NULL,
         reverted_at      TEXT,
-        state            TEXT NOT NULL,
+        state            TEXT NOT NULL CHECK (state IN ('applying', 'applied', 'reverted', 'rolled_back')),
         sentence         TEXT NOT NULL,
         files            TEXT NOT NULL,
         included         INTEGER NOT NULL,

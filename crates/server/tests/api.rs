@@ -407,7 +407,7 @@ async fn change_proposes_ticks_tries_applies_and_undoes_an_edit_to_the_automatio
         .send(
             "POST",
             "/api/automations/vote/change",
-            Some(json!({ "sentence": "Keep votes short, and let it write mail.", "flow": "flow-api" })),
+            Some(json!({ "sentence": "Keep votes short, and let gmail write mail.", "flow": "flow-api" })),
         )
         .await;
     assert_eq!(s, StatusCode::OK, "{p}");
@@ -426,16 +426,19 @@ async fn change_proposes_ticks_tries_applies_and_undoes_an_edit_to_the_automatio
     assert_eq!(a.send("POST", "/api/change/unknown/preview", Some(json!({}))).await.0, StatusCode::CONFLICT, "not kept");
     // Not tried: refused. A try with no recent run cannot pass, so applying needs the owner's confirmation.
     let hash = p["hash"].clone();
-    let (s, _) = a.send("POST", &format!("/api/change/{pid}/apply"), Some(json!({ "ticked": [], "hash": hash }))).await;
-    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, untried) = a.send("POST", &format!("/api/change/{pid}/apply"), Some(json!({ "ticked": [], "hash": hash }))).await;
+    assert_eq!((s, untried["kind"].clone()), (StatusCode::CONFLICT, json!("untried")), "the page reads why from the kind, not from the words");
     let (s, t) = a.send("POST", &format!("/api/change/{pid}/try"), Some(json!({ "ticked": ["3"] }))).await;
     assert_eq!((s, t["passed"].clone(), t["anyway"].clone()), (StatusCode::OK, json!(false), json!(false)), "{t}");
     let (s, e) = a.send("POST", &format!("/api/change/{pid}/apply"), Some(json!({ "ticked": ["3"], "hash": hash, "anyway": true }))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "a widening change is never applied untried: {e}");
+    assert_eq!(e["kind"], json!("widening"));
+    let (s, none) = a.send("POST", &format!("/api/change/{pid}/try"), Some(json!({ "ticked": [] }))).await;
+    assert_eq!(s, StatusCode::OK, "{none}");
     let (s, t) = a.send("POST", &format!("/api/change/{pid}/try"), Some(json!({ "ticked": [] }))).await;
     assert_eq!((s, t["anyway"].clone()), (StatusCode::OK, json!(true)));
     let (s, e) = a.send("POST", &format!("/api/change/{pid}/apply"), Some(json!({ "ticked": [], "hash": "stale", "anyway": true }))).await;
-    assert_eq!(s, StatusCode::CONFLICT, "{e}");
+    assert_eq!((s, e["kind"].clone()), (StatusCode::CONFLICT, json!("stale")), "{e}");
     let (s, done) = a.send("POST", &format!("/api/change/{pid}/apply"), Some(json!({ "ticked": [], "hash": hash, "anyway": true }))).await;
     assert_eq!(s, StatusCode::OK, "{done}");
     assert_eq!((done["checked"].clone(), done["included"].clone(), done["total"].clone()), (json!("untried"), json!(1), json!(2)));

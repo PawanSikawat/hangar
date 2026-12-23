@@ -51,7 +51,7 @@ impl<S: Send + Sync, T: DeserializeOwned + Default> FromRequest<S> for OptJson<T
             .is_some_and(|m| m == "application/json" || (m.starts_with("application/") && m.ends_with("+json")));
         let bytes = to_bytes(req.into_body(), LIMIT)
             .await
-            .map_err(|_| ApiError { status: StatusCode::PAYLOAD_TOO_LARGE, message: "the request body is too large".into() })?;
+            .map_err(|_| ApiError { status: StatusCode::PAYLOAD_TOO_LARGE, message: "the request body is too large".into(), kind: None })?;
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(Self(T::default()));
         }
@@ -59,10 +59,11 @@ impl<S: Send + Sync, T: DeserializeOwned + Default> FromRequest<S> for OptJson<T
             return Err(ApiError {
                 status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 message: "send the body with Content-Type: application/json".into(),
+                kind: None,
             });
         }
         serde_json::from_slice(&bytes)
             .map(Self)
-            .map_err(|e| ApiError { status: StatusCode::UNPROCESSABLE_ENTITY, message: format!("the JSON body is not valid: {e}") })
+            .map_err(|e| ApiError { status: StatusCode::UNPROCESSABLE_ENTITY, message: format!("the JSON body is not valid: {e}"), kind: None })
     }
 }
