@@ -145,6 +145,8 @@ pub enum Setting {
     Limit,
     /// An earned autopilot: drafts go out on their own.
     Autopilot,
+    /// Send unless you stop it (#75): drafts go out after a delay, shown first, unless the owner stops them.
+    SendAfter,
     /// A facet this version does not know.
     Other,
 }
@@ -472,6 +474,16 @@ fn suggestion(setting: Setting, name: &str, basis: usize, days: u32, from: &str,
             ),
             format!("you approved its last {} unchanged over {}", plural(basis, "draft", "drafts"), plural(days as usize, "day", "days")),
         ),
+        Setting::SendAfter => (
+            widening(
+                "change",
+                "Change",
+                format!(
+                    "{name}'s drafts then follow this rule: {to}. One that changed, is outside the contract or goes to somebody new still waits for you."
+                ),
+            ),
+            format!("you approved its last {} unchanged over {}", plural(basis, "draft", "drafts"), plural(days as usize, "day", "days")),
+        ),
         Setting::Other => (choice("change", "Change", "Shows the exact change first."), String::new()),
     };
     let q = Question::new(QuestionKind::Suggestion, vec![change, keep]);
@@ -704,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn every_setting_names_its_effect_and_only_the_autopilot_widens() {
+    fn every_setting_names_its_effect_and_only_a_policy_toward_sending_widens() {
         for (setting, widens) in [
             (Setting::Schedule, false),
             (Setting::Reminder, false),
@@ -713,6 +725,7 @@ mod tests {
             (Setting::Contract, false),
             (Setting::Limit, false),
             (Setting::Autopilot, true),
+            (Setting::SendAfter, true),
             (Setting::Other, false),
         ] {
             let q =

@@ -66,6 +66,10 @@ pub struct AutomationSpec {
     /// `auto` action goes as it always did.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub autopilot: BTreeMap<String, crate::autopilot::AutopilotSpec>,
+    /// Send unless you stop it (#75), by action id: a waiting draft of an action with an entry goes out after its
+    /// delay unless the owner stops it. The policy stays `approve`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub send_after: BTreeMap<String, crate::send_after::SendAfterSpec>,
     /// What to do for each kind of finding.
     #[serde(default)]
     pub on_finding: Vec<FindingRule>,
@@ -167,6 +171,15 @@ impl AutomationSpec {
                 p.push(format!("autopilot: {e}"));
             }
             p.extend(a.validate().into_iter().map(|m| format!("autopilot `{action}`: {m}")));
+        }
+        for (action, a) in &self.send_after {
+            if let Err(e) = slug::validate(action) {
+                p.push(format!("send_after: {e}"));
+            }
+            p.extend(a.validate().into_iter().map(|m| format!("send_after `{action}`: {m}")));
+            if self.permissions.policy_for(action) != crate::enums::Policy::Approve {
+                p.push(format!("send_after `{action}`: the action's policy must be approve (a delayed send is a step before auto)"));
+            }
         }
         self.trigger.validate(&mut p);
         if let Some(e) = &self.executor {
@@ -1070,6 +1083,18 @@ inputs: [{ name: a }, { name: a }]
         assert!(p.iter().any(|m| m == "limits.cost.soft must be above 0"), "{p:?}");
         assert!(p.iter().any(|m| m == "limits.time needs `soft`"), "{p:?}");
         assert!(crate::yaml::from_str::<AutomationSpec>("name: x\nlimits: { memory: { soft: 1 } }\n").is_err());
+    }
+
+    #[test]
+    fn a_send_after_entry_needs_a_plain_action_a_delay_in_range_and_an_approve_policy() {
+        let ok: AutomationSpec = crate::yaml::from_str("name: A\nsend_after: { note: { delay: 30m } }\n").expect("spec");
+        assert!(ok.validate().is_empty(), "{:?}", ok.validate());
+        let bad: AutomationSpec =
+            crate::yaml::from_str("name: A\nsend_after: { 'No Good': { delay: 10s } }\npermissions: { 'No Good': auto }\n").expect("spec");
+        let p = bad.validate();
+        assert!(p.iter().any(|m| m.starts_with("send_after:")), "{p:?}");
+        assert!(p.iter().any(|m| m.contains("delay: 10s must be between")), "{p:?}");
+        assert!(p.iter().any(|m| m.contains("policy must be approve")), "{p:?}");
     }
 
     #[test]

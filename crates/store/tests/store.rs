@@ -1017,3 +1017,51 @@ async fn one_telling_per_failing_spell_and_one_report_per_error_go_to_whoever_ch
     assert!(!s.note_autopilot_error("vote", "reply", "disk full").await.expect("same error"));
     assert!(s.note_autopilot_error("vote", "reply", "read-only").await.expect("different error"));
 }
+
+#[tokio::test]
+async fn a_countdown_moves_by_compare_and_set_and_is_one_per_draft() {
+    let s = Store::in_memory().expect("store");
+    let t0 = Utc::now();
+    assert!(s.add_countdown("d1", "vote", "reply", 1800, t0).await.expect("added"));
+    assert!(!s.add_countdown("d1", "vote", "reply", 60, t0).await.expect("again"), "one countdown per draft, ever");
+    let c = s.countdown("d1").await.expect("read").expect("row");
+    assert_eq!((c.state.as_str(), c.delay_secs, c.is_live()), ("awaiting", 1800, true));
+    // It cannot start before a notification reached the owner.
+    let due = t0 + Duration::seconds(1800);
+    assert!(!s.start_countdown("d1", "seen", t0, due).await.expect("start"));
+    assert!(s.note_countdown_delivered("d1", t0, "telegram").await.expect("delivered"));
+    assert!(!s.note_countdown_delivered("d1", t0 + Duration::seconds(5), "macos").await.expect("second"), "the first is kept");
+    assert!(s.start_countdown("d1", "seen", t0, due).await.expect("start"));
+    assert!(!s.start_countdown("d1", "seen", t0, due).await.expect("twice"));
+    assert!(s.touch_countdown("d1", t0 + Duration::seconds(10)).await.expect("touch"));
+    // Paused, it keeps what is left and cannot fire; resumed, it counts again.
+    assert!(s.pause_countdown("d1", 1700, "quiet").await.expect("pause"));
+    assert!(!s.pause_countdown("d1", 1700, "quiet").await.expect("twice"));
+    assert!(!s.touch_countdown("d1", t0).await.expect("not running"));
+    assert!(!s.claim_countdown_fire("d1", due + Duration::hours(1)).await.expect("paused never fires"));
+    let t1 = t0 + Duration::hours(2);
+    assert!(s.resume_countdown("d1", t1, t1 + Duration::seconds(1700)).await.expect("resume"));
+    assert!(!s.claim_countdown_fire("d1", t1).await.expect("not due"));
+    assert!(s.claim_countdown_fire("d1", t1 + Duration::seconds(1700)).await.expect("due"));
+    assert!(!s.claim_countdown_fire("d1", t1 + Duration::seconds(1701)).await.expect("one winner"));
+    // A Stop or an approval cannot take a send already made; only the firing one ends it.
+    assert!(!s.end_countdown_waiting("d1", "stopped", None, t1).await.expect("too late"));
+    assert!(s.end_countdown_firing("d1", "sent", None, t1).await.expect("sent"));
+    assert!(!s.end_countdown("d1", "stopped", None, t1).await.expect("over"));
+    assert_eq!(s.countdown_counts("vote", "reply", t0).await.expect("counts"), (1, 0));
+    // An undo of the send is kept until the step is switched back.
+    assert!(s.countdown_undone("d1").await.expect("undone"));
+    assert!(s.countdown_undone_pending("vote", "reply").await.expect("pending"));
+    assert_eq!(s.countdowns_in("undone").await.expect("list").len(), 1);
+    assert!(s.countdown_switched_off("d1").await.expect("off"));
+    assert!(!s.countdown_undone_pending("vote", "reply").await.expect("settled"));
+    assert_eq!(s.countdown_counts("vote", "reply", t0).await.expect("counts"), (1, 0), "an undone send still went");
+    // Stopped while counting.
+    s.add_countdown("d2", "vote", "reply", 60, t0).await.expect("added");
+    assert!(s.end_countdown_waiting("d2", "stopped", Some("you stopped it"), t1).await.expect("stop"));
+    assert_eq!(s.countdown_counts("vote", "reply", t0).await.expect("counts"), (1, 1));
+    assert!(s.live_countdowns().await.expect("live").is_empty());
+    let listed = s.countdowns_of(vec!["d1".into(), "d2".into(), "nope".into()]).await.expect("list");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[1].why.as_deref(), Some("you stopped it"));
+}

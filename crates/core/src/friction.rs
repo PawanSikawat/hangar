@@ -79,6 +79,10 @@ str_enum! {
         DraftDecided => "draft.decided",
         DraftUndone => "draft.undone",
         DraftAutoSent => "draft.auto_sent",
+        /// A draft went out because nobody stopped its countdown (#75): the owner was told, did not stop it.
+        CountdownSent => "countdown.sent",
+        /// The owner stopped a countdown (#75): `duration_ms` is how long it had counted.
+        CountdownStopped => "countdown.stopped",
         DecisionInput => "decision.input",
         DecisionPage => "decision.page",
         RunWaiting => "run.waiting",
@@ -717,6 +721,15 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             failed_per_week.add(now - Duration::days(7 * i64::try_from(ago).unwrap_or(0)), n as u64);
         }
     }
+    // Decisions per week (#75): one sample per week, a quiet one as 0, so the weekly trend reads as the count itself and
+    // shows what a delayed send or an autopilot took off the owner.
+    let mut decided_per_week = Samples::default();
+    if let Some(oldest) = events.iter().map(|e| weeks_ago(e.at)).max() {
+        for ago in 0..=oldest.min(TREND_WEEKS - 1) {
+            let n = of_kind(Kind::DraftDecided).filter(|e| weeks_ago(e.at) == ago).count();
+            decided_per_week.add(now - Duration::days(7 * i64::try_from(ago).unwrap_or(0)), n as u64);
+        }
+    }
     let notes_by_channel: Vec<Measure> = channels
         .iter()
         .map(|(name, c)| {
@@ -874,6 +887,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(&q_other, "question.resolve_time_other", "Questions", "Time to answer, another choice taken", Unit::Ms),
         m(&q_plain, "question.resolve_time_plain", "Questions", "Time to answer, no recommendation shown", Unit::Ms),
         m(&per_sitting, "decide.per_sitting", "Decisions", "Decisions per sitting", Unit::Count),
+        m(&decided_per_week, "decide.per_week", "Decisions", "Decisions per week", Unit::Count),
         m(&inbox_len, "wait.inbox_length", "Waiting on you", "Inbox length", Unit::Count),
         m(&away_clear, "away.clear_time", "Away", "Time to clear what waited after being away", Unit::Ms),
         m(&inbox_oldest, "wait.inbox_oldest", "Waiting on you", "Oldest row in the Inbox", Unit::Ms),
@@ -922,6 +936,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
     let sent_ids: std::collections::HashSet<&str> =
         of_kind(Kind::DraftDecided).filter(|e| e.how != Some(How::Reject)).filter_map(|e| e.entity.as_ref().map(Tag::as_str)).collect();
     let sent = count_of(Kind::DraftAutoSent)
+        + count_of(Kind::CountdownSent)
         + sent_ids.len()
         + of_kind(Kind::DraftDecided).filter(|e| e.entity.is_none() && e.how != Some(How::Reject)).count();
     let enters = count_of(Kind::ViewEnter);
@@ -1068,6 +1083,20 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         tally("trust.accepted", "Trust", "Suggestions accepted", sug(Kind::SuggestionAccepted), Some(sug(Kind::SuggestionOffered))),
         tally("trust.rejected", "Trust", "Suggestions rejected", sug(Kind::SuggestionRejected), Some(sug(Kind::SuggestionOffered))),
         tally("trust.auto_sent", "Trust", "Sent automatically", count_of(Kind::DraftAutoSent), None),
+        tally(
+            "trust.countdown_sent",
+            "Trust",
+            "Sent because nobody stopped them",
+            count_of(Kind::CountdownSent),
+            Some(count_of(Kind::CountdownSent) + count_of(Kind::CountdownStopped)),
+        ),
+        tally(
+            "trust.countdown_stopped",
+            "Trust",
+            "Countdowns you stopped",
+            count_of(Kind::CountdownStopped),
+            Some(count_of(Kind::CountdownSent) + count_of(Kind::CountdownStopped)),
+        ),
         tally("trust.reverted", "Trust", "Put back by you", sug(Kind::SuggestionReverted), None),
         tally(
             "trust.autopilot_reverted",
@@ -1399,6 +1428,28 @@ mod tests {
         let r = tally_of(&s, "retry.recovered");
         assert_eq!((r.n, r.of), (1, Some(2)));
         assert_eq!(measure(&summarise(&[], now), "notify.failed_per_week").n, 0);
+    }
+
+    /// #75: decisions per week, and how often Stop is used against sends nobody stopped.
+    #[test]
+    fn decisions_are_counted_per_week_and_a_delayed_send_is_tallied_against_its_stops() {
+        let now = at(24 * 20);
+        let evs = vec![
+            ev(Kind::DraftDecided, 0),
+            ev(Kind::DraftDecided, 24),
+            ev(Kind::DraftDecided, 24 * 19),
+            ev(Kind::CountdownSent, 24 * 18),
+            ev(Kind::CountdownSent, 24 * 19),
+            ev(Kind::CountdownSent, 24 * 19),
+            ev(Kind::CountdownStopped, 24 * 19),
+        ];
+        let s = summarise(&evs, now);
+        let w = &measure(&s, "decide.per_week").weekly;
+        assert_eq!((w[TREND_WEEKS - 1], w[TREND_WEEKS - 2], w[TREND_WEEKS - 3]), (Some(1), Some(0), Some(2)), "{w:?}");
+        let (sent, stopped) = (tally_of(&s, "trust.countdown_sent"), tally_of(&s, "trust.countdown_stopped"));
+        assert_eq!((sent.n, sent.of, stopped.n, stopped.of), (3, Some(4), 1, Some(4)));
+        assert_eq!(tally_of(&s, "decide.undone").of, Some(6), "a countdown send is a send");
+        assert_eq!(measure(&summarise(&[], now), "decide.per_week").n, 0);
     }
 
     #[test]

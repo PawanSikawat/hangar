@@ -223,13 +223,18 @@ pub struct Offer {
 
 /// The offer a streak earns, or why not. `after`: drafts needed.
 pub fn offer(s: &Streak, after: usize) -> Result<Offer, String> {
+    offer_with(s, after, MIN_DAYS)
+}
+
+/// [`offer`] for a record that must span `min_days` (the delayed send, #75, asks for less).
+pub fn offer_with(s: &Streak, after: usize, min_days: i64) -> Result<Offer, String> {
     let (Some(newest), Some(oldest)) = (s.rows.first(), s.rows.last()) else { return Err("nothing approved yet".into()) };
     if s.rows.len() < after {
         return Err(format!("{} approved unchanged, {after} needed", s.rows.len()));
     }
     let days = (newest.decided_at - oldest.created_at).num_days();
-    if days < MIN_DAYS {
-        return Err(format!("the record spans {days} days, {MIN_DAYS} needed"));
+    if days < min_days {
+        return Err(format!("the record spans {days} days, {min_days} needed"));
     }
     let spec = AutopilotSpec { undo_secs: DEFAULT_UNDO_SECS, contract: contract_from(&s.rows)?, replies: s.rows.iter().all(|r| r.pinned) };
     if let Some(p) = spec.validate().into_iter().next() {
@@ -315,7 +320,12 @@ fn entry_lines(action: &str, spec: &AutopilotSpec) -> Vec<String> {
     if spec.replies {
         v.push("    replies: true".into());
     }
-    let c = &spec.contract;
+    v.extend(contract_lines(&spec.contract));
+    v
+}
+
+/// A contract as the lines of a `contract:` block, indented as a child of an entry (none when it has no rule).
+pub(crate) fn contract_lines(c: &ContractSpec) -> Vec<String> {
     let mut rules = Vec::new();
     if !c.to.is_empty() {
         rules.push(format!("      to: {}", list(&c.to)));
@@ -335,8 +345,9 @@ fn entry_lines(action: &str, spec: &AutopilotSpec) -> Vec<String> {
     if !c.must_not_contain.is_empty() {
         rules.push(format!("      must_not_contain: {}", list(&c.must_not_contain)));
     }
+    let mut v = Vec::new();
     if !rules.is_empty() {
-        v.push("    contract:".into());
+        v.push("    contract:".to_string());
         v.extend(rules);
     }
     v
@@ -348,8 +359,8 @@ fn continues(line: &str) -> bool {
 }
 
 /// Where the `autopilot:` block runs: its first line and the line after its last.
-fn block(lines: &[String]) -> Option<(usize, usize)> {
-    let start = lines.iter().position(|l| l.starts_with("autopilot:"))?;
+fn block(lines: &[String], key: &str) -> Option<(usize, usize)> {
+    let start = lines.iter().position(|l| l.strip_prefix(key).is_some_and(|r| r.starts_with(':')))?;
     let mut end = start + 1;
     while end < lines.len() && continues(&lines[end]) {
         end += 1;
@@ -372,17 +383,22 @@ fn join(lines: &[String], had_newline: bool) -> String {
 /// `autopilot:` yet). Refused when the action has an entry already or the
 /// block is not written in block form.
 pub fn add_entry(src: &str, action: &str, spec: &AutopilotSpec) -> Result<String, String> {
+    add_lines(src, "autopilot", action, entry_lines(action, spec), &["permissions"])
+}
+
+/// Add `<key>: <action>:` with the entry's `lines` (placed after the first of `after` the file has). Refused when
+/// the action has an entry already or the block is not written in block form.
+pub(crate) fn add_lines(src: &str, key: &str, action: &str, new: Vec<String>, after: &[&str]) -> Result<String, String> {
     let mut lines: Vec<String> = src.lines().map(String::from).collect();
-    let new = entry_lines(action, spec);
-    let Some((start, end)) = block(&lines) else {
-        let text = std::iter::once("autopilot:".to_string()).chain(new).collect::<Vec<_>>().join("\n");
-        return Ok(crate::tag_edit::set_top_entry(src, "autopilot", Some(&text), &["permissions"]));
+    let Some((start, end)) = block(&lines, key) else {
+        let text = std::iter::once(format!("{key}:")).chain(new).collect::<Vec<_>>().join("\n");
+        return Ok(crate::tag_edit::set_top_entry(src, key, Some(&text), after));
     };
-    if !lines[start]["autopilot:".len()..].split(" #").next().unwrap_or_default().trim().is_empty() {
-        return Err("`autopilot:` is not written in block form, which Hangar does not edit".into());
+    if !lines[start][key.len() + 1..].split(" #").next().unwrap_or_default().trim().is_empty() {
+        return Err(format!("`{key}:` is not written in block form, which Hangar does not edit"));
     }
     if lines[start + 1..end].iter().any(|l| l.starts_with(&format!("  {action}:"))) {
-        return Err(format!("`autopilot:` has an entry for `{action}` already"));
+        return Err(format!("`{key}:` has an entry for `{action}` already"));
     }
     lines.splice(end..end, new);
     Ok(join(&lines, src.ends_with('\n')))
@@ -390,11 +406,16 @@ pub fn add_entry(src: &str, action: &str, spec: &AutopilotSpec) -> Result<String
 
 /// Remove `action`'s entry, and `autopilot:` itself when nothing is left in it.
 pub fn remove_entry(src: &str, action: &str) -> Result<String, String> {
+    remove_lines(src, "autopilot", action)
+}
+
+/// Remove `action`'s entry from `<key>:`, and the key itself when nothing is left in it.
+pub(crate) fn remove_lines(src: &str, key: &str, action: &str) -> Result<String, String> {
     let mut lines: Vec<String> = src.lines().map(String::from).collect();
-    let (start, end) = block(&lines).ok_or("there is no `autopilot:` entry")?;
+    let (start, end) = block(&lines, key).ok_or_else(|| format!("there is no `{key}:` entry"))?;
     let at = (start + 1..end)
         .find(|&i| lines[i].starts_with(&format!("  {action}:")))
-        .ok_or_else(|| format!("`autopilot:` has no entry for `{action}`"))?;
+        .ok_or_else(|| format!("`{key}:` has no entry for `{action}`"))?;
     let mut stop = at + 1;
     while stop < end && (lines[stop].starts_with("    ") || lines[stop].trim().is_empty()) {
         stop += 1;
@@ -402,7 +423,7 @@ pub fn remove_entry(src: &str, action: &str) -> Result<String, String> {
     lines.drain(at..stop);
     let left = lines[start + 1..end - (stop - at)].iter().any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
     let text = join(&lines, src.ends_with('\n'));
-    Ok(if left { text } else { crate::tag_edit::set_top_entry(&text, "autopilot", None, &[]) })
+    Ok(if left { text } else { crate::tag_edit::set_top_entry(&text, key, None, &[]) })
 }
 
 #[cfg(test)]

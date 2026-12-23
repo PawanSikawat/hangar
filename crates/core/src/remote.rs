@@ -32,11 +32,12 @@ str_enum! {
 }
 
 str_enum! {
-    /// Where a decision was made: the Inbox, or a chat.
+    /// Where a decision was made: the Inbox, a chat, or nowhere: a countdown nobody stopped (#75).
     pub enum Via {
         Inbox => "inbox",
         Telegram => "telegram",
         Slack => "slack",
+        Countdown => "countdown",
     }
 }
 
@@ -56,6 +57,7 @@ impl Via {
             Via::Inbox => "the Inbox",
             Via::Telegram => "Telegram",
             Via::Slack => "Slack",
+            Via::Countdown => "the countdown",
         }
     }
 }

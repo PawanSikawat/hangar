@@ -671,6 +671,36 @@ const MIGRATIONS: &[&str] = &[
         cleared_at  TEXT
     );
     "#,
+    // 45: send unless you stop it (#75). One countdown per draft, ever: the primary key is the "once", so a draft that
+    // goes back to the Inbox (a stop, an undo, a restart) never gets a second one. Moves are single compare-and-set
+    // updates the caller acts on only when its own update took the row (AGENTS.md, rule 8): `awaiting` (no notification
+    // has reached the owner) -> `running` <-> `paused` -> `firing` -> `sent`, or out of any of them to `stopped`,
+    // `approved`, `ended` (with `why`), `undone` (its send was undone; `undone_off` once the step was switched back).
+    // `due_at` is a time, not a timer, so a countdown survives a restart; `remaining_secs` is what a pause keeps;
+    // `checked_at` is the last pass that saw it count. `seen` is what the owner was shown when it started.
+    r#"
+    CREATE TABLE send_countdowns (
+        draft_id       TEXT PRIMARY KEY,
+        automation_id  TEXT NOT NULL,
+        action         TEXT NOT NULL,
+        delay_secs     INTEGER NOT NULL,
+        state          TEXT NOT NULL CHECK (state IN
+            ('awaiting', 'running', 'paused', 'firing', 'sent', 'stopped', 'approved', 'ended', 'undone', 'undone_off')),
+        created_at     TEXT NOT NULL,
+        delivered_at   TEXT,
+        delivered_via  TEXT,
+        started_at     TEXT,
+        seen           TEXT,
+        due_at         TEXT,
+        remaining_secs INTEGER,
+        checked_at     TEXT,
+        paused_for     TEXT,
+        ended_at       TEXT,
+        why            TEXT
+    );
+    CREATE INDEX send_countdowns_state ON send_countdowns (state);
+    CREATE INDEX send_countdowns_action ON send_countdowns (automation_id, action, ended_at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
