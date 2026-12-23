@@ -2400,3 +2400,27 @@ async fn a_stop_pressed_after_the_send_began_is_too_late_and_says_so() {
     assert!(answer_to(&h, "cq1").starts_with("Not stopped: too late to stop it"), "{}", answer_to(&h, "cq1"));
     assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
 }
+
+#[tokio::test]
+async fn an_offer_with_a_live_countdown_is_replaced_when_its_buttons_would_expire_never_left_with_a_dead_stop() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    until_state(&h, &d.id, "running").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    // A day passes in the chat: the buttons run out. The message says so and a fresh one, with a new Stop, follows.
+    h.e.store().age_offers(25).await.expect("aged");
+    h.e.remote_upkeep().await;
+    until(|| h.fake.calls("sendMessage").len() == 2).await;
+    let fresh = h.fake.calls("sendMessage").remove(1);
+    assert_eq!(tg_buttons(&fresh).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Stop", "Approve", "Reject"]);
+    until(|| {
+        h.fake.calls("editMessageText").iter().any(|c| c.body["text"].as_str().unwrap_or_default().contains("a fresh message follows"))
+    })
+    .await;
+    // And the fresh Stop works.
+    tg_press(&h, 1, OWNER, OWNER, &tg_buttons(&fresh)[0].1);
+    until(|| !h.fake.calls("answerCallbackQuery").is_empty()).await;
+    assert_eq!(answer_to(&h, "cq1"), "Stopped. It waits for you in Hangar.");
+}

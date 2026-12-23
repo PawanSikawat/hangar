@@ -25,6 +25,46 @@ pub async fn send_afters(State(e): State<Engine>) -> ApiResult<Vec<hangar_engine
     Ok(Json(e.send_afters().await?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelayBody {
+    delay_secs: u64,
+}
+
+/// Pick the delay of a pending offer of send unless you stop it (#75) before accepting it.
+pub async fn offer_delay(State(e): State<Engine>, Path(id): Path<String>, Json(b): Json<DelayBody>) -> ApiResult<SuggestionView> {
+    e.set_offer_delay(&id, b.delay_secs).await?;
+    Ok(Json(e.suggestion(&id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendAfterBody {
+    action: String,
+    /// A new delay in seconds; none with `off`.
+    delay_secs: Option<u64>,
+    #[serde(default)]
+    off: bool,
+    #[serde(default)]
+    dry_run: bool,
+    hash: Option<String>,
+}
+
+/// Change the delay of, or turn off, one action's send unless you stop it (#75): previewed, then written with the hash.
+pub async fn edit_send_after(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    Json(b): Json<SendAfterBody>,
+) -> ApiResult<hangar_engine::send_after::SendAfterPreview> {
+    use hangar_engine::send_after::SendAfterChange;
+    let change = match (b.off, b.delay_secs) {
+        (true, None) => SendAfterChange::Off,
+        (false, Some(s)) => SendAfterChange::Delay(s),
+        _ => return Err(hangar_engine::EngineError::Invalid("say a delay, or off, not both".into()).into()),
+    };
+    Ok(Json(e.edit_send_after(&id, &b.action, change, b.hash.as_deref(), b.dry_run).await?))
+}
+
 /// The autopilots that are on, for the "auto since" note (#44).
 pub async fn autopilots(State(e): State<Engine>) -> ApiResult<Vec<hangar_engine::autopilot::OnNote>> {
     Ok(Json(e.autopilots().await?))

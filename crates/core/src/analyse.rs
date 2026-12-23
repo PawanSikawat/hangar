@@ -218,12 +218,13 @@ pub const AUTOMATION_SKIPPABLE: &[&str] = &[
     "limits.cost.soft",
     "limits.time.soft",
     "autopilot",
+    "send_after",
 ];
 /// What an action may skip (also one rule: `action.contract.links`).
 pub const ACTION_SKIPPABLE: &[&str] = &["action.contract"];
 /// The contract rules Hangar can suggest (the members of `action.contract`).
 pub const CONTRACT_KEYS: &[&str] = &["links", "max_chars", "must_not_contain", "only_for"];
-const FAMILIES: &[&str] = &["capabilities.connectors", "action.contract"];
+const FAMILIES: &[&str] = &["capabilities.connectors", "action.contract", "send_after"];
 /// The range `min_signals` may take, and its default.
 pub const MIN_SIGNALS: std::ops::RangeInclusive<u32> = 3..=20;
 pub const DEFAULT_MIN_SIGNALS: usize = 3;
@@ -534,6 +535,16 @@ mod tests {
         }
         assert_eq!(ok("say (non-binding) after a +1"), Ok("say (non-binding) after a +1".into()), "different words are a new rule");
         assert_eq!(ok("Say (non-binding) after a +1."), Err("the rule is already there".into()));
+    }
+
+    #[test]
+    fn a_send_after_member_is_skippable_without_a_false_warning() {
+        let a: AnalyseSpec = crate::yaml::from_str("skip: [send_after, send_after.note, send_after.ghost]").expect("spec");
+        let member = |f: &str, m: &str| f == "send_after" && m == "note";
+        let w = a.warnings(AUTOMATION_SKIPPABLE, member);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("send_after.ghost"));
+        assert!(a.skips("send_after.note"));
     }
 
     #[test]

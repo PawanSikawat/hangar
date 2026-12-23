@@ -918,8 +918,22 @@ impl<S: crate::Scope> Engine<S> {
             && let Ok(settings) = self.alert_settings()
         {
             for o in expired {
+                // A draft whose countdown is still live must not be left with a Stop that has gone dead (#75): its
+                // message is replaced by a fresh one, with a new Stop.
+                let live = matches!(
+                    self.inner.store.countdown(&o.draft_id).await,
+                    Ok(Some(c)) if matches!(c.state.as_str(), "awaiting" | "running" | "paused")
+                );
                 if let Some(ch) = settings.channels.get(&o.channel) {
-                    let _ = self.chat_edit(ch, &o, "Hangar: these buttons expired. Open Hangar to decide.").await;
+                    let text = if live {
+                        "Hangar: these buttons expired; a fresh message follows."
+                    } else {
+                        "Hangar: these buttons expired. Open Hangar to decide."
+                    };
+                    let _ = self.chat_edit(ch, &o, text).await;
+                }
+                if live {
+                    let _ = self.offer_remote(&o.draft_id, o.channel, now, Fallback::Held).await;
                 }
             }
         }

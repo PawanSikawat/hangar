@@ -685,7 +685,7 @@ const MIGRATIONS: &[&str] = &[
         action         TEXT NOT NULL,
         delay_secs     INTEGER NOT NULL,
         state          TEXT NOT NULL CHECK (state IN
-            ('awaiting', 'running', 'paused', 'firing', 'sent', 'stopped', 'approved', 'ended', 'undone', 'undone_off')),
+            ('awaiting', 'running', 'paused', 'firing', 'sent', 'stopped', 'approved', 'ended', 'undone', 'undone_off', 'returned')),
         created_at     TEXT NOT NULL,
         delivered_at   TEXT,
         delivered_via  TEXT,

@@ -462,6 +462,13 @@ impl<S: crate::Scope> Engine<S> {
                         return;
                     }
                 }
+                // A countdown's send is checked again as the countdown checks (#75): held, flagged, entry and policy.
+                if via == hangar_core::remote::Via::Countdown {
+                    if let Some(why) = engine.countdown_recheck(&d).await {
+                        engine.wait_for_owner(d, actor, why).await;
+                        return;
+                    }
+                }
                 engine
                     .audit(
                         actor,
@@ -628,6 +635,7 @@ impl<S: crate::Scope> Engine<S> {
                 d.outcome = Some("Hangar stopped during the undo window; nothing was sent. Send it again when ready.".into());
                 let id = d.id.clone();
                 let _ = self.inner.store.update_draft(d, DraftStatus::Pending).await;
+                self.countdown_returned(&id, "Hangar stopped during the undo window").await;
                 self.undone_remote(&id).await;
                 n += 1;
             }
@@ -759,6 +767,7 @@ impl<S: crate::Scope> Engine<S> {
         d.decided_at = None;
         d.outcome = Some(why.clone());
         let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await;
+        self.countdown_returned(&d.id, &why).await;
         self.audit(actor, "draft.waiting", format!("draft:{}", d.id), json!({ "why": why })).await;
         self.undone_remote(&d.id).await;
         self.inner.bus.publish("draft", Some(&d.id));

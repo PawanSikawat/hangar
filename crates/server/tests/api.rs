@@ -2101,13 +2101,14 @@ async fn a_draft_shows_its_countdown_outside_its_seen_and_stop_is_one_safe_route
     let draft = |list: &Value, id: &str| list.as_array().and_then(|l| l.iter().find(|x| x["id"] == id).cloned()).expect("draft");
     // Not told yet: it says so.
     let before = draft(&a.get("/api/drafts?status=pending").await, &d.id);
-    assert_eq!((before["countdown"]["state"].as_str(), before["countdown"]["stoppable"].as_bool()), (Some("awaiting"), Some(true)));
+    assert_eq!((before["countdown"]["state"].as_str(), before["countdown"]["stoppable"].as_bool()), (Some("awaiting"), Some(false)));
     assert_eq!(draft(&a.get("/api/drafts?status=pending").await, &plain.id)["countdown"], Value::Null, "a draft with none says none");
-    // Told: it counts, and the page reads when it sends. The countdown is not part of what a decision names.
-    a.engine.note_delivered(&d.id, "macos").await;
+    // Opened in the Inbox: that starts it, and the page reads when it sends. The countdown is not part of what a decision names.
+    let (st, _) = a.send("POST", &format!("/api/drafts/{}/seen", d.id), None).await;
+    assert_eq!(st, StatusCode::OK);
     let running = draft(&a.get("/api/drafts?status=pending").await, &d.id);
     assert_eq!(running["countdown"]["state"], "running");
-    assert_eq!((running["countdown"]["delay"].as_str(), running["countdown"]["delivered_via"].as_str()), (Some("30 min"), Some("macos")));
+    assert_eq!((running["countdown"]["delay"].as_str(), running["countdown"]["delivered_via"].as_str()), (Some("30 min"), Some("inbox")));
     assert!(
         running["countdown"]["sends_at"].is_string() && running["countdown"]["left_secs"].as_i64().is_some_and(|s| s > 1700),
         "{running}"
@@ -2130,6 +2131,25 @@ async fn a_draft_shows_its_countdown_outside_its_seen_and_stop_is_one_safe_route
     // The owner's approval still names what was seen, and sends it.
     let (st, done) = a.send("POST", &format!("/api/drafts/{}/approve", d.id), None).await;
     assert_eq!((st, done["status"].as_str()), (StatusCode::OK, Some("sent")), "{done}");
+    // The entry's card: its delay is changed, previewed and then written with the hash, and it is turned off.
+    let (st, p) =
+        a.send("POST", "/api/automations/vote/send-after", Some(json!({ "action": "log", "delay_secs": 3600, "dry_run": true }))).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    assert!(p["diff"].as_str().is_some_and(|d| d.contains("delay: 1h")), "{p}");
+    let (st, _) =
+        a.send("POST", "/api/automations/vote/send-after", Some(json!({ "action": "log", "delay_secs": 3600, "hash": "stale" }))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, w) =
+        a.send("POST", "/api/automations/vote/send-after", Some(json!({ "action": "log", "delay_secs": 3600, "hash": p["hash"] }))).await;
+    assert_eq!(st, StatusCode::OK, "{w}");
+    assert_eq!(a.get("/api/send-afters").await[0]["delay"], "1 h");
+    let (st, _) = a.send("POST", "/api/automations/vote/send-after", Some(json!({ "action": "log", "off": true, "delay_secs": 60 }))).await;
+    assert!(st.is_client_error(), "a delay and off together say nothing");
+    let (_, p) = a.send("POST", "/api/automations/vote/send-after", Some(json!({ "action": "log", "off": true, "dry_run": true }))).await;
+    let (st, _) =
+        a.send("POST", "/api/automations/vote/send-after", Some(json!({ "action": "log", "off": true, "hash": p["hash"] }))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(a.get("/api/send-afters").await, json!([]));
 }
 
 // ---- deciding similar drafts as one batch (#45) ----------------------------------------------

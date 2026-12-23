@@ -50,6 +50,15 @@ impl Store {
     /// Save a new suggestion. `false` when one for the same automation and
     /// facet is already open (the unique index decides, so two checks at
     /// once make one).
+    /// Change what a pending suggestion would write (`to`), only while it is still pending. True when it was.
+    pub async fn set_suggestion_to(&self, id: &str, to: &str) -> Result<bool> {
+        let (id, to) = (id.to_string(), to.to_string());
+        self.call(move |c| {
+            Ok(c.execute("UPDATE suggestions SET to_value = ?2 WHERE id = ?1 AND status = 'pending'", rusqlite::params![id, to])? == 1)
+        })
+        .await
+    }
+
     pub async fn add_suggestion(&self, s: Suggestion) -> Result<bool> {
         self.call(move |c| {
             let n = c.execute(

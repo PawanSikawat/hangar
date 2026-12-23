@@ -597,6 +597,7 @@ impl<S: crate::Scope> Engine<S> {
                 d.outcome =
                     Some("Stopped before sending: this automation is held after possible prompt injection. Nothing was sent.".into());
                 let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await;
+                self.countdown_returned(&d.id, "its automation was held").await;
                 self.undone_remote(&d.id).await;
                 self.inner.bus.publish("draft", Some(&d.id));
             }

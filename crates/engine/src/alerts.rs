@@ -440,13 +440,6 @@ impl<S: crate::Scope> Engine<S> {
             let offers = |ch: &Channel, r: core::Route| {
                 draft.is_some() && ch.interactive.is_some() && matches!(r, core::Route::Now | core::Route::Summary)
             };
-            // A desktop notification shown at once about a waiting draft is a delivery (#75): only where the desktop
-            // can show one, and never for one that was held, summarised or left unsent.
-            if let (Some(d), true) = (&draft, mac && mac_route == core::Route::Now) {
-                if e.desktop_shows().await {
-                    e.note_delivered(d, "macos").await;
-                }
-            }
             for (channel, ch, route) in &routed {
                 if !offers(ch, *route) {
                     e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), *route != core::Route::Now);
@@ -480,11 +473,6 @@ impl<S: crate::Scope> Engine<S> {
             }
             Err(_) => tracing::warn!("an alert could not be recorded outside the runtime"),
         }
-    }
-
-    /// Whether this computer can show a desktop notification now (#75): they are on, and the desktop can show one.
-    pub(crate) async fn desktop_shows(&self) -> bool {
-        self.registry().settings.notifications && self.inner.notifier.desktop_status().await == crate::notify::DesktopStatus::Available
     }
 
     /// Send or hold one alert for one channel as its route says.
@@ -602,12 +590,6 @@ impl<S: crate::Scope> Engine<S> {
         let _ = self.inner.store.update_delivery(&d.id, state, d.attempts, u32::from(code), None).await;
         if gone {
             return;
-        }
-        // The channel accepted the message about a waiting draft: that is a delivery (#75).
-        if ok && a.kind == AlertKind::Approval {
-            if let Some(draft) = a.link.as_deref().and_then(|l| l.strip_prefix("inbox/")) {
-                self.note_delivered(draft, d.channel.as_str()).await;
-            }
         }
         if ok && held > 0 {
             let _ = self.inner.store.settle_suppressed(d.channel, d.kind).await;
@@ -807,12 +789,6 @@ impl<S: crate::Scope> Engine<S> {
                 hangar_store::DigestOutcome::Retry(now_utc + wait)
             };
             let _ = store.finish_batch(cl.ch, &cl.batch, outcome, self.now(), digest).await;
-            // A folded message that was sent tells of every approval it folded (#75); one that was only held did not.
-            if ok && !nothing {
-                let ids: Vec<String> =
-                    if digest { all.keys().cloned().collect() } else { cl.rows.iter().map(|r| r.alert_id.clone()).collect() };
-                self.note_delivered_alerts(&ids, cl.ch.as_str()).await;
-            }
             if let Some(episode) = cl.back.as_deref() {
                 // Sent (or refused for good), or due again for the next pass when the post failed and the rows are back.
                 self.finish_back(episode, cl.ch.as_str(), ok || refused).await;
@@ -998,10 +974,6 @@ impl<S: crate::Scope> Engine<S> {
             );
             self.friction_folded("macos", "digest", n);
             sent += 1;
-            if self.desktop_shows().await {
-                let ids: Vec<String> = mac.summary.1.iter().chain(&mac.low.1).map(|r| r.id.clone()).collect();
-                self.note_delivered_alerts(&ids, "macos").await;
-            }
         }
         if mac.summary_due && (!mac.summary.0.is_empty() || mac.at.is_some()) {
             let when = if mac.summary.0.is_empty() { mac.summary_at.unwrap_or(at) } else { at };
@@ -1030,10 +1002,6 @@ impl<S: crate::Scope> Engine<S> {
         }
         if !mac.quiet.0.is_empty() {
             let _ = store.mac_shown(hangar_store::MAC_QUIET, mac.quiet.0.clone(), at, None).await;
-        }
-        if (back.is_some() || !mac.quiet.1.is_empty()) && self.desktop_shows().await {
-            let ids: Vec<String> = mac.quiet.1.iter().map(|r| r.id.clone()).collect();
-            self.note_delivered_alerts(&ids, "macos").await;
         }
         sent
     }

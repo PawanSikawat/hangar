@@ -1056,6 +1056,21 @@ async fn a_countdown_moves_by_compare_and_set_and_is_one_per_draft() {
     assert!(s.countdown_switched_off("d1").await.expect("off"));
     assert!(!s.countdown_undone_pending("vote", "reply").await.expect("settled"));
     assert_eq!(s.countdown_counts("vote", "reply", t0).await.expect("counts"), (1, 0), "an undone send still went");
+    // A send that went back to the Inbox another way is closed, so no later undo is taken for the countdown's.
+    s.add_countdown("d3", "vote", "reply", 60, t0).await.expect("added");
+    assert!(!s.close_sent_countdown("d3", "back", t1).await.expect("not sent"));
+    s.note_countdown_delivered("d3", t0, "inbox").await.expect("seen");
+    s.start_countdown("d3", "seen", t0, t0 + Duration::seconds(60)).await.expect("started");
+    assert!(s.claim_countdown_fire("d3", t0 + Duration::seconds(60)).await.expect("claimed"));
+    assert!(s.countdown_undone("d3").await.expect("an undo that lands on a send still firing is the countdown's"));
+    s.add_countdown("d4", "vote", "reply", 60, t0).await.expect("added");
+    s.note_countdown_delivered("d4", t0, "inbox").await.expect("seen");
+    s.start_countdown("d4", "seen", t0, t0 + Duration::seconds(60)).await.expect("started");
+    s.claim_countdown_fire("d4", t0 + Duration::seconds(60)).await.expect("claimed");
+    s.end_countdown_firing("d4", "sent", None, t1).await.expect("sent");
+    assert!(s.close_sent_countdown("d4", "back", t1).await.expect("closed"));
+    assert!(!s.countdown_undone("d4").await.expect("a returned send is no longer undoable as the countdown's"));
+    assert_eq!(s.countdown("d4").await.expect("read").map(|c| c.state).as_deref(), Some("returned"));
     // Stopped while counting.
     s.add_countdown("d2", "vote", "reply", 60, t0).await.expect("added");
     assert!(s.end_countdown_waiting("d2", "stopped", Some("you stopped it"), t1).await.expect("stop"));

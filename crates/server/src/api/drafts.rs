@@ -184,6 +184,12 @@ pub async fn stop_countdown(State(e): State<Engine>, Path(id): Path<String>) -> 
     Ok(Json(e.stop_countdown(&id).await?))
 }
 
+/// The owner opened the draft where its countdown and Stop are on the page (#75): that is when a countdown can start.
+pub async fn seen(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<serde_json::Value> {
+    e.note_seen_in_inbox(&id).await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 /// Skip the rest of the undo window.
 pub async fn send_now(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
     Ok(Json(e.send_now(&id).await?))

@@ -292,6 +292,8 @@ pub struct Inner {
     pub(crate) away_warned: Mutex<Option<String>>,
     /// When the owner was last told Hangar could not save its records (#18).
     pub(crate) records_alarm: Mutex<Option<crate::Mono>>,
+    /// When the last pass over the countdowns began (the monotonic clock): a longer gap is Hangar not running (#75).
+    pub(crate) countdown_pass: Mutex<Option<crate::Mono>>,
     /// Held by every edit of a definition file, from reading it to keeping
     /// or undoing the change: two edits never interleave and lose one.
     pub(crate) edits: tokio::sync::Mutex<()>,
@@ -542,6 +544,7 @@ impl EngineBuilder {
                 stale_checked: Mutex::new(None),
                 away_warned: Mutex::new(None),
                 records_alarm: Mutex::new(None),
+                countdown_pass: Mutex::new(None),
                 edits: tokio::sync::Mutex::new(()),
                 decisions: tokio::sync::Mutex::new(()),
                 disk: Mutex::new(None),

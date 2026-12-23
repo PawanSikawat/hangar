@@ -241,7 +241,21 @@ impl Store {
     pub async fn countdown_undone(&self, draft_id: &str) -> Result<bool> {
         let d = draft_id.to_string();
         self.call(move |c| {
-            Ok(c.execute("UPDATE send_countdowns SET state = 'undone' WHERE draft_id = ?1 AND state = 'sent'", params![d])? == 1)
+            Ok(c.execute("UPDATE send_countdowns SET state = 'undone' WHERE draft_id = ?1 AND state IN ('sent', 'firing')", params![d])?
+                == 1)
+        })
+        .await
+    }
+
+    /// A draft a countdown sent is waiting again by another route than its Undo: `sent` -> `returned`, so a later Undo of
+    /// the owner's own approval is never taken for the countdown's. True when this call did.
+    pub async fn close_sent_countdown(&self, draft_id: &str, why: &str, now: DateTime<Utc>) -> Result<bool> {
+        let (d, w) = (draft_id.to_string(), why.to_string());
+        self.call(move |c| {
+            Ok(c.execute(
+                "UPDATE send_countdowns SET state = 'returned', why = ?2, ended_at = ?3 WHERE draft_id = ?1 AND state = 'sent'",
+                params![d, w, now],
+            )? == 1)
         })
         .await
     }

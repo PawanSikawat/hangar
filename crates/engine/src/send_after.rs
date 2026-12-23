@@ -162,29 +162,34 @@ impl<S: crate::Scope> Engine<S> {
         Can::Yes(Box::new(entry.clone()))
     }
 
-    /// Why a notification through `via` would not be seen now: away time, the channel's quiet hours, or everything paused.
-    /// `None` when it would. A channel that is not set up any more tells nothing (`gone`).
-    async fn countdown_unwatched(&self, via: &str, now: DateTime<Utc>) -> Option<Unwatched> {
+    /// Why the owner could not be shown a draft now, or `None` when they could: everything paused, away time, any
+    /// quiet window that is on (the desktop's or any channel's), and, failing closed, a setting or the away state that
+    /// cannot be read (an unreadable file says nothing about whether the owner can be reached).
+    async fn countdown_unwatched(&self, now: DateTime<Utc>) -> Option<Unwatched> {
         if self.inner.store.paused_all().await.unwrap_or(true) {
             return Some(Unwatched { why: "paused", until: None });
         }
-        if let Some(a) = self.away_on(now) {
-            return Some(Unwatched { why: "away", until: Some(a.until) });
-        }
-        let settings = self.alert_settings().ok()?;
-        let quiet = if via == "macos" {
-            settings.macos_quiet.clone()
-        } else {
-            match via.parse::<hangar_core::alerts::ChannelKind>().ok().and_then(|k| settings.channels.get(&k)) {
-                Some(c) => c.quiet.clone(),
-                None => return Some(Unwatched { why: "gone", until: None }),
+        match self.away_state() {
+            Err(_) => return Some(Unwatched { why: "unreadable", until: None }),
+            Ok(a) => {
+                if let Some(a) = a.filter(|a| a.is_on(now)) {
+                    return Some(Unwatched { why: "away", until: Some(a.until) });
+                }
             }
-        };
-        crate::quiet::quiet_end(&quiet, now).map(|end| Unwatched { why: "quiet", until: Some(end) })
+        }
+        let Ok(settings) = self.alert_settings() else { return Some(Unwatched { why: "unreadable", until: None }) };
+        let ends = std::iter::once(&settings.macos_quiet)
+            .chain(settings.channels.values().map(|c| &c.quiet))
+            .filter_map(|q| crate::quiet::quiet_end(q, now))
+            .max();
+        ends.map(|end| Unwatched { why: "quiet", until: Some(end) })
     }
 
-    /// A notification about this draft reached the owner through `via` (`macos` for this computer, or a channel's
-    /// name): the first one is kept, and the countdown starts at once when it may.
+    /// The owner was shown this draft with a way to stop it (`via`: `inbox` when they opened it there, or the chat
+    /// whose offer, naming the delay and carrying Stop, was just posted): the first is kept, and the countdown starts at
+    /// once when it may. Nothing else counts: a desktop notification is only handed to the operating system (Hangar
+    /// cannot know it was seen), a plain chat alert or a webhook may reach nobody, and Teams answers before it posts.
+    /// When a desktop notification gets its own Stop (#72), that offer may call this too; until then none does.
     pub async fn note_delivered(&self, draft_id: &str, via: &str) {
         match self.inner.store.note_countdown_delivered(draft_id, self.now(), via).await {
             Ok(true) => {
@@ -192,35 +197,42 @@ impl<S: crate::Scope> Engine<S> {
                 self.countdown_pass_one(draft_id).await;
             }
             Ok(false) => {}
-            Err(e) => tracing::warn!("could not note that draft {draft_id} was delivered: {e}"),
+            Err(e) => tracing::warn!("could not note that draft {draft_id} was shown: {e}"),
         }
     }
 
-    /// [`Self::note_delivered`] for every approval alert in `alert_ids` (a folded message that was sent). Only alerts
-    /// that are about a waiting draft count.
-    pub(crate) async fn note_delivered_alerts(&self, alert_ids: &[String], via: &str) {
-        for id in alert_ids {
-            let Ok(Some(row)) = self.inner.store.get_alert(id).await else { continue };
-            if row.kind != AlertKind::Approval {
-                continue;
-            }
-            if let Some(draft) = row.link.as_deref().and_then(|l| l.strip_prefix("inbox/")) {
-                self.note_delivered(draft, via).await;
-            }
+    /// The owner opened the draft in the Inbox, where its countdown and Stop are on the page. Counts only while the
+    /// owner could be reached (not in quiet hours or away time, which the page cannot tell apart from a stray open).
+    pub async fn note_seen_in_inbox(&self, draft_id: &str) -> Result<()> {
+        let d = self.inner.store.get_draft(draft_id).await?;
+        if d.status == DraftStatus::Pending && self.countdown_unwatched(self.now()).await.is_none() {
+            self.note_delivered(draft_id, "inbox").await;
         }
+        Ok(())
     }
 
-    /// One pass over every live countdown: start those a notification reached, pause and resume them around quiet
+    /// One pass over every live countdown: start those the owner was shown, pause and resume them around quiet
     /// hours and away time, end those that cannot go on, and send those whose time is up. Returns how many it sent.
+    ///
+    /// One `now` is taken after the rows are read, so a slow send earlier in the pass cannot make a later row look
+    /// unwatched, and the monotonic clock is read beside it: a pass that comes later than the stall after the one
+    /// before is a Hangar that was not running (a sleep too short for the wall clock to show), whoever its rows are.
     pub async fn pass_countdowns(&self) -> usize {
         let Ok(rows) = self.inner.store.live_countdowns().await else { return 0 };
+        let (now, mono) = (self.now(), self.inner.clock.mono());
+        let stalled = self
+            .inner
+            .countdown_pass
+            .lock()
+            .map(|mut last| last.replace(mono).is_some_and(|prev| mono.since(prev) > self.stall().to_std().unwrap_or_default()))
+            .unwrap_or(true);
         if rows.is_empty() {
             return 0;
         }
         let known = self.known_recipients().await.unwrap_or_default();
         let mut sent = 0;
         for row in rows {
-            sent += usize::from(self.countdown_step(row, &known).await);
+            sent += usize::from(self.countdown_step(row, &known, now, stalled).await);
         }
         sent
     }
@@ -231,7 +243,7 @@ impl<S: crate::Scope> Engine<S> {
             return;
         }
         let known = self.known_recipients().await.unwrap_or_default();
-        self.countdown_step(row, &known).await;
+        self.countdown_step(row, &known, self.now(), false).await;
     }
 
     /// End a live countdown as `state`, audited, once: only the call whose update took the row says so.
@@ -251,17 +263,51 @@ impl<S: crate::Scope> Engine<S> {
         if let Ok(true) = self.inner.store.end_countdown(draft_id, state, Some(why), self.now()).await {
             self.audit("me", "countdown.ended", format!("draft:{draft_id}"), json!({ "state": state, "why": why })).await;
         }
+        // The owner deciding a draft a countdown once sent (it came back to the Inbox another way) closes that old send.
+        self.countdown_returned(draft_id, "you decided it again").await;
+    }
+
+    /// A draft a countdown sent is waiting again by a route other than the Undo of that send (the automation was held,
+    /// Hangar stopped in the window, a re-check refused it, the owner decided it again): the countdown's send is over, so a
+    /// later Undo of the owner's own approval is never mistaken for an Undo of the countdown's.
+    pub(crate) async fn countdown_returned(&self, draft_id: &str, why: &str) {
+        if let Ok(true) = self.inner.store.close_sent_countdown(draft_id, why, self.now()).await {
+            self.audit("hangar", "countdown.returned", format!("draft:{draft_id}"), json!({ "why": why })).await;
+        }
+    }
+
+    /// Why a draft a countdown sent must not go when its undo window ends, if it must not: everything a countdown checks
+    /// before it sends (a held automation, a flagged case, the entry still on and the policy still `approve`, the
+    /// contracts), read again now, with the draft taken as the waiting draft it was.
+    pub(crate) async fn countdown_recheck(&self, d: &Draft) -> Option<String> {
+        if self.automation_held(&d.automation_id).await {
+            return Some(crate::hold::HELD_OUTCOME.to_string());
+        }
+        let mut waiting = d.clone();
+        waiting.status = DraftStatus::Pending;
+        let known = self.known_recipients().await.unwrap_or_default();
+        match self.countdown_can(&waiting, &known).await {
+            Can::Yes(_) => None,
+            Can::No(why) | Can::Later(why) => Some(format!("Waiting for you: {why}.")),
+        }
     }
 
     /// Move one countdown a step. Returns whether it sent the draft.
-    async fn countdown_step(&self, row: Countdown, known: &Known) -> bool {
+    async fn countdown_step(&self, row: Countdown, known: &Known, now: DateTime<Utc>, stalled: bool) -> bool {
         let store = &self.inner.store;
-        let now = self.now();
         let id = row.draft_id.clone();
         let Ok(d) = store.get_draft(&id).await else {
             self.countdown_end(&id, "ended", "the draft is gone").await;
             return false;
         };
+        // A send that was claimed and then lost its record (Hangar stopped between them) is settled from the draft.
+        if row.state == "firing" && d.status != DraftStatus::Pending {
+            match d.status {
+                DraftStatus::Failed => self.countdown_end_firing(&id, "ended", "its send failed").await,
+                _ => self.countdown_end_firing(&id, "sent", "it went out; Hangar stopped before it was recorded").await,
+            }
+            return false;
+        }
         if row.state != "firing" && d.status != DraftStatus::Pending {
             let (state, why) = match d.status {
                 DraftStatus::Approved | DraftStatus::Sending | DraftStatus::Sent | DraftStatus::Drafted => ("approved", "you approved it"),
@@ -281,7 +327,7 @@ impl<S: crate::Scope> Engine<S> {
                     Can::Later(_) => return false,
                     Can::Yes(spec) => {
                         let Some(via) = row.delivered_via.as_deref() else { return false };
-                        if self.countdown_unwatched(via, now).await.is_some() {
+                        if self.countdown_unwatched(now).await.is_some() {
                             return false;
                         }
                         let seen = self.draft_seen(&d).await;
@@ -294,7 +340,7 @@ impl<S: crate::Scope> Engine<S> {
                 }
                 false
             }
-            "running" => self.countdown_running(row, d, known).await,
+            "running" => self.countdown_running(row, d, known, now, stalled).await,
             "paused" => {
                 match self.countdown_can(&d, known).await {
                     Can::No(why) => {
@@ -303,8 +349,7 @@ impl<S: crate::Scope> Engine<S> {
                     }
                     Can::Later(_) | Can::Yes(_) => {}
                 }
-                let via = row.delivered_via.as_deref().unwrap_or("macos");
-                if self.countdown_unwatched(via, now).await.is_none() {
+                if self.countdown_unwatched(now).await.is_none() {
                     let left = row.remaining_secs.unwrap_or(0).max(MIN_AFTER_PAUSE_SECS.min(i64::try_from(row.delay_secs).unwrap_or(0)));
                     if matches!(store.resume_countdown(&id, now, now + Duration::seconds(left)).await, Ok(true)) {
                         self.audit("hangar", "countdown.resumed", format!("draft:{id}"), json!({ "left_secs": left })).await;
@@ -332,9 +377,8 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
-    async fn countdown_running(&self, row: Countdown, d: Draft, known: &Known) -> bool {
+    async fn countdown_running(&self, row: Countdown, d: Draft, known: &Known, now: DateTime<Utc>, stalled: bool) -> bool {
         let store = &self.inner.store;
-        let now = self.now();
         let id = row.draft_id.clone();
         let (Some(due), Some(checked), Some(started_seen)) = (row.due_at, row.checked_at, row.seen.clone()) else {
             self.countdown_end(&id, "ended", "its record could not be read").await;
@@ -343,7 +387,7 @@ impl<S: crate::Scope> Engine<S> {
         // Hangar was not looking: a stop, a laptop asleep. What passed does not count. A time that passed meanwhile
         // waits for the owner; it is never sent unseen (#75).
         let gap = now - checked;
-        if gap > self.stall() {
+        if gap > self.stall() || stalled {
             if due <= now {
                 self.countdown_end(&id, "ended", "Hangar was not running when the time came: it waits for you").await;
                 return false;
@@ -375,8 +419,7 @@ impl<S: crate::Scope> Engine<S> {
             self.countdown_end(&id, "ended", "it changed since the countdown started: look at it again").await;
             return false;
         }
-        let via = row.delivered_via.as_deref().unwrap_or("macos");
-        if let Some(u) = self.countdown_unwatched(via, now).await {
+        if let Some(u) = self.countdown_unwatched(now).await {
             // What was seen counting up to the last pass is kept; this pass's time is not.
             let left = (due - checked).num_seconds().max(1);
             if matches!(store.pause_countdown(&id, left, u.why).await, Ok(true)) {
@@ -448,6 +491,11 @@ impl<S: crate::Scope> Engine<S> {
         let Some(row) = store.countdown(draft_id).await? else {
             return Err(EngineError::Conflict("this draft has no countdown".into()));
         };
+        if row.state == "awaiting" {
+            return Err(EngineError::Conflict(
+                "it has not started counting, so there is nothing to stop: the draft waits for you already".into(),
+            ));
+        }
         if !store.end_countdown_waiting(draft_id, "stopped", Some("you stopped it"), self.now()).await? {
             return Err(EngineError::Conflict(match row.state.as_str() {
                 "firing" => "too late to stop it: it is being sent now".to_string(),
@@ -493,12 +541,11 @@ impl<S: crate::Scope> Engine<S> {
         };
         let mut paused_until = None;
         if row.state == "paused" {
-            let via = row.delivered_via.as_deref().unwrap_or("macos");
-            paused_until = self.countdown_unwatched(via, now).await.and_then(|u| u.until);
+            paused_until = self.countdown_unwatched(now).await.and_then(|u| u.until);
         }
         CountdownView {
             state: row.state.clone(),
-            stoppable: matches!(row.state.as_str(), "awaiting" | "running" | "paused"),
+            stoppable: matches!(row.state.as_str(), "running" | "paused"),
             delay_secs: row.delay_secs,
             delay: hangar_core::limits::duration_words(row.delay_secs),
             sends_at,
@@ -526,7 +573,96 @@ impl<S: crate::Scope> Engine<S> {
     }
 }
 
+/// What the owner changes in an entry they have on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendAfterChange {
+    /// A new delay, in seconds.
+    Delay(u64),
+    /// Take the entry out: the action's drafts wait for the owner again.
+    Off,
+}
+
+/// A change to an entry, previewed: the exact lines, and the file's hash a write needs back.
+#[derive(Debug, Clone, Serialize)]
+pub struct SendAfterPreview {
+    pub file: String,
+    pub diff: String,
+    pub hash: String,
+}
+
+/// `text` with `action`'s entry changed, or why it cannot be.
+fn changed_entry(text: &str, action: &str, change: SendAfterChange, rel: &str) -> Result<String> {
+    let bad = |e: String| EngineError::Invalid(format!("{rel}: {e}"));
+    let entry = core::entry_in(text, action)
+        .ok_or_else(|| EngineError::Conflict(format!("{rel}: `{action}` has no send_after entry now, so nothing was changed")))?;
+    let removed = core::remove_entry(text, action).map_err(|e| bad(format!("{e}; change `delay:` in the file by hand")))?;
+    match change {
+        SendAfterChange::Off => Ok(removed),
+        SendAfterChange::Delay(secs) => {
+            let spec = SendAfterSpec { delay_secs: secs, ..entry };
+            if let Some(p) = spec.validate().into_iter().next() {
+                return Err(bad(p));
+            }
+            core::add_entry(&removed, action, &spec).map_err(bad)
+        }
+    }
+}
+
 impl Engine {
+    /// Change or turn off one action's delayed send, by hand-written entries as well as accepted offers: the exact
+    /// change is previewed (`dry_run`), and written only with the file's hash as previewed (the file is what the owner
+    /// saw), atomically, reloaded and undone if it would not load. Turning it off also marks an accepted offer undone.
+    pub async fn edit_send_after(
+        &self,
+        automation_id: &str,
+        action: &str,
+        change: SendAfterChange,
+        hash: Option<&str>,
+        dry_run: bool,
+    ) -> Result<SendAfterPreview> {
+        let path = self.automation_file_of(automation_id)?;
+        let rel = self.layout().relative(&path);
+        let original = crate::definitions::read_lf(&path, &rel)?;
+        let edited = changed_entry(&original, action, change, &rel)?;
+        let preview = SendAfterPreview {
+            file: rel.clone(),
+            diff: hangar_core::tag_edit::line_diff(&original, &edited),
+            hash: crate::tune::sha(&original),
+        };
+        if dry_run {
+            return Ok(preview);
+        }
+        if hash != Some(preview.hash.as_str()) {
+            return Err(EngineError::Conflict(format!("{rel} changed since this was shown: look at the change again")));
+        }
+        let act = action.to_string();
+        let what =
+            if change == SendAfterChange::Off { "turning send unless you stop it off" } else { "the delay of send unless you stop it" };
+        self.edit_definition(&path, |t| changed_entry(t, &act, change, &rel), what).await?;
+        self.audit(
+            "me",
+            "send_after.changed",
+            format!("automation:{automation_id}"),
+            json!({ "action": action, "file": rel, "off": change == SendAfterChange::Off, "delay_secs": if let SendAfterChange::Delay(s) = change { Some(s) } else { None } }),
+        )
+        .await;
+        if change == SendAfterChange::Off {
+            if let Ok(Some(s)) = self.applied_send_after(automation_id, action).await {
+                if self
+                    .inner
+                    .store
+                    .transition_suggestion(&s.id, SuggestionStatus::Applied, SuggestionStatus::Undone, Some("Turned off by you.".into()))
+                    .await
+                    .unwrap_or(false)
+                {
+                    self.inner.bus.publish("suggestion", Some(&s.id));
+                }
+            }
+        }
+        self.inner.bus.publish("automation", Some(automation_id));
+        Ok(preview)
+    }
+
     /// An Undo of a draft a countdown sent: the draft is the owner's again, never counts down again, and the step is
     /// switched back to approval in the file, as the first undo of an autopilot's send is (#44). When the file cannot be
     /// written the undo stays on record (`undone`) and no new countdown starts until it is switched back.
@@ -650,7 +786,7 @@ impl<S: crate::Scope> Engine<S> {
                 href: format!("#/inbox/{}", text("draft")),
                 since: Some(e.at),
                 question: Some(hangar_core::question::ask(
-                    &hangar_core::question::Facts::Autopilot { automation: automation.clone() },
+                    &hangar_core::question::Facts::SendAfter { automation: automation.clone() },
                     hangar_core::question::Ctx::default(),
                 )),
             });
@@ -665,6 +801,9 @@ impl<S: crate::Scope> Engine<S> {
 pub fn action_of(s: &Suggestion) -> Option<&str> {
     s.facet.strip_prefix(core::FACET)
 }
+
+/// The delays an offer lets the owner pick before accepting.
+pub const OFFER_DELAYS: [u64; 3] = [600, 1800, 3600];
 
 /// The step's contract in words (a suggestion's `to`).
 pub fn words(value: &str) -> String {
@@ -737,6 +876,27 @@ pub struct OnNote {
 }
 
 impl<S: crate::Scope> Engine<S> {
+    /// Pick the delay of a pending offer (10 minutes, 30 minutes or an hour) before accepting it: what Change then
+    /// previews and writes is what was picked.
+    pub async fn set_offer_delay(&self, suggestion_id: &str, delay_secs: u64) -> Result<Suggestion> {
+        let s = self.inner.store.get_suggestion(suggestion_id).await?;
+        let Some(spec) = action_of(&s).and(SendAfterSpec::from_json(&s.to)) else {
+            return Err(EngineError::Invalid("this is not an offer of send unless you stop it".into()));
+        };
+        if !OFFER_DELAYS.contains(&delay_secs) {
+            return Err(EngineError::Invalid("pick 10 minutes, 30 minutes or 1 hour".into()));
+        }
+        let to = SendAfterSpec { delay_secs, ..spec }.to_json();
+        if !self.inner.store.set_suggestion_to(suggestion_id, &to).await? {
+            return Err(EngineError::Conflict(format!(
+                "this suggestion is {} now",
+                self.inner.store.get_suggestion(suggestion_id).await?.status
+            )));
+        }
+        self.inner.bus.publish("suggestion", Some(suggestion_id));
+        Ok(self.inner.store.get_suggestion(suggestion_id).await?)
+    }
+
     /// The accepted send-after suggestion of an action.
     pub(crate) async fn applied_send_after(&self, automation_id: &str, action: &str) -> Result<Option<Suggestion>> {
         let facet = format!("{}{action}", core::FACET);
@@ -763,7 +923,9 @@ impl<S: crate::Scope> Engine<S> {
         match &a.kind {
             ActionKind::Manual => return Some("its action is carried out by hand".into()),
             ActionKind::Agent { send: None, .. } => return Some("its action can only create a draft in an outbox".into()),
-            _ => {}
+            ActionKind::Agent { undo_secs, .. } if *undo_secs > 0 => {}
+            // A send nobody can take back is never offered a send nobody asked for.
+            _ => return Some("its action has no undo window".into()),
         }
         let auto = reg.automations.get(automation_id)?;
         if auto.spec.permissions.policy_for(action) != Policy::Approve

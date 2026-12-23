@@ -204,6 +204,10 @@ pub enum Facts {
         channel: String,
         code: Option<i64>,
     },
+    /// Send unless you stop it switched back to approval (#75).
+    SendAfter {
+        automation: String,
+    },
     Autopilot {
         automation: String,
     },
@@ -334,6 +338,17 @@ pub fn ask(facts: &Facts, ctx: Ctx) -> Question {
             let q = Question::new(
                 QuestionKind::Autopilot,
                 vec![choice("open", "See why", format!("Shows what switched {automation}'s autopilot back; nothing changes."))],
+            );
+            q.recommend("open", format!("{automation}'s drafts wait for you again"), ctx)
+        }
+        Facts::SendAfter { automation } => {
+            let q = Question::new(
+                QuestionKind::Autopilot,
+                vec![choice(
+                    "open",
+                    "See why",
+                    format!("Shows what switched {automation}'s send unless you stop it back; nothing changes."),
+                )],
             );
             q.recommend("open", format!("{automation}'s drafts wait for you again"), ctx)
         }
