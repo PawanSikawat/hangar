@@ -13,7 +13,7 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     let dir = t.path().join("demo");
     let out = Command::new(env!("CARGO_BIN_EXE_hangar")).args(["test", "--no-serve", "--dir"]).arg(&dir).output().expect("runs");
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 48 runs"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 55 runs"), "{}", String::from_utf8_lossy(&out.stdout));
 
     let engine = Engine::builder(&dir).build().expect("opens the demo home");
     let store = engine.store();
@@ -34,6 +34,15 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     assert_eq!(reg.profile.values.len(), 4);
     assert_eq!(reg.actions["list-reply"].contract.as_ref().map(|c| c.to.clone()), Some(vec!["dev@lists.example.org".to_string()]));
     assert!(reg.problems.iter().all(|p| p.kind != Some("profile")), "{:?}", reg.problems);
+    // Five replies approved as written: send unless you stop it is offered (#75), and the status line counts down.
+    let offers = store.suggestions(Some("pr-review"), &[]).await.expect("suggestions");
+    assert!(offers.iter().any(|s| s.facet == "send_after.list-reply"), "{offers:?}");
+    let live = store.live_countdowns().await.expect("countdowns");
+    assert_eq!(live.iter().map(|c| c.state.as_str()).collect::<Vec<_>>().len(), 2);
+    assert!(
+        live.iter().any(|c| c.state == "running" && c.delivered_via.as_deref() == Some("inbox"))
+            && live.iter().any(|c| c.state == "awaiting")
+    );
     // The quiet CI watch (#14): a slower schedule is suggested, nothing changed.
     let all = store.suggestions(Some("ci-watch"), &[]).await.expect("suggestions");
     // A lower GitHub level too (#14 slice 11): its runs only read.
@@ -112,8 +121,8 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     assert!(refused.is_empty(), "drafts refused by their automation's permissions: {refused:?}");
     assert_eq!(
         drafts.iter().filter(|d| d.status == DraftStatus::Pending).count(),
-        10,
-        "with the injected thread's reply, the four replies waiting as a batch and the status line counting down"
+        11,
+        "with the injected thread's reply, the four replies waiting as a batch and the status lines (one counting down, one not shown yet)"
     );
     let refused = drafts
         .iter()

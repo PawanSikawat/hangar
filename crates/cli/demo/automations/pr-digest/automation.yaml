@@ -6,10 +6,11 @@ executor: { type: claude, effort: low, max_budget_usd: 2 }
 skills: [summarize-thread]
 capabilities:
   connectors: { github: read }
-permissions: { default: never, digest-note: approve, status-post: approve }   # it only reports; the digest note is yours to approve
+permissions: { default: never, digest-note: approve, status-post: approve, status-note: approve }   # it only reports; the digest note is yours to approve
 # The status line is one you have approved many times: it now goes 30 minutes after you are told unless you stop it (#75).
 send_after:
   status-post: { delay: 30m, contract: { targets: ["#status"], max_chars: 600 } }
+  status-note: { delay: 30m, contract: { targets: ["#status"], max_chars: 600 } }
 health:
   - name: GitHub login
     command: [sh, -c, "echo 'You are not logged into any GitHub hosts.'; exit 1"]

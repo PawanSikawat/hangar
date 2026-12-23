@@ -111,8 +111,8 @@ async function approveOpen() {
 }
 
 /** Fail the step unless `check()` turns true within a few seconds. */
-async function expect(check, what) {
-  for (let i = 0; i < 40; i++) { if (await check()) return; await sleep(100); }
+async function expect(check, what, ms = 4000) {
+  for (let i = 0; i < ms / 100; i++) { if (await check()) return; await sleep(100); }
   throw new Error(`expected: ${what}`);
 }
 
@@ -252,34 +252,133 @@ await step("inbox-autopilot-undone", async () => {
   const file = readFileSync(join(home, "automations/pr-digest/automation.yaml"), "utf8");
   if (file.includes("autopilot:") || file.includes("digest-note: auto")) throw new Error(`Undo puts it back: ${file}`);
 });
-// Send unless you stop it (#75): the demo's status line is counting down, Hangar told you on this computer. The row
-// says when it sends, Today has the same line with Stop, and Stop leaves an ordinary waiting draft.
-const countingDraft = async () => (await api("GET", "/drafts?status=pending")).find((x) => x.action === "status-post");
+// Send unless you stop it (#75). The demo's status lines: one was opened in the Inbox and counts down, one has not
+// been shown yet; five replies approved as written earn the offer. The row, Today's line and the buttons are each
+// checked for their own draft.
+const statusDraft = async (subject) => (await api("GET", "/drafts?status=pending&limit=200")).find((x) => x.subject === subject);
+const rowOf = (id) => `document.querySelector('.rows [data-id="${id}"]')`;
 await step("inbox-sendafter-running", async () => {
-  await go("#/inbox");
-  await expect(() => b.eval("document.querySelector('.rows')?.textContent.includes('unless stopped')"), "the row says when it sends");
-  await shoot("sendafter-list");
-  const d = await countingDraft();
+  const d = await statusDraft("Status, this week");
   if (d.countdown?.state !== "running") throw new Error(`the demo's countdown is not running: ${JSON.stringify(d.countdown)}`);
+  await go("#/inbox");
+  await expect(() => b.eval(`!!${rowOf(d.id)} && ${rowOf(d.id)}.textContent.includes('unless stopped')`), "its own row says when it sends");
+  await shoot("sendafter-list");
   await go(`#/inbox/${d.id}`);
-  await expect(() => b.eval("document.body.textContent.includes('unless you stop it.') && document.body.textContent.includes('Counting since') && !!document.querySelector('[data-stop]')"), "the banner, the card and Stop");
+  await expect(() => b.eval("document.body.textContent.includes('unless you stop it.') && document.body.textContent.includes('Counting since') && document.body.textContent.includes('you opened it here') && !!document.querySelector('.dhead [data-stop]')"), "the banner, the card, and Stop in the header");
   await shoot("sendafter-running");
 });
+// Not started: nothing has shown it with a way to stop it. The page is hidden while it is looked at, so opening it
+// does not start it yet (a hidden tab never counts); then the tab shows, and being open there is what starts it.
+await step("inbox-sendafter-not-started", async () => {
+  const d = await statusDraft("Status, next week");
+  if (d.countdown?.state !== "awaiting") throw new Error(`it has not been shown: ${JSON.stringify(d.countdown)}`);
+  await b.eval("Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true })");
+  await go(`#/inbox/${d.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('The countdown has not started.') && document.body.textContent.includes('A desktop notification starts nothing') && !document.querySelector('[data-stop]')"), "says why, and offers no Stop");
+  await shoot("sendafter-not-started");
+  await sleep(2000);
+  if ((await statusDraft("Status, next week")).countdown.state !== "awaiting") throw new Error("a hidden page started it");
+  await b.eval("delete document.visibilityState");
+});
+await step("inbox-sendafter-opened", async () => {
+  const d = await statusDraft("Status, next week");
+  await go("#/inbox");
+  await go(`#/inbox/${d.id}`);
+  await expect(() => b.eval("!!document.querySelector('.dhead [data-stop]')"), "opened where it counts: it started, and Stop is there");
+  if ((await statusDraft("Status, next week")).countdown.delivered_via !== "inbox") throw new Error("started by opening it");
+});
+// Paused: quiet hours begin (any window pauses), the next tick pauses it with what is left.
+await step("inbox-sendafter-paused", async () => {
+  const d = await statusDraft("Status, next week");
+  const hour = new Date().getHours();
+  const at = (h) => `${String((h + 24) % 24).padStart(2, "0")}:00`;
+  await api("PUT", "/alerts/quiet/macos", { days: [0, 1, 2, 3, 4, 5, 6], start: at(hour - 1), end: at(hour + 2), critical_through: true });
+  await expect(async () => (await statusDraft("Status, next week")).countdown.state === "paused", "the tick paused it", 60000);
+  await go("#/inbox");
+  await go(`#/inbox/${d.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Paused for quiet hours') && document.body.textContent.includes('left.')"), "says what is kept");
+  await shoot("sendafter-paused");
+  await api("PUT", "/alerts/quiet/macos", { days: [], critical_through: true });
+});
+// Ended: a snoozed draft is one a countdown never sends; the pass ends it with the reason.
+await step("inbox-sendafter-ended", async () => {
+  const d = await statusDraft("Status, next week");
+  await api("POST", "/snoozes", { kind: "draft", id: d.id, preset: "1h" });
+  await expect(async () => (await api("GET", "/drafts?status=pending&limit=200&include_snoozed=true")).find((x) => x.id === d.id)?.countdown?.state === "ended", "the pass ended it", 60000);
+  await api("DELETE", `/snoozes/draft/${d.id}`);
+  await go("#/inbox");
+  await go(`#/inbox/${d.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('The countdown ended: you snoozed it')"), "says why it waits");
+  await shoot("sendafter-ended");
+});
 await step("overview-sendafter", async () => {
+  const d = await statusDraft("Status, this week");
   await go("#/overview");
-  await expect(() => b.eval("[...document.querySelectorAll('.tl-line')].some((l) => l.textContent.includes('unless you stop it') && !!l.querySelector('[data-stop]'))"), "Today's line, with Stop");
+  await expect(() => b.eval(`[...document.querySelectorAll('.tl-line')].some((l) => l.textContent.includes('Status, this week') && l.textContent.includes('unless you stop it') && !!l.querySelector('[data-stop="${d.id}"]'))`), "Today's line for it, with Stop");
   await shoot("sendafter-today");
 });
 await step("inbox-sendafter-stopped", async () => {
-  const d = await countingDraft();
+  const d = await statusDraft("Status, this week");
   await go(`#/inbox/${d.id}`);
-  await b.click("[data-stop]");
+  await b.click(".dhead [data-stop]");
   await expect(() => b.eval("document.body.textContent.includes('You stopped the countdown.')"), "stopped: an ordinary waiting draft");
   await shoot("sendafter-stopped");
-  const after = await countingDraft();
+  const after = await statusDraft("Status, this week");
   if (after.status !== "pending" || after.countdown.state !== "stopped") throw new Error(`stopped: ${JSON.stringify(after.countdown)}`);
-  const stop = await api("POST", `/drafts/${d.id}/stop-countdown`).then(() => "no refusal", (e) => String(e.message));
-  if (stop === "no refusal") throw new Error("a second Stop is refused");
+  await expect(() => b.eval(`${rowOf(d.id)}.textContent.includes('stopped by you')`), "its own row says so");
+  const again = await api("POST", `/drafts/${d.id}/stop-countdown`).then(() => "no refusal", (e) => String(e.message));
+  if (again === "no refusal") throw new Error("a second Stop is refused");
+  await go("#/overview");
+  await expect(() => b.eval(`!document.querySelector('[data-stop="${d.id}"]')`), "Today loses its Stop");
+});
+// The offer: five replies approved as written. A delay is picked from the chips, the exact change is shown, and
+// accepting writes one entry.
+const sendAfterOffer = async () => (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "send_after.list-reply");
+await step("inbox-sendafter-offer", async () => {
+  await go("#/inbox");
+  await expect(() => b.eval("document.querySelector('.rows')?.textContent.includes('send unless you stop it')"), "the offer's row");
+  const o = await sendAfterOffer();
+  await go(`#/inbox/${o.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('unless you stop them?') && document.body.textContent.includes('What Stop does') && !!document.querySelector('[data-delay]')"), "the record, the contract, the chips");
+  await shoot("sendafter-offer");
+  await b.click('[data-delay="3600"]');
+  await expect(() => b.eval("document.body.textContent.includes('after 1 h') && !document.querySelector('[data-delay=\"3600\"]')"), "the picked delay is the one offered");
+  await b.click('[data-q="change"]');
+  await b.until("document.querySelector('.dialog')?.textContent.includes('send_after:')");
+  await expect(() => b.eval("document.querySelector('.dialog .diff')?.textContent.includes('delay: 1h') && document.querySelector('.dialog').textContent.includes('the policy stays approve')"), "the exact change, with the picked delay");
+  await shoot("sendafter-offer-confirm");
+});
+await step("inbox-sendafter-offer-applied", async () => {
+  const sid = (await sendAfterOffer()).id;
+  await b.click('.dialog [data-act="yes"]');
+  await expect(async () => (await api("GET", `/suggestions/${sid}`)).status === "applied", "applied");
+  const file = readFileSync(join(home, "automations/pr-review/automation.yaml"), "utf8");
+  if (!file.includes("send_after:") || !file.includes("delay: 1h") || !file.includes("list-reply: approve")) throw new Error(`one entry is written, the policy stays: ${file}`);
+  await go(`#/inbox/${sid}`);
+  await expect(() => b.eval("document.body.textContent.includes('On since')"), "the decided offer says since when");
+  await shoot("sendafter-offer-applied");
+});
+// The cards: each entry, hand-written or accepted, can change its delay or be turned off, previewed first.
+await step("actions-sendafter", async () => {
+  await go("#/actions");
+  await expect(() => b.eval("[...document.querySelectorAll('.card')].some((c) => c.textContent.includes('Send unless you stop it') && c.querySelector('[data-sa=\"delay\"][data-action=\"status-post\"]') && c.querySelector('[data-sa=\"delay\"][data-action=\"list-reply\"]'))"), "a card with each entry");
+  await shoot("sendafter-actions");
+  await b.click('[data-sa="delay"][data-action="status-post"]');
+  await b.until("document.querySelector('.dialog')?.textContent.includes('How long should status-post')");
+  await b.click('.dialog [data-act="600"]');
+  await b.until("document.querySelector('.dialog .diff')?.textContent.includes('delay: 10m')");
+  await shoot("sendafter-delay-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => readFileSync(join(home, "automations/pr-digest/automation.yaml"), "utf8").includes("delay: 10m"), "a hand-written entry changes by one atomic edit");
+  await go("#/actions");
+  await b.click('[data-sa="off"][data-action="status-post"]');
+  await b.until("document.querySelector('.dialog .diff')?.textContent.includes('status-post')");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => !/send_after:[\s\S]*status-post:/.test(readFileSync(join(home, "automations/pr-digest/automation.yaml"), "utf8")), "turned off: the entry is gone");
+  // The accepted offer is undone from its page, so the home is as it was for the steps after.
+  const accepted = (await api("GET", "/suggestions?status=applied")).find((x) => x.facet === "send_after.list-reply");
+  await api("POST", `/suggestions/${accepted.id}/undo`);
+  if (readFileSync(join(home, "automations/pr-review/automation.yaml"), "utf8").includes("send_after:")) throw new Error("Undo takes the entry out");
 });
 // One Inbox (#28): a definition that does not load waits on you above the
 // drafts, with Fix…; the sidebar, the Overview and the list count the same.

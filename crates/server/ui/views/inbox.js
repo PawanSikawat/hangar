@@ -22,15 +22,13 @@ import { bindQuestion } from "../question-bind.js";
 import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } from "../snooze.js";
 import { when } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
+import { hm, cdLeft, cdWords, nextPoll } from "../countdown.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, actionOf } from "../suggest.js";
 
 // ---- send unless you stop it (#75) ----------------------------------------------------------
-const hm = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-const cdLeft = (c) => Math.max(0, Math.round((new Date(c.sends_at) - Date.now()) / 1000));
-const cdWords = (s) => (s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min` : s >= 60 ? `${Math.ceil(s / 60)} min` : `${s} s`);
-const VIA = { macos: "this computer", telegram: "Telegram", slack: "Slack", teams: "Teams", discord: "Discord", webhook: "a webhook" };
+const VIA = { inbox: "the Inbox", telegram: "Telegram", slack: "Slack" };
 const cap = (t) => String(t || "").replace(/^./, (c) => c.toUpperCase());
-const PAUSE = { quiet: "quiet hours", away: "away time", paused: "everything being paused", gone: "its notification channel being gone", stopped: "Hangar not running" };
+const PAUSE = { quiet: "quiet hours", away: "away time", paused: "everything being paused", unreadable: "settings Hangar could not read", stopped: "Hangar not running" };
 
 /** The Inbox row's note of a countdown (#75). */
 function cdTag(d) {
@@ -50,7 +48,7 @@ function cdBanner(d, left) {
   if (!c) return "";
   const pending = d.status === "pending";
   if (pending && c.state === "running") return alert(html`Sends at ${hm(c.sends_at)} unless you stop it.`, html`In <span id="cd-left">${cdWords(cdLeft(c))}</span>. Stop turns it into an ordinary waiting draft; Send approves it now. Nothing leaves before then, and it goes only as exactly this text.`, "info");
-  if (pending && c.state === "awaiting") return alert("The countdown has not started.", `It starts when a notification reaches you: a message posted in Telegram or Slack, or a notification shown on this computer. None has yet. Until then this draft waits as any draft does; Send or Reject it here at any time.`, "warn");
+  if (pending && c.state === "awaiting") return alert("The countdown has not started.", "It starts when you open this draft here, or when Slack or Telegram shows it with a Stop button. A desktop notification starts nothing: Hangar cannot know it was seen. Until then this draft waits as any draft does; Send or Reject it here at any time.", "warn");
   if (pending && c.state === "paused") return alert(`Paused for ${PAUSE[c.paused_for] || "a while"}${c.paused_until ? ` until ${hm(c.paused_until)}` : ""}. ${cdWords(c.left_secs || 0)} left.`, "The countdown does not run while you cannot be told. It resumes with the time it had left, and sends unless you stop it. Stop and Send work now.", "warn");
   if (pending && c.state === "stopped") return alert("You stopped the countdown.", "This is an ordinary waiting draft now: Send, edit or Reject. It will not start another countdown.", "ok");
   if (pending && c.state === "ended") return alert(`The countdown ended: ${c.why || "it waits for you"}.`, "It waits for you as any draft does. Read it, then Send or Reject.", "warn");
@@ -71,7 +69,7 @@ function cdCard(d) {
       <div class="meter"><i id="cd-bar" style="width:${pct}%"></i></div>
       ${grid(3, [
         kv(c.state === "awaiting" ? "Will send after" : c.state === "paused" ? "Time left (kept)" : "Time left", c.state === "awaiting" ? c.delay : cdWords(left), running ? `sends at ${hm(c.sends_at)}` : c.state === "awaiting" ? "of a delivered notification" : ""),
-        kv("Counting since", c.delivered_at ? hm(c.delivered_at) : "nobody told yet", c.delivered_via ? `a notification reached you via ${VIA[c.delivered_via] || c.delivered_via}` : "no notification has reached you"),
+        kv("Counting since", c.delivered_at ? hm(c.delivered_at) : "not yet", c.delivered_via ? (c.delivered_via === "inbox" ? "you opened it here" : `${VIA[c.delivered_via] || c.delivered_via} showed it with Stop`) : "not opened here, and no Slack or Telegram offer posted"),
         kv("It goes", "as Send does", "the same check as Send, against exactly this text"),
       ])}</div>`,
     note: "The countdown runs only while you could have seen the draft: it starts when a notification was delivered, and does not run during quiet hours or away time. A change to the text, the recipients or the action ends it: the draft then waits for you." });
@@ -147,6 +145,7 @@ const CHATS = { telegram: "Telegram", slack: "Slack" };
 const STATUS_TONE = { pending: "warn", sent: "ok", approved: "info", rejected: "", failed: "bad", sending: "info", drafted: "ok", superseded: "" };
 const RING = { pending: "queued", sending: "running", approved: "running", sent: "succeeded", drafted: "succeeded", failed: "failed" };
 let countdown = null;
+let seenTimer = null;
 
 /** A draft replaced by a newer one: link to the newer draft named in its outcome. */
 function supersededNote(d) {
@@ -526,10 +525,16 @@ export async function renderInbox(host, params) {
       ${card({ icon: "shield", title: x.status === "applied" ? "Applies to" : "Proposed to apply to", tag: 2, aside: html`<span class="mono">${x.file}</span>`,
         body: html`<div class="pad"><span class="chipset">${a.rules.map((r) => html`<span class="chip">${r}</span>`)}</span></div>`,
         note: `Built from what those ${a.count} drafts used, and nothing wider. A draft outside it, or to somebody new, waits for you as today.` })}
-      ${card({ icon: "clock", title: "Delay", tag: 3, body: html`<div class="pad"><b>${a.delay}:</b> each draft waits this long after a notification reached you. It never runs in quiet hours or away time. Change it in the automation's file (<span class="mono">send_after: delay</span>) after accepting.</div>` })}
+      ${card({ icon: "clock", title: "Delay", tag: 3, body: html`<div class="pad stack"><div class="chipset">${[[600, "10 min"], [1800, "30 min"], [3600, "1 hour"]].map(([secs, words]) => (secs === a.delay_secs ? pill(words, "info") : pending ? html`<button class="chip" data-delay="${secs}">${words}</button>` : html`<span class="chip">${words}</span>`))}</div>
+        <div>Each draft waits this long after you open it here, or Telegram or Slack shows it with Stop. <b>${a.delay}</b> is ${pending ? "the one offered; pick another before you accept" : "what was accepted"}. It never runs in quiet hours or away time.</div></div>` })}
       ${card({ icon: "pause", title: "What Stop does", tag: 4, body: html`<div class="pad"><ul class="ap-rails"><li>Stop turns the draft into an ordinary waiting draft. Later drafts still get a countdown.</li><li>Approve sends at once, as today. Reject drops it.</li><li>Undo after a send switches this off for the action and puts the draft back in the Inbox.</li><li>The countdown never runs unseen: not before a notification reached you, not in quiet hours or away time, and a draft whose time passed while Hangar was off waits for you.</li></ul></div>` })}`);
     if (x.status === "applied") detail.querySelector("[data-undo]").onclick = async () => { if (await undoSetting(x)) { await refresh(); await showDetail(); } };
     if (!pending) return;
+    detail.querySelectorAll("[data-delay]").forEach((b) => {
+      b.onclick = async () => {
+        try { await post(`/suggestions/${x.id}/delay`, { delay_secs: Number(b.dataset.delay) }); await refresh(); await showDetail(); } catch (e) { toast(e.message, "bad"); }
+      };
+    });
     bindSetting(x);
   }
 
@@ -854,15 +859,33 @@ export async function renderInbox(host, params) {
       detail.querySelector("[data-mkdraft]")?.addEventListener("click", () => approve(d, "draft"));
       detail.querySelector("[data-stop]")?.addEventListener("click", () => stopCountdown(d));
     }
+    // Send unless you stop it (#75): opening the draft where its countdown and Stop are on the page is what starts it.
+    clearTimeout(seenTimer);
+    if (pending && d.countdown?.state === "awaiting") {
+      seenTimer = setTimeout(async () => {
+        if (shown?.id !== d.id || document.visibilityState !== "visible") return;
+        try { await post(`/drafts/${d.id}/seen`); await refresh(); if (shown?.id === d.id) await showDetail(); } catch { /* it stays waiting */ }
+      }, 1500);
+    }
     if (pending && d.countdown?.state === "running") {
-      countdown = setInterval(() => {
+      let gap = 0;
+      let lastPoll = 0;
+      countdown = setInterval(async () => {
         const el = detail.querySelector("#cd-left");
         if (!el) { clearInterval(countdown); return; }
         const s = cdLeft(d.countdown);
         el.textContent = cdWords(s);
         const bar = detail.querySelector("#cd-bar");
         if (bar) bar.style.width = `${Math.min(100, Math.round(100 * (1 - s / d.countdown.delay_secs)))}%`;
-        if (s <= 0) { clearInterval(countdown); refresh().then(showDetail); }
+        // At zero it is being sent: ask again at most every 5 seconds (backing off), and redraw only what changed.
+        if (s > 0 || Date.now() - lastPoll < gap) return;
+        lastPoll = Date.now();
+        gap = nextPoll(gap);
+        try {
+          await refresh();
+          const now = drafts.find((x) => x.id === d.id);
+          if (shown?.id === d.id && JSON.stringify([now?.status, now?.countdown]) !== JSON.stringify([d.status, d.countdown])) { clearInterval(countdown); await showDetail(); }
+        } catch { /* it asks again later */ }
       }, 1000);
     }
     detail.querySelector("[data-reopen]")?.addEventListener("click", () => reopen(d));

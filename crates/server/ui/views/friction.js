@@ -1,6 +1,7 @@
 // Settings → Friction (#41): how much effort Hangar asks of its owner, measured on this
 // machine only: time, clicks, keys and waits. Counts and durations, never content.
 
+import { tallyCells } from "../countdown.js";
 import { api, post, put, del } from "../api.js";
 import { html, v, head, card, kv, grid, btn, toggle, skelDetail, tbl, lnk, select, empty, alert, spark } from "../components.js";
 import { layout, load, toast, dialog, confirmAction } from "../page.js";
@@ -33,8 +34,8 @@ function measureRows(measures) {
 
 function tallyRows(tallies) {
   return tallies.map((t) => {
-    const detail = t.parts.length ? t.parts.map(([k, n]) => `${k} ${n}`).join(" · ") : t.of ? `${t.n} of ${t.of}` : "";
-    return [html`${t.label}<div class="sub2">${t.area}</div>`, html`<b>${t.of ? pct(t.n, t.of) : t.n}</b>`, detail];
+    const { value, detail } = tallyCells(t, pct);
+    return [html`${t.label}<div class="sub2">${t.area}</div>`, html`<b>${value}</b>`, detail];
   });
 }
 

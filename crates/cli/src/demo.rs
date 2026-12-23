@@ -325,14 +325,17 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
 async fn delayed_send(engine: &Engine) -> Result<()> {
     use hangar_core::enums::{Closure, DraftStatus, Policy, TriggerKind};
     let now = chrono::Utc::now();
-    for (status, subject, body, ago) in [
-        (DraftStatus::Sent, "Status, last week", "Last week: 9 PRs merged, 2 reviews waiting.", 7_i64),
+    for (status, action, subject, body, ago) in [
+        (DraftStatus::Sent, "status-post", "Status, last week", "Last week: 9 PRs merged, 2 reviews waiting.", 7_i64),
+        (DraftStatus::Sent, "status-note", "Status note, last week", "Last week was quiet.", 7),
         (
             DraftStatus::Pending,
+            "status-post",
             "Status, this week",
             "This week: 12 PRs merged, 3 reviews waiting. Board: https://github.com/example/lumen/pulls",
             0,
         ),
+        (DraftStatus::Pending, "status-note", "Status, next week", "Next week: 4 PRs to merge, 1 review waiting.", 0),
     ] {
         let at = now - chrono::Duration::days(ago);
         let run = hangar_core::model::Run {
@@ -366,7 +369,7 @@ async fn delayed_send(engine: &Engine) -> Result<()> {
             id: hangar_core::model::new_id(),
             run_id: run.id.clone(),
             automation_id: "pr-digest".into(),
-            action: "status-post".into(),
+            action: action.into(),
             target: Some("#status".into()),
             subject: Some(subject.into()),
             body: body.into(),
@@ -384,13 +387,93 @@ async fn delayed_send(engine: &Engine) -> Result<()> {
         };
         let waiting = draft.clone();
         engine.store().save_run(run).await?;
-        let hash = engine.registry().actions.get("status-post").map(|a| a.fingerprint());
+        let hash = engine.registry().actions.get(action).map(|a| a.fingerprint());
         engine.store().save_draft_for(draft, hash).await?;
         if status == DraftStatus::Pending {
             engine.register_countdown(&waiting).await;
-            engine.note_delivered(&waiting.id, "macos").await;
+            // The first was opened in the Inbox, which started it; the second has not been seen yet.
+            if subject == "Status, this week" {
+                engine.note_delivered(&waiting.id, "inbox").await;
+            }
         }
     }
+    send_after_offer(engine).await
+}
+
+/// Five replies to the dev list that you approved as written: the check offers to send them after a delay unless you
+/// stop them (#75), the way it offers an autopilot.
+async fn send_after_offer(engine: &Engine) -> Result<()> {
+    use hangar_core::analyse::{Signal, SignalKind};
+    use hangar_core::enums::{Closure, DraftStatus, Policy, TriggerKind};
+    let now = chrono::Utc::now();
+    let print = engine.autopilot_print("pr-review").await?;
+    for i in 0..5_i64 {
+        let at = now - chrono::Duration::days(8 - i);
+        let run = hangar_core::model::Run {
+            id: hangar_core::model::new_id(),
+            automation_id: "pr-review".into(),
+            case_id: None,
+            trigger: TriggerKind::Manual,
+            title: "Reply to the dev list".into(),
+            status: RunStatus::Succeeded,
+            closure: Closure::Closed,
+            summary: None,
+            error: None,
+            inputs: json!({}),
+            event: None,
+            findings: vec![],
+            cost_usd: Some(0.05),
+            agent: Some(Agent::Claude),
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: hangar_core::model::RunContext { print: Some(print.clone()), ..Default::default() },
+            created_at: at,
+            started_at: Some(at),
+            finished_at: Some(at + chrono::Duration::seconds(30)),
+            kind: hangar_core::model::RunKind::Real,
+            eval: None,
+            stop: None,
+        };
+        let draft = hangar_core::model::Draft {
+            id: hangar_core::model::new_id(),
+            run_id: run.id.clone(),
+            automation_id: "pr-review".into(),
+            action: "list-reply".into(),
+            target: None,
+            subject: Some(format!("Re: [PR #{}] looks good", 380 + i)),
+            body: format!("Thanks, this looks good to me. Approve. (review {})", i + 1),
+            rationale: None,
+            policy: Policy::Approve,
+            status: DraftStatus::Sent,
+            outcome: Some("Sent.".into()),
+            created_at: at,
+            decided_at: Some(at + chrono::Duration::hours(1)),
+            send_at: None,
+            nothing_sent: false,
+            changed: vec![],
+            delivery: Some(hangar_core::model::DeliveryTarget { to: vec!["dev@lists.example.org".into()], ..Default::default() }),
+            shadow: false,
+        };
+        let signal = Signal {
+            id: hangar_core::model::new_id(),
+            element: "automation:pr-review".into(),
+            facet: "guideline.text".into(),
+            kind: SignalKind::DraftAsWritten,
+            run_id: Some(run.id.clone()),
+            draft_id: Some(draft.id.clone()),
+            before: None,
+            after: None,
+            detail: "list-reply".into(),
+            at: at + chrono::Duration::hours(1),
+            used_by: None,
+        };
+        engine.store().save_run(run).await?;
+        engine.store().save_draft(draft).await?;
+        engine.store().add_signal(signal).await?;
+    }
+    engine.check_send_afters().await;
     Ok(())
 }
 

@@ -46,6 +46,15 @@ status-post:
   contract:
     targets: ["#status"]
     max_chars: 600
+status-note:
+  name: Status note
+  description: A short note to the team's status file, posted by a command.
+  type: command
+  command: [sh, -c, "cat > /dev/null && echo posted", "{target}"]
+  stdin: body
+  contract:
+    targets: ["#status"]
+    max_chars: 600
 note-to-self:
   name: Note to self
   description: A note you keep; approving it marks it done.

@@ -1,6 +1,7 @@
 // The library: skills, guidelines and knowledge (what automations know and how
 // they behave), connectors and actions (what they may touch and do).
 
+import { showSendAfter } from "../send-after-card.js";
 import { api, post } from "../api.js";
 import { html, raw, v, ic, join, row, dhead, head, card, kv, grid, btn, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, meta, chip, checkRing, ticks, input } from "../components.js";
 
@@ -390,6 +391,7 @@ export async function renderActions(host) {
         a.contract.length ? html`<span class="chipset">${a.contract.map((r) => html`<span class="chip">${r}</span>`)}</span>` : html`<span class="muted">none</span>`,
         html`<span class="chipset">${Object.entries(a.policies).map(([auto, pol]) => html`<span class="chip">${auto}: <b class="${pol === "auto" ? "warn" : ""}">${pol}</b></span>`)}</span><div class="ap-tag auto-since" data-action="${a.id}"></div>`,
       ])) }) : empty("No actions.", "Define outward actions in actions.yaml.", { icon: "send" })}
+      <div id="send-after-slot"></div>
       <div id="contract-learning"></div>
       <div id="actions-history"></div>`);
     // #44: "auto since <date>" for each automation whose autopilot is on.
@@ -400,6 +402,7 @@ export async function renderActions(host) {
       if (n.suggestion_id) { const link = document.createElement("a"); link.href = `#/inbox/${n.suggestion_id}`; link.textContent = "Undo… "; el.append(link); }
     })).catch(() => {});
     // #75: "send unless you stop it" on an action that has it, with what it did.
+    showSendAfter(detail.querySelector("#send-after-slot"), () => true, () => draw());
     api("/send-afters").then((all) => all.forEach((n) => {
       const el = detail.querySelector(`.auto-since[data-action="${CSS.escape(n.action)}"]`);
       if (!el) return;
