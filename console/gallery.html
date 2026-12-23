@@ -38,8 +38,8 @@
     const items = Object.entries(pg.states).map(([key, st]) => {
       total++;
       const p = { view: pg.name, state: key };
-      const shot = `shots/${pg.name}-${key}-${theme}.png`;
-      const narrow = (st.shape || pg.shape || "split") === "split" ? html` · <a href="shots/${pg.name}-${key}-${theme}-1000.png">1000px</a>` : "";
+      const shot = `./shots/${pg.name}-${key}-${theme}.png`;
+      const narrow = (st.shape || pg.shape || "split") === "split" ? html` · <a href="./shots/${pg.name}-${key}-${theme}-1000.png">1000px</a>` : "";
       return html`<div class="gs"><a class="th" href="index.html?${q({ ...p, theme })}"><img src="${shot}" alt="" onerror="this.replaceWith('not rendered yet')"></a>
         <b>${st.label || key}</b>
         <div class="links"><a href="index.html?${q({ ...p, theme })}">open ${theme}</a><a href="index.html?${q({ ...p, theme: other })}">${other}</a><a href="${shot}">png</a>${narrow}</div>
