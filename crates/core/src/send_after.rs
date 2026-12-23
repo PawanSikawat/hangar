@@ -140,22 +140,6 @@ pub fn offer(s: &Streak, after: usize) -> Result<Offer, String> {
     Ok(Offer { spec, drafts: o.drafts, count: o.count, days: o.days, first: o.first, last: o.last })
 }
 
-/// A countdown's life, as one value the engine and the pages read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Phase {
-    /// No notification has reached the owner yet.
-    Awaiting,
-    /// Counting.
-    Running,
-    /// Not counting: quiet hours, away time or everything paused. The time left is kept.
-    Paused,
-    /// The time is up and the send is being made.
-    Firing,
-    /// Over: sent, stopped, approved or rejected by hand, ended for a reason, or undone.
-    Over,
-}
-
 // ---- editing the automation's file -----------------------------------------------
 
 /// The `send_after:` entry of `action` in an automation file's text.

@@ -60,6 +60,12 @@ locked:
   command: [sh, -c, 'cat >> FILE && echo logged']
   stdin: body
   never_auto: true
+private:
+  name: Private
+  type: command
+  command: [sh, -c, 'cat >> FILE && echo logged']
+  stdin: body
+  never_remote: true
 purge:
   name: Purge
   type: agent
@@ -84,6 +90,7 @@ send_after:
   log: { delay: 30m, contract: { max_chars: 100, targets: [\"example/lumen#7\"] } }
   solo: { delay: 30m }
   locked: { delay: 30m }
+  private: { delay: 30m, contract: { targets: [\"example/lumen#7\"] } }
   purge: { delay: 30m }
   search: { delay: 30m }
   reply: { delay: 30m, contract: { to: [\"dev@example.org\"] } }
@@ -819,4 +826,169 @@ async fn a_hand_written_entry_on_an_action_that_is_not_approve_does_not_load() {
     h.e.reload();
     let problems = format!("{:?}", h.e.registry().problems);
     assert!(problems.contains("policy must be approve"), "{problems}");
+    // And one that names an action nobody defined does not either.
+    write(h.home.path(), "automations/digest/automation.yaml", "name: Digest\nsend_after: { ghost: { delay: 30m } }\n");
+    h.e.reload();
+    let problems = format!("{:?}", h.e.registry().problems);
+    assert!(problems.contains("send_after names action `ghost`"), "{problems}");
+}
+
+// ---- what else a countdown meets -------------------------------------------------------------
+
+#[tokio::test]
+async fn a_countdown_ends_with_its_draft_however_it_was_decided_elsewhere() {
+    let h = harness();
+    let superseded = running(&h, "log", "One").await;
+    let failed = running(&h, "log", "Two").await;
+    let sent = running(&h, "log", "Three").await;
+    let store = h.e.store();
+    for (d, to) in [(&superseded, DraftStatus::Superseded), (&failed, DraftStatus::Failed), (&sent, DraftStatus::Sent)] {
+        assert!(store.transition_draft(&d.id, DraftStatus::Pending, to).await.expect("moved"));
+    }
+    run_for(&h, 30).await;
+    assert_eq!(
+        (row(&h, &superseded).await.state, row(&h, &superseded).await.why.as_deref().map(str::to_string)),
+        ("ended".into(), Some("a newer draft replaced it".into()))
+    );
+    assert_eq!(row(&h, &failed).await.why.as_deref(), Some("it was decided"));
+    assert_eq!((state(&h, &sent).await.as_str(), row(&h, &sent).await.why.as_deref()), ("approved", Some("you approved it")));
+}
+
+#[tokio::test]
+async fn a_paused_countdown_ends_when_it_is_not_allowed_any_more_and_one_through_a_removed_channel_does_not_start() {
+    let h = harness();
+    let d = running(&h, "log", "Digest ready").await;
+    let around = hangar_engine::quiet::window_around(Local::now(), chrono::Duration::hours(0), chrono::Duration::hours(3));
+    h.e.set_alert_quiet(None, around).await.expect("quiet hours");
+    run_for(&h, 30).await;
+    assert_eq!(state(&h, &d).await, "paused");
+    write(h.home.path(), "automations/digest/automation.yaml", PLAIN);
+    h.e.reload();
+    run_for(&h, 30).await;
+    assert_eq!(state(&h, &d).await, "ended");
+    // A notification through a channel that is not set up any more tells nothing: it does not start.
+    let h = harness();
+    let e = waiting(&h, "log", "Second").await;
+    h.e.note_delivered(&e.id, "slack").await;
+    run_for(&h, 60).await;
+    assert_eq!(state(&h, &e).await, "awaiting");
+}
+
+#[tokio::test]
+async fn a_send_that_is_refused_the_way_a_chat_press_would_be_leaves_the_draft_waiting_and_stop_says_why_it_cannot() {
+    let h = harness();
+    // `never_remote`: this action is never decided away from the Inbox, and a countdown's send is such a decision.
+    let d = running(&h, "private", "Digest ready").await;
+    assert_eq!(run_for(&h, 1800).await, 0);
+    let c = row(&h, &d).await;
+    assert_eq!(c.state, "ended");
+    assert!(c.why.is_some_and(|w| w.contains("could not be sent this way")), "said why");
+    assert_eq!((draft(&h, &d).await.status, logged(&h).as_str()), (DraftStatus::Pending, ""));
+    // Stop after a send, and Stop on what already ended, say what happened.
+    let e = running(&h, "log", "Second").await;
+    assert_eq!(run_for(&h, 1800).await, 1);
+    assert!(matches!(h.e.stop_countdown(&e.id).await, Err(EngineError::Conflict(m)) if m.contains("it was sent")));
+    assert!(matches!(h.e.stop_countdown(&d.id).await, Err(EngineError::Conflict(m)) if m.contains("there is no countdown to stop")));
+}
+
+#[tokio::test]
+async fn today_shows_the_countdown_and_what_went_because_nobody_stopped_it() {
+    let h = harness();
+    let counting = running(&h, "log", "Counting").await;
+    let paused = running(&h, "log", "Paused").await;
+    let view = h.e.countdown_view(&counting).await.expect("view");
+    assert_eq!(
+        (view.state.as_str(), view.stoppable, view.delay.as_str(), view.delivered_via.as_deref()),
+        ("running", true, "30 min", Some("macos"))
+    );
+    assert!(view.sends_at.is_some() && view.left_secs.is_some_and(|s| s > 1700));
+    let around = hangar_engine::quiet::window_around(Local::now(), chrono::Duration::hours(0), chrono::Duration::hours(3));
+    h.e.set_alert_quiet(None, around).await.expect("quiet hours");
+    run_for(&h, 30).await;
+    let p = h.e.countdown_view(&paused).await.expect("view");
+    assert_eq!((p.state.as_str(), p.paused_for.as_deref()), ("paused", Some("quiet")));
+    assert!(p.paused_until.is_some() && p.sends_at.is_none() && p.left_secs.is_some());
+    let t = h.e.today(Some(h.clock.now() - chrono::Duration::days(1))).await;
+    let line = t.now.lines.iter().find(|l| l.href.ends_with(&counting.id)).expect("its line");
+    assert_eq!(line.countdown.as_ref().map(|c| c.state.as_str()), Some("paused"));
+    // Something that went after its countdown is news, said so.
+    let h = harness();
+    let sent = running(&h, "log", "Digest ready").await;
+    assert_eq!(run_for(&h, 1800).await, 1);
+    let t = h.e.today(Some(h.clock.now() - chrono::Duration::days(1))).await;
+    let news = t.news.lines.iter().find(|l| l.kind == "auto_sent" && l.href.contains(&sent.id)).expect("news");
+    assert!(news.detail.contains("sent because nobody stopped it"), "{}", news.detail);
+}
+
+#[tokio::test]
+async fn an_offer_is_withdrawn_when_the_record_breaks_undone_and_never_made_where_it_cannot_be() {
+    let h = harness_with(PLAIN, RecordingNotifier::showing());
+    approvals(&h, 5, 1).await;
+    // A hold keeps it from being offered at all.
+    h.e.store().trip("digest", "some-run").await.expect("trip");
+    assert_eq!(h.e.check_send_afters().await, 0);
+    h.e.store().release_trip("digest", None).await.expect("released");
+    assert_eq!(h.e.check_send_afters().await, 1);
+    // A rejection after it was offered ends the record: the offer is withdrawn with the reason.
+    let rejected = make(&h, "digest", "log", "Digest ready", DraftStatus::Rejected).await;
+    h.e.store()
+        .add_signal(hangar_core::analyse::Signal {
+            id: new_id(),
+            element: "automation:digest".into(),
+            facet: "guideline.text".into(),
+            kind: SignalKind::DraftRejected,
+            run_id: Some(rejected.run_id.clone()),
+            draft_id: Some(rejected.id.clone()),
+            before: None,
+            after: None,
+            detail: "no".into(),
+            at: h.clock.now() + chrono::Duration::hours(1),
+            used_by: None,
+        })
+        .await
+        .expect("signal");
+    assert!(h.e.suggestions(Some("digest"), &[SuggestionStatus::Pending]).await.expect("list").is_empty());
+    let stale = h.e.suggestions(Some("digest"), &[SuggestionStatus::Stale]).await.expect("list");
+    assert!(stale[0].suggestion.reason.as_deref().is_some_and(|r| r.contains("record")), "{:?}", stale[0].suggestion.reason);
+
+    // An accepted one is undone from its page: the file is as it was.
+    let h = harness_with(PLAIN, RecordingNotifier::showing());
+    approvals(&h, 5, 1).await;
+    assert_eq!(h.e.check_send_afters().await, 1);
+    let offer = h.e.suggestions(Some("digest"), &[SuggestionStatus::Pending]).await.expect("list").remove(0);
+    let dry = h.e.apply_suggestion(&offer.suggestion.id, None, true).await.expect("preview");
+    h.e.apply_suggestion(&offer.suggestion.id, Some(&dry.hash), false).await.expect("applied");
+    // An action that has one is not offered it again.
+    assert_eq!(h.e.check_send_afters().await, 0);
+    h.e.undo_suggestion(&offer.suggestion.id).await.expect("undone");
+    assert_eq!(std::fs::read_to_string(h.home.path().join("automations/digest/automation.yaml")).expect("file"), PLAIN);
+    // Gone from the file by hand, it is not undone twice.
+    assert!(h.e.undo_suggestion(&offer.suggestion.id).await.is_err());
+}
+
+#[tokio::test]
+async fn what_this_computer_held_counts_when_its_summary_or_quiet_message_is_shown() {
+    // Quiet hours on this computer hold the notification; the message shown when they end is the one that tells you.
+    let h = harness();
+    let around = hangar_engine::quiet::window_around(Local::now(), chrono::Duration::hours(1), chrono::Duration::hours(2));
+    h.e.set_alert_quiet(None, around).await.expect("quiet hours");
+    let d = propose(&h, "Digest ready").await;
+    until("the alert", || async { !h.e.store().list_alerts(Some(AlertKind::Approval), None, 10).await.expect("alerts").is_empty() }).await;
+    run_for(&h, 600).await;
+    assert_eq!(state(&h, &d).await, "awaiting", "held, not shown");
+    advance(&h, 3 * 3600);
+    h.e.send_digests_at(h.clock.local()).await;
+    assert_eq!(row(&h, &d).await.delivered_via.as_deref(), Some("macos"));
+    assert_eq!(state(&h, &d).await, "running");
+
+    // A daily summary on this computer is the same: it counts when it is shown.
+    let h = harness();
+    h.e.set_alert_when(None, hangar_core::alerts::When::Daily("00:00".into())).await.expect("daily");
+    let d = propose(&h, "Digest ready").await;
+    until("the alert", || async { !h.e.store().list_alerts(Some(AlertKind::Approval), None, 10).await.expect("alerts").is_empty() }).await;
+    run_for(&h, 600).await;
+    assert_eq!(state(&h, &d).await, "awaiting", "held for the summary");
+    advance(&h, 24 * 3600);
+    h.e.send_digests_at(h.clock.local()).await;
+    assert_eq!(state(&h, &d).await, "running");
 }

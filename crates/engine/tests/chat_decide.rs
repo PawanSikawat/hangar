@@ -2383,3 +2383,20 @@ async fn a_send_nobody_stopped_says_so_in_the_chat_message() {
     let offer = h.e.store().offers_for(&d.id).await.expect("offers").remove(0);
     assert_eq!(offer.state, "closed");
 }
+
+#[tokio::test]
+async fn a_stop_pressed_after_the_send_began_is_too_late_and_says_so() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    until_state(&h, &d.id, "running").await;
+    let stop = tg_buttons(&h.fake.calls("sendMessage").remove(0)).remove(0);
+    assert_eq!(stop.0, "Stop");
+    h.clock.advance(Duration::from_secs(1800));
+    assert!(h.e.store().claim_countdown_fire(&d.id, h.clock.now()).await.expect("the send was claimed"));
+    tg_press(&h, 1, OWNER, OWNER, &stop.1);
+    until(|| !h.fake.calls("answerCallbackQuery").is_empty()).await;
+    assert!(answer_to(&h, "cq1").starts_with("Not stopped: too late to stop it"), "{}", answer_to(&h, "cq1"));
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+}
