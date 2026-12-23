@@ -20,6 +20,7 @@ pub mod autopilot;
 pub mod away;
 pub mod batch;
 pub mod cap_tune;
+pub mod change;
 pub mod closure;
 pub mod compat;
 pub mod compose;
