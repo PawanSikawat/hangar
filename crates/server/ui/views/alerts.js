@@ -78,7 +78,9 @@ function channelCard(c) {
 const NOTE_NEVER = "never for held, flagged, over-contract or Inbox-only drafts";
 function decideLine(view) {
   const d = view.desktop_decide;
-  if (!d || d.state === "off") return "";
+  if (!d) return "";
+  // Notifications are off in hangar.yaml: said, not left out.
+  if (d.state === "off") return html`<div class="muted"><b>Approve from notifications: not available.</b> There is nothing to put buttons on: ${d.detail}.</div>`;
   if (d.state === "macos") return html`<div class="muted"><b>Approve from notifications: not on this Mac.</b> A notification from a script cannot carry buttons, and the only way to add them is a signed helper app, which Hangar does not ship. A notification opens the Inbox, where the draft waits.</div>`;
   const verify = d.verify_first || [];
   const can = (d.state === "available" || d.state === "checking") && !verify.length;
@@ -87,18 +89,20 @@ function decideLine(view) {
   if (verify.length && (d.state === "available" || d.state === "checking")) {
     const names = verify.join(" and ");
     return d.on
-      ? html`<div>${sw} <span class="muted">· <b>on</b></span></div><div class="warn">Buttons are off now: ${names} has not passed Verify safety's session bus line on its current version. Notifications stay plain, and open ones were taken away. ${lnk(`Verify ${names}`, "#/agents")} to bring them back.</div>`
+      ? html`<div>${sw} <span class="muted">· <b>on</b></span></div><div class="warn">Buttons are off now: ${names} has not passed Verify safety's session bus line on its current version. Notifications stay plain, and open ones were taken away. ${lnk(`Verify ${names}`, "#/agents")} to bring them back.</div><div>${answered(d)}</div>`
       : html`<div>${sw}</div><div class="warn">Buttons stay off until Verify safety has passed its session bus line for ${names}: a run that could reach the desktop session bus could press Approve. ${lnk(`Verify ${names}`, "#/agents")} first; Hangar then offers them by itself.</div>${answered(d)}`;
   }
   if (!can) return html`<div>${sw}</div><div class="warn">${d.on ? "Buttons are not available now: " : "Not available: "}${d.detail}. Notifications still open the Inbox. Hangar checks again each time.</div>`;
   const last = d.last_press ? html` Last press ${ago(d.last_press, " ago")}.` : "";
   return d.on
-    ? html`<div>${sw} <span class="muted">· <b>on</b> · each button works once, for 24 hours, for exactly the text shown · ${NOTE_NEVER}</span></div><div class="muted">${d.state === "checking" ? "Asking the notification service." : "Available: your notification server offers buttons."}${answered(d)} Only its own answer counts; Hangar ignores a press from anything else.${last}</div>`
+    ? html`<div>${sw} <span class="muted">· <b>on</b> · each button works once, for 24 hours, for exactly the text sent · ${NOTE_NEVER}</span></div>${d.held_back ? html`<div class="warn">No buttons will appear: ${d.held_back}.</div>` : ""}<div class="muted">${d.state === "checking" ? "Asking the notification service." : "Available: your notification server offers buttons."}${answered(d)} Only its own answer counts; Hangar ignores a press from anything else.${last}</div>`
     : html`<div>${sw} <span class="muted">· off. Decide a draft with buttons on the notification itself; the Inbox stays the fallback.</span></div><div class="muted">${d.state === "checking" ? "Asking the notification service." : "Available: your notification server offers buttons."}${answered(d)}</div>`;
 }
 
 // Which program answers as the notification service (any program of the owner's can claim the name when no daemon holds it).
-const answered = (d) => d.answered_by ? html`<span class="muted"> Answered by <span class="mono">${d.answered_by}</span>.</span>` : "";
+const answered = (d) => d.answered_by
+  ? html`<span class="muted"> Answered by <span class="mono">${d.answered_by}</span>.</span>`
+  : html`<span class="muted"> Answered by: unknown (could not read the program).</span>`;
 
 // What the notification shows (the chats' text, with its limit): Approve only when all of it fits.
 const NOTE_HEAD = ["Hangar: approval needed", "issue-triage proposes: Reply on the dev list", "To: dev@lists.example.org", "Subject: Re: [DISCUSS] Deprecate the legacy plugin API", "", "--- Draft text ---"];
@@ -109,8 +113,8 @@ async function decidePreview() {
     <div><b>What you will see on ${W.lower}</b></div>
     <div class="mono ev-diff">${lines.map((l) => html`<div>${l || html`&nbsp;`}</div>`)}</div>
     <div class="tune-btns">${btn("Approve", { cls: "sm", kind: "primary" })}${btn("Reject", { cls: "sm" })}${btn("Open", { cls: "sm" })}</div>
-    <div class="muted">Too long to read in a notification? Then only Reject and Open are there, and Open goes to the Inbox: you have not seen all of it.</div>
-    <div class="muted">Each button works once, for 24 hours, for exactly the text shown. Approve goes through the same gate as the Inbox: if the draft changed, was decided elsewhere or the button was used, Hangar refuses and says why in a notification. An approval waits out the same undo window; Undo is in the Inbox.</div>
+    <div class="muted">Longer than 400 characters or 8 lines, which a banner can show whole? Then only Reject and Open are there, and Open goes to the Inbox, which shows all of it.</div>
+    <div class="muted">Each button works once, for 24 hours, for exactly the text sent. The text goes in full to the notification server; a server may still show less, and the Inbox shows all. Approve goes through the same gate as the Inbox: if the draft changed, was decided elsewhere or the button was used, Hangar refuses and says why in a notification. An approval waits out the same undo window; Undo is in the Inbox.</div>
     ${alert("The draft's text shows on your screen.", "It is on the notification, and in your notification centre until you clear it. Turn this on only where that is fine.", "info")}
     <div class="muted"><b>Never offered here:</b> drafts from a held automation or a case flagged for possible injection, drafts over their action's contract, actions marked <span class="mono">never_remote: true</span>, actions that use a connector's <span class="mono">destructive</span> tools, and anything during quiet hours or while snoozed. Only the notification server's own answer for a notification Hangar sent counts.</div></div>`,
   html`${btn("Close", { kind: "quiet", data: { act: "no" } })}`, { icon: "bell", wide: true });

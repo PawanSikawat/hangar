@@ -2205,27 +2205,45 @@ await step("alerts-desktop-decide", async () => {
     "alerts-desktop-decide-on": [{ on: true, state: "available", detail: "your notification server offers buttons", last_press: new Date(Date.now() - 180000).toISOString(), answered_by: "/usr/bin/mako" }, "Answered by /usr/bin/mako. Only its own answer counts"],
     "alerts-desktop-decide-verify": [{ on: false, state: "available", detail: "your notification server offers buttons", last_press: null, verify_first: ["Claude Code"], answered_by: "/usr/bin/mako" }, "Buttons stay off until Verify safety has passed its session bus line for Claude Code"],
     "alerts-desktop-decide-on-unverified": [{ on: true, state: "available", detail: "your notification server offers buttons", last_press: null, verify_first: ["Claude Code"] }, "Buttons are off now: Claude Code has not passed Verify safety's session bus line"],
+    "alerts-desktop-decide-on-unknown": [{ on: true, state: "available", detail: "your notification server offers buttons", last_press: null, answered_by: null }, "Answered by: unknown (could not read the program)"],
+    "alerts-desktop-decide-held-muted": [{ on: true, state: "available", detail: "your notification server offers buttons", last_press: null, answered_by: "/usr/bin/mako", held_back: "\"A draft waits\" is muted on this computer (Kinds…), so no notification is shown for a waiting draft" }, "No buttons will appear: \"A draft waits\" is muted on this computer"],
+    "alerts-desktop-decide-held-daily": [{ on: true, state: "available", detail: "your notification server offers buttons", last_press: null, answered_by: "/usr/bin/mako", held_back: "this computer shows alerts in a daily summary at 18:30 (Kinds…), and a summary has no buttons; switch it to \"At once\" to have them" }, "No buttons will appear: this computer shows alerts in a daily summary at 18:30"],
+    "alerts-desktop-decide-config-off": [{ on: false, state: "off", detail: "desktop notifications are off (notifications: false in hangar.yaml)", last_press: null }, "Approve from notifications: not available. There is nothing to put buttons on: desktop notifications are off"],
+    // Text from outside is text: nothing in these becomes an element.
+    "alerts-desktop-decide-hostile": [{ on: true, state: "available", detail: "<b>x</b>", last_press: null, answered_by: "<img src=x onerror=\"window.__pwn=1\">", held_back: "<b>x</b> <i>muted</i>" }, "Answered by <img src=x onerror=\"window.__pwn=1\">."],
     "alerts-desktop-decide-no-actions": [{ on: false, state: "no_actions", detail: "the notification server has no buttons (it does not list `actions`)", last_press: null }, "Not available: the notification server has no buttons"],
     "alerts-desktop-decide-no-bus": [{ on: false, state: "unavailable", detail: "no session bus (no desktop session): alerts reach your chats only", last_press: null }, "Not available: no session bus"],
     "alerts-desktop-decide-macos": [{ on: false, state: "macos", detail: "macOS notifications cannot carry buttons", last_press: null }, "not on this Mac. A notification from a script cannot carry buttons"],
   };
   // Each state asks for a different filter, so the router draws the page again for each.
-  const filters = ["held", "budget", "limits", "learning", "run_failed", "delivery", "system"];
+  const filters = ["held", "budget", "limits", "learning", "run_failed", "delivery", "system", "evals", "knowledge", "source", "budget2", "limits2"];
   for (const [n, [name, [d, text]]] of Object.entries(states).entries()) {
     const view = JSON.stringify({ ...off, desktop_decide: d });
     await b.eval(`(() => { window.__real ??= window.fetch; window.fetch = (u, o) => (/\\/api\\/alerts\\/settings$/.test(String(u)) ? Promise.resolve(new Response(${JSON.stringify(view)}, { headers: { "content-type": "application/json" } })) : window.__real(u, o)); location.hash = "#/alerts?kind=${filters[n]}"; return true; })()`);
     await b.until(`document.getElementById('channel-macos')?.textContent.includes(${JSON.stringify(text)})`, 8000);
     const disabled = d.state === "no_actions" || d.state === "unavailable" || (!!d.verify_first?.length && !d.on);
-    await expect(() => b.eval(`(() => { const sw = document.querySelector('#channel-macos [data-decide]'); if (document.getElementById('channel-macos').textContent.includes('<time')) return false; return ${d.state === "macos" ? "!sw" : `!!sw && sw.disabled === ${disabled} && sw.checked === ${d.on}`}; })()`), `${name}: the switch is drawn as this state says`);
+    await expect(() => b.eval(`(() => { const sw = document.querySelector('#channel-macos [data-decide]'); if (document.getElementById('channel-macos').textContent.includes('<time')) return false; return ${d.state === "macos" || d.state === "off" ? "!sw" : `!!sw && sw.disabled === ${disabled} && sw.checked === ${d.on}`}; })()`), `${name}: the switch is drawn as this state says`);
     if (d.on) {
       await b.click("#channel-macos [data-preview]");
       await b.until("document.querySelector('.dialog')?.textContent.includes('Only the notification server')");
-      await expect(() => b.eval("['Approve', 'Reject', 'Open'].every((l) => [...document.querySelectorAll('.dialog button')].some((x) => x.textContent === l)) && document.querySelector('.dialog').textContent.includes('Too long to read in a notification')"), "the notification's buttons, and what a long draft gets");
+      await expect(() => b.eval("['Approve', 'Reject', 'Open'].every((l) => [...document.querySelectorAll('.dialog button')].some((x) => x.textContent === l)) && document.querySelector('.dialog').textContent.includes('Longer than 400 characters or 8 lines')"), "the notification's buttons, and what a long draft gets");
       await shoot("alerts-desktop-decide-preview");
       await b.click('.dialog [data-act="no"]');
     }
+    if (name === "alerts-desktop-decide-hostile") {
+      await expect(() => b.eval("window.__pwn === undefined && !document.querySelector('#channel-macos img') && ![...document.querySelectorAll('#channel-macos b, #channel-macos i')].some((e) => ['x', 'muted'].includes(e.textContent))"), "hostile text from the server stays text: nothing was injected");
+      await expect(() => b.eval("document.getElementById('channel-macos').textContent.includes('<b>x</b> <i>muted</i>')"), "and it shows literally");
+    }
     await b.eval("document.getElementById('channel-macos').scrollIntoView({ block: 'center' }); true");
     await shoot(name);
+    if (name === "alerts-desktop-decide-off") {
+      // The switch is clicked: the server refuses (patched here), the page says why and the switch goes back.
+      const reason = "approving from notifications is not available here: test reason";
+      await b.eval(`(() => { const prev = window.fetch; window.fetch = (u, o) => (/\\/api\\/alerts\\/macos\\/decide$/.test(String(u)) && o && o.method === "PUT" ? Promise.resolve(new Response(JSON.stringify({ error: ${JSON.stringify(reason)} }), { status: 422, headers: { "content-type": "application/json" } })) : prev(u, o)); return true; })()`);
+      await b.click("#channel-macos [data-decide]");
+      await expect(() => b.eval(`[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Not saved:') && t.textContent.includes('test reason'))`), "a refused switch says why");
+      await expect(() => b.eval("document.querySelector('#channel-macos [data-decide]')?.checked === false"), "and the switch is back off");
+    }
   }
   // A change of the switch goes to the server; where it cannot be on, the page says why and nothing is stored.
   await b.eval("location.reload(); true");
