@@ -2554,10 +2554,6 @@ await step("inbox-snooze", async () => {
   await shoot("inbox-snoozed-list");
   // It still waits, undecided: snoozing decided nothing.
   if ((await api("GET", `/drafts?status=pending&include_snoozed=true&limit=50`)).find((x) => x.id === d.id)?.status !== "pending") throw new Error("a snoozed draft must still be pending");
-  await go(`#/inbox/${d2.id}`);
-  await expect(() => b.eval("document.querySelector('#view .empty')?.textContent.includes('Snoozed from Telegram by a reply')"), "the open pane says it was snoozed from Telegram by a reply");
-  await go("#/inbox");
-  await b.until("document.querySelector('[data-unsnooze]')", 8000);
   await b.click("[data-unsnooze]");
   await expect(async () => (await api("GET", "/snoozes")).length === 0, "brought back");
   await expect(async () => (await api("GET", "/drafts?status=pending&limit=50")).some((x) => x.id === d.id), "back in the list");
@@ -2701,6 +2697,10 @@ await step("inbox-replies-telegram", async () => {
   await b.until("document.querySelector('[data-unsnooze]')", 8000);
   await expect(() => b.eval("document.body.textContent.includes('snoozed from Telegram')"), "the Snoozed section says where");
   await shoot("inbox-replies-snoozed");
+  await go(`#/inbox/${d2.id}`);
+  await expect(() => b.eval("document.querySelector('#view .empty')?.textContent.includes('Snoozed from Telegram by a reply')"), "the open pane says it was snoozed from Telegram by a reply");
+  await go("#/inbox");
+  await b.until("document.querySelector('[data-unsnooze]')", 8000);
   await b.click("[data-unsnooze]");
   await expect(async () => (await api("GET", "/snoozes")).length === 0, "brought back");
   await api("POST", `/drafts/${d2.id}/reject`, { reason: "the walk is done with it" });
