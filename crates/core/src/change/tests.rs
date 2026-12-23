@@ -868,7 +868,8 @@ fn a_new_trigger_keeps_its_defaults_as_structure_and_anything_else_needs_the_own
 #[test]
 fn a_tick_is_shown_without_hidden_characters_and_a_value_too_long_to_show_is_never_cut() {
     let base = spec(YAML);
-    let hidden = spec(&format!("{YAML}timeout_secs: 900\ndescription: x\ntrigger: {{ type: schedule, cron: \"0 7 * * *\" }}\nlifecycle: single\n"));
+    let hidden =
+        spec(&format!("{YAML}timeout_secs: 900\ndescription: x\ntrigger: {{ type: schedule, cron: \"0 7 * * *\" }}\nlifecycle: single\n"));
     for w in widening(&base, &hidden) {
         assert!(!w.words.chars().any(|c| matches!(c, '\u{202e}' | '\u{200b}')), "{w:?}");
     }

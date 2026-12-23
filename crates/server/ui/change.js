@@ -36,16 +36,36 @@ const here = (el) => {
 const STILL_WAITING_MS = 4 * 60 * 1000;
 const waitMs = () => (Number.isFinite(globalThis.HANGAR_STILL_WAITING_MS) ? globalThis.HANGAR_STILL_WAITING_MS : STILL_WAITING_MS);
 
+/** The sentence of each automation's Change… box, kept for the tab (sessionStorage, per automation) so that neither a
+ *  live redraw nor a reload loses it (#85). Without storage the page works the same and just forgets. */
+const KEEP = "hangar.change-sentence.";
+const kept = {
+  get(id) { try { return sessionStorage.getItem(KEEP + id) || null; } catch { return null; } },
+  set(id, text) { try { sessionStorage.setItem(KEEP + id, text); return true; } catch { return false; } },
+  del(id) { try { sessionStorage.removeItem(KEEP + id); } catch { /* nothing kept */ } },
+};
+/** Whether focus was in an automation's box when it was drawn last: a redraw only puts focus back where it was. */
+const focused = new Set();
+
+const waitWords = () => { const ms = waitMs(); return ms >= 60000 ? `${Math.round(ms / 60000)} minute${Math.round(ms / 60000) === 1 ? "" : "s"}` : `${Math.max(1, Math.round(ms / 1000))} seconds`; };
+
 /** A modal that says what is happening, with nothing to click; `close()` ends it. If the server never answers, it
- *  says so after a generous wait and offers a reload: the owner is never stuck behind a locked modal (#85). */
-function working(title, body) {
+ *  says so after a generous wait and offers a reload: the owner is never stuck behind a locked modal (#85).
+ *  `written`: this step writes files, so the answer to "was it written?" is "it may be"; `id` and `sentence` are what a
+ *  reload brings back into the box, and the text only says so when storage took it. */
+function working(title, body, { id = "", sentence = "", written = false } = {}) {
   let close = () => {};
   let timer = null;
+  const before = id ? kept.get(id) : null;
+  const saved = !!id && !!sentence && kept.set(id, sentence);
+  const restore = () => { if (saved) { if (before == null) kept.del(id); else kept.set(id, before); } };
   // The one hidden button is how it ends, so the dialog's own listeners are released the way every dialog's are.
   dialog(title, body, html`<span hidden><button type="button" data-act="done"></button></span>`, { icon: "sparkle", wide: true, locked: true, onOpen: (dlg) => {
-    close = () => { clearTimeout(timer); dlg.querySelector('[data-act="done"]')?.click(); };
+    close = () => { clearTimeout(timer); restore(); dlg.querySelector('[data-act="done"]')?.click(); };
     timer = setTimeout(() => {
-      dlg.querySelector(".db").innerHTML = v(html`<div class="stack" data-stillwaiting>${alert("Still waiting for the tool…", "It has not answered in 4 minutes. If you reload the page nothing is lost: nothing has been written, and your sentence is on the automation's page again.", "warn")}</div>`);
+      const state = written ? "It may already be written: open the automation's Definition and History before trying again." : "Nothing has been written.";
+      const sentenceNote = saved ? " Your sentence is kept: it is in the Change… box when the page is back." : "";
+      dlg.querySelector(".db").innerHTML = v(html`<div class="stack" data-stillwaiting>${alert("Still waiting for the tool…", `It has not answered in ${waitWords()}. ${state}${sentenceNote}`, "warn")}</div>`);
       dlg.querySelector(".actions").innerHTML = v(btn("Reload the page", { kind: "primary", icon: "refresh", data: { reload: "1" } }));
       dlg.querySelector("[data-reload]").onclick = () => location.reload();
     }, waitMs());
@@ -53,24 +73,22 @@ function working(title, body) {
   return () => close();
 }
 
-/** What was typed in each automation's Change… box and not yet proposed, so a live redraw of the page (which rebuilds
- *  the Definition card) puts the box back with the sentence in it (#85). */
-const typed = new Map();
-
-/** After a redraw: open the box again, with its sentence, when one was being written. */
+/** After a redraw (or a reload): open the box again, with its sentence, when one was being written. Nothing is asked
+ *  of the server when nothing is kept, and focus comes back only where it was. */
 export async function restoreChangeBox(slot, a, done) {
-  if (!slot || !typed.has(a.id) || slot.innerHTML.trim()) return;
-  await openChangeBox(slot, a, done);
+  const text = kept.get(a.id);
+  if (!slot || !text || slot.innerHTML.trim()) return;
+  await openChangeBox(slot, a, done, { focus: focused.has(a.id) });
   const area = slot.querySelector("textarea");
-  if (area) { area.value = typed.get(a.id); area.setSelectionRange(area.value.length, area.value.length); }
+  if (area) { area.value = text; if (focused.has(a.id)) area.setSelectionRange(text.length, text.length); }
 }
 
 /** The Change… box inside the Definition card: one sentence, what the tool is given, and what it costs. */
-export async function openChangeBox(slot, a, done) {
+export async function openChangeBox(slot, a, done, { focus = true } = {}) {
   if (!slot) return;
   // One opening at a time: a click that comes while a redraw's restore is already opening the box must not close it.
   if (slot.dataset.opening) return;
-  if (slot.innerHTML.trim()) { slot.innerHTML = ""; return; }
+  if (slot.innerHTML.trim()) { slot.innerHTML = ""; kept.del(a.id); focused.delete(a.id); return; }
   let b;
   slot.dataset.opening = "1";
   try { b = await api(`/automations/${a.id}/change`); } catch (e) { toast(e.message, "bad"); return; } finally { delete slot.dataset.opening; }
@@ -85,10 +103,12 @@ export async function openChangeBox(slot, a, done) {
     <div class="muted" data-running hidden></div>
   </div>`);
   const area = slot.querySelector("textarea");
-  area.addEventListener("input", () => typed.set(a.id, area.value));
-  area.focus();
+  area.addEventListener("input", () => { if (area.value) kept.set(a.id, area.value); else kept.del(a.id); });
+  area.addEventListener("focus", () => focused.add(a.id));
+  area.addEventListener("blur", () => { if (area.isConnected) focused.delete(a.id); });
+  if (focus) area.focus();
   const [go, stop, note] = ["[data-propose]", "[data-cancelbox]", "[data-running]"].map((q) => slot.querySelector(q));
-  stop.onclick = () => { slot.innerHTML = ""; typed.delete(a.id); };
+  stop.onclick = () => { slot.innerHTML = ""; kept.del(a.id); focused.delete(a.id); };
   go.onclick = async () => {
     if (go.disabled) return;
     const sentence = area.value.trim();
@@ -100,7 +120,7 @@ export async function openChangeBox(slot, a, done) {
     note.textContent = "Asking… up to 3 minutes. The box stays as it is until the answer comes; nothing is written.";
     const unlock = () => { go.disabled = stop.disabled = area.disabled = false; go.lastChild.textContent = " Propose the change"; note.hidden = true; };
     const stillHere = here(slot);
-    await propose(a, sentence, flow, done, stillHere, () => { slot.innerHTML = ""; typed.delete(a.id); }, unlock);
+    await propose(a, sentence, flow, done, stillHere, () => { slot.innerHTML = ""; kept.del(a.id); focused.delete(a.id); }, unlock);
   };
 }
 
@@ -123,7 +143,7 @@ async function failed(a, message, sentence, flow, done, stillHere) {
   const d = await dialog("Change", html`<div class="stack">${alert(empty ? "Nothing to change." : "Couldn't propose a change.", message.replace(/^Nothing to change: /, ""), empty ? "warn" : "bad")}${echo(sentence)}</div>`,
     html`${cancel()}${btn("Try again", { kind: "primary", icon: "refresh", data: { act: "again" } })}`, { icon: "sparkle", wide: true });
   if (d?.act !== "again" || !stillHere()) return;
-  const w = working(`Change: ${a.name}`, html`<div class="stack">${alert("Asking again.", "Up to 3 minutes. Nothing is written.", "info")}${echo(sentence)}</div>`);
+  const w = working(`Change: ${a.name}`, html`<div class="stack">${alert("Asking again.", "Up to 3 minutes. Nothing is written.", "info")}${echo(sentence)}</div>`, { id: a.id, sentence: sentence });
   try {
     const p = await post(`/automations/${a.id}/change`, { sentence, flow });
     w();
@@ -218,7 +238,7 @@ async function review(a, p, ticked, flow, done, stillHere) {
   const t = new Set(p.changes.filter((c) => r.values[`tick-${c.id}`] === true).map((c) => c.id));
   if (r.act === "again") {
     const picked = p.suggestions.filter((s) => r.values[`sugg-${s.index}`] === true).map((s) => s.index);
-    const w = working(`Change: ${p.name}`, html`<div class="stack">${alert(`Asking ${p.tool} again…`, `Up to 3 minutes${p.max_usd != null ? `, at most ${money(p.max_usd)}` : ""}. Nothing is written.`, "info")}${echo(p.sentence)}</div>`);
+    const w = working(`Change: ${p.name}`, html`<div class="stack">${alert(`Asking ${p.tool} again…`, `Up to 3 minutes${p.max_usd != null ? `, at most ${money(p.max_usd)}` : ""}. Nothing is written.`, "info")}${echo(p.sentence)}</div>`, { id: a.id, sentence: p.sentence });
     try {
       const next = picked.length ? await post(`/change/${p.id}/refine`, { suggestions: picked }) : await post(`/automations/${a.id}/change`, { sentence: p.sentence, flow });
       w();
@@ -234,7 +254,7 @@ const filesChecked = html`<div class="hd">${pill("done", "ok")} Files checked <s
 async function tryStep(a, p, ticked, flow, done, stillHere) {
   const evals = p.check.kind === "evals";
   const w = working(`Change: ${p.name}`, html`<div class="stack"><div class="muted">${evals ? "Running the evals on the changed files, before anything is written." : "It has no evals, so one shadow try on a recent real event, before anything is written."}</div>
-    <div class="trial">${filesChecked}<div class="hd">${pill("working", "info")} ${evals ? html`Evals on the changed files <span class="muted">· ${plural(p.check.evals, "eval")}</span>` : html`One shadow try${p.check.event ? html` on <b>${p.check.event}</b>` : ""} <span class="muted">· a real event · nothing is sent</span>`}</div></div></div>`);
+    <div class="trial">${filesChecked}<div class="hd">${pill("working", "info")} ${evals ? html`Evals on the changed files <span class="muted">· ${plural(p.check.evals, "eval")}</span>` : html`One shadow try${p.check.event ? html` on <b>${p.check.event}</b>` : ""} <span class="muted">· a real event · nothing is sent</span>`}</div></div></div>`, { id: a.id, sentence: p.sentence });
   let t;
   try { t = await post(`/change/${p.id}/try`, { ticked: [...ticked] }); } catch (e) { w(); if (stillHere()) await refused(a, p, ticked, flow, done, stillHere, e); return; }
   w();
@@ -269,7 +289,7 @@ async function tryStep(a, p, ticked, flow, done, stillHere) {
 }
 
 async function applyStep(a, p, ticked, flow, done, stillHere, anyway) {
-  const w = working(`Change: ${p.name}`, html`<div class="stack"><div class="muted">Writing the change: the files are checked once more, written together, and put back if anything would not load.</div></div>`);
+  const w = working(`Change: ${p.name}`, html`<div class="stack"><div class="muted">Writing the change: the files are checked once more, written together, and put back if anything would not load.</div></div>`, { id: a.id, sentence: p.sentence, written: true });
   let r;
   try {
     r = await post(`/change/${p.id}/apply`, { ticked: [...ticked], hash: p.hash, anyway });
@@ -305,7 +325,7 @@ async function refused(a, p, ticked, flow, done, stillHere, e) {
     html`${cancel()}${plan.cards ? btn("Actions", { icon: "send", href: "#/actions", data: { act: "no" } }) : ""}${plan.again ? btn("Propose again", { kind: "primary", icon: "refresh", data: { act: "again" } }) : plan.back ? btn("Back to the change", { kind: "quiet", data: { act: "back" } }) : ""}`, { icon: "sparkle", wide: true });
   if (!stillHere()) return;
   if (d?.act === "again") {
-    const w = working(`Change: ${p.name}`, html`<div class="stack">${alert(`Asking ${p.tool} again…`, "Up to 3 minutes. Nothing is written.", "info")}${echo(p.sentence)}</div>`);
+    const w = working(`Change: ${p.name}`, html`<div class="stack">${alert(`Asking ${p.tool} again…`, "Up to 3 minutes. Nothing is written.", "info")}${echo(p.sentence)}</div>`, { id: a.id, sentence: p.sentence });
     try { const next = await post(`/automations/${a.id}/change`, { sentence: p.sentence, flow }); w(); if (stillHere()) await review(a, next, new Set(), flow, done, stillHere); } catch (err) { w(); if (stillHere()) await failed(a, err.message, p.sentence, flow, done, stillHere); }
   }
   if (d?.act === "back") await review(a, p, ticked, flow, done, stillHere);

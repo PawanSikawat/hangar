@@ -38,11 +38,24 @@ async function change(auto, action, body, title, what) {
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return null; }
 }
 
-/** The toast after a change, with Undo: it puts back the old delay or the entry, and History says so. */
+/** Why an Undo was refused, in plain words (never an id). */
+const undoWords = (e) => {
+  const m = e.message || "";
+  if (/already undone/.test(m)) return "That change was already put back.";
+  if (/changed again/.test(m)) return "This setting was changed again since, so it cannot be undone from here.";
+  if (/as that change left it|changed since/.test(m)) return "The file was edited since, so nothing was undone. Look at the file.";
+  if (/not found|NotFound/i.test(m)) return "That change is no longer on record.";
+  return "It could not be undone. Look at the file.";
+};
+
+/** The toast after a change, with Undo: it puts back the old delay or the entry, and History says so. A redraw after
+ *  the Undo only runs on the page the change was made on. */
 function written(auto, audit, text, redraw) {
+  const at = location.hash.split("?")[0];
+  const stillHere = () => location.hash.split("?")[0] === at;
   toast(text, "ok", audit === "written" ? null : { label: "Undo", onClick: async () => {
-    try { await post(`/automations/${auto}/send-after/undo`, { audit }); toast("Put back: the entry is as it was", "ok"); } catch (e) { toast(`Not undone: ${e.message}`, "bad"); }
-    redraw();
+    try { await post(`/automations/${auto}/send-after/undo`, { audit }); toast("Put back: the entry is as it was", "ok"); } catch (e) { toast(`Not undone: ${undoWords(e)}`, "bad"); }
+    if (stillHere()) redraw();
   } });
   redraw();
 }

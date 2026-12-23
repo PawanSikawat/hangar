@@ -1265,15 +1265,12 @@ await step("change-box", async () => {
 });
 // A sentence half-typed in the box is still there after the page redrew for a live change (#85).
 await step("change-box-redraw", async () => {
+  // Mark the box, make the page draw itself again, and wait for the new draw (the mark is gone): the sentence is in it.
+  await b.eval("(() => { document.querySelector('#change-slot').dataset.before = '1'; return true; })()");
   await api("POST", "/reload");
-  await sleep(400);
-  const typedNow = await b.eval("document.querySelector('#change-slot textarea')?.value || ''");
-  if (!typedNow.includes("hooks.example.org")) {
-    // The redraw may not have come yet: make one the page listens for, then look.
-    await api("POST", "/automations/team-note/health").catch(() => {});
-    await expect(() => b.eval("(document.querySelector('#change-slot textarea')?.value || '').includes('hooks.example.org')"), "the sentence is back in the box after a redraw");
-  }
-  await expect(() => b.eval("(document.querySelector('#change-slot textarea')?.value || '').includes('hooks.example.org')"), "the sentence is kept");
+  await api("POST", "/automations/team-note/health").catch(() => {});
+  await expect(() => b.eval("(() => { const s = document.querySelector('#change-slot'); return !!s && !s.dataset.before; })()"), "the page was drawn again", 20000);
+  await expect(() => b.eval("(document.querySelector('#change-slot textarea')?.value || '').includes('hooks.example.org')"), "the sentence is back in the box after a redraw", 20000);
 });
 await step("change-box-running", async () => {
   await slowOn("/change", 6000);
@@ -1439,17 +1436,24 @@ await step("change-still-waiting", async () => {
   await openChange("Open each review with a summary.", "pr-review");
   await propose(dialogHas("run on the changed files"));
   await b.eval("(() => { globalThis.HANGAR_STILL_WAITING_MS = 600; return true; })()");
-  await slowOn("/try", 120000);
-  await b.click('.dialog [data-act="try"]');
-  await expect(() => b.eval(dialogHas("working")), "the try is working, in a locked modal", 8000);
-  await b.key("Escape");
-  await expect(() => b.eval(dialogHas("Evals on the changed files") && "!!document.querySelector('.dialog')"), "Escape does not end it while the request runs");
-  await expect(() => b.eval(dialogHas("Still waiting for the tool")), "after the wait it says so", 8000);
-  await expect(() => b.eval("!!document.querySelector('.dialog [data-reload]')"), "with a button to reload");
-  await shoot("change-still-waiting");
-  await slowOff();
-  await b.eval("(() => { document.querySelector('.dialog [data-reload]').click(); return true; })()");
-  await expect(() => b.eval("!document.querySelector('.dialog') && !!document.querySelector('[data-change]')"), "reloaded, the page is usable again", 15000);
+  try {
+    await slowOn("/try", 120000);
+    await b.click('.dialog [data-act="try"]');
+    await expect(() => b.eval(dialogHas("working")), "the try is working, in a locked modal", 8000);
+    await b.key("Escape");
+    await expect(() => b.eval("!!document.querySelector('.dialog')"), "Escape does not end it while the request runs");
+    await expect(() => b.eval(dialogHas("Still waiting for the tool")), "after the wait it says so", 8000);
+    await expect(() => b.eval(`${dialogHas("Nothing has been written")} && !document.querySelector('.dialog').textContent.includes('minutes')`), "a try says nothing was written, in the wait it really was (seconds, not a fixed 4 minutes)");
+    await expect(() => b.eval("!!document.querySelector('.dialog [data-reload]')"), "with a button to reload");
+    await shoot("change-still-waiting");
+    await slowOff();
+    await b.eval("(() => { document.querySelector('.dialog [data-reload]').click(); return true; })()");
+    await expect(() => b.eval("!document.querySelector('.dialog') && !!document.querySelector('[data-change]')"), "reloaded, the page is usable again", 15000);
+    // The sentence came back with the page, as the dialog promised.
+    await expect(() => b.eval("(document.querySelector('#change-slot textarea')?.value || '').includes('Open each review with a summary')"), "the sentence is in the box after the reload", 15000);
+  } finally {
+    await b.eval("(() => { delete globalThis.HANGAR_STILL_WAITING_MS; return true; })()").catch(() => {});
+  }
 });
 // A new automation from an example (#48): paste, draft, the shadow try, Not quite, Save paused with its eval.
 const openExample = async () => {

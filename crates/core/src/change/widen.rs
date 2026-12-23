@@ -208,16 +208,21 @@ fn settings(old: &AutomationSpec, new: &AutomationSpec, out: &mut Vec<Widen>) {
         // A list of names (skills, guidelines, knowledge): the payload is what was added, or what was taken away.
         let mut leaves = Vec::new();
         changed_leaves(path, &a, &b, &mut leaves);
-        let payload = string_items(&b, &a).filter(|s| !s.is_empty()).or_else(|| string_items(&a, &b)).unwrap_or_else(|| {
-            leaves.iter().map(Leaf::payload).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
-        });
+        let payload = string_items(&b, &a)
+            .filter(|s| !s.is_empty())
+            .or_else(|| string_items(&a, &b))
+            .unwrap_or_else(|| leaves.iter().map(Leaf::payload).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" "));
         // Leaves taken away are carried as such, never as words of the payload: no value can pass for one.
         let removed: Vec<String> = leaves.iter().filter(|l| l.new.is_null()).map(|l| l.path.clone()).collect();
         // The tick names every changed leaf, whole: the owner sees what they are agreeing to, not a cut.
         let what = match leaves.as_slice() {
             [one] if one.path == *path => format!("{} → {}", show(&one.old), show(&one.new)),
             [] => format!("{} → {}", show(&a), show(&b)),
-            _ => leaves.iter().map(|l| format!("{}: {} → {}", show(&Value::String(l.path.clone())), show(&l.old), show(&l.new))).collect::<Vec<_>>().join("; "),
+            _ => leaves
+                .iter()
+                .map(|l| format!("{}: {} → {}", show(&Value::String(l.path.clone())), show(&l.old), show(&l.new)))
+                .collect::<Vec<_>>()
+                .join("; "),
         };
         out.push(Widen::new("setting", path.as_str(), payload, format!("change {path}: {what}")).with_removed(removed));
     }
@@ -370,7 +375,8 @@ pub fn owner_covers(payload: &str, owner: &BTreeSet<String>) -> bool {
 /// Words that name what a removed leaf is, besides its own key: a budget's `monthly_usd` is also "budget", "cap", "limit".
 fn leaf_names(path: &str) -> BTreeSet<String> {
     const UNITS: &[&str] = &["secs", "usd", "days", "hours", "mins", "s"];
-    let mut names: BTreeSet<String> = path.split(['.', '_']).filter(|p| !p.is_empty() && !UNITS.contains(p)).map(str::to_lowercase).collect();
+    let mut names: BTreeSet<String> =
+        path.split(['.', '_']).filter(|p| !p.is_empty() && !UNITS.contains(p)).map(str::to_lowercase).collect();
     let last = path.rsplit('.').next().unwrap_or(path);
     let aliases: &[&str] = match last {
         "monthly_usd" | "max_budget_usd" | "max_usd" => &["budget", "cap", "limit"],

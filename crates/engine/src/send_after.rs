@@ -858,8 +858,11 @@ impl Engine {
         // Newest first: anything before it in the list is later, for this action. A later change that was itself undone
         // is gone (and so are the undo rows): only a later change still standing blocks this one, and the file is
         // checked against what this change left either way.
-        let undone: Vec<&str> =
-            rows.iter().filter(|r| r.action == "send_after.undone").filter_map(|r| r.detail.get("undid").and_then(|v| v.as_str())).collect();
+        let undone: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.action == "send_after.undone")
+            .filter_map(|r| r.detail.get("undid").and_then(|v| v.as_str()))
+            .collect();
         let standing = |r: &&hangar_core::model::AuditEntry| {
             r.action == "send_after.changed"
                 && r.detail.get("action").and_then(|v| v.as_str()) == Some(action.as_str())
