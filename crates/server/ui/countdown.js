@@ -55,7 +55,14 @@ export const seenState = () => ({
   held: null, // the hold the server last reported for it: { id, why, until }
   seen: null, // the ask that is armed (1.5 s from firing): { again } (true for a re-ask), or null
   heldArmed: false, // the timer that asks again after a hold is armed
+  fails: 0, // asks in a row that could not be made (the back-off)
 });
+
+/** How long to wait to ask again after a failed ask: when the hold ends if it still lasts, else a minute, doubling to ten. */
+export function retryDelay(held, fails, now = Date.now()) {
+  if (held?.until && new Date(held.until).getTime() > now) return heldDelay(held.until, now);
+  return Math.min(10 * 60_000, HELD_SLOW_MS * 2 ** Math.min(fails, 10));
+}
 
 /**
  * The page's timers as a pure decision: given an event and the state, what to clear and what to arm, and whether to draw
@@ -109,6 +116,7 @@ export function seenStep(s, ev, now = Date.now()) {
     case "answered": {
       if (state.id !== ev.id) break;
       const before = JSON.stringify(state.held);
+      state.fails = 0;
       state.held = ev.hold ? { id: ev.id, why: ev.hold.why, until: ev.hold.until || null } : null;
       // The hold ends by itself: ask again once it has (every minute when its end is not known, at most 6 hours apart).
       if (state.held) armHeld(heldDelay(state.held.until, now)); else clearHeld();
@@ -117,8 +125,10 @@ export function seenStep(s, ev, now = Date.now()) {
     }
     case "failed":
       if (state.id !== ev.id) break;
-      // A network blip or a restart does not end the asking: try again after the hold's end, or a minute from now.
-      armHeld(heldDelay(state.held?.until, now));
+      // A network blip or a restart does not end the asking: try again after the hold's end if it still lasts, and
+      // otherwise after a minute, then two, up to ten (a server that is down is not asked every few seconds).
+      armHeld(retryDelay(state.held, state.fails, now));
+      state.fails += 1;
       break;
     case "teardown":
       clearSeen();
@@ -130,6 +140,39 @@ export function seenStep(s, ev, now = Date.now()) {
       break;
   }
   return out;
+}
+
+/**
+ * One ask, as the page makes it, with everything outside (the network, the pane, the clock) passed in so it can be tested:
+ * `io` has `draft` (what is shown), `mounted()`, `visible()`, `shownId()`, `post(draft)`, `dispatch(event)` (the page's
+ * `seenStep` applied; null once the page was left), `reload()` and `redraw()`.
+ * Returns "skipped", "failed", "unmounted" or "answered".
+ */
+export async function askOnce(io) {
+  const d = io.draft;
+  io.dispatch({ type: "seen-fired" });
+  // A hidden tab, a page that was left or a draft that no longer waits is not asked about; a tab shown again asks.
+  if (!io.mounted() || !d || !io.visible() || !wantsPing(d)) return "skipped";
+  // Only the ask itself can fail it: an error reloading afterwards says nothing about the answer that was got.
+  let a;
+  try {
+    a = await io.post(d);
+  } catch {
+    io.dispatch({ type: "failed", id: d.id });
+    return "failed";
+  }
+  const hold = a && !a.started && HOLD[a.why] ? { why: a.why, until: a.until || null } : null;
+  const r = io.dispatch({ type: "answered", id: d.id, started: !!a?.started, hold });
+  // The page was left while the ask was on its way: nothing is reloaded or drawn on a page that is gone.
+  if (!r) return "unmounted";
+  try {
+    await io.reload();
+    // Drawn again only when the answer changed what the page says, through the path that keeps what is being typed.
+    if (r.redraw && io.mounted() && io.shownId() === d.id) await io.redraw();
+  } catch {
+    // The page catches up with the next update; the hold the server reported stands.
+  }
+  return "answered";
 }
 
 /** Whether a hold the last ping was told about is still on: the page does not ask again while it is. */

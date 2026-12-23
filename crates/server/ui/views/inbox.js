@@ -22,7 +22,7 @@ import { bindQuestion } from "../question-bind.js";
 import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } from "../snooze.js";
 import { when } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
-import { hm, cdLeft, cdWords, nextPoll, HOLD, HOLD_END, wantsPing, seenState, seenStep, cdResumeSends, cdPausedLine } from "../countdown.js";
+import { hm, cdLeft, cdWords, nextPoll, HOLD, HOLD_END, wantsPing, seenState, seenStep, askOnce, cdResumeSends, cdPausedLine } from "../countdown.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, actionOf } from "../suggest.js";
 
 // ---- send unless you stop it (#75) ----------------------------------------------------------
@@ -820,23 +820,18 @@ export async function renderInbox(host, params) {
     }
     return r;
   }
-  async function askNow() {
+  function askNow() {
     seenTimers.seen = null;
-    const d = shown;
-    seenDo({ type: "seen-fired" });
-    // A hidden tab, another draft or a draft that no longer waits is not asked about; a tab shown again asks.
-    if (!mounted || !d || document.visibilityState !== "visible" || !wantsPing(d)) return;
-    try {
-      const a = await post(`/drafts/${d.id}/seen`, { seen: d.seen });
-      const hold = a && !a.started && HOLD[a.why] ? { why: a.why, until: a.until || null } : null;
-      const r = seenDo({ type: "answered", id: d.id, started: !!a?.started, hold });
-      await refresh();
-      // Drawn again only when the answer changed what the page says, and through the path that keeps what is being typed.
-      if (r?.redraw && mounted && shown?.id === d.id) await refreshDetail(showDetail);
-    } catch {
-      // Stays waiting, and is asked about again later (a network blip or a restart does not end the asking).
-      seenDo({ type: "failed", id: d.id });
-    }
+    return askOnce({
+      draft: shown,
+      mounted: () => mounted,
+      visible: () => document.visibilityState === "visible",
+      shownId: () => shown?.id ?? null,
+      post: (d) => post(`/drafts/${d.id}/seen`, { seen: d.seen }),
+      dispatch: seenDo,
+      reload: refresh,
+      redraw: () => refreshDetail(showDetail),
+    });
   }
   function heldFired() {
     seenTimers.held = null;

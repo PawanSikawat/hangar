@@ -800,16 +800,17 @@ impl<S: crate::Scope> Engine<S> {
     }
 }
 
-/// How far off something is, roughly: minutes under an hour, hours under a day, then days (`3 min`, `9 h`, `3 days`).
+/// How far off something is, rounded down: minutes under an hour, hours under a day, then days (`3 min`, `9 h`, `3 days`).
 fn away_words(secs: i64) -> String {
+    // Rounded down (a message must not promise more time than there is); only a time under a minute is rounded up.
     let secs = secs.max(60);
-    if secs >= 82_800 {
-        let days = (secs + 43_200) / 86_400;
+    if secs >= 86_400 {
+        let days = secs / 86_400;
         format!("{days} day{}", if days == 1 { "" } else { "s" })
-    } else if secs >= 3300 {
-        format!("{} h", (secs + 1800) / 3600)
+    } else if secs >= 3600 {
+        format!("{} h", secs / 3600)
     } else {
-        format!("{} min", (secs + 59) / 60)
+        format!("{} min", secs / 60)
     }
 }
 
@@ -1476,9 +1477,11 @@ mod tests {
 
     #[test]
     fn how_far_off_a_resume_is_reads_in_minutes_hours_or_days() {
+        // Rounded down, so a message never promises more time than there is: 55 min is not "1 h", 1.5 h is not "2 h", 23 h is
+        // not "1 day" and 1.5 days is not "2 days" (only under a minute is it rounded up, to the one minute it says).
         assert_eq!(
-            [10, 90, 3599, 3600, 32_400, 86_399, 86_400, 3 * 86_400 + 40_000, 90 * 86_400].map(away_words),
-            ["1 min", "2 min", "1 h", "1 h", "9 h", "1 day", "1 day", "3 days", "90 days"]
+            [10, 90, 3299, 3300, 3599, 3600, 5400, 32_400, 82_800, 86_399, 86_400, 129_600, 299_200, 90 * 86_400].map(away_words),
+            ["1 min", "1 min", "54 min", "55 min", "59 min", "1 h", "1 h", "9 h", "23 h", "23 h", "1 day", "1 day", "3 days", "90 days"]
         );
     }
 

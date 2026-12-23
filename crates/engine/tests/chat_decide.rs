@@ -2597,7 +2597,12 @@ async fn a_replacement_for_a_paused_countdown_says_it_is_paused_and_when_it_resu
     h.e.remote_upkeep().await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
     let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
-    assert!(fresh.contains("it is paused (it resumes in about 3 min)") && fresh.contains("once it counts again it goes about"), "{fresh}");
+    // The window ends 2 to 3 minutes from now (a quiet window is written in whole minutes); it is said rounded down.
+    assert!(
+        (fresh.contains("it is paused (it resumes in about 2 min)") || fresh.contains("it is paused (it resumes in about 3 min)"))
+            && fresh.contains("once it counts again it goes about"),
+        "{fresh}"
+    );
     assert!(!fresh.contains("it is counting") && !fresh.contains("resumes at"), "{fresh}");
 }
 

@@ -1,7 +1,7 @@
 // Self-test for the countdown's pure page parts (ui/countdown.js, #75): `node --test scripts/`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cdWords, cdLeft, nextPoll, tallyCells, cdPausedLine, cdResumeSends, HOLD, HOLD_END, wantsPing, holdOn, heldDelay, HELD_SLOW_MS, HELD_MAX_MS, seenState, seenStep, SEEN_MS } from "../crates/server/ui/countdown.js";
+import { cdWords, cdLeft, nextPoll, tallyCells, cdPausedLine, cdResumeSends, HOLD, HOLD_END, wantsPing, holdOn, heldDelay, HELD_SLOW_MS, HELD_MAX_MS, seenState, seenStep, SEEN_MS, askOnce } from "../crates/server/ui/countdown.js";
 
 test("a time left reads in whole units and is never 60 minutes or an hour and 60 minutes", () => {
   assert.equal(cdWords(0), "any moment now");
@@ -199,4 +199,110 @@ test("a draft that no longer waits is not asked about, and leaving the page clea
   assert.deepEqual(both.clear, ["seen"]);
   const heldToo = run([render(), { type: "seen-fired" }, answered({ why: "paused", until: null }), { type: "teardown" }]).last;
   assert.deepEqual(heldToo.clear, ["held"]);
+});
+
+test("a failed ask with the server down is never repeated faster than once a minute, and backs off to ten", () => {
+  // The hold ended long ago: its end is no reason to ask again at once.
+  let state = seenState();
+  let at = Date.parse("2026-12-23T06:00:00Z");
+  const step = (ev) => { const r = seenStep(state, ev, at); state = r.state; return r; };
+  step(render());
+  step({ type: "seen-fired" });
+  step(answered({ why: "quiet", until: "2026-12-23T05:00:00Z" })); // already over when told
+  const waits = [];
+  for (let i = 0; i < 8; i += 1) {
+    const fired = step({ type: "held-fired", id: "d1", wants: true, visible: true });
+    assert.deepEqual(fired.arm, [{ timer: "seen", ms: SEEN_MS }]);
+    step({ type: "seen-fired" });
+    const failed = step({ type: "failed", id: "d1" });
+    const [held] = failed.arm;
+    assert.equal(held.timer, "held");
+    waits.push(held.ms);
+    at += SEEN_MS + held.ms;
+  }
+  assert.deepEqual(waits, [60000, 120000, 240000, 480000, 600000, 600000, 600000, 600000]);
+  assert.ok(waits.every((ms) => ms >= 60000), "never more than once a minute");
+  // A hold that is still on keeps asking when it ends, not sooner; and an answer ends the back-off.
+  const live = run([render(), { type: "seen-fired" }, answered({ why: "quiet", until: "2026-12-23T07:00:00Z" }), { type: "seen-fired" }, { type: "failed", id: "d1" }]).last;
+  assert.deepEqual(live.arm, [{ timer: "held", ms: 3601000 }]);
+  const reset = run([render(), { type: "seen-fired" }, { type: "failed", id: "d1" }, { type: "seen-fired" }, { type: "failed", id: "d1" },
+    { type: "seen-fired" }, answered({ why: "paused", until: null }), { type: "seen-fired" }, { type: "failed", id: "d1" }]).last;
+  assert.deepEqual(reset.arm, [{ timer: "held", ms: 60000 }], "back to a minute after an answer");
+});
+
+test("the tab being shown while hidden-state events arrive, and an ask that fires after a draft switch, change nothing", () => {
+  // `visible` for a draft that is not the one open, or one that no longer waits, asks nothing.
+  const base = [render("d1"), { type: "seen-fired" }, answered({ why: "paused", until: null })];
+  assert.deepEqual(run([...base, { type: "visible", id: "d2", wants: true }]).last.arm, []);
+  assert.deepEqual(run([...base, { type: "visible", id: "d1", wants: false }]).last.arm, []);
+  // The ask armed for d1 fires after the page moved to d2: the state keeps d2's own ask, and the fire only clears it.
+  const { state, last } = run([render("d1"), render("d2"), { type: "seen-fired" }]);
+  assert.deepEqual([last.arm, last.clear], [[], []]);
+  assert.equal(state.id, "d2");
+  assert.equal(state.seen, null);
+});
+
+test("an answer after the page was left changes nothing", () => {
+  const { state, last } = run([render(), { type: "teardown" }, answered({ why: "quiet", until: null }, { started: true })]);
+  assert.deepEqual([last.arm, last.clear, last.redraw], [[], [], false]);
+  assert.deepEqual(state, seenState());
+});
+
+/** A page's side of one ask, with every outside thing faked and logged. */
+function fakeIo(over = {}) {
+  const log = [];
+  const state = { mounted: true, visible: true };
+  const draft = { id: "d1", seen: "s1", status: "pending", countdown: { state: "awaiting" } };
+  const io = {
+    draft,
+    mounted: () => state.mounted,
+    visible: () => state.visible,
+    shownId: () => "d1",
+    post: async (d) => { log.push(["post", d.id, d.seen]); return { started: false, why: "quiet", until: "2026-12-23T07:00:00Z" }; },
+    dispatch: (ev) => { log.push(["dispatch", ev.type]); return state.mounted ? { redraw: true } : null; },
+    reload: async () => { log.push(["reload"]); },
+    redraw: async () => { log.push(["redraw"]); },
+    ...over,
+  };
+  return { io, log, state };
+}
+
+test("an ask made and answered reloads and redraws, and asks with the draft's fingerprint", async () => {
+  const { io, log } = fakeIo();
+  assert.equal(await askOnce(io), "answered");
+  assert.deepEqual(log, [["dispatch", "seen-fired"], ["post", "d1", "s1"], ["dispatch", "answered"], ["reload"], ["redraw"]]);
+});
+
+test("an ask is not made from a hidden tab, an unmounted page or a draft that no longer waits", async () => {
+  for (const [name, mutate] of [
+    ["hidden", (s) => { s.visible = false; }],
+    ["unmounted", (s) => { s.mounted = false; }],
+  ]) {
+    const { io, log, state } = fakeIo();
+    mutate(state);
+    assert.equal(await askOnce(io), "skipped", name);
+    assert.ok(!log.some(([k]) => k === "post"), name);
+  }
+  const { io, log } = fakeIo();
+  io.draft.countdown = { state: "running", delivered_via: "inbox" };
+  assert.equal(await askOnce(io), "skipped");
+  assert.ok(!log.some(([k]) => k === "post"));
+});
+
+test("a page left while the ask was in flight is not reloaded or redrawn", async () => {
+  const { io, log, state } = fakeIo({ post: async () => { state.mounted = false; return { started: true }; } });
+  assert.equal(await askOnce(io), "unmounted");
+  assert.deepEqual(log.map(([k]) => k), ["dispatch", "dispatch"], "seen-fired, then the answer (which was told nothing)");
+});
+
+test("a reload that fails after the ask was answered is not a failed ask", async () => {
+  for (const which of ["reload", "redraw"]) {
+    const { io, log } = fakeIo({ [which]: async () => { throw new Error("network"); } });
+    assert.equal(await askOnce(io), "answered", which);
+    assert.ok(!log.some(([k, t]) => k === "dispatch" && t === "failed"), `${which}: the hold is kept and not retried as a failure`);
+  }
+  // A failed ask itself is one.
+  const { io, log } = fakeIo({ post: async () => { throw new Error("down"); } });
+  assert.equal(await askOnce(io), "failed");
+  assert.deepEqual(log.map(([k, t]) => t ?? k), ["seen-fired", "failed"]);
 });
