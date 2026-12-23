@@ -34,6 +34,58 @@ fn a_dry_run_copies_only_small_definition_files_and_stops_at_its_limits() {
     assert_eq!(none, 0);
 }
 
+fn engine_at(root: &std::path::Path) -> Engine {
+    std::fs::write(root.join("hangar.yaml"), "notifications: false\n").expect("settings");
+    Engine::builder(root).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine")
+}
+
+#[tokio::test]
+async fn a_file_that_fails_after_it_was_written_is_put_back_and_its_journal_row_goes() {
+    let home = tempfile::tempdir().expect("home");
+    let e = engine_at(home.path());
+    let path = home.path().join("note.txt");
+    std::fs::write(&path, "before\n").expect("file");
+    let note = BatchNote { batch: "b".into(), n: 1, of: 1 };
+    let row = e.journal(&note, "definition", "x", "note.txt", "Quote it".into(), vec![], "before\n", "after\n");
+    let id = row.id.clone();
+    let err = e
+        .write_journalled(row, &path, "note.txt", "before\n", "after\n", |_, _| Some("it would not load".into()))
+        .await
+        .err()
+        .expect("refused");
+    assert_eq!(err.kind, "no_load");
+    assert!(err.why.contains("was put back") && err.why.contains("Nothing was changed"), "{}", err.why);
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "before\n", "exactly as it was");
+    assert!(e.inner.store.batch_fix(&id).await.expect("read").is_none(), "no journal row for a fix that was not made");
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_put_back_is_reported_as_changed_never_as_not_applied() {
+    let home = tempfile::tempdir().expect("home");
+    let e = engine_at(home.path());
+    let path = home.path().join("note.txt");
+    std::fs::write(&path, "before\n").expect("file");
+    let note = BatchNote { batch: "b".into(), n: 1, of: 1 };
+    let row = e.journal(&note, "definition", "x", "note.txt", "Quote it".into(), vec![], "before\n", "after\n");
+    // Something else edits the file right after it was written, so the put-back is refused (it would lose that edit).
+    let edited = path.clone();
+    let (row, warning) = e
+        .write_journalled(row, &path, "note.txt", "before\n", "after\n", move |_, _| {
+            std::fs::write(&edited, "someone else\n").expect("edit");
+            Some("it would not load".into())
+        })
+        .await
+        .ok()
+        .expect("the fix was made");
+    let warning = warning.expect("said so");
+    assert!(warning.contains("could not be put back") && warning.contains("left as fixed"), "{warning}");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "someone else\n");
+    assert_eq!(e.inner.store.batch_fix(&row.id).await.expect("read").expect("kept").state, "pending", "the journal still holds it");
+    // A record that cannot be flipped says it will be finished at the next start.
+    assert!(e.finish_row("no-such-row").await.expect("said so").contains("next start"));
+    assert!(e.finish_row(&row.id).await.is_none());
+}
+
 #[test]
 fn a_changed_file_is_stale_and_any_other_failure_is_failed() {
     assert_eq!(Refusal::from(EngineError::Conflict("changed".into())).kind, "stale");
