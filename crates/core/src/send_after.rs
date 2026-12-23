@@ -162,6 +162,78 @@ pub fn add_entry(src: &str, action: &str, spec: &SendAfterSpec) -> Result<String
     crate::autopilot::add_lines(src, "send_after", action, entry_lines(action, spec), &["autopilot", "permissions"])
 }
 
+/// `src` with the `delay:` of `action`'s entry set to `secs`, and nothing else touched: the entry keeps its place, its
+/// comments and every other key (a regenerated entry could drop what Hangar does not write). Works on an entry written
+/// as lines or as one inline map.
+pub fn set_delay(src: &str, action: &str, secs: u64) -> Result<String, String> {
+    let value = crate::limits::duration_text(secs);
+    let mut lines: Vec<String> = src.lines().map(String::from).collect();
+    let start = lines
+        .iter()
+        .position(|l| l.strip_prefix("send_after").is_some_and(|r| r.starts_with(':')))
+        .ok_or("there is no `send_after:` entry")?;
+    let mut end = start + 1;
+    while end < lines.len() && (lines[end].starts_with(' ') || lines[end].starts_with('\t') || lines[end].trim().is_empty()) {
+        end += 1;
+    }
+    let head = format!("  {action}:");
+    let at = (start + 1..end).find(|&i| lines[i].starts_with(&head)).ok_or_else(|| format!("`send_after:` has no entry for `{action}`"))?;
+    // Inline: `  action: { delay: 30m, ... }`.
+    if let Some(p) = lines[at].find("delay:") {
+        let rest = &lines[at][p + "delay:".len()..];
+        let stop = rest.find([',', '}']).unwrap_or(rest.len());
+        let trail = &rest[..stop][rest[..stop].trim_end().len()..];
+        let new = format!("{} {value}{trail}{}", &lines[at][..p + "delay:".len()], &rest[stop..]);
+        lines[at] = new;
+    } else {
+        let mut stop = at + 1;
+        while stop < end && (lines[stop].starts_with("    ") || lines[stop].trim().is_empty()) {
+            stop += 1;
+        }
+        match (at + 1..stop)
+            .find(|&i| lines[i].trim_start().starts_with("delay:") && lines[i].starts_with("    ") && !lines[i].starts_with("     "))
+        {
+            Some(i) => {
+                let comment = lines[i].find(" #").map(|c| lines[i][c..].to_string()).unwrap_or_default();
+                lines[i] = format!("    delay: {value}{comment}");
+            }
+            None => lines.insert(at + 1, format!("    delay: {value}")),
+        }
+    }
+    let mut out = lines.join("\n");
+    if src.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Whether an action's send can be taken back: an agent action that sends and waits out an undo window.
+pub fn has_undo_window(a: &crate::spec::action::ActionSpec) -> bool {
+    matches!(&a.kind, crate::spec::action::ActionKind::Agent { send: Some(_), undo_secs, .. } if *undo_secs > 0)
+}
+
+/// Why an action may never be sent by a countdown, from its definition alone (and not from whether an entry exists):
+/// it must be a send an owner can take back, and one the owner's own rules allow to go unattended.
+pub fn action_barred(a: &crate::spec::action::ActionSpec, connector: Option<&crate::spec::connector::ConnectorSpec>) -> Option<String> {
+    use crate::spec::action::ActionKind;
+    if a.never_auto {
+        return Some("its action says never_auto: true".into());
+    }
+    if a.review_alone {
+        return Some("its action says review_alone: true".into());
+    }
+    if crate::batch::send_is_irreversible(a, connector) {
+        return Some("its action sends with a destructive tool of its connector".into());
+    }
+    match &a.kind {
+        ActionKind::Manual => Some("its action is carried out by hand".into()),
+        ActionKind::Agent { send: None, .. } => Some("its action can only create a draft in an outbox".into()),
+        ActionKind::Agent { undo_secs, .. } if *undo_secs > 0 => None,
+        // A send nobody can take back is never sent after a countdown nobody pressed Stop on.
+        _ => Some("its action has no undo window".into()),
+    }
+}
+
 /// Remove `action`'s entry, and `send_after:` itself when nothing is left in it.
 pub fn remove_entry(src: &str, action: &str) -> Result<String, String> {
     crate::autopilot::remove_lines(src, "send_after", action)
@@ -235,5 +307,51 @@ mod tests {
         let both = add_entry("name: D\nautopilot:\n  x:\n    undo_secs: 60\npermissions: { x: auto }\n", "note", &spec()).expect("added");
         assert!(both.find("send_after:").expect("there") > both.find("autopilot:").expect("there"));
         assert!(add_entry("name: D\nsend_after: { note: {} }\n", "x", &spec()).is_err(), "flow form is not edited");
+    }
+
+    #[test]
+    fn an_entry_keeps_its_only_for_when_written() {
+        let s = SendAfterSpec { contract: ContractSpec { only_for: vec!["digest".into()], ..spec().contract }, ..spec() };
+        let on = add_entry(FILE, "note", &s).expect("added");
+        assert!(on.contains("only_for: [digest]") || on.contains("only_for:"), "{on}");
+        assert_eq!(entry_in(&on, "note"), Some(s), "what limits the entry to an automation is not dropped by writing it");
+    }
+
+    #[test]
+    fn a_delay_is_changed_on_its_own_line_and_nothing_else_moves() {
+        let block = "name: D\nsend_after:\n  # kept since March\n  note:\n    contract:\n      max_chars: 100 # short\n    delay: 30m # half an hour\n    replies: true\npermissions: { default: approve }\n";
+        let out = set_delay(block, "note", 3600).expect("changed");
+        assert_eq!(out, block.replace("delay: 30m", "delay: 1h"), "one line changed, its comment kept");
+        assert_eq!(entry_in(&out, "note").map(|e| e.delay_secs), Some(3600));
+        // A key the entry did not write is added where the entry starts.
+        let none = "name: D\nsend_after:\n  note:\n    replies: true\n";
+        assert_eq!(set_delay(none, "note", 600).expect("added"), "name: D\nsend_after:\n  note:\n    delay: 10m\n    replies: true\n");
+        // An entry written as one inline map keeps its other keys.
+        let inline = "name: D\nsend_after:\n  a: { delay: 30m, contract: { max_chars: 9 } }\n  note: { replies: true, delay: 30m }\n";
+        let out = set_delay(inline, "note", 7200).expect("changed");
+        assert_eq!(out, inline.replace("replies: true, delay: 30m }", "replies: true, delay: 2h }"));
+        assert!(set_delay(inline, "other", 600).is_err() && set_delay("name: D\n", "note", 600).is_err());
+    }
+
+    #[test]
+    fn only_a_send_that_can_be_taken_back_may_count_down() {
+        let agent = |extra: &str| -> crate::spec::action::ActionSpec {
+            crate::yaml::from_str(&format!("name: R\ntype: agent\nconnector: g\nsend: mcp__g__reply\ninstructions: x\n{extra}"))
+                .expect("action")
+        };
+        let g: crate::spec::connector::ConnectorSpec =
+            crate::yaml::from_str("name: G\nlevels:\n  write: [mcp__g__reply]\n").expect("connector");
+        let (none, some) = (None, Some(&g));
+        assert!(action_barred(&agent("undo_secs: 30\n"), none).is_some(), "an unknown connector cannot be told to be safe");
+        assert!(action_barred(&agent("undo_secs: 30\n"), some).is_none());
+        assert!(has_undo_window(&agent("undo_secs: 30\n")) && !has_undo_window(&agent("undo_secs: 0\n")));
+        assert!(action_barred(&agent("undo_secs: 0\n"), some).is_some_and(|w| w.contains("no undo window")));
+        assert!(action_barred(&agent("undo_secs: 30\nnever_auto: true\n"), some).is_some());
+        assert!(action_barred(&agent("undo_secs: 30\nreview_alone: true\n"), some).is_some());
+        let command: crate::spec::action::ActionSpec =
+            crate::yaml::from_str("name: C\ntype: command\ncommand: [\"echo\"]\n").expect("action");
+        assert!(action_barred(&command, None).is_some_and(|w| w.contains("no undo window")), "a command cannot be taken back");
+        let manual: crate::spec::action::ActionSpec = crate::yaml::from_str("name: M\ntype: manual\n").expect("action");
+        assert!(action_barred(&manual, None).is_some());
     }
 }

@@ -184,10 +184,21 @@ pub async fn stop_countdown(State(e): State<Engine>, Path(id): Path<String>) -> 
     Ok(Json(e.stop_countdown(&id).await?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeenBody {
+    /// The fingerprint of the draft as the page drew it: a draft that is not that any more was not what was shown.
+    seen: String,
+}
+
 /// The owner opened the draft where its countdown and Stop are on the page (#75): that is when a countdown can start.
-pub async fn seen(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<serde_json::Value> {
-    e.note_seen_in_inbox(&id).await?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+/// It names what was drawn, and answers whether it started and, when not, why and until when.
+pub async fn seen(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    Json(b): Json<SeenBody>,
+) -> ApiResult<hangar_engine::send_after::SeenAnswer> {
+    Ok(Json(e.note_seen_in_inbox(&id, &b.seen).await?))
 }
 
 /// Skip the rest of the undo window.

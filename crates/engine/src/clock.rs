@@ -50,6 +50,8 @@ struct Manual {
     start: DateTime<Utc>,
     /// How far it has been advanced.
     advanced: Mutex<Duration>,
+    /// Time only the monotonic reading has passed (a stalled scheduler, a wall clock stepped back): a test hook.
+    mono_skew: Mutex<Duration>,
     /// Woken on every advance, so sleepers look again.
     moved: Notify,
     /// Woken when a timer starts waiting (see [`Clock::until_timers`]).
@@ -61,6 +63,10 @@ struct Manual {
 impl Manual {
     fn elapsed(&self) -> Duration {
         *self.advanced.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn mono_elapsed(&self) -> Duration {
+        self.elapsed().saturating_add(*self.mono_skew.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -105,6 +111,7 @@ impl Clock {
         Clock(Arc::new(Kind::Manual(Manual {
             start,
             advanced: Mutex::new(Duration::ZERO),
+            mono_skew: Mutex::new(Duration::ZERO),
             moved: Notify::new(),
             waiting: Notify::new(),
             sleepers: Mutex::new(0),
@@ -143,7 +150,7 @@ impl Clock {
     pub fn mono(&self) -> Mono {
         match &*self.0 {
             Kind::System { started } => Mono(started.elapsed()),
-            Kind::Manual(m) => Mono(m.elapsed()),
+            Kind::Manual(m) => Mono(m.mono_elapsed()),
         }
     }
 
@@ -176,6 +183,15 @@ impl Clock {
 
     /// Move a manual clock forward and wake every timer that is now due. The system clock
     /// cannot be moved, so this does nothing on it.
+    /// Move only the monotonic reading, as a scheduler that stalled or a wall clock stepped back would: the wall time and
+    /// every timer stay where they are. For tests of what the monotonic clock catches that the wall clock does not.
+    pub fn advance_mono_only(&self, d: Duration) {
+        if let Kind::Manual(m) = &*self.0 {
+            let mut s = m.mono_skew.lock().unwrap_or_else(PoisonError::into_inner);
+            *s = s.saturating_add(d);
+        }
+    }
+
     pub fn advance(&self, d: Duration) {
         if let Kind::Manual(m) = &*self.0 {
             let mut a = m.advanced.lock().unwrap_or_else(PoisonError::into_inner);

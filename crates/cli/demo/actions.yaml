@@ -39,19 +39,25 @@ digest-note:
 
 status-post:
   name: Status post
-  description: The week's status line, posted to the team's status file by a command.
-  type: command
-  command: [sh, -c, "cat > /dev/null && echo posted", "{target}"]
-  stdin: body
+  description: The week's status line, sent to the team through Gmail; Send waits half a minute so you can undo.
+  type: agent
+  connector: gmail
+  send: mcp__claude_ai_Gmail__reply
+  destination: [threadId]
+  instructions: "Reply in the thread with the body as plain text."
+  undo_secs: 30
   contract:
     targets: ["#status"]
     max_chars: 600
 status-note:
   name: Status note
-  description: A short note to the team's status file, posted by a command.
-  type: command
-  command: [sh, -c, "cat > /dev/null && echo posted", "{target}"]
-  stdin: body
+  description: A short note to the team, sent through Gmail; Send waits half a minute so you can undo.
+  type: agent
+  connector: gmail
+  send: mcp__claude_ai_Gmail__reply
+  destination: [threadId]
+  instructions: "Reply in the thread with the body as plain text."
+  undo_secs: 30
   contract:
     targets: ["#status"]
     max_chars: 600

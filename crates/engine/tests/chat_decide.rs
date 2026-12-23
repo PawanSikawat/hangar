@@ -2231,7 +2231,12 @@ async fn the_inbox_lists_only_live_offers_as_offered() {
 async fn countdown_home() -> H {
     harness_clock(
         |r| {
-            write(r, "actions.yaml", "log:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat > /dev/null && echo logged']\n  stdin: body\n");
+            write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n");
+            write(
+                r,
+                "actions.yaml",
+                "log:\n  name: Log\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  destination: [thread_id]\n  undo_secs: 3600\n  instructions: Reply.\n",
+            );
             write(
                 r,
                 "automations/vote/automation.yaml",
@@ -2374,7 +2379,7 @@ async fn a_send_nobody_stopped_says_so_in_the_chat_message() {
         sent += h.e.pass_countdowns().await;
     }
     assert_eq!(sent, 1);
-    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Sent);
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Sending, "it waits out its undo window");
     until(|| {
         h.fake.calls("editMessageText").iter().any(|c| c.body["text"].as_str().unwrap_or_default().contains("sent, nobody stopped it"))
     })
@@ -2423,4 +2428,55 @@ async fn an_offer_with_a_live_countdown_is_replaced_when_its_buttons_would_expir
     tg_press(&h, 1, OWNER, OWNER, &tg_buttons(&fresh)[0].1);
     until(|| !h.fake.calls("answerCallbackQuery").is_empty()).await;
     assert_eq!(answer_to(&h, "cq1"), "Stopped. It waits for you in Hangar.");
+}
+
+#[tokio::test]
+async fn a_message_that_cuts_the_text_off_carries_no_stop_and_starts_nothing_until_the_inbox_shows_all_of_it() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    let long = "word ".repeat(2000);
+    let d = propose_log(&h, &long).await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    let sent = h.fake.calls("sendMessage").remove(0);
+    let text = sent.body["text"].as_str().unwrap_or_default().to_string();
+    // The owner read only part of it: no Stop, no countdown note, and nothing counts.
+    assert_eq!(tg_buttons(&sent).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Reject"], "{text}");
+    assert!(!text.contains("Send unless you stop it") && !text.contains("Press Stop"), "{text}");
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("a countdown");
+    assert_eq!((c.state.as_str(), c.delivered_at), ("awaiting", None));
+    for _ in 0..240 {
+        h.clock.advance(Duration::from_secs(30));
+        h.e.pass_countdowns().await;
+    }
+    assert_eq!(h.e.store().countdown(&d.id).await.expect("read").map(|c| c.state).as_deref(), Some("awaiting"));
+    // Opened in the Inbox, which shows all of it, it starts.
+    let draft = h.e.store().get_draft(&d.id).await.expect("draft");
+    let seen = h.e.draft_seen(&draft).await;
+    assert!(h.e.note_seen_in_inbox(&d.id, &seen).await.expect("opened").started);
+}
+
+#[tokio::test]
+async fn a_stop_pressed_on_a_countdown_that_was_told_but_could_not_count_yet_ends_it() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    // This computer is in its quiet hours: the chat is told (Telegram has none), and the countdown waits.
+    let around = hangar_engine::quiet::window_around(chrono::Local::now(), chrono::Duration::hours(0), chrono::Duration::hours(3));
+    h.e.set_alert_quiet(None, around).await.expect("quiet hours");
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    let sent = h.fake.calls("sendMessage").remove(0);
+    let stop = tg_buttons(&sent).remove(0);
+    assert_eq!(stop.0, "Stop");
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("a countdown");
+    assert!((c.state.as_str(), c.delivered_at.is_some()) == ("awaiting", true), "{c:?}");
+    tg_press(&h, 1, OWNER, OWNER, &stop.1);
+    until(|| !h.fake.calls("answerCallbackQuery").is_empty()).await;
+    assert_eq!(answer_to(&h, "cq1"), "Stopped. It waits for you in Hangar.");
+    assert_eq!(h.e.store().countdown(&d.id).await.expect("read").map(|c| c.state).as_deref(), Some("stopped"));
+    // The window ends: nothing is sent.
+    for _ in 0..(5 * 120) {
+        h.clock.advance(Duration::from_secs(30));
+        h.e.pass_countdowns().await;
+    }
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
 }

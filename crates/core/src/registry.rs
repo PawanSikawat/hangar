@@ -272,8 +272,13 @@ impl Registry {
                 }
             }
             for action in a.spec.send_after.keys() {
-                if !self.actions.contains_key(action) {
-                    push(format!("send_after names action `{action}`, which is not in actions.yaml"));
+                match self.actions.get(action) {
+                    None => push(format!("send_after names action `{action}`, which is not in actions.yaml")),
+                    // A countdown sends what nobody pressed Stop on: only a send the owner can take back.
+                    Some(x) if !crate::send_after::has_undo_window(x) => {
+                        push(format!("send_after names action `{action}`, which has no undo window: its drafts never count down"));
+                    }
+                    Some(_) => {}
                 }
             }
             if let Some(rb) = &a.spec.runbook {

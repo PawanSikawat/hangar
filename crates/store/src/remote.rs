@@ -315,6 +315,16 @@ impl Store {
         .await
     }
 
+    /// Open offers whose buttons run out by `before`.
+    pub async fn open_offers_expiring(&self, before: DateTime<Utc>) -> Result<Vec<Offer>> {
+        self.call(move |c| {
+            let mut q =
+                c.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE state = 'open' AND message_ref != '' AND expires_at <= ?1"))?;
+            Ok(q.query_map(params![before], offer)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     /// The offers of a draft, newest first.
     pub async fn offers_for(&self, draft_id: &str) -> Result<Vec<Offer>> {
         let id = draft_id.to_string();

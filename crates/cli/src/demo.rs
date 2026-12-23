@@ -393,7 +393,8 @@ async fn delayed_send(engine: &Engine) -> Result<()> {
             engine.register_countdown(&waiting).await;
             // The first was opened in the Inbox, which started it; the second has not been seen yet.
             if subject == "Status, this week" {
-                engine.note_delivered(&waiting.id, "inbox").await;
+                let seen = engine.draft_seen(&waiting).await;
+                engine.note_delivered(&waiting.id, "inbox", Some(&seen)).await;
             }
         }
     }

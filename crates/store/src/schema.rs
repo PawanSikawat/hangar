@@ -689,6 +689,7 @@ const MIGRATIONS: &[&str] = &[
         created_at     TEXT NOT NULL,
         delivered_at   TEXT,
         delivered_via  TEXT,
+        delivered_seen TEXT,
         started_at     TEXT,
         seen           TEXT,
         due_at         TEXT,

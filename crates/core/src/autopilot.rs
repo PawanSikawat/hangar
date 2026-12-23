@@ -345,6 +345,9 @@ pub(crate) fn contract_lines(c: &ContractSpec) -> Vec<String> {
     if !c.must_not_contain.is_empty() {
         rules.push(format!("      must_not_contain: {}", list(&c.must_not_contain)));
     }
+    if !c.only_for.is_empty() {
+        rules.push(format!("      only_for: {}", list(&c.only_for)));
+    }
     let mut v = Vec::new();
     if !rules.is_empty() {
         v.push("    contract:".to_string());

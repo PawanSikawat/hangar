@@ -486,20 +486,28 @@ impl<S: crate::Scope> Engine<S> {
         let base = self.alert_base();
         let limit = if channel == ChannelKind::Slack { remote::SLACK_LIMIT } else { remote::TELEGRAM_LIMIT };
         // A draft with a live countdown says what silence does and carries a Stop (#75).
-        let countdown = store.countdown(draft_id).await?.filter(|c| matches!(c.state.as_str(), "awaiting" | "running" | "paused"));
+        let mut countdown = store.countdown(draft_id).await?.filter(|c| matches!(c.state.as_str(), "awaiting" | "running" | "paused"));
         let delay = countdown.as_ref().map(|c| hangar_core::limits::duration_words(c.delay_secs));
-        let m = remote::message_with(&d, &name, &base, limit, delay.as_deref());
+        let mut m = remote::message_with(&d, &name, &base, limit, delay.as_deref());
+        // A message that cuts the text off was only partly read: it carries no Stop and no countdown note, and starts
+        // nothing; opening the draft in the Inbox (which shows all of it) does.
+        if countdown.is_some() && m.truncated {
+            countdown = None;
+            m = remote::message(&d, &name, &base, limit);
+        }
         let link = format!("{}/#/inbox/{}", base.trim_end_matches('/'), d.id);
         let chat = self.chat_target(&ch);
-        let result =
-            self.post_offer(&ch, channel, &d.id, self.draft_seen(&d).await, chat, &m, m.truncated, countdown.is_some(), &link).await;
+        let shown = self.draft_seen(&d).await;
+        let result = self.post_offer(&ch, channel, &d.id, shown.clone(), chat, &m, m.truncated, countdown.is_some(), &link).await;
         match result {
             // Another caller holds the claim (it posts, or its own failure falls back to the alert).
             Ok(Posted::Lost) => Ok(Offered::Lost),
             Ok(Posted::Changed) => Ok(Offered::Changed),
             Ok(Posted::Sent) => {
-                // The chat accepted the offer: the owner was told (#75).
-                self.note_delivered(draft_id, channel.as_str()).await;
+                // The chat accepted an offer that names the delay and carries Stop, as the draft was then: that is what was shown.
+                if countdown.is_some() {
+                    self.note_delivered(draft_id, channel.as_str(), Some(&shown)).await;
+                }
                 self.close_if_decided_meanwhile(draft_id).await;
                 self.friction_notification(channel.as_str(), AlertKind::Approval.as_str(), Some(&format!("inbox/{}", d.id)), false);
                 self.audit(
@@ -570,6 +578,17 @@ impl<S: crate::Scope> Engine<S> {
         if let Err(e) = self.chat_edit(ch, o, text).await {
             tracing::warn!("could not edit an offer's message in {channel}: {e}");
         }
+    }
+
+    /// Whether an offer of this draft that its buttons can still answer is open in a chat set up as it is now.
+    pub(crate) async fn has_live_offer(&self, draft_id: &str) -> bool {
+        let Ok(offers) = self.inner.store.offers_for(draft_id).await else { return false };
+        let Ok(settings) = self.alert_settings() else { return false };
+        let now = self.now();
+        offers.iter().any(|o| {
+            settings.channels.get(&o.channel).is_some_and(|ch| o.is_live(o.channel, &self.chat_target(ch), &self.chat_config(ch), now))
+                && !o.message_ref.is_empty()
+        })
     }
 
     /// A decision was undone: the messages that said it was decided say it was
@@ -913,6 +932,7 @@ impl<S: crate::Scope> Engine<S> {
     /// offers are forgotten. Run from the scheduler's tick.
     pub async fn remote_upkeep(&self) {
         let now = self.now();
+        self.replace_expiring_stops(now).await;
         if let Ok(expired) = self.inner.store.expire_offers(now).await
             && !expired.is_empty()
             && let Ok(settings) = self.alert_settings()
@@ -939,6 +959,28 @@ impl<S: crate::Scope> Engine<S> {
         }
         self.sweep_abandoned_claims(now).await;
         let _ = self.inner.store.prune_offers(now - chrono::Duration::days(KEEP_OFFERS_DAYS)).await;
+    }
+
+    /// An offer whose draft has a live countdown is replaced before its buttons run out, so its Stop is never dead while
+    /// the countdown counts (a delay can be a day, as long as an offer lasts): the old message says so and a fresh one is
+    /// posted. When no fresh one can be (quiet hours, a failing chat), the countdown pauses by itself until a Stop is live.
+    async fn replace_expiring_stops(&self, now: chrono::DateTime<Utc>) {
+        let tick = i64::try_from(self.registry().settings.tick_secs).unwrap_or(15);
+        let margin = chrono::Duration::minutes(10).max(chrono::Duration::seconds(tick * 4));
+        let Ok(expiring) = self.inner.store.open_offers_expiring(now + margin).await else { return };
+        for o in expiring {
+            let live = matches!(
+                self.inner.store.countdown(&o.draft_id).await,
+                Ok(Some(c)) if matches!(c.state.as_str(), "awaiting" | "running" | "paused")
+            );
+            if !live || !self.inner.store.finish_offer(&o.id).await.unwrap_or(false) {
+                continue;
+            }
+            if let Some(ch) = self.alert_settings().ok().and_then(|s| s.channels.get(&o.channel).cloned()) {
+                let _ = self.chat_edit(&ch, &o, "Hangar: these buttons are about to expire; a fresh message follows.").await;
+            }
+            let _ = self.offer_remote(&o.draft_id, o.channel, now, Fallback::Held).await;
+        }
     }
 
     /// Finish the notifications of offers whose holder died between claiming and posting: the claim is taken

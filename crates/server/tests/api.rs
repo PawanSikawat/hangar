@@ -2086,7 +2086,18 @@ async fn an_earned_autopilot_is_offered_accepted_and_switched_back_through_the_a
 
 #[tokio::test]
 async fn a_draft_shows_its_countdown_outside_its_seen_and_stop_is_one_safe_route() {
-    let a = app_with("log:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat >> HOME/out.log && echo logged']\n  stdin: body\n");
+    let a = app_with("");
+    // A countdown sends only what can be taken back: an agent action with an undo window.
+    write(
+        a._home.path(),
+        "actions.yaml",
+        "log:\n  name: Log\n  type: agent\n  connector: gmail\n  send: mcp__gmail__reply\n  destination: [thread_id]\n  undo_secs: 60\n  instructions: Reply.\n",
+    );
+    write(
+        a._home.path(),
+        "connectors.yaml",
+        "gmail:\n  name: Gmail\n  levels: { read: [mcp__gmail__search], write: [mcp__gmail__reply] }\n",
+    );
     write(
         a._home.path(),
         "automations/vote/automation.yaml",
@@ -2105,7 +2116,11 @@ async fn a_draft_shows_its_countdown_outside_its_seen_and_stop_is_one_safe_route
     assert_eq!(draft(&a.get("/api/drafts?status=pending").await, &plain.id)["countdown"], Value::Null, "a draft with none says none");
     // Opened in the Inbox: that starts it, and the page reads when it sends. The countdown is not part of what a decision names.
     let (st, _) = a.send("POST", &format!("/api/drafts/{}/seen", d.id), None).await;
-    assert_eq!(st, StatusCode::OK);
+    assert!(st.is_client_error(), "a page that names nothing it drew starts nothing");
+    let (st, stale) = a.send("POST", &format!("/api/drafts/{}/seen", d.id), Some(json!({ "seen": "stale" }))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "a draft that is not what the page drew starts nothing: {stale}");
+    let (st, answer) = a.send("POST", &format!("/api/drafts/{}/seen", d.id), Some(json!({ "seen": before["seen"] }))).await;
+    assert_eq!((st, answer["started"].as_bool()), (StatusCode::OK, Some(true)), "{answer}");
     let running = draft(&a.get("/api/drafts?status=pending").await, &d.id);
     assert_eq!(running["countdown"]["state"], "running");
     assert_eq!((running["countdown"]["delay"].as_str(), running["countdown"]["delivered_via"].as_str()), (Some("30 min"), Some("inbox")));
@@ -2130,7 +2145,7 @@ async fn a_draft_shows_its_countdown_outside_its_seen_and_stop_is_one_safe_route
     assert_eq!(st, StatusCode::CONFLICT, "{none}");
     // The owner's approval still names what was seen, and sends it.
     let (st, done) = a.send("POST", &format!("/api/drafts/{}/approve", d.id), None).await;
-    assert_eq!((st, done["status"].as_str()), (StatusCode::OK, Some("sent")), "{done}");
+    assert_eq!((st, done["status"].as_str()), (StatusCode::OK, Some("sending")), "{done}");
     // An offer that is not there has no delay to pick.
     let (st, _) = a.send("POST", "/api/suggestions/nope/delay", Some(json!({ "delay_secs": 600 }))).await;
     assert_eq!(st, StatusCode::NOT_FOUND);

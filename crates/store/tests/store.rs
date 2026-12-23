@@ -1029,8 +1029,8 @@ async fn a_countdown_moves_by_compare_and_set_and_is_one_per_draft() {
     // It cannot start before a notification reached the owner.
     let due = t0 + Duration::seconds(1800);
     assert!(!s.start_countdown("d1", "seen", t0, due).await.expect("start"));
-    assert!(s.note_countdown_delivered("d1", t0, "telegram").await.expect("delivered"));
-    assert!(!s.note_countdown_delivered("d1", t0 + Duration::seconds(5), "macos").await.expect("second"), "the first is kept");
+    assert!(s.note_countdown_delivered("d1", t0, "telegram", None).await.expect("delivered"));
+    assert!(!s.note_countdown_delivered("d1", t0 + Duration::seconds(5), "macos", None).await.expect("second"), "the first is kept");
     assert!(s.start_countdown("d1", "seen", t0, due).await.expect("start"));
     assert!(!s.start_countdown("d1", "seen", t0, due).await.expect("twice"));
     assert!(s.touch_countdown("d1", t0 + Duration::seconds(10)).await.expect("touch"));
@@ -1059,12 +1059,21 @@ async fn a_countdown_moves_by_compare_and_set_and_is_one_per_draft() {
     // A send that went back to the Inbox another way is closed, so no later undo is taken for the countdown's.
     s.add_countdown("d3", "vote", "reply", 60, t0).await.expect("added");
     assert!(!s.close_sent_countdown("d3", "back", t1).await.expect("not sent"));
-    s.note_countdown_delivered("d3", t0, "inbox").await.expect("seen");
+    s.note_countdown_delivered("d3", t0, "inbox", None).await.expect("seen");
     s.start_countdown("d3", "seen", t0, t0 + Duration::seconds(60)).await.expect("started");
     assert!(s.claim_countdown_fire("d3", t0 + Duration::seconds(60)).await.expect("claimed"));
     assert!(s.countdown_undone("d3").await.expect("an undo that lands on a send still firing is the countdown's"));
+    let d3 = s.countdown("d3").await.expect("read").expect("row");
+    assert!((d3.state.as_str(), d3.ended_at.is_some()) == ("undone", true), "it went, so it has an end and counts as sent");
+    // A send that went back to the Inbox while it was still firing is closed too (the claim may not have been settled yet).
+    s.add_countdown("d5", "vote", "reply", 60, t0).await.expect("added");
+    s.note_countdown_delivered("d5", t0, "inbox", None).await.expect("seen");
+    s.start_countdown("d5", "seen", t0, t0 + Duration::seconds(60)).await.expect("started");
+    assert!(s.claim_countdown_fire("d5", t0 + Duration::seconds(60)).await.expect("claimed"));
+    assert!(s.close_sent_countdown("d5", "back", t1).await.expect("closed while firing"));
+    assert_eq!(s.countdown("d5").await.expect("read").map(|c| c.state).as_deref(), Some("returned"));
     s.add_countdown("d4", "vote", "reply", 60, t0).await.expect("added");
-    s.note_countdown_delivered("d4", t0, "inbox").await.expect("seen");
+    s.note_countdown_delivered("d4", t0, "inbox", None).await.expect("seen");
     s.start_countdown("d4", "seen", t0, t0 + Duration::seconds(60)).await.expect("started");
     s.claim_countdown_fire("d4", t0 + Duration::seconds(60)).await.expect("claimed");
     s.end_countdown_firing("d4", "sent", None, t1).await.expect("sent");
@@ -1074,7 +1083,7 @@ async fn a_countdown_moves_by_compare_and_set_and_is_one_per_draft() {
     // Stopped while counting.
     s.add_countdown("d2", "vote", "reply", 60, t0).await.expect("added");
     assert!(s.end_countdown_waiting("d2", "stopped", Some("you stopped it"), t1).await.expect("stop"));
-    assert_eq!(s.countdown_counts("vote", "reply", t0).await.expect("counts"), (1, 1));
+    assert_eq!(s.countdown_counts("vote", "reply", t0).await.expect("counts"), (2, 1), "d3's send went, d2 was stopped");
     assert!(s.live_countdowns().await.expect("live").is_empty());
     let listed = s.countdowns_of(vec!["d1".into(), "d2".into(), "nope".into()]).await.expect("list");
     assert_eq!(listed.len(), 2);

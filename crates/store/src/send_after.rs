@@ -27,6 +27,8 @@ pub struct Countdown {
     /// When a notification first reached the owner, and through which channel (`macos` is this computer).
     pub delivered_at: Option<DateTime<Utc>>,
     pub delivered_via: Option<String>,
+    /// The draft's `seen` fingerprint when it was shown: a countdown starts only on a draft that still matches it.
+    pub delivered_seen: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
     /// The draft's `seen` fingerprint when it started: what the owner could see from then on.
     pub seen: Option<String>,
@@ -58,6 +60,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Countdown> {
         created_at: r.get("created_at")?,
         delivered_at: r.get("delivered_at")?,
         delivered_via: r.get("delivered_via")?,
+        delivered_seen: r.get("delivered_seen")?,
         started_at: r.get("started_at")?,
         seen: r.get("seen")?,
         due_at: r.get("due_at")?,
@@ -132,15 +135,42 @@ impl Store {
     }
 
     /// A notification reached the owner: the first one is kept. True when this call set it.
-    pub async fn note_countdown_delivered(&self, draft_id: &str, at: DateTime<Utc>, via: &str) -> Result<bool> {
-        let (d, v) = (draft_id.to_string(), via.to_string());
+    pub async fn note_countdown_delivered(&self, draft_id: &str, at: DateTime<Utc>, via: &str, seen: Option<&str>) -> Result<bool> {
+        let (d, v, s) = (draft_id.to_string(), via.to_string(), seen.map(str::to_string));
         self.call(move |c| {
             let n = c.execute(
-                "UPDATE send_countdowns SET delivered_at = ?2, delivered_via = ?3
+                "UPDATE send_countdowns SET delivered_at = ?2, delivered_via = ?3, delivered_seen = ?4
                   WHERE draft_id = ?1 AND state = 'awaiting' AND delivered_at IS NULL",
-                params![d, at, v],
+                params![d, at, v, s],
             )?;
             Ok(n == 1)
+        })
+        .await
+    }
+
+    /// What was shown is not what the draft is any more: forget the showing, so the countdown waits for a fresh open or
+    /// offer. True when this call cleared it.
+    pub async fn clear_countdown_delivery(&self, draft_id: &str) -> Result<bool> {
+        let d = draft_id.to_string();
+        self.call(move |c| {
+            Ok(c.execute(
+                "UPDATE send_countdowns SET delivered_at = NULL, delivered_via = NULL, delivered_seen = NULL
+                  WHERE draft_id = ?1 AND state = 'awaiting' AND delivered_at IS NOT NULL",
+                params![d],
+            )? == 1)
+        })
+        .await
+    }
+
+    /// The owner opened the draft in the Inbox while a countdown whose chat Stop is gone waits: the Inbox is its Stop now.
+    pub async fn rehome_countdown_to_inbox(&self, draft_id: &str, seen: &str) -> Result<bool> {
+        let (d, s) = (draft_id.to_string(), seen.to_string());
+        self.call(move |c| {
+            Ok(c.execute(
+                "UPDATE send_countdowns SET delivered_via = 'inbox', delivered_seen = ?2
+                  WHERE draft_id = ?1 AND state IN ('running', 'paused') AND delivered_via IS NOT 'inbox'",
+                params![d, s],
+            )? == 1)
         })
         .await
     }
@@ -239,10 +269,12 @@ impl Store {
 
     /// The owner undid a send this countdown made: `sent` -> `undone`. True when this call did.
     pub async fn countdown_undone(&self, draft_id: &str) -> Result<bool> {
-        let d = draft_id.to_string();
+        let (d, now) = (draft_id.to_string(), self.now());
         self.call(move |c| {
-            Ok(c.execute("UPDATE send_countdowns SET state = 'undone' WHERE draft_id = ?1 AND state IN ('sent', 'firing')", params![d])?
-                == 1)
+            Ok(c.execute(
+                "UPDATE send_countdowns SET state = 'undone', ended_at = COALESCE(ended_at, ?2) WHERE draft_id = ?1 AND state IN ('sent', 'firing')",
+                params![d, now],
+            )? == 1)
         })
         .await
     }
@@ -253,7 +285,7 @@ impl Store {
         let (d, w) = (draft_id.to_string(), why.to_string());
         self.call(move |c| {
             Ok(c.execute(
-                "UPDATE send_countdowns SET state = 'returned', why = ?2, ended_at = ?3 WHERE draft_id = ?1 AND state = 'sent'",
+                "UPDATE send_countdowns SET state = 'returned', why = ?2, ended_at = ?3 WHERE draft_id = ?1 AND state IN ('sent', 'firing')",
                 params![d, w, now],
             )? == 1)
         })
