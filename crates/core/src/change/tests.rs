@@ -799,3 +799,32 @@ fn the_front_matter_closes_where_every_reader_closes_it() {
     let p = build(&answer(skill_with("---\nname: x\n---\n")), &files(), &[], "x").expect("builds");
     assert_eq!(p.changes.len(), 1, "{:?}", p.notes);
 }
+
+#[test]
+fn a_flipped_catch_up_needs_the_owners_words_and_the_tick_names_every_changed_leaf() {
+    let w = |from: &str, to: &str| widening(&spec(&format!("{YAML}{from}")), &spec(&format!("{YAML}{to}")));
+    let trig = |cron: &str, catch: &str| format!("trigger: {{ type: schedule, cron: \"{cron}\", catch_up: {catch} }}\n");
+    // Only the catch-up flips: the old tick text cut or skipped it.
+    let flip = w(&trig("0 9 * * *", "skip"), &trig("0 9 * * *", "all"));
+    assert_eq!(flip.len(), 1, "{flip:?}");
+    assert!(flip[0].value.contains("all"), "{flip:?}");
+    assert!(!widen::owner_covers(&flip[0].value, &widen::tokens("run it every morning")));
+    assert!(widen::owner_covers(&flip[0].value, &widen::tokens("catch up on all the missed runs")));
+    // A long change keeps every leaf in the tick text, none cut.
+    let both = w(&trig("0 9 * * *", "skip"), &trig("0 7 * * *", "all"));
+    let words = &both[0].words;
+    assert!(words.contains("trigger.cron: 0 9 * * * → 0 7 * * *") && words.contains("trigger.catch_up: skip → all"), "{words}");
+    assert!(!words.contains('…'));
+}
+
+#[test]
+fn removing_a_limit_is_the_owners_only_if_their_sentence_says_so() {
+    let w = |from: &str, to: &str| widening(&spec(&format!("{YAML}{from}")), &spec(&format!("{YAML}{to}")));
+    let gone = w("budget: { monthly_usd: 5 }\n", "");
+    assert_eq!(gone[0].value, "removed budget.monthly_usd", "{gone:?}");
+    let covers = |t: &str| widen::owner_covers(&gone[0].value, &widen::tokens(t));
+    // The old value is not the owner's word for taking the cap away.
+    assert!(!covers("show the top 5 PRs") && !covers("keep it to 5"));
+    assert!(covers("remove the cap") && covers("no limit please"));
+    assert!(!widen::owner_covers("removed x", &widen::tokens("")));
+}

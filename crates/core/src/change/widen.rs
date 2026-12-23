@@ -119,8 +119,7 @@ fn show(v: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() > 60 { format!("{}…", one.chars().take(59).collect::<String>()) } else { one }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The items of an array that are in `a` and not in `b`, as one string, when they are plain strings.
@@ -131,7 +130,9 @@ fn string_items(a: &Value, b: &Value) -> Option<String> {
 }
 
 /// Leaf keys that only name a kind and carry no choice of the owner's.
-const STRUCTURAL: &[&str] = &["type", "catch_up", "first_poll"];
+const STRUCTURAL: &[&str] = &["type"];
+/// Leaf keys that are structure when a trigger is new (their default comes with it) but a choice when flipped.
+const DEFAULTED: &[&str] = &["catch_up", "first_poll"];
 
 /// What a scalar leaf adds, as words the owner could have written: a cron schedule is its non-zero, non-wildcard fields.
 fn scalar_words(key: &str, v: &Value) -> String {
@@ -144,18 +145,40 @@ fn scalar_words(key: &str, v: &Value) -> String {
     }
 }
 
-/// The scalar leaves that differ (the new value, or the old one for a leaf that was taken away).
-fn changed_leaves(key: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+/// One scalar leaf that differs: its dotted path, what it was and what it is.
+struct Leaf {
+    path: String,
+    old: Value,
+    new: Value,
+}
+
+impl Leaf {
+    /// What the owner must have said: the new value, or `removed <path>` for a leaf taken away (its old value is not theirs).
+    fn payload(&self) -> String {
+        if self.new.is_null() {
+            return format!("removed {}", self.path);
+        }
+        scalar_words(self.path.rsplit('.').next().unwrap_or(&self.path), &self.new)
+    }
+}
+
+/// The scalar leaves that differ, each with its path.
+fn changed_leaves(path: &str, a: &Value, b: &Value, out: &mut Vec<Leaf>) {
     let object = |v: &Value| v.as_object().cloned().unwrap_or_default();
     match (a, b) {
         (Value::Object(_), _) | (_, Value::Object(_)) => {
             let (x, y) = (object(a), object(b));
             let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
             for k in keys.into_iter().filter(|k| !STRUCTURAL.contains(&k.as_str())) {
-                changed_leaves(k, x.get(k).unwrap_or(&Value::Null), y.get(k).unwrap_or(&Value::Null), out);
+                let (old, new) = (x.get(k).unwrap_or(&Value::Null), y.get(k).unwrap_or(&Value::Null));
+                // A default that arrives with a new trigger is structure; a flip of one that was there is the owner's choice.
+                if DEFAULTED.contains(&k.as_str()) && old.is_null() {
+                    continue;
+                }
+                changed_leaves(&format!("{path}.{k}"), old, new, out);
             }
         }
-        _ if a != b => out.push(scalar_words(key, if b.is_null() { a } else { b })),
+        _ if a != b => out.push(Leaf { path: path.to_string(), old: a.clone(), new: b.clone() }),
         _ => {}
     }
 }
@@ -174,12 +197,19 @@ fn settings(old: &AutomationSpec, new: &AutomationSpec, out: &mut Vec<Widen>) {
             continue;
         }
         // A list of names (skills, guidelines, knowledge): the payload is what was added, or what was taken away.
-        let payload = string_items(&b, &a).filter(|s| !s.is_empty()).or_else(|| string_items(&a, &b)).unwrap_or_else(|| {
-            let mut leaves = Vec::new();
-            changed_leaves(path, &a, &b, &mut leaves);
-            leaves.join(" ")
-        });
-        out.push(Widen::new("setting", path.as_str(), payload, format!("change {path}: {} → {}", show(&a), show(&b))));
+        let mut leaves = Vec::new();
+        changed_leaves(path, &a, &b, &mut leaves);
+        let payload = string_items(&b, &a)
+            .filter(|s| !s.is_empty())
+            .or_else(|| string_items(&a, &b))
+            .unwrap_or_else(|| leaves.iter().map(Leaf::payload).collect::<Vec<_>>().join(" "));
+        // The tick names every changed leaf, whole: the owner sees what they are agreeing to, not a cut.
+        let what = match leaves.as_slice() {
+            [one] if one.path == *path => format!("{} → {}", show(&one.old), show(&one.new)),
+            [] => format!("{} → {}", show(&a), show(&b)),
+            _ => leaves.iter().map(|l| format!("{}: {} → {}", l.path, show(&l.old), show(&l.new))).collect::<Vec<_>>().join("; "),
+        };
+        out.push(Widen::new("setting", path.as_str(), payload, format!("change {path}: {what}")));
     }
 }
 
@@ -320,11 +350,29 @@ pub fn tokens(text: &str) -> BTreeSet<String> {
     out
 }
 
+/// Words with which an owner asks for a limit, a cap or a setting to be taken away.
+const REMOVAL: &[&str] = &["remove", "removed", "removing", "delete", "deleted", "drop", "unlimited", "no", "without", "disable", "stop"];
+
 /// Whether every token of the added `payload` is in the owner's own words (`owner`: their sentence and what they typed
 /// in their decisions). An empty payload is never covered: Hangar cannot tell what it adds.
 pub fn owner_covers(payload: &str, owner: &BTreeSet<String>) -> bool {
-    let want: Vec<String> = payload.split_whitespace().map(norm).filter(|t| !t.is_empty()).collect();
-    !want.is_empty() && want.iter().all(|t| owner.contains(t))
+    let mut want = Vec::new();
+    let mut words = payload.split_whitespace();
+    let mut removal = false;
+    while let Some(w) = words.next() {
+        // `removed <path>`: a taking-away is the owner's only if they said so; the old value they cap is not their word.
+        if w == "removed" {
+            removal = true;
+            words.next();
+            continue;
+        }
+        let t = norm(w);
+        if !t.is_empty() {
+            want.push(t);
+        }
+    }
+    let said_removal = !removal || REMOVAL.iter().any(|w| owner.contains(*w));
+    (!want.is_empty() || removal) && said_removal && want.iter().all(|t| owner.contains(t))
 }
 
 /// Windows of `n` characters of `text` read as words in lowercase.
