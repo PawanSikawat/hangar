@@ -124,6 +124,15 @@ str_enum! {
         FixApplied => "fix.applied",
         FixCancelled => "fix.cancelled",
         FixHandEdit => "fix.hand_edit",
+        /// The Change… box was opened on an automation (#83): `entity` is the flow's id, which the other steps share.
+        ChangeOpened => "change.opened",
+        /// A change was proposed (#83): `entity` the flow, `count` how many of its changes widen what the automation may do.
+        ChangeProposed => "change.proposed",
+        /// A change was applied (#83): `entity` the flow, `count` how many widening changes were ticked, `flag` whether it
+        /// went as proposed (every change written, none left out).
+        ChangeApplied => "change.applied",
+        /// A change was refused (#83): `entity` the flow, `element` why (`stale`, `no_load`, `widening`, `untried`).
+        ChangeRefused => "change.refused",
         SetupFirstGoodRun => "setup.first_good_run",
         /// A step of first-run setup was reached (#47); `element` is the step.
         SetupStep => "setup.step",
@@ -171,6 +180,7 @@ impl Kind {
                 | Kind::NewOpened
                 | Kind::NewAbandoned
                 | Kind::FixOpened
+                | Kind::ChangeOpened
                 | Kind::FixCancelled
                 | Kind::QuestionResolved
                 | Kind::QuestionLeft
@@ -490,6 +500,7 @@ fn is_action(k: Kind) -> bool {
             | Kind::DraftDecided
             | Kind::QuestionResolved
             | Kind::FixApplied
+            | Kind::ChangeApplied
             | Kind::HoldReleased
             | Kind::SuggestionAccepted
             | Kind::SuggestionRejected
@@ -807,6 +818,18 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             fix_time.add(e.at, ms_between(*o, e.at));
         }
     }
+    // Change… (#83): an apply is measured from the opening of its own flow, and a gap over an hour is an opening left open.
+    let mut change_time = Samples::default();
+    {
+        let opened: HashMap<&str, DateTime<Utc>> =
+            of_kind(Kind::ChangeOpened).filter_map(|e| Some((e.entity.as_ref()?.as_str(), e.at))).collect();
+        for e in of_kind(Kind::ChangeApplied) {
+            if let Some(o) = e.entity.as_ref().and_then(|i| opened.get(i.as_str())).filter(|o| **o <= e.at && e.at - **o <= Duration::hours(1)) {
+                change_time.add(e.at, ms_between(*o, e.at));
+            }
+        }
+    }
+    let change_sum = |k: Kind| of_kind(k).map(|e| e.count.unwrap_or(0) as usize).sum::<usize>();
     let saved = first(Kind::NewSaved);
     let after_saved = |k: Kind| {
         let mut out = Samples::default();
@@ -906,6 +929,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(&new_first_run, "setup.new_to_first_run", "Setup and creation", "New… saved to first run", Unit::Ms),
         m(&new_enabled, "setup.new_saved_to_enabled", "Setup and creation", "New… saved to enabled", Unit::Ms),
         m(&fix_time, "setup.fix_to_applied", "Setup and creation", "Fix… to applied", Unit::Ms),
+        m(&change_time, "change.opened_to_applied", "Changing an automation", "Change… opened to applied", Unit::Ms),
         m(&first_good, "setup.init_to_first_good_run", "Setup and creation", "Setup to the first good run", Unit::Ms),
         m(&first_try, "setup.init_to_first_good_try", "Setup and creation", "Setup to the first starter's shadow draft", Unit::Ms),
     ];
@@ -1078,6 +1102,23 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         abandoned,
         tally("setup.fix_opened", "Setup and creation", "Fix… opened", count_of(Kind::FixOpened), None),
         tally("setup.fix_applied", "Setup and creation", "Fix… applied", count_of(Kind::FixApplied), Some(count_of(Kind::FixOpened))),
+        tally("change.opened", "Changing an automation", "Change… opened", count_of(Kind::ChangeOpened), None),
+        tally("change.applied", "Changing an automation", "Change… applied", count_of(Kind::ChangeApplied), Some(count_of(Kind::ChangeOpened))),
+        tally(
+            "change.unchanged",
+            "Changing an automation",
+            "Change… applied as proposed",
+            of_kind(Kind::ChangeApplied).filter(|e| e.flag == Some(true)).count(),
+            Some(count_of(Kind::ChangeApplied)),
+        ),
+        tally(
+            "change.widening_ticked",
+            "Changing an automation",
+            "Widening changes ticked",
+            change_sum(Kind::ChangeApplied),
+            Some(change_sum(Kind::ChangeProposed)),
+        ),
+        tally("change.refused", "Changing an automation", "Changes refused", count_of(Kind::ChangeRefused), None),
         tally("setup.hand_edits", "Setup and creation", "Problems that needed a hand edit", count_of(Kind::FixHandEdit), None),
         tally("trust.offered", "Trust", "Suggestions offered", sug(Kind::SuggestionOffered), None),
         tally("trust.accepted", "Trust", "Suggestions accepted", sug(Kind::SuggestionAccepted), Some(sug(Kind::SuggestionOffered))),
@@ -1782,6 +1823,39 @@ mod tests {
         // An opening more than an hour before is no fix time.
         let s = summarise(&[step(Kind::FixOpened, 0, "fix-a"), step(Kind::FixApplied, 90, "fix-a")], at(2));
         assert_eq!(measure(&s, "setup.fix_to_applied").n, 0);
+    }
+
+    #[test]
+    fn a_change_is_measured_from_its_own_opening_and_counted_as_unchanged_widening_and_refused() {
+        let step = |kind, min: i64, entity: &str, count: Option<u32>, flag: Option<bool>| {
+            let mut e = ev(kind, 0);
+            e.at += Duration::minutes(min);
+            e.entity = Some(tag(entity));
+            e.count = count;
+            e.flag = flag;
+            e
+        };
+        let evs = [
+            step(Kind::ChangeOpened, 0, "chg-a", None, None),
+            step(Kind::ChangeOpened, 1, "chg-b", None, None),
+            step(Kind::ChangeOpened, 2, "chg-c", None, None),
+            step(Kind::ChangeProposed, 3, "chg-a", Some(2), None),
+            step(Kind::ChangeProposed, 3, "chg-b", Some(0), None),
+            step(Kind::ChangeApplied, 4, "chg-a", Some(1), Some(false)),
+            step(Kind::ChangeApplied, 7, "chg-b", Some(0), Some(true)),
+            step(Kind::ChangeApplied, 200, "chg-c", Some(0), Some(true)),
+            step(Kind::ChangeRefused, 9, "chg-c", None, None),
+        ];
+        let s = summarise(&evs, at(5));
+        let m = measure(&s, "change.opened_to_applied");
+        assert_eq!((m.n, m.p50), (2, Some(4 * 60_000)), "a: 4 min, b: 6 min; c was open for over an hour");
+        let t = |k: &str| tally_of(&s, k);
+        assert_eq!((t("change.opened").n, t("change.applied").n, t("change.applied").of), (3, 3, Some(3)));
+        assert_eq!((t("change.unchanged").n, t("change.unchanged").of), (2, Some(3)));
+        assert_eq!((t("change.widening_ticked").n, t("change.widening_ticked").of), (1, Some(2)));
+        assert_eq!(t("change.refused").n, 1);
+        assert!(!Kind::ChangeApplied.from_page() && !Kind::ChangeProposed.from_page() && !Kind::ChangeRefused.from_page());
+        assert!(Kind::ChangeOpened.from_page(), "only the opening is the page's to say");
     }
 
     #[test]

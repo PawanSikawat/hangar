@@ -116,6 +116,28 @@ fn each_change_in_words_with_text_cut() {
 }
 
 #[test]
+fn a_change_through_change_is_a_row_in_words_owned_by_its_automation() {
+    let detail = json!({ "automation": "pr-digest", "sentence": "also post a summary", "files": 2, "included": 2, "total": 3,
+        "checked": "evals 3 of 3", "widening_offered": 2, "widening_ticked": 0 });
+    let applied = e("me", "change.applied", "automation:pr-digest", detail.clone());
+    assert_eq!(
+        words(&applied),
+        "Changed through Change…: “also post a summary” · 2 files · 2 of 3 changes · evals 3 of 3 · widening offered 2, ticked 0"
+    );
+    assert_eq!(owner(&applied), Owner::Element("automation:pr-digest".into()));
+    assert_eq!(by(&applied), "you");
+    assert!(SHOWN.contains(&"change.applied") && SHOWN.contains(&"change.reverted"));
+    let all = json!({ "sentence": "x", "files": 1, "included": 1, "total": 1, "checked": "untried", "widening_offered": 0, "widening_ticked": 0 });
+    assert_eq!(
+        words(&e("me", "change.applied", "automation:a", all)),
+        "Changed through Change…: “x” · 1 file · every change · applied untried · widening offered 0, ticked 0"
+    );
+    let bare = words(&e("me", "change.applied", "automation:a", json!({})));
+    assert!(bare.contains("0 files") && bare.contains("every change"), "{bare}");
+    assert_eq!(words(&e("me", "change.reverted", "automation:pr-digest", detail)), "Change undone: “also post a summary”; the files are as before");
+}
+
+#[test]
 fn the_file_and_the_source() {
     assert_eq!(
         shown_file(&e("me", "", "", json!({ "file": "automations/vote/guidelines/learned.md" }))),

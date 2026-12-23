@@ -707,6 +707,26 @@ const MIGRATIONS: &[&str] = &[
     DROP INDEX remote_offers_open;
     CREATE UNIQUE INDEX remote_offers_open ON remote_offers (draft_id, channel) WHERE state = 'open' AND retiring = 0;
     "#,
+    // 46: Change… (#83). One row per applied change, with the exact text of every file it touched before and after, so Undo
+    // puts exactly that back (and only if the files are still as it left them). The audit log holds counts and the id.
+    r#"
+    CREATE TABLE changes (
+        id               TEXT PRIMARY KEY,
+        automation_id    TEXT NOT NULL,
+        applied_at       TEXT NOT NULL,
+        reverted_at      TEXT,
+        state            TEXT NOT NULL,
+        sentence         TEXT NOT NULL,
+        files            TEXT NOT NULL,
+        included         INTEGER NOT NULL,
+        total            INTEGER NOT NULL,
+        widening_offered INTEGER NOT NULL,
+        widening_ticked  INTEGER NOT NULL,
+        checked          TEXT NOT NULL,
+        cost_usd         REAL
+    );
+    CREATE INDEX changes_automation ON changes (automation_id, applied_at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

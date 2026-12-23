@@ -50,8 +50,13 @@ impl<S: crate::Scope> Engine<S> {
     /// Each shown `definition.*` entry with the element it belongs to, newest
     /// first. Proposals and suggestions are looked up in two queries.
     async fn owned_entries(&self) -> Result<Vec<(String, AuditEntry)>> {
-        let entries =
+        let mut entries =
             self.inner.store.list_audit(AuditFilter { action_prefix: Some(core::ACTION_PREFIX.into()), ..Default::default() }).await?;
+        // Change… (#83) audits under its own prefix; both lists are newest first, so merge by time.
+        entries.extend(
+            self.inner.store.list_audit(AuditFilter { action_prefix: Some(core::CHANGE_PREFIX.into()), ..Default::default() }).await?,
+        );
+        entries.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
         let proposals: HashMap<String, String> =
             self.inner.store.proposals(None, &[]).await?.into_iter().map(|p| (p.id, p.element)).collect();
         let suggestions: HashMap<String, String> =

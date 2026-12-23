@@ -1,0 +1,158 @@
+//! Applied changes (#83): one row per change made through Change…, with the exact text of every file it
+//! touched before and after. Undo reads it: the files go back only if they are still as the change left them.
+//! The audit log holds counts and the row's id, never these texts.
+
+use chrono::{DateTime, Utc};
+use rusqlite::{OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{Result, Store};
+
+/// One file a change touched, relative to the automation's folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeFile {
+    pub file: String,
+    /// `None`: the change made the file.
+    pub before: Option<String>,
+    pub after: String,
+}
+
+/// An applied change.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChangeRecord {
+    pub id: String,
+    pub automation_id: String,
+    pub applied_at: DateTime<Utc>,
+    pub reverted_at: Option<DateTime<Utc>>,
+    /// `applied` or `reverted`.
+    pub state: String,
+    /// The owner's sentence, cut.
+    pub sentence: String,
+    pub files: Vec<ChangeFile>,
+    pub included: u32,
+    pub total: u32,
+    pub widening_offered: u32,
+    pub widening_ticked: u32,
+    /// `evals`, `shadow` or `untried`.
+    pub checked: String,
+    pub cost_usd: Option<f64>,
+}
+
+fn from_row(r: &Row<'_>) -> rusqlite::Result<ChangeRecord> {
+    let files: String = r.get("files")?;
+    let n = |k: &str| r.get::<_, i64>(k).map(|v| u32::try_from(v).unwrap_or(0));
+    Ok(ChangeRecord {
+        id: r.get("id")?,
+        automation_id: r.get("automation_id")?,
+        applied_at: r.get("applied_at")?,
+        reverted_at: r.get("reverted_at")?,
+        state: r.get("state")?,
+        sentence: r.get("sentence")?,
+        files: serde_json::from_str(&files).unwrap_or_default(),
+        included: n("included")?,
+        total: n("total")?,
+        widening_offered: n("widening_offered")?,
+        widening_ticked: n("widening_ticked")?,
+        checked: r.get("checked")?,
+        cost_usd: r.get("cost_usd")?,
+    })
+}
+
+impl Store {
+    /// Record an applied change.
+    pub async fn add_change(&self, c: ChangeRecord) -> Result<()> {
+        let files = serde_json::to_string(&c.files).unwrap_or_else(|_| "[]".into());
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO changes (id, automation_id, applied_at, reverted_at, state, sentence, files, included, total, widening_offered, widening_ticked, checked, cost_usd)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    c.id,
+                    c.automation_id,
+                    c.applied_at,
+                    c.reverted_at,
+                    c.state,
+                    c.sentence,
+                    files,
+                    c.included,
+                    c.total,
+                    c.widening_offered,
+                    c.widening_ticked,
+                    c.checked,
+                    c.cost_usd
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// One change, if it exists.
+    pub async fn change(&self, id: &str) -> Result<Option<ChangeRecord>> {
+        let id = id.to_string();
+        self.call(move |c| Ok(c.query_row("SELECT * FROM changes WHERE id = ?1", params![id], from_row).optional()?)).await
+    }
+
+    /// An automation's changes, newest first.
+    pub async fn changes_of(&self, automation_id: &str, limit: usize) -> Result<Vec<ChangeRecord>> {
+        let (a, n) = (automation_id.to_string(), i64::try_from(limit).unwrap_or(i64::MAX));
+        self.call(move |c| {
+            let mut q = c.prepare("SELECT * FROM changes WHERE automation_id = ?1 ORDER BY applied_at DESC, id DESC LIMIT ?2")?;
+            Ok(q.query_map(params![a, n], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Mark a change undone, once: true when this call did it (a compare-and-set on its state).
+    pub async fn revert_change(&self, id: &str, at: DateTime<Utc>) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            Ok(c.execute("UPDATE changes SET state = 'reverted', reverted_at = ?2 WHERE id = ?1 AND state = 'applied'", params![id, at])? == 1)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(id: &str, at: DateTime<Utc>) -> ChangeRecord {
+        ChangeRecord {
+            id: id.into(),
+            automation_id: "pr-digest".into(),
+            applied_at: at,
+            reverted_at: None,
+            state: "applied".into(),
+            sentence: "post a summary".into(),
+            files: vec![
+                ChangeFile { file: "automation.yaml".into(), before: Some("a".into()), after: "b".into() },
+                ChangeFile { file: "guidelines/learned.md".into(), before: None, after: "c".into() },
+            ],
+            included: 2,
+            total: 3,
+            widening_offered: 1,
+            widening_ticked: 0,
+            checked: "evals".into(),
+            cost_usd: Some(0.4),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_is_kept_with_its_files_and_is_undone_once() {
+        let store = Store::in_memory().expect("store");
+        let now = Utc::now();
+        store.add_change(record("a", now - chrono::Duration::hours(1))).await.expect("adds");
+        store.add_change(record("b", now)).await.expect("adds");
+        let got = store.change("a").await.expect("reads").expect("exists");
+        assert_eq!((got.files.len(), got.files[1].before.clone(), got.included, got.widening_offered), (2, None, 2, 1));
+        assert!(store.change("zzz").await.expect("reads").is_none());
+        let of = store.changes_of("pr-digest", 10).await.expect("lists");
+        assert_eq!(of.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["b", "a"], "newest first");
+        assert_eq!(store.changes_of("pr-digest", 1).await.expect("lists").len(), 1);
+        assert!(store.revert_change("a", now).await.expect("reverts"));
+        assert!(!store.revert_change("a", now).await.expect("again"), "once");
+        assert!(!store.revert_change("zzz", now).await.expect("none"));
+        assert_eq!(store.change("a").await.expect("reads").map(|c| c.state).as_deref(), Some("reverted"));
+    }
+}

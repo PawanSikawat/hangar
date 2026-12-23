@@ -25,7 +25,11 @@ pub const SHOWN: &[&str] = &[
     "definition.fixed",
     "definition.tagged",
     "definition.described",
+    "change.applied",
+    "change.reverted",
 ];
+/// The audit actions of Change… (#83), which a history shows beside the `definition.` ones.
+pub const CHANGE_PREFIX: &str = "change.";
 /// Rows per page.
 pub const PAGE: usize = 50;
 /// The longest text a row carries.
@@ -153,6 +157,26 @@ fn scalar(v: &Value) -> String {
 pub fn words(e: &AuditEntry) -> String {
     let d = &e.detail;
     let s = |k: &str| text(d, k).map(cut).unwrap_or_default();
+    let n = |k: &str| d.get(k).and_then(Value::as_u64).unwrap_or(0);
+    match e.action.as_str() {
+        "change.applied" => {
+            let files = n("files");
+            let how = match text(d, "checked") {
+                Some("untried") => "applied untried".to_string(),
+                Some(c) => c.to_string(),
+                None => String::new(),
+            };
+            return format!(
+                "Changed through Change…: “{}” · {files} file{} · {}{}",
+                s("sentence"),
+                if files == 1 { "" } else { "s" },
+                if n("included") == n("total") { "every change".to_string() } else { format!("{} of {} changes", n("included"), n("total")) },
+                format!(" · {how} · widening offered {}, ticked {}", n("widening_offered"), n("widening_ticked")),
+            );
+        }
+        "change.reverted" => return format!("Change undone: “{}”; the files are as before", s("sentence")),
+        _ => {}
+    }
     match e.action.trim_start_matches(ACTION_PREFIX) {
         "evolved" => format!("Rule added: {}", s("rule")),
         "reverted" => format!("Rule reverted: {}", s("rule")),
