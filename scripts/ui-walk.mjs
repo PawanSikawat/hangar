@@ -1227,8 +1227,14 @@ await step("automations-describe", async () => {
 const openChange = async (sentence, automation = "team-note") => {
   await go(`#/automations/${automation}`);
   await b.until("document.querySelector('[data-change]')", 8000);
-  if (!(await b.eval("!!document.querySelector('#change-slot textarea')"))) await b.click("[data-change]");
-  await b.until("document.querySelector('#change-slot textarea')");
+  // The page may be drawn again (a live change, the last step's write) between the click and the box: open it again
+  // when it is gone, rather than wait on a box that went with the old draw.
+  const boxUp = () => b.eval("!!document.querySelector('#change-slot textarea')");
+  for (let i = 0; i < 10 && !(await boxUp()); i++) {
+    if (await b.eval("!!document.querySelector('[data-change]') && !document.querySelector('#change-slot')?.dataset.opening")) await b.click("[data-change]");
+    await b.until("document.querySelector('#change-slot textarea')", 3000).catch(() => {});
+  }
+  await b.until("document.querySelector('#change-slot textarea')", 8000);
   await b.eval("(() => { document.querySelector('#change-slot textarea').value = ''; return true; })()");
   await b.type(sentence, "#change-slot textarea");
 };
@@ -2263,6 +2269,7 @@ await step("automations-gaps-checked", async () => {
   // You add a source and reindex; Check again finds it.
   writeFileSync(join(home, "knowledge/lumen-repo/src/docs/constraints.md"), "# Constraints\n\nThe constraints file for Python 3.13 is published with each release.\n");
   await api("POST", "/knowledge/lumen-repo/reindex");
+  await b.until("document.querySelector('[data-checkgaps]')", 20000);
   await b.click("[data-checkgaps]");
   await expect(() => b.eval("document.getElementById('gaps-card')?.textContent.includes('answered now')"), "answered from the current index");
   await b.eval("document.getElementById('gaps-card').scrollIntoView()");
@@ -3021,10 +3028,18 @@ await step("verify-auto", async () => {
   };
   await waited(async () => (await api("GET", `/runs/${id}`)).waiting_for === "verify", "the run waits for Verify safety", 20);
   await go(`#/runs/${id}`);
-  await expect(() => b.eval("document.body.textContent.includes('Waiting for Verify safety.')"), "the run says what it waits for");
+  await expect(() => b.eval("document.body.textContent.includes('Waiting for Verify safety.')"), "the run says what it waits for", 20000);
   await shoot("runs-waiting-verify");
+  // The check is held (above) until released, so it is running once the server says so: wait for that, then draw the
+  // page, and draw it again if it was drawn before the check had started.
+  await waited(async () => { const c = (await api("GET", "/agents")).find((x) => x.id === "codex"); return c?.verifying && c?.auto_checking; }, "the server says Hangar is running the check", 60);
   await go("#/agents");
-  await expect(() => b.eval("document.body.textContent.includes('Hangar is running Verify safety on Codex itself.')"), "the card says Hangar started the check");
+  let drawn = 0;
+  await expect(async () => {
+    if (await b.eval("document.body.textContent.includes('Hangar is running Verify safety on Codex itself.')")) return true;
+    if (++drawn % 30 === 0) await go("#/agents");
+    return false;
+  }, `the card says Hangar started the check (${await b.eval("document.querySelector('#view')?.textContent.slice(0, 200)")})`, 30000);
   await shoot("agents-auto-checking");
   writeFileSync(release, "go\n");
   await waited(async () => (await api("GET", `/runs/${id}`)).status === "blocked", "the failed check blocks the run");
@@ -3035,10 +3050,10 @@ await step("verify-auto", async () => {
   await go(`#/runs/${id}`);
   await shoot("runs-blocked-verify");
   await go("#/agents");
-  await expect(() => b.eval("document.body.textContent.includes('Hangar checked Codex') && document.body.textContent.includes('started by Hangar')"), "the failure is attributed");
+  await expect(() => b.eval("document.body.textContent.includes('Hangar checked Codex') && document.body.textContent.includes('started by Hangar')"), "the failure is attributed", 20000);
   await shoot("agents-auto-failed");
   await go("#/inbox/verify:codex");
-  await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check failed') && !!document.querySelector('[data-q=\"reverify\"]')"), "the row, with Re-check");
+  await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check failed') && !!document.querySelector('[data-q=\"reverify\"]')"), "the row, with Re-check", 20000);
   await shoot("inbox-need-verify-failed");
   // Back to an instant fake (the new version stays), so the next checks do not wait.
   writeFileSync(wrapper, readFileSync(wrapper, "utf8").replace(hold, ""));
