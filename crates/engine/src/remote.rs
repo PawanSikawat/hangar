@@ -220,6 +220,8 @@ pub(crate) struct ChatState {
     pub retry_after: Mutex<Option<Duration>>,
     /// Per refused presser: when its last refusal was audited and how many were left out since.
     pub refusals: Mutex<HashMap<String, (crate::Mono, u32)>>,
+    /// How many "busy" answers to replies may be in flight at once, so a flood of replies cannot flood the chat.
+    pub busy_slots: std::sync::Arc<tokio::sync::Semaphore>,
     /// The deliveries of messages heard lately (`telegram:<update_id>`, `slack:<event_id>`), so one that a service delivers
     /// twice (Telegram after a reconnect, Slack's retry) is read once (#80).
     pub recent: Mutex<std::collections::VecDeque<String>>,
@@ -241,6 +243,7 @@ impl Default for ChatState {
             edit_locks: Mutex::new(HashMap::new()),
             retry_after: Mutex::new(None),
             refusals: Mutex::new(HashMap::new()),
+            busy_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             recent: Mutex::new(std::collections::VecDeque::new()),
             status: Mutex::new(HashMap::new()),
             desktop_press: Mutex::new(None),
@@ -647,6 +650,16 @@ impl<S: crate::Scope> Engine<S> {
         if store.get_draft(draft_id).await.is_ok_and(|d| d.status != DraftStatus::Pending) {
             let via = store.decided_via(draft_id).await.ok().flatten().unwrap_or(Via::Inbox);
             self.close_remote(draft_id, via, "this was decided while it was being offered here. Open Hangar to see it.".into()).await;
+        } else if let Ok(Some(s)) = store.active_snooze(&format!("draft:{draft_id}"), self.now()).await {
+            // Snoozed while it was being posted: the snooze could not close a message with no id yet, so it does now.
+            self.close_for_snooze(draft_id, s.until, None).await;
+        }
+    }
+
+    /// Forget what a channel delivered: its bot or chat changed, and the new one's update ids start again (#80).
+    pub(crate) fn clear_deliveries(&self, channel: ChannelKind) {
+        if let Ok(mut recent) = self.inner.chat_state.recent.lock() {
+            recent.retain(|k| !k.starts_with(&format!("{channel}:")));
         }
     }
 
@@ -654,6 +667,7 @@ impl<S: crate::Scope> Engine<S> {
     /// open messages could not be answered any more, so they are closed, saying so,
     /// with the credentials they were posted with.
     pub(crate) async fn retire_offers(&self, channel: ChannelKind, was: &Channel) {
+        self.clear_deliveries(channel);
         for o in self.inner.store.close_channel_offers(channel).await.unwrap_or_default() {
             self.edit_or_warn(was, channel, &o, "Hangar: this channel changed, so these buttons no longer work. Open Hangar to decide.")
                 .await;
@@ -1026,7 +1040,12 @@ impl<S: crate::Scope> Engine<S> {
     /// Where it was decided is recorded now (so an undo straight after always sees it); only the
     /// network edits are sent in the background, in order ([`Self::spawn_edits`]).
     pub(crate) async fn close_remote(&self, draft_id: &str, via: Via, text: String) {
-        let Ok(open) = self.inner.store.close_offers(draft_id, via).await else { return };
+        self.close_remote_by(draft_id, via, None, text).await;
+    }
+
+    /// [`Self::close_remote`], writing how it was decided (`reply`) in the same statement as where.
+    pub(crate) async fn close_remote_by(&self, draft_id: &str, via: Via, by: Option<&str>, text: String) {
+        let Ok(open) = self.inner.store.close_offers_by(draft_id, via, by).await else { return };
         self.spawn_edits(draft_id, open, format!("Hangar: {text}"));
     }
 
@@ -1375,6 +1394,8 @@ impl Engine {
             if running.get(&channel).is_some_and(|(p, c)| *p == print && !c.is_cancelled()) {
                 continue;
             }
+            // Its bot or chat changed: what its predecessor delivered says nothing about what this one will (update ids start again).
+            self.clear_deliveries(channel);
             if let Some((_, old)) = running.remove(&channel) {
                 old.cancel();
             }
@@ -1453,6 +1474,13 @@ impl Engine {
 
     /// Whether this delivery is the first: a service can deliver the same update twice, and a reply is read once. The newest
     /// few hundred are remembered.
+    /// A delivery whose answer could not be posted is forgotten, so its redelivery is read again.
+    fn forget_delivery(&self, key: &str) {
+        if let Ok(mut recent) = self.inner.chat_state.recent.lock() {
+            recent.retain(|k| k != key);
+        }
+    }
+
     fn first_delivery(&self, key: String) -> bool {
         let Ok(mut recent) = self.inner.chat_state.recent.lock() else { return true };
         if recent.contains(&key) {
@@ -1477,14 +1505,14 @@ impl Engine {
     /// A message that replies to something: the owner's, in the offered chat, takes a slot and is handled in a task of its own;
     /// anyone else's is refused here, in the connection's own loop (one lookup and at most one audit line), so strangers
     /// can never use up the slots a press needs.
-    async fn route_reply(&self, said: Said) {
+    async fn route_reply(&self, said: Said, key: Option<String>) {
         let mine = self
             .alert_settings()
             .ok()
             .and_then(|s| s.channels.get(&said.channel).cloned())
             .is_some_and(|ch| ch.interactive.as_ref().is_some_and(|i| i.owner() == said.from) && self.chat_target(&ch) == said.chat);
         if mine {
-            self.spawn_reply(said);
+            self.spawn_reply(said, key);
         } else {
             let _ = self.remote_reply(said).await;
         }
@@ -1492,13 +1520,23 @@ impl Engine {
 
     /// Handle a reply in a task of its own, in the same slots as presses. Only the owner's replies get here (strangers are
     /// refused by `route_reply`); when every slot is taken the owner is told Hangar is busy.
-    fn spawn_reply(&self, said: Said) {
+    fn spawn_reply(&self, said: Said, key: Option<String>) {
         let e = self.clone();
         let Ok(permit) = self.inner.chat_state.press_slots.clone().try_acquire_owned() else {
-            // Only the owner's replies get here: a press is told Hangar is busy, and so is a reply.
+            // Not read: its delivery is forgotten, so a redelivery is. The owner is told Hangar is busy only for a reply to a live
+            // offer (anything else gets no word), and only while few such answers are being sent.
+            if let Some(k) = &key {
+                self.forget_delivery(k);
+            }
+            let Ok(busy) = self.inner.chat_state.busy_slots.clone().try_acquire_owned() else { return };
             tokio::spawn(async move {
+                let _busy = busy;
                 let ch = e.alert_settings().ok().and_then(|s| s.channels.get(&said.channel).cloned());
-                if let Some(ch) = ch {
+                let offer = e.inner.store.offer_by_message(said.channel, &said.chat, &said.reply_to).await.ok().flatten();
+                if let (Some(ch), Some(o)) = (ch, offer)
+                    && !o.draft_id.starts_with("test-")
+                    && o.is_live(said.channel, &said.chat, &e.chat_config(&ch), e.now())
+                {
                     let _ = e.say_in_reply(&ch, &said, "Hangar is busy with other replies and presses; try again in a moment.").await;
                 }
             });
@@ -1512,6 +1550,10 @@ impl Engine {
                 && let Err(err) = e.say_in_reply(&ch, &said, &text).await
             {
                 tracing::warn!("could not answer a reply in {}: {err}", said.channel);
+                // It was acted on, but the owner never heard: a redelivery is read again (and told, by the closed message).
+                if let Some(k) = &key {
+                    e.forget_delivery(k);
+                }
             }
         });
     }
@@ -1533,13 +1575,13 @@ impl Engine {
                 // A message (#80): heard, and read only when it is a reply to an offer.
                 if u["message"].is_object() {
                     // A delivery seen before (after a reconnect) is not read again.
-                    let fresh = u["update_id"].as_i64().is_none_or(|n| self.first_delivery(format!("telegram:{n}")));
-                    if fresh {
-                        if u["message"]["from"]["is_bot"] != true {
+                    let key = u["update_id"].as_i64().map(|n| format!("telegram:{n}"));
+                    if key.clone().is_none_or(|k| self.first_delivery(k)) {
+                        if telegram_human(&u["message"]) {
                             self.heard(ChannelKind::Telegram);
                         }
                         if let Some(said) = telegram_said(&u["message"]) {
-                            self.route_reply(said).await;
+                            self.route_reply(said, key).await;
                         }
                     }
                     continue;
@@ -1614,19 +1656,32 @@ impl Engine {
             if env["type"] == "events_api" && env["payload"]["event"]["type"] == "message" {
                 let ev = &env["payload"]["event"];
                 // Slack retries an event it thinks was missed, with the same id.
-                let fresh = env["payload"]["event_id"].as_str().is_none_or(|id| self.first_delivery(format!("slack:{id}")));
-                if fresh {
-                    // Only a person's message says the channel delivers them: Hangar's own posts come back as events too.
-                    if ev.get("bot_id").is_none_or(Value::is_null) && ev["subtype"] != "bot_message" {
+                let key = env["payload"]["event_id"].as_str().map(|id| format!("slack:{id}"));
+                if key.clone().is_none_or(|k| self.first_delivery(k)) {
+                    if slack_human(ev) {
                         self.heard(ChannelKind::Slack);
                     }
                     if let Some(said) = slack_said(ev) {
-                        self.route_reply(said).await;
+                        self.route_reply(said, key).await;
                     }
                 }
             }
         }
     }
+}
+
+/// Whether a Telegram `message` is a person writing (#80): it has a sender who is not a bot, and some text or a caption. A channel
+/// post (no sender) and a service message (someone joined) are neither.
+fn telegram_human(m: &Value) -> bool {
+    m["from"].is_object() && m["from"]["is_bot"] != true && (m["text"].is_string() || m["caption"].is_string())
+}
+
+/// Whether a Slack `message` event is a person writing: no subtype but a plain one, and no bot id on it or, for an edit
+/// (`message_changed`), on the message inside it. Hangar's own posts and edits come back as events too.
+fn slack_human(ev: &Value) -> bool {
+    let plain = ev["subtype"].is_null() || matches!(ev["subtype"].as_str(), Some("file_share" | "thread_broadcast"));
+    let bot = |v: &Value| v.get("bot_id").is_some_and(|b| !b.is_null());
+    plain && !bot(ev) && !bot(&ev["message"])
 }
 
 /// A Telegram `message` as what was said, when it is a reply to another message (#80).

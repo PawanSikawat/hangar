@@ -178,6 +178,34 @@ impl<S: crate::Scope> Engine<S> {
         self.needs_all().await.into_iter().find(|n| n.key == id).map(|n| need_cause(&n)).unwrap_or_default()
     }
 
+    /// Close every chat message still offering a snoozed draft (#85), say so in each, and remember the chats (and `via`, the chat
+    /// a reply came from) so the draft is offered again in each when the snooze ends. A store error is not hidden: it is logged
+    /// and audited, since a message left open is a button that outlives the snooze.
+    pub(crate) async fn close_for_snooze(&self, id: &str, until: DateTime<Utc>, via: Option<&str>) {
+        let store = &self.inner.store;
+        match store.close_offers_for_snooze(id).await {
+            Ok(open) => {
+                let mut chats: Vec<String> = Vec::new();
+                for c in open.iter().map(|o| o.channel).chain(via.and_then(|v| v.parse().ok())) {
+                    if matches!(c, hangar_core::alerts::ChannelKind::Telegram | hangar_core::alerts::ChannelKind::Slack)
+                        && !chats.iter().any(|x| x == c.as_str())
+                    {
+                        chats.push(c.as_str().to_string());
+                    }
+                }
+                if let Err(e) = store.add_reoffer_channels(&key("draft", id), &chats).await {
+                    tracing::warn!("could not note where a snoozed draft is offered again: {e}");
+                }
+                let when = until.with_timezone(&Local).format("%a %-d %b %H:%M");
+                self.spawn_edits(id, open, format!("Hangar: snoozed until {when}. It waits in Hangar."));
+            }
+            Err(e) => {
+                tracing::warn!("could not close the messages of a snoozed draft: {e}");
+                self.audit("hangar", "snooze.messages_open", key("draft", id), json!({ "error": e.to_string() })).await;
+            }
+        }
+    }
+
     /// Whether a draft can be snoozed now (it is waiting, and its deadline is ahead), before anything is changed: a short reply
     /// asks it before it ends its offer.
     pub(crate) async fn snooze_precheck(&self, draft_id: &str) -> Result<()> {
@@ -239,9 +267,7 @@ impl<S: crate::Scope> Engine<S> {
         // A snoozed draft has no live button anywhere (#85): every message still offering it says it is snoozed. A chat's reply
         // ended its own message first; a snooze from the Inbox ends them all. Nothing was decided, so no `decided_via`.
         if kind == "draft" {
-            let open = self.inner.store.close_offers_for_snooze(id).await.unwrap_or_default();
-            let when = until.with_timezone(&Local).format("%a %-d %b %H:%M");
-            self.spawn_edits(id, open, format!("Hangar: snoozed until {when}. It waits in Hangar."));
+            self.close_for_snooze(id, until, via).await;
         }
         self.friction(FrictionKind::SnoozeSet, |e| {
             e.element = crate::friction::tag(kind);

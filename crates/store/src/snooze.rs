@@ -43,6 +43,8 @@ pub struct Reoffer {
     pub settled_at: Option<DateTime<Utc>>,
     pub tries: u32,
     pub after: Option<DateTime<Utc>>,
+    /// The chats still to be offered in: those whose live message the snooze closed (`telegram`, `slack`).
+    pub on: Vec<String>,
 }
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<SnoozeRow> {
@@ -66,7 +68,7 @@ impl Store {
                 "INSERT INTO snoozes (key, kind, until, silence_critical, created_at, cause, returned_at, via) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)
                  ON CONFLICT(key) DO UPDATE SET kind = excluded.kind, until = excluded.until,
                    silence_critical = excluded.silence_critical, created_at = excluded.created_at, cause = excluded.cause, returned_at = NULL, via = excluded.via,
-                   reoffered_at = NULL, reoffer_tries = 0, reoffer_after = NULL",
+                   reoffered_at = NULL, reoffer_tries = 0, reoffer_after = NULL, reoffer_on = NULL",
                 params![s.key, s.kind, s.until, i64::from(s.silence_critical), s.created_at, s.cause, s.via],
             )?;
             Ok(())
@@ -173,11 +175,72 @@ impl Store {
     pub async fn reoffer_state(&self, key: &str) -> Result<Reoffer> {
         let key = key.to_string();
         self.call(move |c| {
-            Ok(c.query_row("SELECT reoffered_at, reoffer_tries, reoffer_after FROM snoozes WHERE key = ?1", params![key], |r| {
-                Ok(Reoffer { settled_at: r.get(0)?, tries: r.get(1)?, after: r.get(2)? })
-            })
+            Ok(c.query_row(
+                "SELECT reoffered_at, reoffer_tries, reoffer_after, reoffer_on FROM snoozes WHERE key = ?1",
+                params![key],
+                |r| {
+                    let on: Option<String> = r.get(3)?;
+                    Ok(Reoffer {
+                        settled_at: r.get(0)?,
+                        tries: r.get(1)?,
+                        after: r.get(2)?,
+                        on: on.unwrap_or_default().split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
+                    })
+                },
+            )
             .optional()?
             .unwrap_or_default())
+        })
+        .await
+    }
+
+    /// The chats whose live message a snooze closed, to be offered in again when it ends: added to the running snooze of `key`
+    /// (never twice). A snooze that is not running is left alone.
+    pub async fn add_reoffer_channels(&self, key: &str, channels: &[String]) -> Result<()> {
+        let (key, channels) = (key.to_string(), channels.to_vec());
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let have: Option<Option<String>> = tx
+                .query_row("SELECT reoffer_on FROM snoozes WHERE key = ?1 AND reoffered_at IS NULL", params![key], |r| r.get(0))
+                .optional()?;
+            if let Some(have) = have {
+                let mut all: Vec<String> = have.unwrap_or_default().split(',').filter(|c| !c.is_empty()).map(str::to_string).collect();
+                for ch in channels {
+                    if !all.contains(&ch) {
+                        all.push(ch);
+                    }
+                }
+                tx.execute("UPDATE snoozes SET reoffer_on = ?2 WHERE key = ?1", params![key, all.join(",")])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// One chat of a returned snooze is done (offered, or refused for good): it is taken off the list, and the snooze is settled
+    /// when none is left. Compare-and-set on the snooze that was loaded, like [`Self::settle_reoffer`].
+    pub async fn settle_reoffer_channel(&self, row: &SnoozeRow, channel: &str, at: DateTime<Utc>) -> Result<bool> {
+        let (key, until, created, channel) = (row.key.clone(), row.until, row.created_at, channel.to_string());
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let have: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT reoffer_on FROM snoozes WHERE key = ?1 AND until = ?2 AND created_at = ?3 AND reoffered_at IS NULL",
+                    params![key, until, created],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(have) = have else { return Ok(false) };
+            let left: Vec<String> =
+                have.unwrap_or_default().split(',').filter(|c| !c.is_empty() && *c != channel).map(str::to_string).collect();
+            if left.is_empty() {
+                tx.execute("UPDATE snoozes SET reoffer_on = NULL, reoffered_at = ?2 WHERE key = ?1", params![key, at])?;
+            } else {
+                tx.execute("UPDATE snoozes SET reoffer_on = ?2 WHERE key = ?1", params![key, left.join(",")])?;
+            }
+            tx.commit()?;
+            Ok(true)
         })
         .await
     }

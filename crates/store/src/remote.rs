@@ -240,7 +240,13 @@ impl Store {
     /// kill their tokens. Returns the offers that were open, to edit their
     /// messages.
     pub async fn close_offers(&self, draft_id: &str, via: Via) -> Result<Vec<Offer>> {
+        self.close_offers_by(draft_id, via, None).await
+    }
+
+    /// [`Self::close_offers`], and how it was decided when not by a button (`reply`, #80), written by the same statement as where.
+    pub async fn close_offers_by(&self, draft_id: &str, via: Via, by: Option<&str>) -> Result<Vec<Offer>> {
         let now = self.now();
+        let by = by.map(str::to_string);
         let id = draft_id.to_string();
         self.call(move |c| {
             let tx = c.transaction()?;
@@ -249,8 +255,8 @@ impl Store {
                 q.query_map([&id], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
             };
             tx.execute(
-                "UPDATE remote_offers SET state = 'closed', decided_via = ?1 WHERE draft_id = ?2 AND state = 'open'",
-                params![via.as_str(), id],
+                "UPDATE remote_offers SET state = 'closed', decided_via = ?1, decided_by = ?3 WHERE draft_id = ?2 AND state = 'open'",
+                params![via.as_str(), id, by],
             )?;
             tx.execute(
                 "UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id IN (SELECT id FROM remote_offers WHERE draft_id = ?2)",
@@ -281,16 +287,6 @@ impl Store {
             }
             tx.commit()?;
             Ok(open)
-        })
-        .await
-    }
-
-    /// Note how a draft that a chat decided was decided (`reply`; a button leaves it empty), beside where (`decided_via`).
-    pub async fn set_decided_by(&self, draft_id: &str, by: &str) -> Result<()> {
-        let (id, by) = (draft_id.to_string(), by.to_string());
-        self.call(move |c| {
-            c.execute("UPDATE remote_offers SET decided_by = ?2 WHERE draft_id = ?1 AND decided_via IS NOT NULL", params![id, by])?;
-            Ok(())
         })
         .await
     }

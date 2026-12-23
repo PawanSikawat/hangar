@@ -736,6 +736,9 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE snoozes ADD COLUMN reoffered_at TEXT;
     ALTER TABLE snoozes ADD COLUMN reoffer_tries INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE snoozes ADD COLUMN reoffer_after TEXT;
+    -- The chats whose live message a snooze closed (`telegram,slack`), offered in again when it ends; each is taken off the
+    -- list as it is done. NULL for a snooze that closed none.
+    ALTER TABLE snoozes ADD COLUMN reoffer_on TEXT;
     -- How a draft was decided in a chat when it was not a button: `reply` (#80, #85). NULL for a button.
     ALTER TABLE remote_offers ADD COLUMN decided_by TEXT;
     "#,

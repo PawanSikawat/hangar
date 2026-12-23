@@ -743,8 +743,13 @@ impl Engine {
         // The first rejection of an autopilot's draft switches it back (#44).
         self.autopilot_doubt(&d, "rejected").await;
         self.inner.bus.publish("draft", Some(id));
-        self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Reject, origin.via, &d, self.now()))
-            .await;
+        self.close_remote_by(
+            id,
+            origin.via,
+            by,
+            crate::remote::decided_sentence(hangar_core::remote::Verb::Reject, origin.via, &d, self.now()),
+        )
+        .await;
         Ok(d)
     }
 }

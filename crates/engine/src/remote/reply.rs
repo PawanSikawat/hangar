@@ -223,13 +223,10 @@ impl Engine {
         let origin = Origin { via, expect: Some(offer.text_hash.clone()) };
         match self.reject_draft_by_reply(id, reason.clone(), origin).await {
             // `reject_draft_via` closed every open message of the draft, this one included, and edited them.
-            Ok(_) => {
-                let _ = self.inner.store.set_decided_by(id, "reply").await;
-                match reason.filter(|r| !r.trim().is_empty()) {
-                    Some(r) => format!("Rejected from {}. Your reason is kept:\n{}", via.label(), hangar_core::remote::quoted(&r)),
-                    None => format!("Rejected from {}, with no reason.", via.label()),
-                }
-            }
+            Ok(_) => match reason.filter(|r| !r.trim().is_empty()) {
+                Some(r) => format!("Rejected from {}. Your reason is kept:\n{}", via.label(), hangar_core::remote::quoted(&r)),
+                None => format!("Rejected from {}, with no reason.", via.label()),
+            },
             Err(e) => self.stop_offer(Some(ch), offer, &cut(&format!("Not decided: {}", why_not(&e)), 180)).await.text,
         }
     }
@@ -261,9 +258,10 @@ const REOFFER_BACKOFF_FIRST: chrono::Duration = chrono::Duration::minutes(1);
 const REOFFER_BACKOFF_MAX: chrono::Duration = chrono::Duration::hours(1);
 
 impl<S: crate::Scope> Engine<S> {
-    /// A draft snoozed by a reply in a chat (#80) promised "it comes back here, with fresh buttons": once its snooze has
-    /// ended it is offered again in that chat, through the one gate every offer passes. This settles once per snooze
-    /// (`snoozes.reoffered_at`, so it survives a restart):
+    /// A draft whose snooze closed its chat messages (a snooze from the Inbox, or a reply in a chat: #80, #85) promised that
+    /// it comes back with fresh buttons: once the snooze has ended it is offered again in each chat whose live message the
+    /// snooze closed (`snoozes.reoffer_on`), through the one gate every offer passes. Each chat settles once
+    /// (`reoffer_on` shrinks, then `reoffered_at` is set; both survive a restart):
     ///
     /// - offered (or already offered), or refused for anything but the time (a held run, the action or contract, the draft no
     ///   longer waiting, the channel off): settled, and the draft stays in the Inbox. The refusal is audited once, here;
@@ -274,11 +272,6 @@ impl<S: crate::Scope> Engine<S> {
         use hangar_core::alerts::{Route, Urgency};
         let store = &self.inner.store;
         for s in store.ended_snoozes(now).await.unwrap_or_default() {
-            let channel = match s.via.as_deref() {
-                Some("telegram") => ChannelKind::Telegram,
-                Some("slack") => ChannelKind::Slack,
-                _ => continue,
-            };
             let Some(id) = s.key.strip_prefix("draft:") else { continue };
             if s.returned_at.is_none() {
                 continue;
@@ -287,50 +280,61 @@ impl<S: crate::Scope> Engine<S> {
             if state.settled_at.is_some() || state.after.is_some_and(|t| t > now) {
                 continue;
             }
-            let settle = || async {
-                let _ = store.settle_reoffer(&s, now).await;
-            };
-            let ch = self.alert_settings().ok().and_then(|x| x.channels.get(&channel).cloned()).filter(|c| c.interactive.is_some());
             let waiting = store.get_draft(id).await.is_ok_and(|d| d.status == DraftStatus::Pending);
-            let offered = store.offers_for(id).await.unwrap_or_default().iter().any(|o| o.channel == channel && o.created_at >= s.until);
-            let Some(ch) = ch.filter(|_| waiting && !offered && now - s.until <= chrono::Duration::days(hangar_store::KEEP_RETURNED_DAYS))
-            else {
-                settle().await;
-                continue;
-            };
-            // The time alone holds it: asked again later, nothing recorded.
-            if self.route_for(Urgency::Normal, &ch.when, &ch.quiet, now) == Route::Quiet {
+            if state.on.is_empty() || !waiting || now - s.until > chrono::Duration::days(hangar_store::KEEP_RETURNED_DAYS) {
+                let _ = store.settle_reoffer(&s, now).await;
                 continue;
             }
-            let (chat, config) = (self.chat_target(&ch), self.chat_config(&ch));
-            match self.offer_gate(id, channel, &ch.when, &ch.quiet, true, now, &chat, &config).await {
-                Ok(super::Gate::Go(_)) => {}
-                // Refused for a reason that will not pass by waiting (the gate audited it), or already offered.
-                Ok(gate) => {
-                    // Except a draft Hangar is still checking: it is offered by the check that finishes (`offer_checked`).
-                    // Nor one snoozed again since the pass began: that is a new snooze, with its own re-offer.
-                    let unchecked = matches!(gate, super::Gate::Not)
-                        && (self.is_snoozed("draft", id).await
-                            || match store.get_draft(id).await {
-                                Ok(d) => self.remote_refusal(&d).await == Some(hangar_core::remote::Refusal::Unchecked),
-                                Err(_) => false,
-                            });
-                    if !unchecked {
-                        settle().await;
-                    }
+            for name in &state.on {
+                let settle = || async {
+                    let _ = store.settle_reoffer_channel(&s, name, now).await;
+                };
+                let Ok(channel) = name.parse::<ChannelKind>() else {
+                    settle().await;
+                    continue;
+                };
+                let ch = self.alert_settings().ok().and_then(|x| x.channels.get(&channel).cloned()).filter(|c| c.interactive.is_some());
+                let offered =
+                    store.offers_for(id).await.unwrap_or_default().iter().any(|o| o.channel == channel && o.created_at >= s.until);
+                let Some(ch) = ch.filter(|_| !offered) else {
+                    settle().await;
+                    continue;
+                };
+                // The time alone holds it: asked again later, nothing recorded.
+                if self.route_for(Urgency::Normal, &ch.when, &ch.quiet, now) == Route::Quiet {
                     continue;
                 }
-                Err(_) => continue,
-            }
-            match self.offer_remote(id, channel, now, super::Fallback::Held).await {
-                Ok(super::Offered::Handled) => settle().await,
-                // Another caller holds the claim: its post (or its failure) is its own; the next pass sees the offer.
-                Ok(super::Offered::Lost | super::Offered::Changed) | Err(_) => {}
-                // The post failed at the chat: backoff, counted on the row.
-                Ok(super::Offered::Not) => {
-                    let tries = state.tries + 1;
-                    let wait = (REOFFER_BACKOFF_FIRST * 2_i32.saturating_pow(tries.saturating_sub(1).min(10))).min(REOFFER_BACKOFF_MAX);
-                    let _ = store.fail_reoffer(&s, tries, now + wait).await;
+                let (chat, config) = (self.chat_target(&ch), self.chat_config(&ch));
+                match self.offer_gate(id, channel, &ch.when, &ch.quiet, true, now, &chat, &config).await {
+                    Ok(super::Gate::Go(_)) => {}
+                    // Refused for a reason that will not pass by waiting (the gate audited it), or already offered.
+                    Ok(gate) => {
+                        // Except a draft Hangar is still checking: it is offered by the check that finishes (`offer_checked`).
+                        // Nor one snoozed again since the pass began: that is a new snooze, with its own re-offer.
+                        let unchecked = matches!(gate, super::Gate::Not)
+                            && (self.is_snoozed("draft", id).await
+                                || match store.get_draft(id).await {
+                                    Ok(d) => self.remote_refusal(&d).await == Some(hangar_core::remote::Refusal::Unchecked),
+                                    Err(_) => false,
+                                });
+                        if !unchecked {
+                            settle().await;
+                        }
+                        continue;
+                    }
+                    Err(_) => continue,
+                }
+                match self.offer_remote(id, channel, now, super::Fallback::Held).await {
+                    Ok(super::Offered::Handled) => settle().await,
+                    // Another caller holds the claim: its post (or its failure) is its own; the next pass sees the offer.
+                    Ok(super::Offered::Lost | super::Offered::Changed) | Err(_) => {}
+                    // The post failed at the chat: backoff, counted on the row.
+                    Ok(super::Offered::Not) => {
+                        let tries = state.tries + 1;
+                        let wait = (REOFFER_BACKOFF_FIRST * 2_i32.saturating_pow(tries.saturating_sub(1).min(10))).min(REOFFER_BACKOFF_MAX);
+                        let _ = store.fail_reoffer(&s, tries, now + wait).await;
+                        break;
+                    }
                 }
             }
         }

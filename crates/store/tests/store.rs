@@ -1090,3 +1090,22 @@ async fn a_countdown_moves_by_compare_and_set_and_is_one_per_draft() {
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[1].why.as_deref(), Some("you stopped it"));
 }
+
+#[tokio::test]
+async fn how_a_chat_decided_a_draft_is_written_with_where() {
+    use hangar_core::alerts::ChannelKind;
+    use hangar_core::remote::Via;
+    let s = Store::in_memory().expect("store");
+    s.add_offer(offer("o1", "d1", ChannelKind::Telegram, 24), vec![]).await.expect("offer");
+    s.add_offer(offer("o2", "d2", ChannelKind::Telegram, 24), vec![]).await.expect("offer");
+    s.close_offers_by("d1", Via::Telegram, Some("reply")).await.expect("by reply");
+    s.close_offers("d2", Via::Telegram).await.expect("by button");
+    assert_eq!(
+        (s.decided_via("d1").await.expect("via"), s.decided_by("d1").await.expect("by")),
+        (Some(Via::Telegram), Some("reply".to_string()))
+    );
+    assert_eq!((s.decided_via("d2").await.expect("via"), s.decided_by("d2").await.expect("by")), (Some(Via::Telegram), None));
+    // Undone: neither is kept.
+    s.clear_decided("d1").await.expect("cleared");
+    assert_eq!((s.decided_via("d1").await.expect("via"), s.decided_by("d1").await.expect("by")), (None, None));
+}

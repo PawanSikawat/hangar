@@ -51,7 +51,7 @@ function chatLine(c) {
   return html`<div><b>Approve from ${who}: ${paused ? html`<span class="warn">paused</span>` : "on"}</b> · <span class="mono">${i.masked}</span> · never for held, flagged, over-contract or Inbox-only drafts</div>
     ${paused ? html`<div class="warn">Buttons paused: ${st.error || "no connection"} since ${ago(st.since, "")}. The Inbox still works and nothing is decided on a timeout. Retrying${st.retry_secs ? `, next try in ${st.retry_secs} s` : ""}.</div>`
       : html`<div class="muted">${st.state === "listening" ? "Listening (outbound only)." : "Connecting…"} ${st.last_press ? `Last press ${ago(st.last_press, " ago")}, from you.` : ""}</div>`}
-    ${paused && (c.channel !== "slack" || st.last_reply) ? "" : repliesLine(c, st)}`;
+    ${st.state === "listening" ? repliesLine(c, st) : ""}`;
 }
 
 const FILTERS = [["Everything", ""], ["Runs", "run_failed"], ["Held", "held"], ["Budget", "budget"], ["Limits", "limits"], ["Learning", "learning"]];
