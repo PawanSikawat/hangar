@@ -2721,6 +2721,21 @@ await step("overview-away-dialog", async () => {
   await shoot("overview-away-dialog-invalid");
   await b.click('.dialog [data-act="no"]');
 });
+// Another browser changes away mode while a form elsewhere on Settings is being typed in: only the Away card is drawn again.
+await step("settings-away-redraw-keeps-forms", async () => {
+  await go("#/settings");
+  await b.until("document.querySelector('[data-redit]')", 8000);
+  await b.click("[data-redit]");
+  await b.until("document.querySelector('textarea[name=rules]')");
+  await b.eval("document.querySelector('textarea[name=rules]').value += 'Typed, not saved.'");
+  await api("PUT", "/away", { until: new Date(Date.now() + 2 * 86400e3).toISOString(), critical_through: true });
+  await b.until("document.querySelector('#away-card')?.textContent.includes('Back now')", 8000);
+  await expect(() => b.eval("document.querySelector('textarea[name=rules]')?.value.includes('Typed, not saved.')"), "the rules form still holds what was typed");
+  const on = await api("GET", "/away");
+  await api("DELETE", `/away?episode=${on.away.episode}`);
+  await b.until("!document.querySelector('#away-card')?.textContent.includes('Back now')", 8000);
+  await expect(() => b.eval("document.querySelector('textarea[name=rules]')?.value.includes('Typed, not saved.')"), "and after it ends too");
+});
 // A period on, then Change… shows its own end and a stale form is refused (compare-and-set).
 await step("overview-away-change", async () => {
   const until = new Date(Date.now() + 3 * 86400e3).toISOString();

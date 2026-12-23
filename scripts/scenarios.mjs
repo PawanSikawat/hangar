@@ -981,7 +981,7 @@ await scenario(71, "Away mode: Hangar keeps working and stops asking, holds the 
     check((await s.get("/drafts?limit=1000")).find((d) => d.id === draft.id)?.status === "pending", "the draft still waits");
     // Back now: Today tells one list. (The channel goes first, so nothing is posted to a real address.)
     await s.api("DELETE", "/alerts/channels/telegram");
-    const back = await s.api("DELETE", "/away");
+    const back = await s.api("DELETE", `/away?episode=${encodeURIComponent(after.away.episode)}`);
     check(back.status === 200 && back.json.on === false, "Back now ends it", JSON.stringify(back.json).slice(0, 150));
     check((await s.api("DELETE", "/away")).status === 409, "ending it twice says it is not on");
     check((await s.get("/overview")).away == null, "the banner is gone");
