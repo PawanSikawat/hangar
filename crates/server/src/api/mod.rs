@@ -4,6 +4,7 @@ mod agents;
 mod alerts;
 mod automations;
 mod away;
+mod change;
 mod drafts;
 mod friction;
 mod items;
@@ -66,6 +67,13 @@ pub fn routes() -> Router<Engine> {
         .route("/automations/describe", post(automations::describe))
         .route("/automations/describe/save", post(automations::save_described))
         .route("/automations/describe/example", post(automations::describe_example))
+        .route("/automations/{id}/change", get(change::box_view).post(change::propose))
+        .route("/automations/{id}/change/last", get(change::last))
+        .route("/change/{id}/refine", post(change::refine))
+        .route("/change/{id}/preview", post(change::preview))
+        .route("/change/{id}/try", post(change::try_it))
+        .route("/change/{id}/apply", post(change::apply))
+        .route("/change/{id}/undo", post(change::undo))
         .route("/automations/{id}", get(automations::detail))
         .route("/automations/{id}/runs", post(automations::start))
         .route("/automations/{id}/health", post(automations::health))

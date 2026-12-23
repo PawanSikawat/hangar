@@ -454,6 +454,10 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
                 continue;
             }
         };
+        if alone == *files {
+            refuse(&mut p, "it changes nothing".into());
+            continue;
+        }
         if let Some(bad) = alone.iter().filter(|(f, t)| files.get(*f) != Some(*t)).filter_map(|(f, t)| t.as_deref().and_then(|t| file_problem(f, t))).next() {
             refuse(&mut p, format!("it would not load: {bad}"));
             continue;

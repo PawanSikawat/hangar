@@ -382,6 +382,75 @@ async fn the_library_tabs_count_what_each_page_lists() {
     assert_eq!(o["library"]["guidelines"], 2, "the home's and the automation's own");
 }
 
+/// Change… (#83): the box, the proposal, the ticks, the try, Apply and Undo over HTTP, with the engine's refusals as statuses.
+#[tokio::test]
+async fn change_proposes_ticks_tries_applies_and_undoes_an_edit_to_the_automations_own_files() {
+    let a = app();
+    let (s, b) = a.send("GET", "/api/automations/vote/change", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!((b["name"].clone(), b["tool"].clone(), b["max_usd"].clone()), (json!("Vote"), json!("Claude Code"), json!(0.15)));
+    assert!(b["files"].as_array().is_some_and(|f| f.contains(&json!("guidelines/format.md"))), "{b}");
+    assert_eq!(a.send("GET", "/api/automations/nope/change", None).await.0, StatusCode::NOT_FOUND);
+    let (s, _) = a.send("POST", "/api/automations/vote/change", Some(json!({ "sentence": "  " }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let edit = |file: &str, old: &str, new: &str| json!({ "file": file, "old": old, "new": new });
+    let change = |id: &str, evidence: Value, edits: Vec<Value>| json!({ "id": id, "title": id, "why": "asked", "evidence": evidence, "depends_on": [], "edits": edits });
+    a.exec.push_json(json!({
+        "changes": [
+            change("note", json!(["S"]), vec![edit("guidelines/format.md", "+1 (non-binding).", "+1 (non-binding). Keep it to two lines.")]),
+            change("host", json!(["S"]), vec![edit("automation.yaml", "description: Test RCs.\n", "description: Test RCs.\n")]),
+            change("write", json!(["S"]), vec![edit("automation.yaml", "gmail: read", "gmail: write")]),
+        ],
+        "suggestions": [{ "text": "Run on weekdays", "why": "x", "evidence": [] }]
+    }));
+    let (s, p) = a.send("POST", "/api/automations/vote/change", Some(json!({ "sentence": "Keep votes short, and let it write mail.", "flow": "flow-api" }))).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    let pid = p["id"].as_str().expect("id").to_string();
+    assert_eq!(p["changes"].as_array().map(Vec::len), Some(2), "a change that edits nothing is not offered: {p}");
+    assert_eq!(p["changes"][1]["widening"][0]["words"], "raise gmail from read to write");
+    assert_eq!(p["selection"]["applying"], 1);
+    assert_eq!(p["check"]["kind"], "shadow");
+    // Ticks are worked out on the server; a tick for nothing is refused.
+    let (s, sel) = a.send("POST", &format!("/api/change/{pid}/preview"), Some(json!({ "ticked": ["3"] }))).await;
+    assert_eq!((s, sel["applying"].clone(), sel["widening_ticked"].clone()), (StatusCode::OK, json!(2), json!(1)));
+    assert_eq!(a.send("POST", &format!("/api/change/{pid}/preview"), Some(json!({ "ticked": ["9"] }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(a.send("POST", "/api/change/unknown/preview", Some(json!({}))).await.0, StatusCode::CONFLICT, "not kept");
+    // Not tried: refused. A try with no recent run cannot pass, so applying needs the owner's confirmation.
+    let hash = p["hash"].clone();
+    let (s, _) = a.send("POST", &format!("/api/change/{pid}/apply"), Some(json!({ "ticked": [], "hash": hash }))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, t) = a.send("POST", &format!("/api/change/{pid}/try"), Some(json!({ "ticked": ["3"] }))).await;
+    assert_eq!((s, t["passed"].clone(), t["anyway"].clone()), (StatusCode::OK, json!(false), json!(false)), "{t}");
+    let (s, e) = a.send("POST", &format!("/api/change/{pid}/apply"), Some(json!({ "ticked": ["3"], "hash": hash, "anyway": true }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "a widening change is never applied untried: {e}");
+    let (s, t) = a.send("POST", &format!("/api/change/{pid}/try"), Some(json!({ "ticked": [] }))).await;
+    assert_eq!((s, t["anyway"].clone()), (StatusCode::OK, json!(true)));
+    let (s, e) = a.send("POST", &format!("/api/change/{pid}/apply"), Some(json!({ "ticked": [], "hash": "stale", "anyway": true }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{e}");
+    let (s, done) = a.send("POST", &format!("/api/change/{pid}/apply"), Some(json!({ "ticked": [], "hash": hash, "anyway": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    assert_eq!((done["checked"].clone(), done["included"].clone(), done["total"].clone()), (json!("untried"), json!(1), json!(2)));
+    let format = a._home.path().join("automations/vote/guidelines/format.md");
+    assert!(std::fs::read_to_string(&format).expect("reads").contains("two lines"));
+    let (s, last) = a.send("GET", "/api/automations/vote/change/last", None).await;
+    assert_eq!((s, last["state"].clone(), last["id"].clone()), (StatusCode::OK, json!("applied"), done["change_id"].clone()));
+    let (s, h) = a.send("GET", "/api/automations/vote/history", None).await;
+    assert!(s == StatusCode::OK && h["rows"][0]["what"].as_str().is_some_and(|w| w.starts_with("Changed through Change…")), "{h}");
+    let id = done["change_id"].as_str().expect("change id");
+    let (s, u) = a.send("POST", &format!("/api/change/{id}/undo"), None).await;
+    assert_eq!((s, u["state"].clone()), (StatusCode::OK, json!("reverted")));
+    assert!(!std::fs::read_to_string(&format).expect("reads").contains("two lines"));
+    assert_eq!(a.send("POST", &format!("/api/change/{id}/undo"), None).await.0, StatusCode::CONFLICT);
+    assert_eq!(a.send("POST", "/api/change/missing/undo", None).await.0, StatusCode::NOT_FOUND);
+    // Suggestions: ticking one asks again.
+    a.exec.push_json(json!({ "changes": [change("note", json!(["S"]), vec![edit("guidelines/format.md", "+1 (non-binding).", "+1 (non-binding). Be brief.")])], "suggestions": [{ "text": "Run on weekdays", "why": "x", "evidence": [] }] }));
+    let (_, p2) = a.send("POST", "/api/automations/vote/change", Some(json!({ "sentence": "Be brief." }))).await;
+    a.exec.push_json(json!({ "changes": [change("note", json!(["S"]), vec![edit("guidelines/format.md", "+1 (non-binding).", "+1 (non-binding). Be brief.")])], "suggestions": [] }));
+    let (s, p3) = a.send("POST", &format!("/api/change/{}/refine", p2["id"].as_str().expect("id")), Some(json!({ "suggestions": [0] }))).await;
+    assert_eq!(s, StatusCode::OK, "{p3}");
+    assert!(p3["sentence"].as_str().is_some_and(|x| x.contains("Also: Run on weekdays")));
+}
+
 #[tokio::test]
 async fn describe_it_drafts_and_saves_a_paused_automation() {
     let a = app();

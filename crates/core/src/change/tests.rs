@@ -106,6 +106,14 @@ fn a_change_that_would_not_load_is_not_offered() {
 }
 
 #[test]
+fn a_change_that_changes_nothing_is_not_offered() {
+    let same = edit("skills/classify/SKILL.md", "- Everything.\n", "- Everything.\n");
+    let p = build(&answer(vec![change("a", &["S"], &[], vec![same]), change("b", &["S"], &[], vec![docs_edit()])]), &files(), &[], "x").expect("builds");
+    assert_eq!(p.changes.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["2"], "ids keep their place");
+    assert!(p.notes[0].contains("changes nothing"));
+}
+
+#[test]
 fn hidden_characters_and_huge_edits_are_not_offered() {
     let hid = edit("skills/classify/SKILL.md", "- Everything.\n", "- Everything\u{202e}.\n");
     let big = edit("skills/classify/SKILL.md", "- Everything.\n", &"x".repeat(MAX_EDIT_BYTES + 1));
