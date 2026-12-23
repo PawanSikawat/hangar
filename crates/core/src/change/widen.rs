@@ -372,12 +372,19 @@ pub fn owner_covers(payload: &str, owner: &BTreeSet<String>) -> bool {
     !want.is_empty() && want.iter().all(|t| owner.contains(t))
 }
 
-/// Words that name what a removed leaf is, besides its own key: a budget's `monthly_usd` is also "budget", "cap", "limit".
-fn leaf_names(path: &str) -> BTreeSet<String> {
-    const UNITS: &[&str] = &["secs", "usd", "days", "hours", "mins", "s"];
-    let mut names: BTreeSet<String> =
-        path.split(['.', '_']).filter(|p| !p.is_empty() && !UNITS.contains(p)).map(str::to_lowercase).collect();
-    let last = path.rsplit('.').next().unwrap_or(path);
+/// Words that name what a removed leaf is: the parts of its own key and of the key that holds it (never a key further
+/// up: `capabilities` names every capability, not this one), and plain names for it (a budget's `monthly_usd` is also
+/// "budget", "cap", "limit"). Units and words too short to name anything are left out.
+pub(super) fn leaf_names(path: &str) -> BTreeSet<String> {
+    const NOT_NAMES: &[&str] = &["secs", "usd", "days", "hours", "mins", "after", "max", "min"];
+    let mut keys = path.rsplit('.');
+    let last = keys.next().unwrap_or(path);
+    let mut names: BTreeSet<String> = std::iter::once(last)
+        .chain(keys.next())
+        .flat_map(|k| k.split('_'))
+        .map(str::to_lowercase)
+        .filter(|p| p.chars().count() >= 3 && !NOT_NAMES.contains(&p.as_str()))
+        .collect();
     let aliases: &[&str] = match last {
         "monthly_usd" | "max_budget_usd" | "max_usd" => &["budget", "cap", "limit"],
         "timeout_secs" => &["timeout"],
@@ -388,23 +395,30 @@ fn leaf_names(path: &str) -> BTreeSet<String> {
     names
 }
 
-/// Whether the owner's words ask for this leaf to be taken away: a removal word, and the leaf's own name (or a
-/// plain name for it). "No rush" asks for no removal, and one removal word never covers every leaf.
-fn removal_covered(path: &str, owner: &BTreeSet<String>, text: &str) -> bool {
+/// Words that ask for something to be taken away, when they come just before its name.
+const REMOVAL: &[&str] = &["remove", "removed", "removing", "delete", "deleted", "drop", "unlimited", "disable", "without"];
+/// How many words before a leaf's name a removal word may stand ("remove the monthly budget cap").
+const REMOVAL_REACH: usize = 3;
+
+/// Whether the owner's words ask for this leaf to be taken away: a removal word just before the leaf's own name (or a
+/// plain name for it), `no` directly before it, or "<name> … unlimited". The two must be together: "drop the greeting
+/// and keep the budget" asks for no removal of the budget, "no rush" for none at all, and one removal word never covers
+/// every leaf.
+pub(super) fn removal_covered(path: &str, text: &str) -> bool {
     let names = leaf_names(path);
-    let said = |w: &str| owner.contains(w);
-    let word = ["remove", "removed", "removing", "delete", "deleted", "drop", "unlimited", "disable", "without"].iter().any(|w| said(w));
-    // "no budget", "no timeout": `no` counts only right before the leaf's name, never on its own ("no rush").
     let lower = text.to_lowercase();
-    let flat: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|t| !t.is_empty()).collect();
-    let no_name = flat.windows(2).any(|w| w[0] == "no" && names.contains(w[1]));
-    (word || no_name) && names.iter().any(|n| said(n))
+    let flat: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    flat.iter().enumerate().filter(|(_, t)| names.contains(**t)).any(|(i, _)| {
+        let before = &flat[i.saturating_sub(REMOVAL_REACH)..i];
+        let after = &flat[i + 1..(i + 1 + REMOVAL_REACH).min(flat.len())];
+        before.iter().any(|w| REMOVAL.contains(w)) || before.last() == Some(&"no") || after.contains(&"unlimited")
+    })
 }
 
 /// Whether everything a widening adds is in the owner's own words: its value, and each leaf it takes away.
 pub fn widen_covered(w: &super::Widen, owner: &BTreeSet<String>, text: &str) -> bool {
     let value_ok = if w.value.is_empty() { !w.removed.is_empty() } else { owner_covers(&w.value, owner) };
-    value_ok && w.removed.iter().all(|p| removal_covered(p, owner, text))
+    value_ok && w.removed.iter().all(|p| removal_covered(p, text))
 }
 
 /// Windows of `n` characters of `text` read as words in lowercase.

@@ -838,6 +838,28 @@ fn removing_a_setting_is_the_owners_only_if_their_sentence_asks_for_that_setting
     assert!(covered(&budget[0], "no limit please"), "limit is a plain name for the budget cap");
     assert!(covered(&budget[0], "no budget from now on") && covered(&timeout[0], "drop the timeout"));
     assert!(!covered(&timeout[0], "no budget, remove the cap"));
+    assert!(covered(&budget[0], "make the budget unlimited"));
+    // The removal word and the name must be together: a removal word elsewhere in the sentence asks for nothing here.
+    for said in [
+        "drop the greeting from the steps and keep the budget as it is",
+        "remove the extra lines; the budget stays",
+        "the budget is fine, delete the second step",
+    ] {
+        assert!(!covered(&budget[0], said), "{said}");
+    }
+}
+
+#[test]
+fn a_removal_is_named_by_its_own_key_or_the_one_holding_it_never_a_key_further_up() {
+    let names = widen::leaf_names("capabilities.budget.monthly_usd");
+    assert!(names.contains("budget") && names.contains("monthly") && names.contains("cap"), "{names:?}");
+    // A key further up names everything under it, so it names no one leaf; units and short words name nothing.
+    assert!(!names.contains("capabilities") && !names.contains("usd"), "{names:?}");
+    let catch = widen::leaf_names("trigger.catch_up");
+    assert!(!catch.contains("up") && catch.contains("catch"), "{catch:?}");
+    assert!(!widen::removal_covered("capabilities.budget.monthly_usd", "remove the capabilities note"));
+    assert!(!widen::removal_covered("trigger.catch_up", "remove the line, then back up"));
+    assert!(widen::removal_covered("trigger.catch_up", "remove the catch up setting"));
 }
 
 #[test]
