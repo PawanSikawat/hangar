@@ -318,7 +318,9 @@ function dropsCard(h) {
   const action = p?.status === "pending" || p?.status === "snoozed" ? alert(`Proposed: ${p.rule}`, html`Waiting in ${lnk("the Inbox", `#/inbox/${p.id}`)}: Accept writes it to learned.md, checked with this automation's evals like any learned rule.`, "info")
     : p?.status === "accepted" ? html`<div class="muted">Its rule is in learned.md: ${p.rule}</div>`
       : html`<div class="tune-btns">${btn("Propose a rule", { cls: "sm", icon: "sparkle", kind: h.ready ? "primary" : "", disabled: !h.ready, data: { proposedrops: "1" } })}</div>`;
-  const body = html`<div class="pad stack"><div>${head} <span class="muted">· needs ${need} from ${runs} different runs</span></div>
+  // With a rule waiting or written, its evidence is used up: only newer drops are listed.
+  const live = p && ["pending", "snoozed", "accepted"].includes(p.status);
+  const body = html`<div class="pad stack">${live && !h.items.length ? "" : html`<div>${head} <span class="muted">· needs ${need} from ${runs} different runs</span></div>`}
     ${h.items.length ? tbl(["Dropped item", "Your reason", ""], h.items.map((d) => [d.title, html`<span class="muted">“${d.reason}”</span>`, ago(d.at, " ago")])) : ""}${action}</div>`;
   return card({ icon: "sparkle", title: "Learning", aside: "findings you keep dropping", id: "drops-card", body,
     note: "Only your own drops count (a tripwire, a hold, a flag or a health problem never does, nor an item Hangar closed). The proposal is one learned rule, written to learned.md only when you accept it and measured by items of that kind you then make by hand; the titles and your reasons are sent to the default AI tool as fenced data, nothing else. Hangar never applies it on its own." });
