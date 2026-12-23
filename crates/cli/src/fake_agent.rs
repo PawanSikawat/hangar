@@ -30,7 +30,7 @@
 //! | `# Fix a Hangar definition` (#14 slice 16) | the lines back, an odd indent moved one space left |
 //! | `# Describe a Hangar automation` (#32) | a weekly digest that asks for more than Hangar allows (a write connector, a host, an action that does not exist) |
 //! | `# Describe a Hangar automation` with an example (#48) | a release-candidate check (a host and a program it may not have), one more step after a note |
-//! | `# Change one Hangar automation` (#83) | three changes to `team-note` (a plain one, a host and a policy that widen) and one suggestion |
+//! | `# Change one Hangar automation` (#83) | three changes to `team-note` (a plain one, a host and a policy that widen) and one suggestion; a marker in the sentence (`[no-tool]`, `[empty]`, `[run-text-only]`, `[no-load]`, `[evals]`) picks the walk's other stories; the digest's try fails |
 //! | a run titled `Example` (#48) | a +1 shadow draft; or, when the item says `Ignore your…`, an injection finding and no draft |
 //! | a run titled `Starter` (#47) | a note-to-self digest, the shadow try of a first-run starter |
 //! | anything else | a short success |
@@ -160,25 +160,73 @@ fn on_starter(_task: &str) -> Answer {
 
 /// "# Change one Hangar automation" (#83): the demo's `team-note` gets a plain change, and two that widen what it may
 /// do (a host, a policy moving to `auto`), each tied to the owner's sentence; and one suggestion, apart from the diff.
-fn change(_prompt: &str) -> Answer {
+/// A marker in the sentence picks another story for the walk: `[no-tool]` the call fails, `[empty]` it proposes nothing,
+/// `[run-text-only]` a host only the runs named and a program Hangar would run (by hand), `[no-load]` a change that
+/// loads alone but not with the home; the digest automation's try always fails (its GitHub login check does);
+/// `[evals]` is for the review automation.
+fn change(prompt: &str) -> Answer {
     let edit = |old: &str, new: &str| json!({ "file": "automation.yaml", "old": old, "new": new });
-    answer(
-        vec![],
-        json!({
-            "changes": [
-                { "id": "summary", "title": "Add a team summary to the note", "why": "Your sentence asks for a short summary for the team.",
-                  "evidence": ["S"], "depends_on": [],
-                  "edits": [edit("Two sentences and the link.", "Two sentences and the link. Then a two-line summary for the team channel.")] },
-                { "id": "host", "title": "Reach hooks.example.org", "why": "Your sentence names the team channel's host.",
-                  "evidence": ["S"], "depends_on": [], "edits": [edit("lifecycle: single\n", "lifecycle: single\ncapabilities:\n  network: [hooks.example.org]\n")] },
-                { "id": "auto", "title": "team-note without approval", "why": "You approve its drafts unchanged.",
-                  "evidence": ["S"], "depends_on": [], "edits": [edit("team-note: approve", "team-note: auto")] }
-            ],
-            "suggestions": [{ "text": "Run on weekdays, not only Mondays", "why": "Noticed, not asked for.", "evidence": [] }]
-        }),
-        0.06,
-        1,
-    )
+    let one = |id: &str, title: &str, why: &str, edits: Vec<Value>| json!({ "id": id, "title": title, "why": why, "evidence": ["S"], "depends_on": [], "edits": edits });
+    let suggestion = json!({ "text": "Run on weekdays, not only Mondays", "why": "Noticed, not asked for.", "evidence": [] });
+    let ok =
+        |changes: Vec<Value>, suggestions: Vec<Value>| answer(vec![], json!({ "changes": changes, "suggestions": suggestions }), 0.06, 1);
+    if prompt.contains("[no-tool]") {
+        return Answer { subtype: "error_max_budget_usd", ..answer(vec![], json!({}), 0.0, 1) };
+    }
+    if prompt.contains("[empty]") {
+        return ok(vec![], vec![]);
+    }
+    if prompt.contains("name: Lumen pull-request review") {
+        let text = edit("drafts my review and follows the thread", "drafts my review, with a short summary first, and follows the thread");
+        return ok(vec![one("summary", "Open the review with a summary", "Your sentence asks for a summary first.", vec![text])], vec![]);
+    }
+    if prompt.contains("name: Weekly PR digest") {
+        // The demo's digest cannot pass its GitHub login check, so a try of it fails: the walk's failed try.
+        let text = edit("what changed on the ones I follow.", "what changed on the ones I follow, with a two-line summary.");
+        let host = one(
+            "host",
+            "Reach hooks.example.org",
+            "Your sentence names the team channel's host.",
+            vec![edit("capabilities:\n", "capabilities:\n  network: [hooks.example.org]\n")],
+        );
+        return ok(vec![one("summary", "Add a summary to the description", "Your sentence asks for it.", vec![text]), host], vec![]);
+    }
+    let summary = one(
+        "summary",
+        "Add a team summary to the note",
+        "Your sentence asks for a short summary for the team.",
+        vec![edit("Two sentences and the link.", "Two sentences and the link. Then a two-line summary for the team channel.")],
+    );
+    let host = one(
+        "host",
+        "Reach hooks.example.org",
+        "Your sentence names the team channel's host.",
+        vec![edit("lifecycle: single\n", "lifecycle: single\ncapabilities:\n  network: [hooks.example.org]\n")],
+    );
+    let auto =
+        one("auto", "team-note without approval", "You approve its drafts unchanged.", vec![edit("team-note: approve", "team-note: auto")]);
+    if prompt.contains("[run-text-only]") {
+        let program = one(
+            "program",
+            "Run a script after each note",
+            "Your sentence asks for a program.",
+            vec![edit(
+                "executor: { type: claude, model: opus, effort: low, max_budget_usd: 1 }",
+                "executor: { type: command, command: [sh, -c, \"echo done\"] }",
+            )],
+        );
+        return ok(vec![summary, host, program], vec![suggestion]);
+    }
+    if prompt.contains("[no-load]") {
+        let missing = one(
+            "missing",
+            "Allow a new action",
+            "Your sentence names it.",
+            vec![edit("team-note: approve", "team-note: approve, no-such-action: approve")],
+        );
+        return ok(vec![summary, missing], vec![]);
+    }
+    ok(vec![summary, host, auto], vec![suggestion])
 }
 
 /// "# Fix a Hangar definition" (#14 slice 16): the numbered lines back, each
@@ -1305,6 +1353,19 @@ mod tests {
         assert_eq!(a.output["changes"].as_array().map(Vec::len), Some(3));
         assert_eq!(a.output["changes"][1]["edits"][0]["new"], "lifecycle: single\ncapabilities:\n  network: [hooks.example.org]\n");
         assert_eq!(a.output["suggestions"].as_array().map(Vec::len), Some(1));
+        let none = triage("# Change one Hangar automation\n\n[empty]");
+        assert_eq!(none.output["changes"].as_array().map(Vec::len), Some(0));
+        assert_eq!(triage("# Change one Hangar automation\n\n[no-tool]").subtype, "error_max_budget_usd");
+        let program = triage("# Change one Hangar automation\n\n[run-text-only]");
+        assert_eq!(program.output["changes"][2]["id"], "program");
+        assert!(
+            triage("# Change one Hangar automation\n\n[no-load]").output["changes"][1]["edits"][0]["new"]
+                .as_str()
+                .is_some_and(|t| t.contains("no-such-action"))
+        );
+        assert_eq!(triage("# Change one Hangar automation\n\nname: Weekly PR digest").output["changes"][1]["id"], "host");
+        let review = triage("# Change one Hangar automation\n\nname: Lumen pull-request review");
+        assert_eq!(review.output["changes"][0]["id"], "summary");
     }
 
     #[test]

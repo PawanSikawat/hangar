@@ -79,6 +79,8 @@ pub(crate) struct Kept {
     /// The suggestions they ticked: text noticed in the runs, given to the tool as outside text and never counted as
     /// the owner's words.
     added: Vec<String>,
+    /// Every file the tool was given.
+    given: Vec<String>,
     /// The files the changes touch, and `automation.yaml`, as previewed.
     files: Files,
     hash: String,
@@ -191,6 +193,8 @@ pub struct ProposalView {
     pub sentence: String,
     /// The suggestions ticked into this proposal (outside text).
     pub added: Vec<String>,
+    /// Every file the tool was given.
+    pub files: Vec<String>,
     pub changes: Vec<ChangeView>,
     pub suggestions: Vec<SuggestionView>,
     /// Changes the tool proposed that Hangar did not offer, each with the reason.
@@ -258,6 +262,8 @@ pub struct LastChange {
     pub widening_ticked: u32,
     pub checked: String,
     pub cost_usd: Option<f64>,
+    /// What it wrote, as diff lines, for View the diff.
+    pub diff: Vec<[String; 2]>,
 }
 
 const SYSTEM: &str = "You propose exact edits to one Hangar automation's own files from its owner's one sentence. You see only what you are given. \
@@ -292,6 +298,9 @@ fn outside(what: &str, text: &str, max: usize) -> String {
 fn outside_word(text: &str) -> String {
     clean_line(text, 40).replace(['[', ']', ' '], "")
 }
+
+/// A line of evidence with the part the owner typed (empty when nothing in it is theirs).
+type Typed = Vec<(String, String)>;
 
 fn one_line(s: &str, max: usize) -> String {
     hangar_core::analyse::cut(&s.split_whitespace().collect::<Vec<_>>().join(" "), max)
@@ -467,12 +476,7 @@ impl<S: crate::Scope> Engine<S> {
         let store = &self.inner.store;
         let mut v = EvidenceView { days: WINDOW_DAYS, ..Default::default() };
         // `(text, owner-typed)`.
-        let (mut notes, mut rejected, mut dropped, mut edited): (
-            Vec<(String, String)>,
-            Vec<(String, String)>,
-            Vec<(String, String)>,
-            Vec<(String, String)>,
-        ) = Default::default();
+        let (mut notes, mut rejected, mut dropped, mut edited): (Typed, Typed, Typed, Typed) = Default::default();
         let (mut failed, mut refused, mut summaries, mut events): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = Default::default();
         for s in store.signals(&crate::analyse::element(automation_id), since).await? {
             use hangar_core::analyse::SignalKind;
@@ -525,7 +529,7 @@ impl<S: crate::Scope> Engine<S> {
                 refused.push(format!("A command or tool call was refused. {}", outside("the call", c, 160)));
             }
             if r.status == RunStatus::Succeeded {
-                if let Some(s) = r.summary.as_ref().map(|s| summary_text(s)).filter(|s| !s.trim().is_empty()) {
+                if let Some(s) = r.summary.as_ref().map(summary_text).filter(|s| !s.trim().is_empty()) {
                     summaries.push(format!("Run summary of {}. {}", r.created_at.format("%Y-%m-%d"), outside("its text", &s, 400)));
                 }
             }
@@ -769,6 +773,7 @@ impl<S: crate::Scope> Engine<S> {
             hash: k.hash.clone(),
             sentence: k.sentence.clone(),
             added: k.added.clone(),
+            files: k.given.clone(),
             changes: k
                 .proposal
                 .changes
@@ -858,6 +863,7 @@ impl Engine {
             flow,
             sentence,
             added,
+            given: files.keys().cloned().collect(),
             hash: core::files_hash(&files),
             files,
             proposal,
@@ -1431,5 +1437,6 @@ fn last_of(c: &ChangeRecord) -> LastChange {
         widening_ticked: c.widening_ticked,
         checked: c.checked.clone(),
         cost_usd: c.cost_usd,
+        diff: c.files.iter().flat_map(|f| core::file_diff(&f.file, f.before.as_deref(), &f.after)).collect(),
     }
 }

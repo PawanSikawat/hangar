@@ -39,6 +39,21 @@ function tallyRows(tallies) {
   });
 }
 
+/** The Change… card (#83): how much effort changing an automation with a sentence takes, counts and times only. */
+export function changeCard(s) {
+  const t = (k) => s.tallies.find((x) => x.key === k);
+  const m = s.measures.find((x) => x.key === "change.opened_to_applied");
+  const [opened, applied, unchanged, widening, stale, noLoad] = ["change.opened", "change.applied", "change.unchanged", "change.widening_ticked", "change.refused_stale", "change.refused_no_load"].map(t);
+  if (!opened || (opened.n === 0 && (stale?.n || 0) + (noLoad?.n || 0) === 0)) return "";
+  const rows = [
+    ["Time to an applied change", html`<b>${value(m, m.p50)}</b>`, `p50, from opening the box · p90 ${value(m, m.p90)}`],
+    ["Applied unchanged", html`<b>${unchanged.of ? pct(unchanged.n, unchanged.of) : "–"}</b>`, `${unchanged.n} of ${unchanged.of} proposals applied with every box as proposed`],
+    ["Widening offered, ticked", html`<b>${widening.n} of ${widening.of ?? 0}</b>`, "each one its own tick"],
+    ["Refused", html`<b>${(stale?.n || 0) + (noLoad?.n || 0)}</b>`, `stale ${stale?.n || 0} · did not load ${noLoad?.n || 0}`],
+  ];
+  return card({ icon: "clock", title: "Change…", aside: `last ${s.days ?? 180} days`, body: tbl(["Measure", ["Value", "num"], "Detail"], rows), note: "Counts only: kinds, ids and numbers, never your sentence or any text." });
+}
+
 function numbers(f) {
   const s = f.summary;
   const by = Object.fromEntries(s.measures.map((m) => [m.key, m]));
@@ -59,6 +74,7 @@ function numbers(f) {
     ${card({ icon: "pulse", title: "Measures", aside: `p50 and p90, last ${f.retention_days} days; the line is each week's p50`, body: tbl(["Measure", ["p50", "num"], ["p90", "num"], ["Samples", "num"], "Weekly trend"], measureRows(s.measures)),
       note: "Durations are measured with a monotonic clock in your browser or in Hangar; the wall clock only groups them by week. A draft's age from ready to seen spans restarts, so it uses the saved times." })}
     ${card({ icon: "layers", title: "Rates and counts", body: tbl(["What", ["Value", "num"], "Detail"], tallyRows(s.tallies)) })}
+    ${changeCard(s)}
     ${card({ icon: "clock", title: "The five slowest decision kinds", aside: "by p50 time from seen to decided", body: slow })}
     ${card({ icon: "bot", title: "By automation", aside: "and the action its drafts use", body: per })}`;
 }

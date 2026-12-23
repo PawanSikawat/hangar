@@ -562,6 +562,20 @@ pub fn files_hash(files: &Files) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The lines that differ between two texts of one file, as diff lines (`@` the file, `-` removed, `+` added, context
+/// kept to two lines each side): what View the diff shows for a change that was written.
+pub fn file_diff(file: &str, before: Option<&str>, after: &str) -> Vec<[String; 2]> {
+    let (o, n): (Vec<&str>, Vec<&str>) = (before.unwrap_or_default().lines().collect(), after.lines().collect());
+    let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let suf = o[pre..].iter().rev().zip(n[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let mut out = vec![["@".to_string(), file.to_string()]];
+    out.extend(o[pre.saturating_sub(2)..pre].iter().map(|l| [String::new(), (*l).to_string()]));
+    out.extend(o[pre..o.len() - suf].iter().map(|l| ["-".to_string(), (*l).to_string()]));
+    out.extend(n[pre..n.len() - suf].iter().map(|l| ["+".to_string(), (*l).to_string()]));
+    out.extend(o[o.len() - suf..].iter().take(2).map(|l| [String::new(), (*l).to_string()]));
+    out
+}
+
 /// A change's edits as diff lines: `[op, text]`, `@` a file, `-` removed, `+` added, `` context.
 pub fn diff(files: &Files, c: &Change) -> Vec<[String; 2]> {
     let mut out = Vec::new();

@@ -831,6 +831,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             }
         }
     }
+    let refused_for = |why: &str| of_kind(Kind::ChangeRefused).filter(|e| e.element.as_ref().is_some_and(|t| t.as_str() == why)).count();
     let change_sum = |k: Kind| of_kind(k).map(|e| e.count.unwrap_or(0) as usize).sum::<usize>();
     let saved = first(Kind::NewSaved);
     let after_saved = |k: Kind| {
@@ -931,7 +932,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         m(&new_first_run, "setup.new_to_first_run", "Setup and creation", "New… saved to first run", Unit::Ms),
         m(&new_enabled, "setup.new_saved_to_enabled", "Setup and creation", "New… saved to enabled", Unit::Ms),
         m(&fix_time, "setup.fix_to_applied", "Setup and creation", "Fix… to applied", Unit::Ms),
-        m(&change_time, "change.opened_to_applied", "Changing an automation", "Change… opened to applied", Unit::Ms),
+        m(&change_time, "change.opened_to_applied", "Change…", "Change… opened to applied", Unit::Ms),
         m(&first_good, "setup.init_to_first_good_run", "Setup and creation", "Setup to the first good run", Unit::Ms),
         m(&first_try, "setup.init_to_first_good_try", "Setup and creation", "Setup to the first starter's shadow draft", Unit::Ms),
     ];
@@ -1104,29 +1105,25 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         abandoned,
         tally("setup.fix_opened", "Setup and creation", "Fix… opened", count_of(Kind::FixOpened), None),
         tally("setup.fix_applied", "Setup and creation", "Fix… applied", count_of(Kind::FixApplied), Some(count_of(Kind::FixOpened))),
-        tally("change.opened", "Changing an automation", "Change… opened", count_of(Kind::ChangeOpened), None),
-        tally(
-            "change.applied",
-            "Changing an automation",
-            "Change… applied",
-            count_of(Kind::ChangeApplied),
-            Some(count_of(Kind::ChangeOpened)),
-        ),
+        tally("change.opened", "Change…", "Change… opened", count_of(Kind::ChangeOpened), None),
+        tally("change.applied", "Change…", "Change… applied", count_of(Kind::ChangeApplied), Some(count_of(Kind::ChangeOpened))),
         tally(
             "change.unchanged",
-            "Changing an automation",
+            "Change…",
             "Change… applied as proposed",
             of_kind(Kind::ChangeApplied).filter(|e| e.flag == Some(true)).count(),
             Some(count_of(Kind::ChangeApplied)),
         ),
         tally(
             "change.widening_ticked",
-            "Changing an automation",
+            "Change…",
             "Widening changes ticked",
             change_sum(Kind::ChangeApplied),
             Some(change_sum(Kind::ChangeProposed)),
         ),
-        tally("change.refused", "Changing an automation", "Changes refused", count_of(Kind::ChangeRefused), None),
+        tally("change.refused", "Change…", "Changes refused", count_of(Kind::ChangeRefused), None),
+        tally("change.refused_stale", "Change…", "Changes refused: the files changed", refused_for("stale"), None),
+        tally("change.refused_no_load", "Change…", "Changes refused: would not load", refused_for("no_load"), None),
         tally("setup.hand_edits", "Setup and creation", "Problems that needed a hand edit", count_of(Kind::FixHandEdit), None),
         tally("trust.offered", "Trust", "Suggestions offered", sug(Kind::SuggestionOffered), None),
         tally("trust.accepted", "Trust", "Suggestions accepted", sug(Kind::SuggestionAccepted), Some(sug(Kind::SuggestionOffered))),
@@ -1864,6 +1861,18 @@ mod tests {
         assert_eq!(t("change.refused").n, 1);
         assert!(!Kind::ChangeApplied.from_page() && !Kind::ChangeProposed.from_page() && !Kind::ChangeRefused.from_page());
         assert!(Kind::ChangeOpened.from_page(), "only the opening is the page's to say");
+    }
+
+    #[test]
+    fn refused_changes_are_told_apart_by_why() {
+        let refused = |why: &str| {
+            let mut e = ev(Kind::ChangeRefused, 0);
+            e.element = Some(tag(why));
+            e
+        };
+        let s = summarise(&[refused("stale"), refused("stale"), refused("no_load"), refused("widening")], at(1));
+        let t = |k: &str| tally_of(&s, k).n;
+        assert_eq!((t("change.refused"), t("change.refused_stale"), t("change.refused_no_load")), (4, 2, 1));
     }
 
     #[test]

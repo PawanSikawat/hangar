@@ -747,7 +747,7 @@ export async function renderAutomations(host, params) {
       const slot = detail.querySelector("#change-card-slot");
       if (!slot || !c) return;
       slot.innerHTML = v(lastChangeCard(c));
-      wireUndo(slot, () => showDetail());
+      wireUndo(slot, c, () => showDetail());
     }).catch(() => {});
     detail.querySelector("[data-runwith]")?.addEventListener("click", () => startRun(a, { choose: true }));
     detail.querySelector('#tool-card select[name="agent"]')?.addEventListener("change", async (e) => {

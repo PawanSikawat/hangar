@@ -379,7 +379,7 @@ fn prose_copied_from_run_text_is_run_text_whatever_the_model_cites() {
     // The same words typed by the owner are theirs.
     let p = build(&answer(vec![change("a", &["S"], vec![copy])]), &files(), &evidence, &format!("add this rule: {said}")).expect("builds");
     assert_eq!(p.changes.len(), 1);
-    assert!(widen::copies_run("short", "short", "", 30) == false, "text shorter than the run is never a copy");
+    assert!(!widen::copies_run("short", "short", "", 30), "text shorter than the run is never a copy");
 }
 
 #[test]
@@ -570,4 +570,17 @@ fn a_diff_shows_context_removed_and_added_lines_and_a_created_file() {
 #[test]
 fn tiers_have_their_own_id_prefix() {
     assert_eq!([Tier::Decision.prefix(), Tier::Failure.prefix(), Tier::RunText.prefix()], ['d', 'f', 'r']);
+}
+
+#[test]
+fn what_a_written_change_changed_is_shown_as_lines_with_a_little_context() {
+    let d = file_diff("skills/classify/SKILL.md", Some(SKILL), &SKILL.replace("- Everything.", "- Everything except docs."));
+    assert_eq!(d[0], ["@", "skills/classify/SKILL.md"]);
+    assert!(
+        d.contains(&["-".to_string(), "- Everything.".to_string()])
+            && d.contains(&["+".to_string(), "- Everything except docs.".to_string()])
+    );
+    assert!(d.contains(&[String::new(), "## What to flag".to_string()]));
+    let made = file_diff("guidelines/learned.md", None, "- Be brief.\n");
+    assert_eq!(made, vec![["@".to_string(), "guidelines/learned.md".to_string()], ["+".to_string(), "- Be brief.".to_string()]]);
 }

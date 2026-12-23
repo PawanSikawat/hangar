@@ -226,7 +226,7 @@ export async function confirmAction(title, text, { label = "Confirm", danger = f
   return !!r && r.act === "yes";
 }
 
-/** A toast: tone ok | bad | info | warn; `link` = {href, label}. */
+/** A toast: tone ok | bad | info | warn; `link` = {href, label}, or {label, onClick} for an action. */
 export function toast(text, tone = "ok", link = null) {
   let host = document.getElementById("toasts");
   if (!host) {
@@ -238,7 +238,9 @@ export function toast(text, tone = "ok", link = null) {
   const el = document.createElement("div");
   el.className = `toast ${tone}`;
   el.setAttribute("role", tone === "bad" ? "alert" : "status");
-  el.innerHTML = v(html`${ic(tone === "ok" ? "check" : tone === "bad" ? "x" : "info")}<span>${text}${link ? html` · <a class="lnk" href="${link.href}">${link.label}</a>` : ""}</span>`);
+  el.innerHTML = v(html`${ic(tone === "ok" ? "check" : tone === "bad" ? "x" : "info")}<span>${text}${link ? html` · <a class="lnk" href="${link.href || "#"}">${link.label}</a>` : ""}</span>`);
+  // A link that does something instead of going somewhere (Undo).
+  if (link?.onClick) el.querySelector("a").addEventListener("click", (e) => { e.preventDefault(); el.remove(); link.onClick(); });
   host.appendChild(el);
   setTimeout(() => el.remove(), tone === "bad" ? 8000 : 5000);
 }
