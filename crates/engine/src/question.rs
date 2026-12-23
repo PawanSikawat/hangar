@@ -135,7 +135,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// The question a pending suggested setting asks. `None` once it is decided.
     pub(crate) async fn suggestion_question(&self, v: &SuggestionView) -> Option<Question> {
-        use hangar_core::analyse::{EXECUTOR_MODEL, LIFECYCLE_STALE, TRIGGER_SCHEDULE};
+        use hangar_core::analyse::{EXECUTOR_MODEL, LIFECYCLE_STALE, TRIGGER_ROUTINE, TRIGGER_SCHEDULE};
         let s = &v.suggestion;
         if s.status != SuggestionStatus::Pending {
             return None;
@@ -167,6 +167,8 @@ impl<S: crate::Scope> Engine<S> {
                 _ => 0,
             };
             (Setting::Model, evals, s.days)
+        } else if s.facet == TRIGGER_ROUTINE.id {
+            (Setting::Routine, runs, s.days)
         } else if s.facet == TRIGGER_SCHEDULE.id {
             (Setting::Schedule, runs, s.days)
         } else {

@@ -96,6 +96,15 @@ fn each_change_in_words_with_text_cut() {
         w("definition.untuned", json!({ "facet": "limits.time.soft", "from": "1200", "to": "1500" })),
         "Soft time limit undone: 20 min → 25 min"
     );
+    let entry = crate::routine::trigger_entry("0 9 * * 1-5");
+    assert_eq!(
+        w("definition.tuned", json!({ "facet": "trigger.routine", "from": "trigger: { type: manual }", "to": entry })),
+        "Schedule (from your routine): started by hand → weekdays at 09:00"
+    );
+    assert_eq!(
+        w("definition.untuned", json!({ "facet": "trigger.routine", "from": entry, "to": "" })),
+        "Schedule (from your routine) undone: weekdays at 09:00 → started by hand"
+    );
     assert_eq!(
         w("definition.limit_raised", json!({ "field": "timeout_secs", "from": "7200", "to": "14400" })),
         "Timeout raised: 7200 → 14400"

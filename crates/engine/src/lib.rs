@@ -92,6 +92,7 @@ pub mod today;
 pub mod triage;
 pub mod triggers;
 pub mod tripwire;
+pub mod routine;
 pub mod tune;
 pub mod why;
 pub mod workspace;

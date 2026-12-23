@@ -23,7 +23,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, Local, Utc};
-use hangar_core::analyse::{EXECUTOR_MODEL, LIFECYCLE_STALE, TRIGGER_SCHEDULE};
+use hangar_core::analyse::{EXECUTOR_MODEL, LIFECYCLE_STALE, TRIGGER_ROUTINE, TRIGGER_SCHEDULE};
 use hangar_core::enums::RunStatus;
 use hangar_core::layout;
 use hangar_core::limits::Kind;
@@ -110,6 +110,8 @@ pub struct SuggestionView {
     pub autopilot: Option<crate::autopilot::AutopilotView>,
     /// For a delayed send, "send unless you stop it" (#75): the record, the contract and the delay.
     pub send_after: Option<crate::send_after::SendAfterView>,
+    /// For a schedule offered for a routine (#77): runs and cost a month, the cap, and a run it usually follows.
+    pub routine: Option<hangar_core::routine::Facts>,
     /// What deciding it asks, with Hangar's recommendation (#46); pending ones only.
     pub question: Option<hangar_core::question::Question>,
     /// The fingerprint of what this shows (#62): a decision on it sends it back.
@@ -125,6 +127,8 @@ pub struct TunePreview {
     /// The file's SHA-256 as previewed: Change needs it back.
     pub hash: String,
     pub suggestion: Suggestion,
+    /// What the change widens, in words (a schedule starts runs without the owner): empty for a narrowing.
+    pub widening: Vec<String>,
 }
 
 pub(crate) fn sha(text: &str) -> String {
@@ -229,6 +233,8 @@ fn rewrite_facet(s: &Suggestion, text: &str, from: &str, to: &str, rel: &str) ->
         rewrite_model(text, from, to, rel)
     } else if let Some(kind) = Kind::of_facet(facet) {
         crate::limits::rewrite(kind, text, from, to, rel)
+    } else if facet == TRIGGER_ROUTINE.id {
+        crate::routine::rewrite(text, from, to, rel)
     } else if facet == TRIGGER_SCHEDULE.id {
         rewrite(text, from, to, rel)
     } else {
@@ -253,6 +259,8 @@ fn value_in(s: &Suggestion, text: &str) -> Option<String> {
         model_in(text)
     } else if let Some(kind) = Kind::of_facet(facet) {
         crate::limits::value_in(kind, text)
+    } else if facet == TRIGGER_ROUTINE.id {
+        crate::routine::value_in(text)
     } else if facet == TRIGGER_SCHEDULE.id {
         cron_in(text)
     } else {
@@ -276,6 +284,8 @@ fn words(facet: &str, value: &str) -> String {
         value.to_string()
     } else if let Some(kind) = Kind::of_facet(facet) {
         crate::limits::words(kind, value)
+    } else if facet == TRIGGER_ROUTINE.id {
+        crate::routine::words(value)
     } else if facet == TRIGGER_SCHEDULE.id {
         core::describe_cron(value)
     } else {
@@ -314,6 +324,11 @@ impl Engine {
                 Ok(Some(_)) => made += 1,
                 Ok(None) => {}
                 Err(e) => tracing::warn!("could not judge {id}'s schedule: {e}"),
+            }
+            match self.suggest_routine(&id).await {
+                Ok(Some(_)) => made += 1,
+                Ok(None) => {}
+                Err(e) => tracing::warn!("could not judge {id}'s routine: {e}"),
             }
             match self.suggest_reminder(&id).await {
                 Ok(Some(_)) => made += 1,
@@ -595,6 +610,7 @@ impl<S: crate::Scope> Engine<S> {
                 contract,
                 autopilot: None,
                 send_after: None,
+                routine: None,
                 question: None,
                 seen: String::new(),
                 suggestion: s,
@@ -616,6 +632,7 @@ impl<S: crate::Scope> Engine<S> {
                 contract: None,
                 autopilot: None,
                 send_after,
+                routine: None,
                 question: None,
                 seen: String::new(),
                 suggestion: s,
@@ -637,6 +654,7 @@ impl<S: crate::Scope> Engine<S> {
                 contract: None,
                 autopilot,
                 send_after: None,
+                routine: None,
                 question: None,
                 seen: String::new(),
                 suggestion: s,
@@ -665,6 +683,7 @@ impl<S: crate::Scope> Engine<S> {
             contract: None,
             autopilot: None,
             send_after: None,
+            routine: if s.facet == TRIGGER_ROUTINE.id { self.routine_facts(&s).await } else { None },
             question: None,
             seen: String::new(),
             grant_measure: if s.status == SuggestionStatus::Applied { self.grant_measure(&s).await } else { None },
@@ -676,6 +695,9 @@ impl<S: crate::Scope> Engine<S> {
     async fn no_longer(&self, s: &Suggestion) -> Option<String> {
         if self.skipped(&s.automation_id, &s.facet) {
             return Some(crate::analyse::SKIPPED.into());
+        }
+        if s.facet == TRIGGER_ROUTINE.id {
+            return self.routine_no_longer(s).await;
         }
         if crate::contract_tune::action_of(s).is_some() {
             return self.contract_no_longer(s).await;
@@ -765,7 +787,15 @@ impl Engine {
         let rel = self.layout().relative(&path);
         let original = crate::definitions::read_lf(&path, &rel)?;
         let edited = rewrite_facet(&s, &original, &s.from, &s.to, &rel)?;
-        let preview = |suggestion| TunePreview { file: rel.clone(), diff: line_diff(&original, &edited), hash: sha(&original), suggestion };
+        // A schedule starts runs without the owner: checked from the parsed files, shown as what it widens.
+        let widening = if s.facet == TRIGGER_ROUTINE.id { crate::routine::widening_check(&original, &edited, &rel)? } else { vec![] };
+        let preview = |suggestion| TunePreview {
+            file: rel.clone(),
+            diff: line_diff(&original, &edited),
+            hash: sha(&original),
+            suggestion,
+            widening: widening.clone(),
+        };
         if dry_run {
             return Ok(preview(s));
         }
@@ -797,7 +827,20 @@ impl Engine {
         } else {
             "this schedule"
         };
-        let written = self.edit_definition(&path, |t| rewrite_facet(&s, t, &from, &to, &rel), what).await;
+        let routine = facet == TRIGGER_ROUTINE.id;
+        let written = self
+            .edit_definition(
+                &path,
+                |t| {
+                    let edited = rewrite_facet(&s, t, &from, &to, &rel)?;
+                    if routine {
+                        crate::routine::widening_check(t, &edited, &rel)?;
+                    }
+                    Ok(edited)
+                },
+                what,
+            )
+            .await;
         if let Err(e) = written {
             self.inner.store.transition_suggestion(id, SuggestionStatus::Applying, SuggestionStatus::Pending, Some(e.to_string())).await?;
             self.inner.bus.publish("suggestion", Some(id));
@@ -857,6 +900,8 @@ impl Engine {
             "the old model"
         } else if Kind::of_facet(&s.facet).is_some() {
             "the old soft limit"
+        } else if s.facet == TRIGGER_ROUTINE.id {
+            "the old trigger"
         } else {
             "the old schedule"
         };

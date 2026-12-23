@@ -39,6 +39,21 @@ fn is_continuation(line: &str) -> bool {
     line.starts_with(' ') || line.starts_with('\t') || line.starts_with('-') || line.trim().is_empty()
 }
 
+/// The text of the top-level `key:` entry exactly as written (its lines, trailing blank lines left out),
+/// or `None` when the file has none.
+pub fn top_entry(src: &str, key: &str) -> Option<String> {
+    let lines: Vec<&str> = src.lines().collect();
+    let start = lines.iter().position(|l| is_top_key(l, key))?;
+    let mut end = start + 1;
+    while end < lines.len() && is_continuation(lines[end]) {
+        end += 1;
+    }
+    while end > start + 1 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    Some(lines[start..end].join("\n"))
+}
+
 /// Set (or, with `None`, remove) the top-level `key:` entry, replacing its
 /// whole value whether written in flow or block form. `entry` is the full
 /// replacement text (one or more lines, starting with `key:`). A new entry goes
@@ -521,6 +536,24 @@ fn quoted_comma(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_top_entry_is_read_as_written_and_put_back_exactly() {
+        use super::{set_top_entry, top_entry};
+        let flow = "name: a\ntrigger: { type: manual }  # by hand\ntags: [x]\n";
+        assert_eq!(top_entry(flow, "trigger").as_deref(), Some("trigger: { type: manual }  # by hand"));
+        let block = "name: a\ntrigger:\n  type: manual\n  # why\n\n\ntags: [x]\n";
+        assert_eq!(top_entry(block, "trigger").as_deref(), Some("trigger:\n  type: manual\n  # why"));
+        assert_eq!(top_entry("name: a\n", "trigger"), None);
+        assert_eq!(top_entry("trigger: x", "trigger").as_deref(), Some("trigger: x"));
+        // A replaced entry goes back byte for byte, present or absent.
+        for src in [flow, block, "name: a\ndescription: d\ntags: [x]\n"] {
+            let old = top_entry(src, "trigger");
+            let written = set_top_entry(src, "trigger", Some("trigger: { type: schedule, cron: \"0 9 * * 1-5\" }"), &["name"]);
+            assert_ne!(written, src);
+            assert_eq!(set_top_entry(&written, "trigger", old.as_deref(), &["name"]), src, "{src}");
+        }
+    }
+
     #[test]
     fn empty_front_matter_gets_the_entry_inside_it() {
         let text = "---\n---\nbody\n\n---\nrule\n";

@@ -122,6 +122,7 @@ pub fn cut(s: &str) -> String {
 fn facet_words(f: &str) -> String {
     match f {
         "trigger.schedule" => "Schedule".into(),
+        "trigger.routine" => "Schedule (from your routine)".into(),
         "lifecycle.stale_after_days" => "Case reminder (days)".into(),
         "executor.model" => "Model".into(),
         "executor.max_budget_usd" => "Run cap".into(),
@@ -148,6 +149,14 @@ fn from_to(d: &Value) -> String {
 /// `from → to`, in words for a soft limit (stored in cents or seconds, #25).
 fn from_to_of(d: &Value) -> String {
     let kind = text(d, "facet").and_then(crate::limits::Kind::of_facet);
+    if text(d, "facet") == Some(crate::routine::FACET) {
+        // A routine's values are the whole `trigger:` entry: the schedule is in words, anything else is by hand.
+        let side = |k: &str| match text(d, k).and_then(crate::routine::cron_of_entry) {
+            Some(cron) => crate::routine::words(cron),
+            None => "started by hand".to_string(),
+        };
+        return format!("{} → {}", side("from"), side("to"));
+    }
     let as_words = |k: &str| d.get(k).and_then(|v| v.as_str()?.parse::<u64>().ok());
     match (kind, as_words("from"), as_words("to")) {
         (Some(k), Some(a), Some(b)) => format!("{} → {}", k.words(a), k.words(b)),

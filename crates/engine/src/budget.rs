@@ -178,6 +178,11 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
+    /// The tightest monthly cap that applies to an automation (its own, the home's), or `None` without one.
+    pub(crate) fn monthly_cap(&self, automation_id: &str) -> Option<f64> {
+        self.caps(Some(automation_id)).into_iter().map(|c| c.monthly_usd).reduce(f64::min)
+    }
+
     /// What is left this month under the tightest cap that applies (the
     /// automation's and the home's), or `None` without a cap.
     pub(crate) async fn month_left(&self, automation_id: Option<&str>) -> Result<Option<f64>> {

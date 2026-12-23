@@ -170,6 +170,40 @@ impl Store {
         .await
     }
 
+    /// The owner's own manual starts of an automation since `since`, newest first (#77): real runs of the
+    /// `manual` trigger with no case and no event whose creation Hangar audited as the owner's (`run.queued` by
+    /// `me`, which only the app's Run button and `hangar run` write). A re-run, a retry (trigger `retry`), an eval,
+    /// a twin, a try of a draft, a scheduled, event or automatic run is never among them.
+    pub async fn manual_starts(&self, automation_id: &str, since: DateTime<Utc>) -> Result<Vec<Run>> {
+        let a = automation_id.to_string();
+        self.call(move |c| {
+            let mut q = c.prepare(&format!(
+                "SELECT {} FROM runs WHERE automation_id = ?1 AND kind = 'real' AND trigger = 'manual'
+                   AND case_id IS NULL AND event IS NULL AND created_at >= ?2
+                   AND EXISTS (SELECT 1 FROM audit a WHERE a.subject = 'run:' || runs.id AND a.action = 'run.queued' AND a.actor = 'me')
+                 ORDER BY created_at DESC, id DESC",
+                crate::runs::COLUMNS
+            ))?;
+            let rows = q.query_map(params![a, since], crate::runs::from_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// The automations other than `automation_id` with a real run that finished in `[from, to]` (#77).
+    pub async fn finished_between(&self, automation_id: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<String>> {
+        let a = automation_id.to_string();
+        self.call(move |c| {
+            let mut q = c.prepare(
+                "SELECT DISTINCT automation_id FROM runs WHERE kind = 'real' AND automation_id <> ?1 AND finished_at >= ?2 AND finished_at <= ?3
+                 ORDER BY automation_id",
+            )?;
+            let rows = q.query_map(params![a, from, to], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     /// Whether any real run of the automation created in `[since, before)`
     /// left a finding, an item or a draft.
     pub async fn found_between(&self, automation_id: &str, since: DateTime<Utc>, before: DateTime<Utc>) -> Result<bool> {

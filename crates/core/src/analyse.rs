@@ -136,6 +136,13 @@ pub const GUIDELINE_TEXT: Facet = Facet {
     metric: "drafts approved as written",
 };
 
+/// A schedule for an automation the owner starts by hand at about the same
+/// time on most days (#77; the evidence is only the owner's own manual
+/// starts, `crate::routine`). A schedule starts runs without the owner, so
+/// it is a widening: written only by the owner's click, with an exact Undo.
+pub const TRIGGER_ROUTINE: Facet =
+    Facet { id: crate::routine::FACET, kind: "automation", signals: &[], risk: Risk::Medium, metric: "runs the schedule makes that you would have started by hand" };
+
 /// A scheduled automation's cron: slower when its runs keep finding nothing
 /// (#14 slice 5; the evidence is its own run records, `crate::tune`).
 pub const TRIGGER_SCHEDULE: Facet =
@@ -193,6 +200,7 @@ pub const AUTOMATION_FINDINGS: Facet = Facet {
 pub const FACETS: &[Facet] = &[
     GUIDELINE_TEXT,
     TRIGGER_SCHEDULE,
+    TRIGGER_ROUTINE,
     LIFECYCLE_STALE,
     EXECUTOR_MODEL,
     AUTOMATION_STEPS,
@@ -391,6 +399,7 @@ pub const AUTOMATION_SKIPPABLE: &[&str] = &[
     "automation.steps",
     "automation.findings",
     "trigger.schedule",
+    "trigger.routine",
     "lifecycle.stale_after_days",
     "executor.model",
     "capabilities.connectors",
@@ -617,6 +626,19 @@ pub fn check_rule(rule: &str, existing: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_routine_facet_is_skippable_on_its_own_and_never_by_the_slower_schedule_skip() {
+        let none = |_: &str, _: &str| false;
+        let routine: AnalyseSpec = crate::yaml::from_str("skip: [trigger.routine]\n").expect("spec");
+        assert!(routine.skips(crate::routine::FACET) && !routine.skips("trigger.schedule"));
+        assert!(routine.warnings(AUTOMATION_SKIPPABLE, none).is_empty(), "a name Hangar suggests under is not warned about");
+        let slower: AnalyseSpec = crate::yaml::from_str("skip: [trigger.schedule]\n").expect("spec");
+        assert!(!slower.skips(crate::routine::FACET), "skipping slower schedules leaves the routine offer");
+        assert_eq!(facet(crate::routine::FACET), Some(&TRIGGER_ROUTINE));
+        assert_eq!(TRIGGER_ROUTINE.risk, Risk::Medium);
+        assert!(crate::answers::STREAK_FAMILIES.contains(&crate::routine::FACET), "Stop suggesting is offered after three turned down");
+    }
 
     #[test]
     fn an_analyse_block_skips_facets_and_families_and_warns_on_the_rest() {

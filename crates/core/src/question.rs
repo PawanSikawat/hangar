@@ -147,6 +147,8 @@ pub enum Setting {
     Autopilot,
     /// Send unless you stop it (#75): drafts go out after a delay, shown first, unless the owner stops them.
     SendAfter,
+    /// A schedule for an automation the owner starts by hand every day (#77): runs then start without the owner.
+    Routine,
     /// A facet this version does not know.
     Other,
 }
@@ -499,6 +501,14 @@ fn suggestion(setting: Setting, name: &str, basis: usize, days: u32, from: &str,
             ),
             format!("you approved its last {} unchanged over {}", plural(basis, "draft", "drafts"), plural(days as usize, "day", "days")),
         ),
+        Setting::Routine => (
+            widening(
+                "change",
+                "Change",
+                format!("{name} then starts on its own {to}, without you; Undo puts back the way you start it ({from})."),
+            ),
+            format!("you started it by hand on {} in the last 3 weeks, at about the same time", plural(days as usize, "day", "days")),
+        ),
         Setting::Other => (choice("change", "Change", "Shows the exact change first."), String::new()),
     };
     let q = Question::new(QuestionKind::Suggestion, vec![change, keep]);
@@ -741,6 +751,7 @@ mod tests {
             (Setting::Limit, false),
             (Setting::Autopilot, true),
             (Setting::SendAfter, true),
+            (Setting::Routine, true),
             (Setting::Other, false),
         ] {
             let q =
