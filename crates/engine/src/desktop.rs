@@ -48,6 +48,10 @@ pub struct DesktopDecideView {
     /// is one, no button is offered (a run that could reach the bus could press Approve), and the switch cannot be
     /// turned on.
     pub verify_first: Vec<String>,
+    /// Why, with the switch on and buttons possible, nothing is offered for a waiting draft: its kind is muted on the
+    /// desktop, or the desktop shows alerts in a daily summary (a summary has no buttons). The card says so, so
+    /// "on" never promises buttons that will not come.
+    pub held_back: Option<String>,
     /// The program that answers as the notification service (its executable), when it can be told: with no daemon
     /// holding the name, any program of the owner's can claim it, so the card says which one is answering.
     pub answered_by: Option<String>,
@@ -62,6 +66,19 @@ const CLOSE_TRIES: u32 = 6;
 /// service is not answerable through another (the service restarted, or another one took the name).
 pub(crate) fn desktop_config(owner: &str) -> String {
     remote::token_key(&format!("desktop|{owner}"))
+}
+
+/// Why nothing is offered on the desktop for a waiting draft, when the owner's own settings say so.
+fn held_back(s: &hangar_core::alerts::Settings) -> Option<String> {
+    if s.macos_muted.contains(&AlertKind::Approval) {
+        return Some("\"A draft waits\" is muted on this computer (Kinds…), so no notification is shown for a waiting draft".into());
+    }
+    s.macos_when.at().map(|at| {
+        format!(
+            "this computer shows alerts in a daily summary at {} (Kinds…), and a summary has no buttons; switch it to \"At once\" to have them",
+            at.format("%H:%M")
+        )
+    })
 }
 
 /// The refusal text for turning it on where buttons cannot work, or `None` when it may be turned on.
@@ -97,7 +114,8 @@ impl<S: crate::Scope> Engine<S> {
         };
         let last_press = self.inner.chat_state.desktop_press.lock().ok().and_then(|p| *p);
         let answered_by = if state == "available" { self.inner.notifier.service_program().await } else { None };
-        DesktopDecideView { on, state, detail, last_press, verify_first, answered_by }
+        let held_back = if on && state == "available" { self.alert_settings().ok().and_then(|s| held_back(&s)) } else { None };
+        DesktopDecideView { on, state, detail, last_press, verify_first, held_back, answered_by }
     }
 
     /// The installed AI tools that have not passed Verify safety's "session bus" line on their current version.
@@ -283,6 +301,13 @@ impl<S: crate::Scope> Engine<S> {
                     if store.finish_offer(&offer.id).await.unwrap_or(false) {
                         self.inner.notifier.close_notification(got.id).await;
                     }
+                    return Ok(Offered::Not);
+                }
+                // Turned off, or no longer verified, while the service was answering: the switch closed the offers that
+                // had a message, and this one had none yet, so it is closed here, with its notification.
+                if !self.alert_settings().is_ok_and(|s| s.macos_decide) || !self.desktop_unverified().await.is_empty() {
+                    let _ = store.finish_offer(&offer.id).await;
+                    self.inner.notifier.close_notification(got.id).await;
                     return Ok(Offered::Not);
                 }
                 // A decision that landed while it was being shown closed the offer (it had no message yet, so nothing

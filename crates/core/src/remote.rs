@@ -423,6 +423,11 @@ pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, coun
 /// may cut it, so this is well under what the chats take; past it Approve is not offered.
 pub const DESKTOP_LIMIT: usize = 1000;
 
+/// Approve is offered only for a draft text a banner can show whole: at most this many characters and lines. The
+/// notification server is sent all of it, but daemons clip what they show; a longer draft gets Reject and Open.
+pub const DESKTOP_TEXT_CHARS: usize = 400;
+pub const DESKTOP_TEXT_LINES: usize = 8;
+
 /// A desktop notification for a draft (#72): the chat message's text, split into a summary line and a body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -440,8 +445,14 @@ pub struct Notice {
 pub fn notice(d: &Draft, action_name: &str, base: &str) -> Notice {
     let m = message(d, action_name, base, DESKTOP_LIMIT);
     let (summary, rest) = m.text.split_once('\n').unwrap_or((m.text.as_str(), ""));
-    let body = crate::kindex::strip_hidden(rest);
-    let approvable = !m.truncated && body == rest;
+    let mut body = crate::kindex::strip_hidden(rest);
+    let lines = d.body.chars().filter(|c| matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' | '\u{b}' | '\u{c}')).count() + 1;
+    let short = d.body.chars().count() <= DESKTOP_TEXT_CHARS && lines <= DESKTOP_TEXT_LINES;
+    let approvable = !m.truncated && body == rest && short;
+    // As the chats say it: the notification carries the text, and the way to the rest is the Inbox.
+    if !short && !m.truncated {
+        body.push_str("\n\nToo long to approve here: open it in Hangar.");
+    }
     Notice { summary: summary.to_string(), body, approvable }
 }
 
@@ -500,6 +511,17 @@ mod tests {
         long.body = "x".repeat(DESKTOP_LIMIT);
         let n = notice(&long, "Reply", "http://h");
         assert!(!n.approvable && n.body.contains("Too long to approve here"));
+        // A text a banner can show whole is approvable; one over the limit (characters or lines) is not, and says where to go.
+        let mut edge = draft();
+        edge.body = "x".repeat(DESKTOP_TEXT_CHARS);
+        assert!(notice(&edge, "Reply", "http://h").approvable, "exactly the limit fits");
+        edge.body = "x".repeat(DESKTOP_TEXT_CHARS + 1);
+        let n = notice(&edge, "Reply", "http://h");
+        assert!(!n.approvable && n.body.ends_with("Too long to approve here: open it in Hangar."), "{}", n.body);
+        edge.body = ["a"; DESKTOP_TEXT_LINES].join("\n");
+        assert!(notice(&edge, "Reply", "http://h").approvable, "eight lines fit");
+        edge.body = ["a"; DESKTOP_TEXT_LINES + 1].join("\r\n");
+        assert!(!notice(&edge, "Reply", "http://h").approvable, "nine lines do not, whichever way they end");
         // A hidden character would have to be dropped to show it: not the text decided on.
         let mut hidden = draft();
         hidden.body = "pay\u{202e}now\u{0}!".into();

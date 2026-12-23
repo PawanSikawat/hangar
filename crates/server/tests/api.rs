@@ -3089,6 +3089,15 @@ async fn approving_from_notifications_is_a_switch_the_server_refuses_where_butto
     let (s, v) = put(true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["desktop_decide"]["verify_first"], json!([]));
+    assert_eq!(v["desktop_decide"]["held_back"], Value::Null, "buttons will come");
+    // On, but the owner muted the kind (or put the desktop on a daily summary): the card is told why nothing will be offered.
+    let (s, v) = a.send("PUT", "/api/alerts/macos", Some(json!({ "muted": ["approval"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["desktop_decide"]["held_back"].as_str().is_some_and(|w| w.contains("muted")), "{v}");
+    let (_, v) = a.send("PUT", "/api/alerts/macos", Some(json!({ "muted": [], "when": { "daily": "18:30" } }))).await;
+    assert!(v["desktop_decide"]["held_back"].as_str().is_some_and(|w| w.contains("daily summary at 18:30")), "{v}");
+    let (_, v) = a.send("PUT", "/api/alerts/macos", Some(json!({ "when": "now" }))).await;
+    assert_eq!(v["desktop_decide"]["held_back"], Value::Null);
     assert_eq!((v["desktop_decide"]["on"].clone(), v["desktop_decide"]["state"].clone()), (json!(true), json!("available")));
     notifier.set_status(ActionsStatus::NoActions("the notification server has no buttons".into()));
     let view = a.get("/api/alerts/settings").await;

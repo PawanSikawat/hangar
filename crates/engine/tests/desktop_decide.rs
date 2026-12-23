@@ -514,6 +514,81 @@ async fn a_draft_decided_while_its_notification_is_being_shown_has_it_taken_away
     assert_eq!(offered(&h.e, &d.id).await, 0);
 }
 
+/// A switch-off (or a tool that stopped being verified) while the service is still answering `Notify` finds the
+/// claim without a message, which `close_channel_offers` leaves alone: the offer closes itself when the answer comes.
+#[tokio::test]
+async fn turning_it_off_or_losing_verification_while_a_notification_is_being_shown_leaves_nothing_open() {
+    for lose_verification in [false, true] {
+        let h = harness().await;
+        on(&h).await;
+        let slow = h.notifier.gate.clone().lock_owned().await;
+        let d = propose(&h, "reply", "Re: x", "text").await;
+        for _ in 0..3000 {
+            if !h.e.store().offers_for(&d.id).await.expect("offers").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").len(), 1, "claimed, the service has not answered");
+        if lose_verification {
+            verified(&h.e, Some(CheckStatus::Fail)).await;
+        } else {
+            h.e.set_desktop_decide(false).await.expect("off");
+        }
+        drop(slow);
+        until(|| h.notifier.closed.lock().expect("closed").contains(&1)).await;
+        assert_eq!(offered(&h.e, &d.id).await, 0, "no live token is left (verification lost: {lose_verification})");
+        // The plain notification went instead, and nothing can decide the draft from the one that was shown.
+        until(|| told(&h).len() == 1).await;
+        let (id, shown) = offer(&h, 0);
+        press(&h, id, &key_of(&shown, "Approve").expect("approve"), SERVICE);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    }
+}
+
+/// Approve only for a text a banner can show whole (at most 400 characters and 8 lines): the server is sent all of it,
+/// but daemons clip, and a longer draft goes to the Inbox.
+#[tokio::test]
+async fn approve_is_offered_only_for_a_text_a_banner_can_show_whole() {
+    let h = harness().await;
+    on(&h).await;
+    let chars = hangar_core::remote::DESKTOP_TEXT_CHARS;
+    let lines = hangar_core::remote::DESKTOP_TEXT_LINES;
+    let cases = [
+        ("x".repeat(chars), true),
+        ("x".repeat(chars + 1), false),
+        (vec!["line"; lines].join("\n"), true),
+        (vec!["line"; lines + 1].join("\n"), false),
+    ];
+    for (n, (body, approvable)) in cases.iter().enumerate() {
+        propose(&h, "reply", &format!("Re: {n}"), body).await;
+        until(|| offers(&h) == n + 1).await;
+        let shown = offer(&h, n).1;
+        assert_eq!(key_of(&shown, "Approve").is_some(), *approvable, "{n}: {}", shown.body);
+        assert_eq!(shown.body.contains("Too long to approve here: open it in Hangar."), !approvable, "{n}");
+        assert!(key_of(&shown, "Reject").is_some() && key_of(&shown, "Open").is_some());
+    }
+}
+
+/// With the switch on, the card says when nothing will be offered for a reason the owner set.
+#[tokio::test]
+async fn the_view_says_why_nothing_will_be_offered_while_the_switch_is_on() {
+    let h = harness().await;
+    assert_eq!(h.e.alerts_view().await.desktop_decide.held_back, None, "off: nothing to say");
+    on(&h).await;
+    assert_eq!(h.e.alerts_view().await.desktop_decide.held_back, None);
+    h.e.set_alert_when(None, hangar_core::alerts::When::Daily("18:30".into())).await.expect("daily");
+    let v = h.e.alerts_view().await.desktop_decide;
+    assert!(v.held_back.as_deref().is_some_and(|w| w.contains("daily summary at 18:30") && w.contains("no buttons")), "{v:?}");
+    h.e.set_alert_when(None, hangar_core::alerts::When::Now).await.expect("at once");
+    h.e.set_macos_muted(vec![hangar_core::alerts::Kind::Approval]).await.expect("muted");
+    let v = h.e.alerts_view().await.desktop_decide;
+    assert!(v.held_back.as_deref().is_some_and(|w| w.contains("muted")), "{v:?}");
+    h.notifier.set_status(ActionsStatus::NoActions("no buttons".into()));
+    assert_eq!(h.e.alerts_view().await.desktop_decide.held_back, None, "the state says it then");
+}
+
 /// A close that cannot be made yet (the service is still being asked, or just failed) is tried again, a few times.
 #[tokio::test]
 async fn closing_a_notification_is_tried_again_when_the_service_could_not_be_asked_yet() {
