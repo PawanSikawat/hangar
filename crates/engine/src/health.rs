@@ -226,7 +226,7 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str, now: chrono::Da
     // What Hangar may suggest (#14 slice 13): a value it does not know is ignored, loudly.
     let has = |f: &str, m: &str| {
         (f == "capabilities.connectors" && spec.capabilities.connectors.contains_key(m))
-            || (f == "send_after" && (spec.send_after.contains_key(m) || spec.permissions.actions.contains_key(m)))
+            || (f == "send_after" && reg.actions.contains_key(m))
     };
     for (i, w) in spec.analyse.warnings(hangar_core::analyse::AUTOMATION_SKIPPABLE, has).into_iter().enumerate() {
         checks.push(result(

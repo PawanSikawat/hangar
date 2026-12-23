@@ -1085,3 +1085,15 @@ async fn an_offer_is_for_actions_with_an_undo_window_and_its_delay_is_picked_bef
     h.e.edit_send_after("digest", "solo", hangar_engine::send_after::SendAfterChange::Off, Some(&off.hash), false).await.expect("off");
     assert!(!std::fs::read_to_string(h.home.path().join("automations/digest/automation.yaml")).expect("file").contains("solo:"));
 }
+
+#[tokio::test]
+async fn an_action_with_a_delayed_send_can_be_skipped_by_name_and_a_made_up_one_is_said_to_be_ignored() {
+    let h = harness_with(
+        "name: Digest\npermissions: { default: approve }\nanalyse: { skip: [send_after.reply, send_after.ghost] }\n",
+        RecordingNotifier::showing(),
+    );
+    let report = h.e.automation_health("digest").await;
+    let warnings: Vec<String> = report.checks.iter().filter(|c| c.id.starts_with("analyse:")).map(|c| c.detail.clone()).collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("send_after.ghost"), "{warnings:?}");
+}

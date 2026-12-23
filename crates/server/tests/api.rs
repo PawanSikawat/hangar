@@ -2131,6 +2131,9 @@ async fn a_draft_shows_its_countdown_outside_its_seen_and_stop_is_one_safe_route
     // The owner's approval still names what was seen, and sends it.
     let (st, done) = a.send("POST", &format!("/api/drafts/{}/approve", d.id), None).await;
     assert_eq!((st, done["status"].as_str()), (StatusCode::OK, Some("sent")), "{done}");
+    // An offer that is not there has no delay to pick.
+    let (st, _) = a.send("POST", "/api/suggestions/nope/delay", Some(json!({ "delay_secs": 600 }))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
     // The entry's card: its delay is changed, previewed and then written with the hash, and it is turned off.
     let (st, p) =
         a.send("POST", "/api/automations/vote/send-after", Some(json!({ "action": "log", "delay_secs": 3600, "dry_run": true }))).await;
