@@ -132,7 +132,10 @@ impl<S: crate::Scope> Engine<S> {
             .await?
             .into_iter()
             .filter(|r| {
-                plain(r) && r.inputs == serde_json::Value::Object(defaults.clone()) && r.agent == declared.agent() && r.model.as_deref() == declared.model()
+                plain(r)
+                    && r.inputs == serde_json::Value::Object(defaults.clone())
+                    && r.agent == declared.agent()
+                    && r.model.as_deref() == declared.model()
             })
             .map(|r| Start { run_id: r.id, at: r.created_at })
             .collect();

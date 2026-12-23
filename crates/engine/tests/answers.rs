@@ -188,6 +188,23 @@ async fn three_contract_rules_turned_down_offer_a_skip_inside_the_actions_entry(
 }
 
 #[tokio::test]
+async fn three_schedules_for_a_routine_turned_down_offer_to_stop_suggesting_them() {
+    let h = harness();
+    for status in [SuggestionStatus::Dismissed, SuggestionStatus::Undone] {
+        turned_down(&h.e, "vote", "trigger.routine", status).await;
+    }
+    assert!(h.e.skip_offers("automation:vote").await.expect("offers").is_empty(), "two are not a streak");
+    turned_down(&h.e, "vote", "trigger.routine", SuggestionStatus::Dismissed).await;
+    let o = h.e.skip_offers("automation:vote").await.expect("offers").remove(0);
+    assert_eq!((o.offer.family.as_str(), o.offer.words.clone()), ("trigger.routine", vec!["trigger.routine".to_string()]));
+    let dry = h.e.apply_skip(&o.offer.id, true, None).await.expect("dry run");
+    h.e.apply_skip(&o.offer.id, false, Some(&dry.hash)).await.expect("applied");
+    let a = &h.e.registry().automations["vote"].spec.analyse;
+    assert!(a.skips("trigger.routine") && !a.skips("trigger.schedule"), "only the routine offer stops");
+    assert_eq!(h.e.answers_view().await.expect("view").tally[0].family, "trigger.routine");
+}
+
+#[tokio::test]
 async fn the_tally_counts_your_answers_and_your_rules_steer_proposals() {
     let h = harness();
     rejected(&h.e, "A", "Some RCs need the full list", 2).await;

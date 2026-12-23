@@ -23,6 +23,29 @@ const limitWord = (x) => (x.facet === "limits.cost.soft" ? "cost" : "time");
 export const isAutopilot = (x) => x.facet.startsWith("autopilot.");
 /** #75: send unless you stop it, from the owner's own unchanged approvals. */
 export const isSendAfter = (x) => x.facet.startsWith("send_after.");
+/** #77: a schedule for an automation you start by hand every day, from your own starts. */
+export const isRoutine = (x) => x.facet === "trigger.routine";
+const entryLines = (text, sign) => text.split("\n").filter(Boolean).map((l) => [sign, l]);
+/** The exact lines a routine's schedule replaces and writes (the file's own `trigger:` entry, or none). */
+export const routineLines = (x) => [...entryLines(x.from, "-"), ...entryLines(x.to, "+")];
+/** What the schedule would cost a month, from recent runs, in words. */
+export const routineCost = (x) => {
+  const f = x.routine;
+  if (!f) return "";
+  return f.cost_usd != null ? `about ${f.per_month} runs a month, about $${f.cost_usd.toFixed(2)} a month` : `about ${f.per_month} runs a month; its runs report no cost`;
+};
+/** A warning when the estimate passes the tightest monthly cap that applies. */
+export const routineCap = (x) => {
+  const f = x.routine;
+  return f && f.cost_usd != null && f.cap_usd != null && f.cost_usd > f.cap_usd
+    ? `Its monthly budget is $${f.cap_usd.toFixed(2)}, so about $${(f.cost_usd - f.cap_usd).toFixed(2)} of that would stop at the cap and Hangar would tell you then. Raise budget.monthly_usd yourself if you want it.`
+    : "";
+};
+/** The run it usually follows: information only, Hangar has no "after another automation" trigger. */
+export const routineAfter = (x) => {
+  const a = x.routine?.after;
+  return a ? `You usually start it right after ${a.name} finishes (${a.starts} of ${a.of} times). Hangar only points this out: it has no “after another automation” trigger, so the schedule is on the clock.` : "";
+};
 /** An action's id, for a contract rule. */
 export const actionOf = (x) => x.automation_id.replace(/^action:/, "");
 
@@ -34,7 +57,9 @@ export async function changeSetting(x) {
   try {
     dry = await post(`/suggestions/${x.id}/apply`, { dry_run: true });
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
-  const after = isSendAfter(x)
+  const after = isRoutine(x)
+    ? html`<div class="muted"><b>This starts runs without you:</b> ${routineCost(x)}. ${dry.widening?.length ? `Hangar checked the file: ${dry.widening.join("; ")}. ` : ""}It runs only while Hangar does; a run missed while it was off is skipped. Undo puts the old line back exactly, from the automation's Learning card.${routineCap(x) ? ` ${routineCap(x)}` : ""}</div>`
+    : isSendAfter(x)
     ? html`<div class="muted">${x.send_after.action_name} drafts from ${x.name} then go ${x.send_after.delay} after a notification reached you, unless you press Stop; Approve sends at once and Undo still works after. The policy stays approve: a draft outside the contract, to somebody new or changed since, waits for you as today. The first Undo of a send it made switches it back to approval.</div>`
     : isAutopilot(x)
     ? html`<div class="muted">${x.autopilot.action_name} drafts from ${x.name} then go on their own, but only inside what the contract above allows, and only after ${x.autopilot.window} in which Undo works. The first draft you reject or undo switches it back to approval. Undo it from this suggestion's page in the Inbox (also linked from “auto since” on the action).</div>`
@@ -49,13 +74,13 @@ export async function changeSetting(x) {
     : isModel(x)
       ? html`<div class="muted">Its runs will use ${x.to} instead of ${x.from}; effort and its cap stay. Its evals found no difference, but they only cover what they check. Undo it from the automation's Learning card.</div>`
       : html`<div class="muted">About ${x.per_day[1]} runs a day instead of ${x.per_day[0]}. Undo it from the automation's Learning card.</div>`;
-  const title = isSendAfter(x) ? `Send ${x.send_after.action_name} drafts from ${x.name} after ${x.send_after.delay} unless you stop them?` : isAutopilot(x) ? `Let ${x.autopilot.action_name} drafts from ${x.name} send on their own?` : isLimit(x) ? `Raise ${x.name}'s soft ${limitWord(x)} limit to ${x.to_words}?` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}?` : isContract(x) ? `Tighten ${x.name}?` : isReminder(x) ? `Remind about ${x.name} cases ${x.to_words}?` : isModel(x) ? `Use ${x.to} for ${x.name}?` : `Run ${x.name} ${x.to_words}?`;
-  const d = await dialog(title, html`<div>${isSendAfter(x) ? html`Hangar adds one part to <span class="mono">${dry.file}</span>; the policy stays approve:` : isAutopilot(x) ? html`Hangar changes two parts of <span class="mono">${dry.file}</span>: the policy and the autopilot entry. Nothing else in the file changes:` : html`Hangar changes one line in <span class="mono">${dry.file}</span>:`}</div>${diff(lines(dry.diff))}${after}`,
+  const title = isRoutine(x) ? `Run ${x.name} ${x.to_words}?` : isSendAfter(x) ? `Send ${x.send_after.action_name} drafts from ${x.name} after ${x.send_after.delay} unless you stop them?` : isAutopilot(x) ? `Let ${x.autopilot.action_name} drafts from ${x.name} send on their own?` : isLimit(x) ? `Raise ${x.name}'s soft ${limitWord(x)} limit to ${x.to_words}?` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}?` : isContract(x) ? `Tighten ${x.name}?` : isReminder(x) ? `Remind about ${x.name} cases ${x.to_words}?` : isModel(x) ? `Use ${x.to} for ${x.name}?` : `Run ${x.name} ${x.to_words}?`;
+  const d = await dialog(title, html`<div>${isRoutine(x) ? html`Hangar changes the trigger in <span class="mono">${dry.file}</span>:` : isSendAfter(x) ? html`Hangar adds one part to <span class="mono">${dry.file}</span>; the policy stays approve:` : isAutopilot(x) ? html`Hangar changes two parts of <span class="mono">${dry.file}</span>: the policy and the autopilot entry. Nothing else in the file changes:` : html`Hangar changes one line in <span class="mono">${dry.file}</span>:`}</div>${diff(lines(dry.diff))}${after}`,
     html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Change", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "clock", wide: true });
   if (d?.act !== "yes") return false;
   try {
     const done = await post(`/suggestions/${x.id}/apply`, { hash: dry.hash }, x.seen);
-    toast(isSendAfter(x) ? `Send unless you stop it is on: ${x.send_after.action_name} drafts wait ${x.send_after.delay} after a notification reached you · saved to ${done.file}` : isAutopilot(x) ? `Autopilot on: ${x.autopilot.action_name} drafts go on their own after ${x.autopilot.window} · saved to ${done.file}` : isLimit(x) ? `Soft ${limitWord(x)} limit now ${x.to_words} · saved to ${done.file}` : isGrant(x) ? `Now ${x.to_words} · saved to ${done.file}` : isContract(x) ? `Contract tightened: ${x.to_words} · saved to ${done.file}` : isReminder(x) ? `Reminders now ${x.to_words} · saved to ${done.file}` : isModel(x) ? `Now on ${x.to} · saved to ${done.file}` : `Schedule changed to ${x.to_words} · saved to ${done.file}`, "ok");
+    toast(isRoutine(x) ? `Scheduled ${x.to_words} · saved to ${done.file}` : isSendAfter(x) ? `Send unless you stop it is on: ${x.send_after.action_name} drafts wait ${x.send_after.delay} after a notification reached you · saved to ${done.file}` : isAutopilot(x) ? `Autopilot on: ${x.autopilot.action_name} drafts go on their own after ${x.autopilot.window} · saved to ${done.file}` : isLimit(x) ? `Soft ${limitWord(x)} limit now ${x.to_words} · saved to ${done.file}` : isGrant(x) ? `Now ${x.to_words} · saved to ${done.file}` : isContract(x) ? `Contract tightened: ${x.to_words} · saved to ${done.file}` : isReminder(x) ? `Reminders now ${x.to_words} · saved to ${done.file}` : isModel(x) ? `Now on ${x.to} · saved to ${done.file}` : `Schedule changed to ${x.to_words} · saved to ${done.file}`, "ok");
     return true;
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
 }
@@ -73,7 +98,7 @@ export async function keepSetting(x) {
 export async function undoSetting(x) {
   try {
     await post(`/suggestions/${x.id}/undo`, undefined, x.seen);
-    toast(isSendAfter(x) ? `Undone: ${x.name}'s ${x.send_after.action_name} drafts wait for you again` : isAutopilot(x) ? `Undone: ${x.name}'s ${x.autopilot.action_name} drafts wait for you again` : isLimit(x) ? `Undone: ${x.name}'s soft ${limitWord(x)} limit is ${x.from_words} again` : isGrant(x) ? `Undone: ${x.name} has ${x.from_words} again` : isContract(x) ? `Undone: ${x.name}'s contract no longer says ${x.to_words}` : isReminder(x) ? `Undone: ${x.name} reminds ${x.from_words} again` : isModel(x) ? `Undone: ${x.name} uses ${x.from} again` : `Undone: ${x.name} runs ${x.from_words} again`, "ok");
+    toast(isRoutine(x) ? `Undone: ${x.name} is started by hand again` : isSendAfter(x) ? `Undone: ${x.name}'s ${x.send_after.action_name} drafts wait for you again` : isAutopilot(x) ? `Undone: ${x.name}'s ${x.autopilot.action_name} drafts wait for you again` : isLimit(x) ? `Undone: ${x.name}'s soft ${limitWord(x)} limit is ${x.from_words} again` : isGrant(x) ? `Undone: ${x.name} has ${x.from_words} again` : isContract(x) ? `Undone: ${x.name}'s contract no longer says ${x.to_words}` : isReminder(x) ? `Undone: ${x.name} reminds ${x.from_words} again` : isModel(x) ? `Undone: ${x.name} uses ${x.from} again` : `Undone: ${x.name} runs ${x.from_words} again`, "ok");
     return true;
   } catch (e) { toast(`Not undone: ${e.message}`, "bad"); return false; }
 }

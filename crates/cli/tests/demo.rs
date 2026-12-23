@@ -13,7 +13,7 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     let dir = t.path().join("demo");
     let out = Command::new(env!("CARGO_BIN_EXE_hangar")).args(["test", "--no-serve", "--dir"]).arg(&dir).output().expect("runs");
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 55 runs"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 66 runs"), "{}", String::from_utf8_lossy(&out.stdout));
 
     let engine = Engine::builder(&dir).build().expect("opens the demo home");
     let store = engine.store();
@@ -54,6 +54,13 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     // Soft limits (#25): the review's cost passed again and again, a new soft limit suggested.
     let lim = store.suggestions(Some("pr-review"), &[]).await.expect("limit suggestions");
     assert!(lim.iter().any(|s| s.facet == "limits.cost.soft" && s.from == "150" && s.to == "220"), "{lim:?}");
+    // A routine (#77): the docs link check started by hand at about nine on weekdays is offered its schedule.
+    let r = store.suggestions(Some("docs-links"), &[]).await.expect("routine suggestions");
+    let r: Vec<_> = r.into_iter().filter(|s| s.facet == "trigger.routine").collect();
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].from, "trigger: { type: manual }");
+    assert!(r[0].to.starts_with("trigger: { type: schedule, cron: \"") && r[0].to.contains(" 9 * * 1-5\""), "{}", r[0].to);
+    assert!(std::fs::read_to_string(dir.join("automations/docs-links/automation.yaml")).expect("read").contains("type: manual"));
     // A tighter contract (#14 slice 10): from the team notes you approved and rejected.
     let c = store.suggestions(Some("action:team-note"), &[]).await.expect("contract suggestions");
     assert!(c.iter().any(|s| s.facet == "action.contract.links" && s.to == "[\"github.com\"]" && s.runs == 2), "{c:?}");

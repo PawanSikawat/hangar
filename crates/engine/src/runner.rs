@@ -1925,7 +1925,10 @@ pub(crate) fn first_line(s: &str) -> String {
 }
 
 /// Check inputs against the declared ones, filling defaults.
-pub(crate) fn resolve_inputs(declared: &[hangar_core::spec::automation::InputSpec], mut given: Map<String, Value>) -> Result<Map<String, Value>> {
+pub(crate) fn resolve_inputs(
+    declared: &[hangar_core::spec::automation::InputSpec],
+    mut given: Map<String, Value>,
+) -> Result<Map<String, Value>> {
     if let Some(unknown) = given.keys().find(|k| !declared.iter().any(|d| &d.name == *k)) {
         return Err(EngineError::Invalid(format!("unknown input `{unknown}`")));
     }

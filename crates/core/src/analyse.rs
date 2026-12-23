@@ -140,8 +140,13 @@ pub const GUIDELINE_TEXT: Facet = Facet {
 /// time on most days (#77; the evidence is only the owner's own manual
 /// starts, `crate::routine`). A schedule starts runs without the owner, so
 /// it is a widening: written only by the owner's click, with an exact Undo.
-pub const TRIGGER_ROUTINE: Facet =
-    Facet { id: crate::routine::FACET, kind: "automation", signals: &[], risk: Risk::Medium, metric: "runs the schedule makes that you would have started by hand" };
+pub const TRIGGER_ROUTINE: Facet = Facet {
+    id: crate::routine::FACET,
+    kind: "automation",
+    signals: &[],
+    risk: Risk::Medium,
+    metric: "runs the schedule makes that you would have started by hand",
+};
 
 /// A scheduled automation's cron: slower when its runs keep finding nothing
 /// (#14 slice 5; the evidence is its own run records, `crate::tune`).

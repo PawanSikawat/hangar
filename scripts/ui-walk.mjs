@@ -2502,6 +2502,35 @@ await step("runs-over-soft", async () => {
   await shoot("runs-over-soft");
 });
 
+// A routine becomes a schedule (#77): the docs link check, started by hand at about nine on weekdays.
+await step("automations-routine", async () => {
+  await go("#/automations/docs-links");
+  await b.until("document.getElementById('settings-card')", 8000);
+  await expect(() => b.eval("document.getElementById('settings-card').textContent.includes('Run it weekdays at 09:00') || /Run it weekdays at 0\\d:\\d\\d/.test(document.getElementById('settings-card').textContent)"), "the schedule offered, in words");
+  await expect(() => b.eval("document.getElementById('settings-card').textContent.includes('type: schedule') && document.getElementById('settings-card').textContent.includes('catch_up: skip')"), "the exact line it adds");
+  await b.eval("document.getElementById('settings-card').scrollIntoView()");
+  await shoot("automations-routine");
+});
+await step("inbox-suggestion-routine", async () => {
+  const file = join(home, "automations/docs-links/automation.yaml");
+  const before = readFileSync(file, "utf8");
+  const x = (await api("GET", "/suggestions?status=pending")).find((y) => y.facet === "trigger.routine");
+  await go(`#/inbox/${x.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Docs link check') && document.body.textContent.includes('starts runs without you') && document.body.textContent.includes('What it would cost')"), "the schedule, the widening and the cost");
+  await shoot("inbox-suggestion-routine");
+  await b.click('[data-q="change"]');
+  await b.until("document.querySelector('.dialog')?.textContent.includes('This starts runs without you')", 8000);
+  await shoot("inbox-suggestion-routine-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Scheduled weekdays at'))"), "scheduled");
+  if (!/trigger: \{ type: schedule, cron: "\d+ 9 \* \* 1-5", catch_up: skip \}/.test(readFileSync(file, "utf8"))) throw new Error("the schedule line is in automation.yaml");
+  await go("#/automations/docs-links");
+  await b.until("document.querySelector('[data-undo]')", 8000);
+  await b.click("[data-undo]");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('started by hand again'))"), "undone");
+  if (readFileSync(file, "utf8") !== before) throw new Error("undo puts the file back exactly");
+});
+
 // Alerts (#26): the history the demo raised, and a channel set up, tested,
 // routed and removed (the demo records sends; nothing leaves the machine).
 await step("alerts-default", async () => {

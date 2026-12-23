@@ -17,7 +17,7 @@ import { openChangeBox, restoreChangeBox, lastChangeCard, wireUndo } from "../ch
 import { showScope } from "../scope.js";
 import { showLimits } from "../limits.js";
 import { showWhy } from "../why.js";
-import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isGrant, isLimit, isAutopilot, settingQuestion, bindSettings } from "../suggest.js";
+import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isGrant, isLimit, isAutopilot, isRoutine, routineLines, routineCost, routineCap, routineAfter, settingQuestion, bindSettings } from "../suggest.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, setQuery } from "../page.js";
 import { put } from "../api.js";
 import { onChange } from "../live.js";
@@ -260,13 +260,14 @@ function settingsCard(l) {
   const rows = l.suggestions.map((x) => {
     const rem = isReminder(x);
     const mod = isModel(x);
-    const what = rem ? `Remind about its cases ${x.to_words} instead of ${x.from_words}` : mod ? `Use ${x.to} instead of ${x.from}` : `Run it ${x.to_words} instead of ${x.from_words}`;
+    const rou = isRoutine(x);
+    const what = rou ? `Run it ${x.to_words}` : rem ? `Remind about its cases ${x.to_words} instead of ${x.from_words}` : mod ? `Use ${x.to} instead of ${x.from}` : `Run it ${x.to_words} instead of ${x.from_words}`;
     const when = ago(x.decided_at || x.created_at, " ago");
     if (x.status === "pending") {
-      const why = rem ? `you said Too early on ${x.days} cases` : mod ? `no difference found in ${x.runs} ${x.evidence?.[0]?.startsWith("trial:") ? "pairs beside its runs" : "of its evals"} · about $${(x.cost_usd || 0).toFixed(2)} less a run` : `${x.runs} scheduled runs on ${x.days} days found nothing${x.cost_usd != null ? ` · $${x.cost_usd.toFixed(2)}` : ""}`;
-      const lines = rem ? [["-", `stale_after_days: ${x.from}`], ["+", `stale_after_days: ${x.to}`]] : mod ? [["-", `model: ${x.from}`], ["+", `model: ${x.to}`]] : [["-", `cron: '${x.from}'`], ["+", `cron: '${x.to}'`]];
-      return [pill("suggested", "info"), html`${lnk(what, `#/inbox/${x.id}`)}<div class="sub2">${why} · ${when}</div>${diff(lines)}`,
-        settingQuestion(x)];
+      const why = rou ? `you started it by hand on ${x.days} days in 3 weeks · ${routineCost(x)}` : rem ? `you said Too early on ${x.days} cases` : mod ? `no difference found in ${x.runs} ${x.evidence?.[0]?.startsWith("trial:") ? "pairs beside its runs" : "of its evals"} · about $${(x.cost_usd || 0).toFixed(2)} less a run` : `${x.runs} scheduled runs on ${x.days} days found nothing${x.cost_usd != null ? ` · $${x.cost_usd.toFixed(2)}` : ""}`;
+      const lines = rou ? routineLines(x) : rem ? [["-", `stale_after_days: ${x.from}`], ["+", `stale_after_days: ${x.to}`]] : mod ? [["-", `model: ${x.from}`], ["+", `model: ${x.to}`]] : [["-", `cron: '${x.from}'`], ["+", `cron: '${x.to}'`]];
+      return [pill("suggested", "info"), html`${lnk(what, `#/inbox/${x.id}`)}<div class="sub2">${why} · ${when}</div>${diff(lines)}${rou && routineCap(x) ? alert("It would pass its monthly cap.", routineCap(x), "warn") : ""}${rou && routineAfter(x) ? html`<div class="sub2">${pill("note", "info")} ${routineAfter(x)}</div>` : ""}${rou ? settingQuestion(x) : ""}`,
+        rou ? "" : settingQuestion(x)];
     }
     const sub = {
       applied: rem ? `applied ${when}` : mod ? modelSince(x, when) : x.measure ? html`${pill("since", x.measure.found ? "ok" : "")} ${x.measure.runs} run${x.measure.runs === 1 ? "" : "s"}, ${x.measure.found} found something · applied ${when}` : `applied ${when}`,
@@ -278,15 +279,15 @@ function settingsCard(l) {
       x.status === "applied" ? btn("Undo", { cls: "sm", icon: "refresh", data: { undo: x.id } }) : ""];
   });
   return card({
-    icon: "sparkle", title: "Learning", aside: l.suggestions.some(isReminder) && !l.suggestions.some((x) => !isReminder(x)) ? "settings, from your decisions" : "settings, from its own runs", id: "settings-card",
+    icon: "sparkle", title: "Learning", aside: l.suggestions.some((x) => isReminder(x) || isRoutine(x)) && !l.suggestions.some((x) => !isReminder(x) && !isRoutine(x)) ? "settings, from your decisions" : "settings, from its own runs", id: "settings-card",
     body: rows.length ? tbl(["Status", "Setting", ""], rows) : html`<div class="empty-line">Nothing to suggest yet.</div>`,
-    note: html`${l.suggestions.some(isReminder) ? html`When you say a case reminder came Too early on three different cases while it reminds after the same number of days, Hangar suggests a week more (never above 90 days, never shorter). Only <span class="mono">stale_after_days</span> inside <span class="mono">lifecycle:</span> changes, when you click Change. ` : ""}${l.suggestions.some(isReminder) && !l.suggestions.some((x) => !isReminder(x)) ? "" : html`When a scheduled automation that has found things before finds nothing in at least 8 runs on 5 different days, Hangar suggests the next slower step of its schedule. It never suggests running more often, and only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change.`}`,
+    note: html`${l.suggestions.some(isRoutine) ? html`Only your own starts count: from the Run button or <span class="mono">hangar run</span>, at about the same time (within an hour) on at least 5 different days in 3 weeks. Never re-runs, retries, evals, event or scheduled runs. A schedule starts runs without you, so it is written only when you click Change, after showing the exact line, and Undo puts back what was there. Only <span class="mono">trigger:</span> changes; <span class="mono">catch_up: skip</span> means a run missed while Hangar was off is not made up. ` : ""}${l.suggestions.some(isReminder) ? html`When you say a case reminder came Too early on three different cases while it reminds after the same number of days, Hangar suggests a week more (never above 90 days, never shorter). Only <span class="mono">stale_after_days</span> inside <span class="mono">lifecycle:</span> changes, when you click Change. ` : ""}${l.suggestions.every((x) => isReminder(x) || isRoutine(x)) && l.suggestions.length ? "" : html`When a scheduled automation that has found things before finds nothing in at least 8 runs on 5 different days, Hangar suggests the next slower step of its schedule. It never suggests running more often, and only <span class="mono">cron</span> inside <span class="mono">trigger:</span> changes, when you click Change.`}`,
   });
 }
 
 /** #14 slice 13: what the owner told Hangar not to suggest (`analyse: skip`). */
 const SKIP_WORDS = {
-  "guideline.text": "guideline rules", "automation.steps": "rules for steps", "automation.findings": "a rule for findings you drop", "trigger.schedule": "a slower schedule", "lifecycle.stale_after_days": "a later case reminder",
+  "guideline.text": "guideline rules", "automation.steps": "rules for steps", "automation.findings": "a rule for findings you drop", "trigger.schedule": "a slower schedule", "trigger.routine": "a schedule for what you start by hand", "lifecycle.stale_after_days": "a later case reminder",
   "executor.model": "a cheaper model", "capabilities.connectors": "lower connector levels", "knowledge.gaps": "knowledge gaps",
 };
 const skipWord = (s) => SKIP_WORDS[s] || (s.startsWith("capabilities.connectors.") ? `a lower ${s.split(".")[2]} level` : s);

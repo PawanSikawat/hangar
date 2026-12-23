@@ -3,7 +3,7 @@ use chrono::TimeZone;
 
 fn now() -> DateTime<Utc> {
     // A Thursday.
-    Utc.with_ymd_and_hms(2026, 12, 24, 10, 0, 0).unwrap()
+    Utc.with_ymd_and_hms(2026, 12, 24, 10, 0, 0).single().expect("a valid time")
 }
 
 fn utc(t: DateTime<Utc>) -> NaiveDateTime {
@@ -13,7 +13,7 @@ fn utc(t: DateTime<Utc>) -> NaiveDateTime {
 /// A start `days_ago` days before today at `h:m`.
 fn at(id: &str, days_ago: i64, h: u32, m: u32) -> Start {
     let day = (now() - Duration::days(days_ago)).date_naive();
-    Start { run_id: id.into(), at: Utc.from_utc_datetime(&day.and_hms_opt(h, m, 0).unwrap()) }
+    Start { run_id: id.into(), at: Utc.from_utc_datetime(&day.and_hms_opt(h, m, 0).expect("a valid time")) }
 }
 
 fn weekday(days_ago: i64) -> bool {
@@ -79,7 +79,7 @@ fn starts_older_than_the_window_do_not_count() {
 #[test]
 fn a_stray_weekend_start_is_ignored_and_two_make_it_daily() {
     let mut starts = weekday_starts(10, 9, 0);
-    let day = |w: Weekday| (1..=21).find(|d| (now() - Duration::days(*d)).date_naive().weekday() == w).unwrap();
+    let day = |w: Weekday| (1..=21).find(|d| (now() - Duration::days(*d)).date_naive().weekday() == w).expect("a valid time");
     starts.push(at("sat", day(Weekday::Sat), 9, 0));
     let r = judge(&starts, now(), utc).expect("a routine");
     assert_eq!((r.cron.as_str(), r.days), ("0 9 * * 1-5", 10), "one Saturday does not make weekends part of it");

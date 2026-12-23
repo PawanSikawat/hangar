@@ -163,10 +163,7 @@ async fn a_routine_is_offered_with_its_cost_and_changed_only_by_click_and_undone
 
     // The preview is the exact line, and what it widens, and writes nothing.
     let dry = e.apply_suggestion(&v.suggestion.id, None, true).await.expect("dry run");
-    assert_eq!(
-        dry.diff,
-        "- trigger: { type: manual }  # by hand\n+ trigger: { type: schedule, cron: \"0 9 * * 1-5\", catch_up: skip }"
-    );
+    assert_eq!(dry.diff, "- trigger: { type: manual }  # by hand\n+ trigger: { type: schedule, cron: \"0 9 * * 1-5\", catch_up: skip }");
     assert_eq!(dry.widening.len(), 1, "{:?}", dry.widening);
     assert!(dry.widening[0].starts_with("change trigger:"), "{:?}", dry.widening);
     assert_eq!(file(&h, "brief"), BRIEF);
@@ -181,7 +178,11 @@ async fn a_routine_is_offered_with_its_cost_and_changed_only_by_click_and_undone
         "name: Morning brief\ndescription: Read the overnight news\ntrigger: { type: schedule, cron: \"0 9 * * 1-5\", catch_up: skip }\ntags: [news]\n"
     );
     assert_eq!(e.registry().automations["brief"].spec.trigger.kind(), "schedule", "the registry was reloaded");
-    let audit = e.store().list_audit(hangar_store::AuditFilter { action_prefix: Some("definition.tuned".into()), ..Default::default() }).await.expect("audit");
+    let audit = e
+        .store()
+        .list_audit(hangar_store::AuditFilter { action_prefix: Some("definition.tuned".into()), ..Default::default() })
+        .await
+        .expect("audit");
     assert_eq!(audit.len(), 1);
     assert_eq!((audit[0].actor.as_str(), audit[0].detail["facet"].as_str()), ("me", Some("trigger.routine")));
     assert_eq!(audit[0].detail["to"], v.suggestion.to);
@@ -249,7 +250,10 @@ async fn only_the_owners_own_manual_starts_count() {
         ("a run with a note", |r| r.context.note = Some("again".into())),
         ("a re-run of some steps", |r| r.context.focus = vec!["Read".into()]),
         ("a retry", |r| r.trigger = TriggerKind::Retry),
-        ("an automatic retry (#73)", |r| r.context.auto_retry = Some(hangar_core::model::AutoRetry { root: "x".into(), attempt: 1, of: 2, cause: None, not_retried: None })),
+        ("an automatic retry (#73)", |r| {
+            r.context.auto_retry =
+                Some(hangar_core::model::AutoRetry { root: "x".into(), attempt: 1, of: 2, cause: None, not_retried: None })
+        }),
         ("a scheduled run", |r| r.trigger = TriggerKind::Schedule),
         ("an event run", |r| r.trigger = TriggerKind::Event),
         ("a follow-up run", |r| r.trigger = TriggerKind::FollowUp),
@@ -351,7 +355,8 @@ async fn a_scheduled_event_held_paused_or_skipped_automation_is_left_out() {
     let event = "name: Morning brief\ntrigger:\n  type: event\n  source: { type: command, command: [\"echo\", \"[]\"] }\n";
     let skipped = format!("{BRIEF}analyse: {{ skip: [trigger.routine] }}\n");
     let required = format!("{BRIEF}inputs:\n  - name: topic\n    required: true\n");
-    for (what, def) in [("a schedule", scheduled), ("events", event), ("a skip", skipped.as_str()), ("a required input", required.as_str())] {
+    for (what, def) in [("a schedule", scheduled), ("events", event), ("a skip", skipped.as_str()), ("a required input", required.as_str())]
+    {
         let h = harness(def);
         if h.e.registry().automations.contains_key("brief") {
             routine(&h.e, "brief", 10, |r| {

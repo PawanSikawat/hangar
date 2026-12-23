@@ -151,6 +151,7 @@ const FAMILY = {
   "automation.steps": "Rules for a step",
   "automation.findings": "A rule for findings you drop",
   "trigger.schedule": "A slower schedule",
+  "trigger.routine": "A schedule for what you start by hand",
   "lifecycle.stale_after_days": "A later reminder",
   "executor.model": "A cheaper model",
   "action.contract": "Tighter contracts",

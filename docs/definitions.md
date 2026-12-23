@@ -295,6 +295,18 @@ A run stops at its **hard** limits: `executor.max_budget_usd` (and the home's `b
 - **A new soft limit:** Hangar may suggest one: the highest of the runs over it, rounded up (so the warning does not come straight back) (to $0.10, or a minute), at most 1.5× today's and below 90% of the hard limit. Change writes only `limits.<cost|time>.soft`, with the file as you saw it, and checks the hard limit again; Keep as is means that value is not suggested again; Undo puts the old one back. It never changes a hard limit. When no value fits, only the warning shows: check a cheaper model, or raise the hard limit yourself. `analyse: { skip: [limits.cost.soft] }` stops the suggestion, never the warning.
 - **What is checked when it loads:** a value that does not parse or is not above 0 (a cost above $1,000,000 or a time above 366 days is taken as a typo), or a `hard:` key (the hard limits are the keys above). A soft time limit may be above 4 hours: `timeout_secs` is held to 366 days, the same bound. A soft limit at or above its hard one is a health warning, never a load problem: a soft limit never stops runs. `limits:` never marks evals as changed.
 
+### A schedule for what you start by hand every day
+
+An automation you start by hand at about the same time on most days is a schedule you keep by hand. Hangar may offer it (`trigger.routine`, skippable like the others, and covered by Stop suggesting this here after three offers turned down in a row). Nothing is written until you click Change.
+
+- **What counts:** only your own starts: the Run button and `hangar run` (the real runs of the manual trigger that Hangar audited as yours). Never re-runs, retries, automatic retries, evals, twins, tries of a draft, runs for a case or an event, scheduled runs, or anything Hangar itself starts (a Change's try, setup). A start made with other inputs, or on another AI tool, than a schedule would use does not count either.
+- **How much:** starts within an hour of each other (your local time) on at least 5 different days in the last 3 weeks, and on more than half of the days the schedule would run on. A stray weekend start is ignored; two weekend days make it daily.
+- **The line:** `trigger: { type: schedule, cron: "0 9 * * 1-5", catch_up: skip }`, shown as the exact diff ("weekdays at 09:00", or "every day at 09:00"). The time is the earliest start in the window, rounded down to 15 minutes, in your local time as every schedule is. `catch_up: skip` is written so a run missed while Hangar was off is skipped, not made up. Weekday-only starts give `1-5`.
+- **The cost:** about how many runs a month, and about what a month would cost, from the average cost of its recent runs (nothing is claimed when no run reported a cost). The card says when that passes the automation's or the home's monthly cap.
+- **A widening:** a schedule starts runs without you. Change shows what it widens, checks the parsed file before and after (only `trigger:` may differ), and writes through the same atomic edit, reload and undo as every definition change, with an audit entry (`definition.tuned`) and an Undo that puts the old `trigger:` text back byte for byte (or removes the line when there was none), refused if you changed the line since.
+- **Left out:** event automations, automations that already have a schedule, held or paused ones, and ones a scheduled run could not start (a required input with no default).
+- **A sequence:** when you nearly always start it within 10 minutes after another automation finished (8 of 10 starts), the card says so. That is information only: Hangar has no "after another automation" trigger.
+
 ### A run stopped by its own limit
 
 When a run times out, or Claude Code stops it at a cost cap, Hangar records which limit it was: from the tool's own error kind, never from what the run wrote. The run page names the setting:
@@ -991,7 +1003,7 @@ analyse: { skip: [action.contract] }          # or one rule: action.contract.lin
 ```
 
 - **What can be skipped:**
-  - for an automation: `guideline.text`, `automation.steps`, `automation.findings`, `trigger.schedule`, `lifecycle.stale_after_days`, `executor.model`, `capabilities.connectors` (connector levels, or one connector: `capabilities.connectors.github`; the notes about unused programs are never skipped), `knowledge.gaps` and `autopilot` (or one action: `autopilot.team-note`);
+  - for an automation: `guideline.text`, `automation.steps`, `automation.findings`, `trigger.schedule`, `trigger.routine` (a schedule for what you start by hand), `lifecycle.stale_after_days`, `executor.model`, `capabilities.connectors` (connector levels, or one connector: `capabilities.connectors.github`; the notes about unused programs are never skipped), `knowledge.gaps` and `autopilot` (or one action: `autopilot.team-note`);
   - for an action: `action.contract`, or one rule, such as `action.contract.links`.
 - **A skip stops offers only.** No suggestion or proposal is made, no model is called, and the cards stay quiet. A pending one goes stale when it is next read, and nothing is written.
 - **What keeps going:**
