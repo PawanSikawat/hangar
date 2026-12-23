@@ -123,3 +123,6 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .chg.out { opacity: .6; }
 .chg.out .diff { text-decoration: line-through; text-decoration-color: var(--line-strong); }
 .apply-link { margin-right: auto; align-self: center; }
+
+/* #83 review: a suggestion Change… never writes (a program Hangar runs): no tick, the owner edits the file. */
+.sugg.by-hand { padding-left: 2px; border-left: 3px solid var(--warn); padding-left: 10px; }

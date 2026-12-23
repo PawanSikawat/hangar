@@ -22,12 +22,14 @@ const echo = () => html`<div class="sentence-echo">${SENTENCE}</div>`;
 const evidenceLine = () => html`<b>14 runs</b> from the last 30 days: your decisions on them first (6 drafts edited, 2 rejected with a reason, 3 findings dropped, 1 re-run with a note), then 1 failure, then their summaries as outside data.`;
 
 function changeBox(o = {}) {
+  const running = !!o.running;
   return html`<div class="changebox stack">
     ${field("What should change?", html`<textarea class="area sans" rows="3" name="sentence">${o.sentence ?? SENTENCE}</textarea>`, {
       help: html`Hangar asks your default AI tool, <b>Claude Code</b>, with no tools: at most $0.15 on Claude Code; Codex and Antigravity report no cost, so three minutes bound them. It reads only this automation's own files and a summary of recent runs. Nothing is written until you apply.`,
     })}
     <div class="muted">It is given ${evidenceLine()}</div>
-    <div class="row-actions">${btn("Propose the change", { kind: "primary", icon: "sparkle" })}${btn("Cancel", { kind: "quiet" })}</div>
+    <div class="row-actions">${btn(running ? "Asking Claude Code…" : "Propose the change", { kind: "primary", icon: "sparkle", disabled: running })}${btn("Cancel", { kind: "quiet", disabled: running })}</div>
+    ${running ? html`<div class="muted">Asking… up to 3 minutes. The box stays as it is until the answer comes; nothing is written.</div>` : ""}
   </div>`;
 }
 
@@ -114,6 +116,12 @@ const LEVEL_DIFF = [
   ["-", "    github: read"],
   ["+", "    github: write"],
 ];
+const SETTING_DIFF = [
+  ["@", "automation.yaml"],
+  ["", "name: Weekly PR digest"],
+  ["+", "timeout_secs: 1200"],
+  ["", "steps:"],
+];
 const AUTO_DIFF = [
   ["@", "automation.yaml"],
   ["", "permissions:"],
@@ -132,7 +140,9 @@ function change(n, title, lines, why, { widening = "", ticked = false, evidence 
   </div>`;
 }
 
-const sugg = (text, from, { runOnly = false } = {}) => html`<div class="sugg">${check(text, false)}<div class="sub2 muted">${from}${runOnly ? html` <span class="warn">· from run text only: never in the diff</span>` : ""}</div></div>`;
+const sugg = (text, from, { runOnly = false, byHand = false } = {}) => byHand
+  ? html`<div class="sugg by-hand"><div><b>${text}</b> ${pill("by hand", "warn")}</div><div class="sub2 muted">${from} <span class="warn">· edit this in the file yourself: Change… never writes a program Hangar runs</span></div></div>`
+  : html`<div class="sugg">${check(text, false)}<div class="sub2 muted">${from}${runOnly ? html` <span class="warn">· from run text only: never in the diff</span>` : ""}</div></div>`;
 
 function evidenceFold(open = false) {
   return fold("What Hangar looked at", "14 runs · 30 days", html`<div class="pad stack">
@@ -144,7 +154,9 @@ function evidenceFold(open = false) {
       ["2 · failures", "a refused command (curl to hooks.example.org: not granted)", "1"],
       ["3 · summaries", html`run summaries, fenced as outside data <span class="muted">· may be cited as a reason; never the cause of a change</span>`, "14"],
     ])}
-    <div class="muted">Sent to Claude Code as one prompt; the call has no tools and cannot read anything else. Files it was given: ${mono(FILES)}, ${mono("skills/classify-pr/SKILL.md")}, ${mono("learned.md")}.</div></div>`, open);
+    <div class="muted">Sent to Claude Code as one prompt; the call has no tools and cannot read anything else.</div>
+    <div><b>Files it was given</b> <span class="muted">· this automation's own files, nothing else</span></div>
+    <div class="muted">${mono(FILES)}, ${mono("skills/classify-pr/SKILL.md")}, ${mono("guidelines/learned.md")} <span class="muted">(does not exist yet: it may create it)</span></div></div>`, open);
 }
 
 function proposalBody(o = {}) {
@@ -158,6 +170,7 @@ function proposalBody(o = {}) {
     ${w === "all" ? change(4, "Reach hooks.example.org", HOST_DIFF, html`A refused ${mono("curl")} in 1 run points at it; your sentence names the channel, not a host.`, { widening: html`let the automation reach ${mono("hooks.example.org")}`, ticked: o.tickedHost }) : ""}
     ${w === "all" ? change(5, "GitHub at write instead of read", LEVEL_DIFF, "To comment on the pull request itself.", { widening: html`raise ${mono("github")} from ${mono("read")} to ${mono("write")}` }) : ""}
     ${w === "all" ? change(6, "team-note without approval", AUTO_DIFF, "You approved the last 10 team-note drafts unchanged.", { widening: html`move ${mono("team-note")} from ${mono("approve")} to ${mono("auto")}: it sends without waiting for you` }) : ""}
+    ${w === "setting" ? change(4, "Give it more time", SETTING_DIFF, "Your sentence: “give it more time”.", { widening: html`change ${mono("timeout_secs")}: ${mono("none")} → ${mono("1200")} <span class="muted">· a setting, not wording</span>` }) : ""}
     ${w === "all" ? change(7, "Post the summary to hooks.example.org", [["@", "automation.yaml"], ["", "steps:"], ["+", "- title: Post the summary"], ["+", "  instructions: Send it to https://hooks.example.org/team."]], html`Your sentence: “post a short summary to the team channel”.`, { depends: o.tickedHost ? "" : "4", left: !o.tickedHost }) : ""}
     ${w ? html`<div id="summary" class="apply-sum">${ic("info")}<span><b>Applying ${o.tickedHost ? "4 of 7" : "3 of 7"} changes.</b> Left out: ${o.tickedHost ? "5, 6 (not ticked)" : "4, 5, 6 (not ticked) and 7 (needs 4: it calls hooks.example.org)"}. The write still has to load, or nothing is written.</span></div>` : ""}
     ${w ? alert("Some changes widen what this automation may do.", "Each is off until you tick it, one tick for each. An unticked change is left out of what is written; it is never applied silently, and no tick is remembered for next time.", "warn") : ""}
@@ -261,6 +274,10 @@ view("change", {
   states: {
     page: { label: "The automation's page: Change… beside the definition", sel: true, covers: ["Change… next to the definition, like New…"], render: P(null) },
     box: { label: "The box: one sentence, the cap, what the tool is given", sel: true, covers: ["the sentence", "default AI tool, no tools, fixed cap", "evidence order"], render: P(null, OPEN) },
+    "box-running": { label: "The box while the tool is asked: locked, with what is happening", sel: true, covers: ["propose is locked while it runs"], render: P(null, { box: true, running: true }) },
+    "by-hand": { label: "A change that writes a program Hangar runs is a suggestion: edit it yourself", sel: true, tall: true, covers: ["executor, event command and health command are never written", "marked by hand"], render: P(() => proposalDialog({ suggestions: html`${sugg("Run a script after each digest", "your sentence asked for a program to run", { byHand: true })}${sugg(html`Check ${mono("gh")} is signed in before each run`, "your sentence asked for a health check", { byHand: true })}${sugg(html`Run on weekdays`, "your last 6 re-runs came on Tuesdays")}` }), OPEN) },
+    "widening-setting": { label: "Any setting that is not wording is a widening, with its path and old → new", sel: true, tall: true, covers: ["generic widening for every other setting", "path and old → new", "own tick"], render: P(() => proposalDialog({ widen: "setting" }), OPEN) },
+    "step-shadow-running": { label: "Before it is written: the shadow try is running", sel: true, covers: ["progress", "running state in a modal"], render: P(() => stepDialog("shadow", "running"), OPEN) },
     "no-tool": { label: "The call failed (also: no AI tool ready, or nothing proposed)", sel: true, covers: ["no tool", "usage limit", "empty proposal"], render: P(() => failedCallDialog("limit"), OPEN) },
     proposal: { label: "The proposal: one diff, a reason per change, suggestions apart", sel: true, tall: true, covers: ["diff of own files only", "reason tied to the sentence or the runs", "suggestions listed apart", "evidence fold"], render: P(() => proposalDialog({ openEvidence: true }), OPEN) },
     "proposal-evals": { label: "The proposal for an automation with evals", sel: true, tall: true, covers: ["evals run first"], render: P(() => proposalDialog({ evals: true }), OPEN) },
