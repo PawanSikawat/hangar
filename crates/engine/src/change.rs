@@ -22,7 +22,7 @@ use std::time::Duration;
 use chrono::Utc;
 use hangar_core::change::{self as core, Answer, Evidence, Files, Left, Proposal, Selection, Tier};
 use hangar_core::enums::{ItemStatus, RunStatus};
-use hangar_core::model::{Run, RunKind};
+use hangar_core::model::{AuditEntry, Run, RunKind};
 use hangar_core::registry::{Automation, Registry};
 use hangar_core::spec::automation::ExecutorSpec;
 use hangar_core::spec::doc::{Doc, DocKind, Scope};
@@ -1276,11 +1276,9 @@ impl Engine {
         if let Some((kind, e)) = failure {
             return Err(self.failed_write(&id, &written, kind, e, refuse).await);
         }
-        // Finished: the journal row becomes the change, and only then is it audited.
-        if !self.inner.store.move_change(&id, "applying", "applied").await? {
-            return Err(EngineError::Conflict("this change was settled by another process while it was written".into()));
-        }
-        self.audit(
+        // Finished: the journal row becomes the change.
+        // The state and its audit row are one transaction: a stop between them cannot leave a change with no audit row (#85).
+        let entry = AuditEntry::new(
             "me",
             "change.applied",
             format!("automation:{}", k.automation_id),
@@ -1288,8 +1286,10 @@ impl Engine {
             json!({ "change": id, "automation": k.automation_id, "files": rec.files.len(), "included": rec.included, "total": rec.total,
                 "checked": checked, "widening_offered": rec.widening_offered, "widening_ticked": rec.widening_ticked,
                 "suggestions_added": k.added.len() }),
-        )
-        .await;
+        );
+        if !self.inner.store.move_change(&id, "applying", "applied", Some(entry)).await? {
+            return Err(EngineError::Conflict("this change was settled by another process while it was written".into()));
+        }
         let as_proposed = view.applying == view.of;
         self.change_friction(Kind::ChangeApplied, k.flow.as_deref(), Some(view.widening_ticked), Some(as_proposed), None);
         self.inner.changes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|x| x.id != k.id);
@@ -1322,7 +1322,7 @@ impl Engine {
         let stuck = put_back(written);
         self.reload();
         if stuck.is_empty() {
-            let _ = self.inner.store.roll_back_change(id).await;
+            let _ = self.inner.store.roll_back_change(id, None).await;
             return refuse(kind, false, e.to_string());
         }
         tracing::warn!("a change could not be put back after it failed: {}", stuck.join("; "));
@@ -1381,14 +1381,13 @@ impl Engine {
             }
         }
         self.reload();
-        if self.inner.store.revert_change(change_id, self.now()).await? {
-            self.audit(
-                "me",
-                "change.reverted",
-                format!("automation:{}", rec.automation_id),
-                json!({ "change": rec.id, "automation": rec.automation_id, "files": rec.files.len() }),
-            )
-            .await;
+        let entry = AuditEntry::new(
+            "me",
+            "change.reverted",
+            format!("automation:{}", rec.automation_id),
+            json!({ "change": rec.id, "automation": rec.automation_id, "files": rec.files.len() }),
+        );
+        if self.inner.store.revert_change(change_id, self.now(), Some(entry)).await? {
             self.inner.bus.publish("registry", None);
             self.inner.bus.publish("change", Some(&rec.automation_id));
         }
@@ -1429,16 +1428,15 @@ impl Engine {
                 }
             }
             if state.iter().all(|(f, _, now)| now.as_deref() == Some(f.after.as_str())) {
-                if self.inner.store.move_change(&rec.id, "applying", "applied").await.unwrap_or(false) {
-                    self.audit(
-                        "me",
-                        "change.applied",
-                        format!("automation:{}", rec.automation_id),
-                        json!({ "change": rec.id, "automation": rec.automation_id, "files": rec.files.len(), "included": rec.included,
-                            "total": rec.total, "checked": rec.checked, "widening_offered": rec.widening_offered,
-                            "widening_ticked": rec.widening_ticked, "after_stop": true }),
-                    )
-                    .await;
+                let entry = AuditEntry::new(
+                    "me",
+                    "change.applied",
+                    format!("automation:{}", rec.automation_id),
+                    json!({ "change": rec.id, "automation": rec.automation_id, "files": rec.files.len(), "included": rec.included,
+                        "total": rec.total, "checked": rec.checked, "widening_offered": rec.widening_offered,
+                        "widening_ticked": rec.widening_ticked, "after_stop": true }),
+                );
+                if self.inner.store.move_change(&rec.id, "applying", "applied", Some(entry)).await.unwrap_or(false) {
                     settled += 1;
                 }
                 continue;
@@ -1462,16 +1460,15 @@ impl Engine {
                 tracing::warn!("a change from before a stop could not be put back, the next start tries again: {}", stuck.join("; "));
                 continue;
             }
-            if self.inner.store.roll_back_change(&rec.id).await.unwrap_or(false) {
-                if !kept.is_empty() {
-                    self.audit(
-                        "hangar",
-                        "change.rolled_back",
-                        format!("automation:{}", rec.automation_id),
-                        json!({ "change": rec.id, "automation": rec.automation_id, "kept": kept }),
-                    )
-                    .await;
-                }
+            let entry = (!kept.is_empty()).then(|| {
+                AuditEntry::new(
+                    "hangar",
+                    "change.rolled_back",
+                    format!("automation:{}", rec.automation_id),
+                    json!({ "change": rec.id, "automation": rec.automation_id, "kept": kept }),
+                )
+            });
+            if self.inner.store.roll_back_change(&rec.id, entry).await.unwrap_or(false) {
                 settled += 1;
             }
         }

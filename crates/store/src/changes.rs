@@ -3,6 +3,7 @@
 //! The audit log holds counts and the row's id, never these texts.
 
 use chrono::{DateTime, Utc};
+use hangar_core::model::AuditEntry;
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
@@ -117,28 +118,52 @@ impl Store {
         .await
     }
 
-    /// Move a change from one state to another, once: true when this call did it (a compare-and-set).
-    pub async fn move_change(&self, id: &str, from: &str, to: &str) -> Result<bool> {
+    /// Move a change from one state to another, once: true when this call did it (a compare-and-set). The audit entry,
+    /// if any, is written in the same transaction, only when this call did it: a stop between the two cannot leave a
+    /// change whose state moved and whose audit row is missing (#85).
+    pub async fn move_change(&self, id: &str, from: &str, to: &str, audit: Option<AuditEntry>) -> Result<bool> {
         let (id, from, to) = (id.to_string(), from.to_string(), to.to_string());
-        self.call(move |c| Ok(c.execute("UPDATE changes SET state = ?3 WHERE id = ?1 AND state = ?2", params![id, from, to])? == 1)).await
-    }
-
-    /// A change that never took effect: its row is `rolled_back` and its file texts, which only recovery needed, are
-    /// cleared. True when this call did it, from `applying`.
-    pub async fn roll_back_change(&self, id: &str) -> Result<bool> {
-        let id = id.to_string();
         self.call(move |c| {
-            Ok(c.execute("UPDATE changes SET state = 'rolled_back', files = '[]' WHERE id = ?1 AND state = 'applying'", params![id])? == 1)
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let did = tx.execute("UPDATE changes SET state = ?3 WHERE id = ?1 AND state = ?2", params![id, from, to])? == 1;
+            if let (true, Some(e)) = (did, &audit) {
+                crate::audit::append(&tx, e)?;
+            }
+            tx.commit()?;
+            Ok(did)
         })
         .await
     }
 
-    /// Mark a change undone, once: true when this call did it (a compare-and-set on its state).
-    pub async fn revert_change(&self, id: &str, at: DateTime<Utc>) -> Result<bool> {
+    /// A change that never took effect: its row is `rolled_back` and its file texts, which only recovery needed, are
+    /// cleared. True when this call did it, from `applying`; the audit entry, if any, commits with it.
+    pub async fn roll_back_change(&self, id: &str, audit: Option<AuditEntry>) -> Result<bool> {
         let id = id.to_string();
         self.call(move |c| {
-            Ok(c.execute("UPDATE changes SET state = 'reverted', reverted_at = ?2 WHERE id = ?1 AND state = 'applied'", params![id, at])?
-                == 1)
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let did = tx.execute("UPDATE changes SET state = 'rolled_back', files = '[]' WHERE id = ?1 AND state = 'applying'", params![id])? == 1;
+            if let (true, Some(e)) = (did, &audit) {
+                crate::audit::append(&tx, e)?;
+            }
+            tx.commit()?;
+            Ok(did)
+        })
+        .await
+    }
+
+    /// Mark a change undone, once: true when this call did it (a compare-and-set on its state); the audit entry
+    /// commits with it.
+    pub async fn revert_change(&self, id: &str, at: DateTime<Utc>, audit: Option<AuditEntry>) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let did =
+                tx.execute("UPDATE changes SET state = 'reverted', reverted_at = ?2 WHERE id = ?1 AND state = 'applied'", params![id, at])? == 1;
+            if let (true, Some(e)) = (did, &audit) {
+                crate::audit::append(&tx, e)?;
+            }
+            tx.commit()?;
+            Ok(did)
         })
         .await
     }
@@ -181,9 +206,9 @@ mod tests {
         let of = store.changes_of("pr-digest", 10).await.expect("lists");
         assert_eq!(of.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["b", "a"], "newest first");
         assert_eq!(store.changes_of("pr-digest", 1).await.expect("lists").len(), 1);
-        assert!(store.revert_change("a", now).await.expect("reverts"));
-        assert!(!store.revert_change("a", now).await.expect("again"), "once");
-        assert!(!store.revert_change("zzz", now).await.expect("none"));
+        assert!(store.revert_change("a", now, None).await.expect("reverts"));
+        assert!(!store.revert_change("a", now, None).await.expect("again"), "once");
+        assert!(!store.revert_change("zzz", now, None).await.expect("none"));
         assert_eq!(store.change("a").await.expect("reads").map(|c| c.state).as_deref(), Some("reverted"));
     }
 
@@ -194,14 +219,14 @@ mod tests {
         store.add_change(ChangeRecord { state: "applying".into(), ..record("j", now) }).await.expect("adds");
         assert!(store.changes_of("pr-digest", 5).await.expect("lists").is_empty(), "a change still being written is not listed");
         assert_eq!(store.applying_changes().await.expect("lists").len(), 1);
-        assert!(!store.move_change("j", "applied", "reverted").await.expect("moves"), "from the wrong state");
-        assert!(store.move_change("j", "applying", "applied").await.expect("moves"));
-        assert!(!store.move_change("j", "applying", "applied").await.expect("again"), "once");
+        assert!(!store.move_change("j", "applied", "reverted", None).await.expect("moves"), "from the wrong state");
+        assert!(store.move_change("j", "applying", "applied", None).await.expect("moves"));
+        assert!(!store.move_change("j", "applying", "applied", None).await.expect("again"), "once");
         assert_eq!(store.changes_of("pr-digest", 5).await.expect("lists").len(), 1);
         assert!(store.applying_changes().await.expect("lists").is_empty());
         store.add_change(ChangeRecord { state: "applying".into(), ..record("q", now) }).await.expect("adds");
-        assert!(store.roll_back_change("q").await.expect("rolls back"));
-        assert!(!store.roll_back_change("q").await.expect("again"), "once");
+        assert!(store.roll_back_change("q", None).await.expect("rolls back"));
+        assert!(!store.roll_back_change("q", None).await.expect("again"), "once");
         assert_eq!(
             store.change("q").await.expect("reads").map(|c| (c.state, c.files.len())),
             Some(("rolled_back".to_string(), 0)),
@@ -219,5 +244,37 @@ mod tests {
         store.call(|c| Ok(c.execute("UPDATE changes SET files = 'not json' WHERE id = 'bad'", [])?)).await.expect("corrupts");
         assert!(store.change("bad").await.is_err());
         assert!(store.changes_of("pr-digest", 5).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_state_change_and_its_audit_row_commit_together_or_not_at_all() {
+        let store = Store::in_memory().expect("store");
+        let now = Utc::now();
+        let entry = |id: &str| AuditEntry {
+            id: id.into(),
+            at: now,
+            actor: "me".into(),
+            action: "change.applied".into(),
+            subject: "automation:pr-digest".into(),
+            detail: serde_json::json!({}),
+        };
+        let audited = || async { store.list_audit(crate::AuditFilter::default()).await.expect("lists").len() };
+        store.add_change(ChangeRecord { state: "applying".into(), ..record("a", now) }).await.expect("adds");
+        // Not this call's move (wrong state): no row.
+        assert!(!store.move_change("a", "applied", "reverted", Some(entry("x1"))).await.expect("moves"));
+        assert_eq!(audited().await, 0);
+        // An audit row that cannot be written (its id is taken) takes the move with it: the state stays `applying`.
+        store.audit(entry("dup")).await.expect("audits");
+        assert!(store.move_change("a", "applying", "applied", Some(entry("dup"))).await.is_err());
+        assert_eq!(store.change("a").await.expect("reads").map(|c| c.state).as_deref(), Some("applying"));
+        assert_eq!(audited().await, 1);
+        // Both land together.
+        assert!(store.move_change("a", "applying", "applied", Some(entry("x2"))).await.expect("moves"));
+        assert!(store.revert_change("a", now, Some(entry("x3"))).await.expect("reverts"));
+        assert_eq!(audited().await, 3);
+        store.add_change(ChangeRecord { state: "applying".into(), ..record("b", now) }).await.expect("adds");
+        assert!(store.roll_back_change("b", Some(entry("x4"))).await.expect("rolls back"));
+        assert!(!store.roll_back_change("b", Some(entry("x5"))).await.expect("again"));
+        assert_eq!(audited().await, 4, "a move that did not happen writes no row");
     }
 }

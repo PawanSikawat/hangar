@@ -1209,3 +1209,66 @@ async fn a_refusal_that_is_not_a_load_failure_is_told_apart_from_one_that_is() {
     assert!(evs.iter().any(|e| e.kind == Kind::ChangeRefused && e.element.as_ref().is_some_and(|t| t.as_str() == "verify")));
     assert!(!evs.iter().any(|e| e.kind == Kind::ChangeRefused && e.element.as_ref().is_some_and(|t| t.as_str() == "no_load")));
 }
+
+/// The Apply path where a later file cannot be written after an earlier one was (#85): the earlier one is put back,
+/// guarded, the row is rolled back and nothing is audited.
+#[tokio::test]
+async fn a_write_that_fails_after_the_first_file_was_written_puts_that_file_back() {
+    let h = harness();
+    seed(&h).await;
+    h.exec.push_json(answer(vec![change("a", &["S"], &[], vec![text_edit(), skill_edit()])], vec![]));
+    let v = h.e.propose_change("pr-digest", "Add a summary and tidy the skill.", None).await.expect("proposed");
+    h.exec.push_json(json!({ "summary": "ok" }));
+    h.e.try_change(&v.id, &[]).await.expect("tried");
+    // Only the skill's folder is locked: automation.yaml is written first, then the skill cannot be.
+    let _lock = Locked::new(h.home.path().join("automations/pr-digest/skills/classify"));
+    let err = h.e.apply_change(&v.id, &[], &v.hash, false).await.expect_err("the second write fails");
+    assert!(matches!(err, EngineError::Refused { kind: "io", .. }), "{err}");
+    assert_eq!((read(&h, "automation.yaml"), read(&h, "skills/classify/SKILL.md")), (AUTOMATION.to_string(), SKILL.to_string()));
+    assert!(audit(&h, "change.").await.is_empty());
+    assert!(h.e.store().applying_changes().await.expect("rows").is_empty());
+}
+
+/// Evidence reads that fail say so, instead of offering a change made from less than the runs showed (#85).
+#[tokio::test]
+async fn an_evidence_read_that_fails_is_an_error_and_not_a_thinner_proposal() {
+    let h = harness();
+    seed(&h).await;
+    for table in ["signals", "action_items", "runs"] {
+        h.e.store().hide_tables(&[table], true).await.expect("hides");
+        let err = h.e.propose_change("pr-digest", "Add a summary.", None).await;
+        assert!(err.is_err(), "{table}: {err:?}");
+        h.e.store().hide_tables(&[table], false).await.expect("shows");
+    }
+    h.exec.push_json(answer(vec![change("a", &["S"], &[], vec![text_edit()])], vec![]));
+    assert!(h.e.propose_change("pr-digest", "Add a summary.", None).await.is_ok(), "and it works again once they can be read");
+}
+
+/// The state and its audit row are one write (#85): an audit log that cannot be written leaves the change `applying`,
+/// and the next start finishes it with its audit row, so a change never exists without one.
+#[tokio::test]
+async fn a_change_never_becomes_applied_without_its_audit_row() {
+    let h = harness();
+    seed(&h).await;
+    h.exec.push_json(answer(vec![change("a", &["S"], &[], vec![text_edit()])], vec![]));
+    let v = h.e.propose_change("pr-digest", "Add a summary.", None).await.expect("proposed");
+    h.exec.push_json(json!({ "summary": "ok" }));
+    h.e.try_change(&v.id, &[]).await.expect("tried");
+    h.e.store().fail_writes(&["audit"], true).await.expect("breaks");
+    assert!(h.e.apply_change(&v.id, &[], &v.hash, false).await.is_err());
+    let rows = h.e.store().applying_changes().await.expect("rows");
+    assert_eq!(rows.len(), 1, "still applying: neither the state nor the audit row landed");
+    assert!(h.e.store().changes_of("pr-digest", 5).await.expect("rows").is_empty());
+    h.e.store().fail_writes(&["audit"], false).await.expect("heals");
+    assert_eq!(h.e.settle_applying_changes().await, 1);
+    assert_eq!(audit(&h, "change.applied").await.len(), 1, "settled with its row");
+    assert_eq!(h.e.store().changes_of("pr-digest", 5).await.expect("rows").len(), 1);
+    // Undo is the same: the state moves only with its row.
+    let id = h.e.store().changes_of("pr-digest", 5).await.expect("rows").remove(0).id;
+    h.e.store().fail_writes(&["audit"], true).await.expect("breaks");
+    assert!(h.e.revert_change(&id).await.is_err());
+    assert_eq!(h.e.store().change(&id).await.expect("reads").expect("row").state, "applied");
+    h.e.store().fail_writes(&["audit"], false).await.expect("heals");
+    h.e.revert_change(&id).await.expect("undone");
+    assert_eq!(audit(&h, "change.reverted").await.len(), 1);
+}

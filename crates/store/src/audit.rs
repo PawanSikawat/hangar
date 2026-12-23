@@ -79,19 +79,26 @@ pub(crate) fn chain_unhashed(c: &mut rusqlite::Connection) -> rusqlite::Result<u
     Ok(rows.len())
 }
 
+/// Append one entry, chained to the last, inside the caller's transaction: a state change and its audit row can then
+/// commit together or not at all (#85).
+pub(crate) fn append(tx: &rusqlite::Transaction<'_>, e: &AuditEntry) -> rusqlite::Result<()> {
+    let prev = last_hash(tx)?;
+    let at: String = tx.query_row("SELECT ?1", params![e.at], |r| r.get(0))?;
+    let detail = to_json(&e.detail);
+    let hash = link(&prev, &e.id, &at, &e.actor, &e.action, &e.subject, &detail);
+    tx.execute(
+        "INSERT INTO audit (id, at, actor, action, subject, detail, prev_hash, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![e.id, at, e.actor, e.action, e.subject, detail, prev, hash],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Append an entry, chained to the last one in the same step.
     pub async fn audit(&self, e: AuditEntry) -> Result<()> {
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let prev = last_hash(&tx)?;
-            let at: String = tx.query_row("SELECT ?1", params![e.at], |r| r.get(0))?;
-            let detail = to_json(&e.detail);
-            let hash = link(&prev, &e.id, &at, &e.actor, &e.action, &e.subject, &detail);
-            tx.execute(
-                "INSERT INTO audit (id, at, actor, action, subject, detail, prev_hash, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![e.id, at, e.actor, e.action, e.subject, detail, prev, hash],
-            )?;
+            append(&tx, &e)?;
             tx.commit()?;
             Ok(())
         })
