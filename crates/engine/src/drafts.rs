@@ -278,6 +278,9 @@ impl<S: crate::Scope> Engine<S> {
         if self.seen_differs(&origin, &current, DraftStatus::Pending).await {
             return Err(self.seen_refusal(id, "changed").await);
         }
+        // A countdown nobody stopped is Hangar's send, never the owner's decision (#75).
+        let countdown = origin.via == hangar_core::remote::Via::Countdown;
+        let by = if countdown { "hangar" } else { "me" };
         let kind = reg.action(&current.action).map(|a| a.kind.clone());
         let undo = match (&kind, mode) {
             (Some(ActionKind::Agent { send: None, .. }), Deliver::Send) => {
@@ -348,9 +351,16 @@ impl<S: crate::Scope> Engine<S> {
             self.unclaim(claimed, next).await;
             return Err(EngineError::Conflict(why));
         }
-        // The owner's decision is evidence for what the automation should learn (#4).
+        // The owner's own approval ends the draft's countdown; the countdown's own send is the one that took it (#75).
+        if !countdown {
+            self.countdown_by_owner(id, "approved", "you approved it").await;
+        }
+        // The owner's decision is evidence for what the automation should learn (#4). A countdown's send counts as an
+        // unchanged approval toward earned autopilot (#75) and is not a decision the owner made, so it is not timed.
         self.record_decision(&current, Some(&edited), None).await;
-        self.friction_decided(&current, &edited, origin.via, together.map(|t| t.size));
+        if !countdown {
+            self.friction_decided(&current, &edited, origin.via, together.map(|t| t.size));
+        }
         let mut d = self.inner.store.get_draft(id).await?;
         if let Some(b) = edit.body {
             d.body = b;
@@ -369,7 +379,7 @@ impl<S: crate::Scope> Engine<S> {
                 return Err(EngineError::Conflict("the draft changed while it was being approved; open it again".into()));
             }
             self.audit(
-                "me",
+                by,
                 "draft.sending",
                 format!("draft:{id}"),
                 with_batch(
@@ -387,7 +397,9 @@ impl<S: crate::Scope> Engine<S> {
             .await;
             self.send_after_undo_window(id.to_string(), at, Duration::from_secs(undo), origin.via, None);
             // Your decision, as saved, is evidence about the contract too (#14 slice 10).
-            let _ = self.suggest_contract(&d.action).await;
+            if !countdown {
+                let _ = self.suggest_contract(&d.action).await;
+            }
             return Ok(d);
         }
         d.status = next;
@@ -395,7 +407,7 @@ impl<S: crate::Scope> Engine<S> {
             return Err(EngineError::Conflict("the draft changed while it was being approved; open it again".into()));
         }
         self.audit(
-            "me",
+            by,
             "draft.approved",
             format!("draft:{id}"),
             with_batch(
@@ -406,9 +418,11 @@ impl<S: crate::Scope> Engine<S> {
         .await;
         self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d, self.now()))
             .await;
-        let done = self.carry_out(d, "me", true, mode).await;
+        let done = self.carry_out(d, by, true, mode).await;
         // Your decision, as saved, is evidence about the contract too (#14 slice 10).
-        let _ = self.suggest_contract(&done.action).await;
+        if !countdown {
+            let _ = self.suggest_contract(&done.action).await;
+        }
         Ok(done)
     }
 
@@ -437,6 +451,8 @@ impl<S: crate::Scope> Engine<S> {
             if let Ok(d) = engine.inner.store.get_draft(&id).await {
                 let (actor, by_owner) = match &auto {
                     Some(a) => (a.as_str(), false),
+                    // A countdown's send after its undo window is Hangar's, not the owner's (#75).
+                    None if via == hangar_core::remote::Via::Countdown => ("hangar", true),
                     None => ("me", true),
                 };
                 // Held, stopped or narrowed while it waited: the owner decides (the draft goes back to pending).
@@ -585,8 +601,9 @@ impl Engine {
         self.undone_remote(id).await;
         self.friction_step(hangar_core::friction::Kind::DraftUndone, Some(id));
         self.inner.bus.publish("draft", Some(id));
-        // The first undo of an autopilot's send switches it back (#44).
+        // The first undo of an autopilot's send switches it back (#44), and so does the first undo of a countdown's (#75).
         self.autopilot_doubt(&d, "undone").await;
+        self.send_after_doubt(&d).await;
         Ok(d)
     }
 }
@@ -701,6 +718,7 @@ impl Engine {
             self.unclaim(claimed, DraftStatus::Rejected).await;
             return Err(e);
         }
+        self.countdown_by_owner(id, "ended", "you rejected it").await;
         let mut d = self.inner.store.get_draft(id).await?;
         d.outcome = reason.filter(|r| !r.trim().is_empty()).map(|r| format!("Rejected: {r}"));
         self.inner.store.update_draft(d.clone(), DraftStatus::Rejected).await?;
@@ -1001,7 +1019,7 @@ pub const SEARCHED_AUTO: &str = "Waiting for you: its policy is auto, but it nam
 /// Whether delivering `d` would give the run the action's `find` tools to
 /// pick the message itself: an agent action with such tools, and a draft
 /// that names neither a message or thread nor the people it goes to.
-fn searches_for_message(reg: &crate::engine::CurrentPolicy, d: &Draft) -> bool {
+pub(crate) fn searches_for_message(reg: &crate::engine::CurrentPolicy, d: &Draft) -> bool {
     let names = d.delivery.as_ref().is_some_and(|x| x.pinned() || !x.to.is_empty());
     !names && matches!(reg.action(&d.action).map(|a| &a.kind), Some(ActionKind::Agent { find, .. }) if !find.is_empty())
 }

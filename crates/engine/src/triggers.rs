@@ -228,6 +228,8 @@ impl Engine {
         if self.inner.store.paused_all().await.unwrap_or(false) {
             return;
         }
+        // Countdowns of "send unless you stop it" (#75): started, paused, ended or sent on the clock.
+        self.countdown_tick().await;
         // A tool that updated is checked by Hangar (#42); only `--version`, until one changed.
         self.notice_versions_in_background();
         let stale_due = self.inner.stale_checked.lock().map(|mut t| {

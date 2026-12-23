@@ -1358,6 +1358,8 @@ impl RunEngine {
                     if d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::checking) {
                         self.spawn_resolve(&d.id);
                     }
+                    // Send unless you stop it (#75): the countdown exists before the notification that can start it.
+                    self.register_countdown(&d).await;
                     self.alert(
                         Alert::new(AlertKind::Approval, Rules::approval(&d.id)).of(&run.automation_id).at(format!("inbox/{}", d.id)),
                         &format!("Approval needed: {}", run.title),

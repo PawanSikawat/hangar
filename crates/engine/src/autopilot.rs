@@ -66,7 +66,13 @@ pub(crate) fn rewrite(action: &str, text: &str, from: &str, to: &str, rel: &str)
         if policy != Policy::Approve || entry.is_some() {
             return Err(conflict(format!("`{action}` is {policy} now{}", if entry.is_some() { " and has an autopilot" } else { "" })));
         }
-        let with_policy = core::set_policy(text, action, Policy::Auto).map_err(bad)?;
+        // An autopilot replaces a delayed send (#75): both in one edit, so the file never holds a `send_after:` entry
+        // for an action that is `auto` (that would not load).
+        let cleared = match hangar_core::send_after::entry_in(text, action) {
+            Some(_) => hangar_core::send_after::remove_entry(text, action).map_err(bad)?,
+            None => text.to_string(),
+        };
+        let with_policy = core::set_policy(&cleared, action, Policy::Auto).map_err(bad)?;
         return core::add_entry(&with_policy, action, &spec).map_err(bad);
     }
     // Switching off: from the entry written (`from` is a JSON entry) back to the policy named in `to`.
@@ -211,7 +217,7 @@ impl<S: crate::Scope> Engine<S> {
     /// The owner's decisions on an action's drafts from one automation, newest
     /// decision first (by when the owner decided, not when the draft was made:
     /// an older draft rejected today ends the record today).
-    async fn autopilot_steps(&self, automation_id: &str, action: &str) -> Result<Vec<Step>> {
+    pub(crate) async fn autopilot_steps(&self, automation_id: &str, action: &str) -> Result<Vec<Step>> {
         let since = self.now() - Duration::days(core::WINDOW_DAYS);
         let drafts: Vec<Draft> =
             self.inner.store.action_drafts(action, since).await?.into_iter().filter(|d| d.automation_id == automation_id).collect();
@@ -542,14 +548,14 @@ impl<S: crate::Scope> Engine<S> {
         self.inner.store.trigger_state(automation_id).await.map_or(true, |t| t.tripped_by.is_some())
     }
 
-    fn automation_file_of(&self, automation_id: &str) -> Result<std::path::PathBuf> {
+    pub(crate) fn automation_file_of(&self, automation_id: &str) -> Result<std::path::PathBuf> {
         let reg = self.registry();
         let a = reg.automations.get(automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {automation_id}")))?;
         Ok(a.dir.join(hangar_core::layout::AUTOMATION_FILE))
     }
 
     /// The accepted autopilot suggestion of an action, newest first.
-    async fn applied_autopilot(&self, automation_id: &str, action: &str) -> Result<Option<Suggestion>> {
+    pub(crate) async fn applied_autopilot(&self, automation_id: &str, action: &str) -> Result<Option<Suggestion>> {
         let facet = format!("{}{action}", core::FACET);
         Ok(self.inner.store.suggestions(Some(automation_id), &[SuggestionStatus::Applied]).await?.into_iter().find(|s| s.facet == facet))
     }

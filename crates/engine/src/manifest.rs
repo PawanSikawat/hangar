@@ -490,7 +490,10 @@ impl<S: crate::Scope> Engine<S> {
         let mut defs = BTreeMap::new();
         // What an autopilot writes into the file itself (and what only steers Hangar's suggestions or
         // warnings) decides nothing about what a run does.
-        defs.insert("automation".to_string(), json_hash(&r.automation.spec, &["permissions", "autopilot", "shadow", "analyse", "limits"]));
+        defs.insert(
+            "automation".to_string(),
+            json_hash(&r.automation.spec, &["permissions", "autopilot", "send_after", "shadow", "analyse", "limits"]),
+        );
         defs.insert("runbook".into(), hash_hex(r.automation.runbook.as_deref().unwrap_or_default().as_bytes()));
         for g in &r.guidelines {
             defs.insert(format!("guideline {}", g.id), json_hash(g, &["path"]));

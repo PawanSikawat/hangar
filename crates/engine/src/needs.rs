@@ -137,6 +137,7 @@ impl<S: crate::Scope> Engine<S> {
         }
 
         out.extend(self.autopilot_notes().await);
+        out.extend(self.send_after_notes().await);
 
         if let Some(app) = self.cached_health("app") {
             out.extend(app_needs(&app));

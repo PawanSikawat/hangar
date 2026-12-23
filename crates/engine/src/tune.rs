@@ -108,6 +108,8 @@ pub struct SuggestionView {
     pub grant_measure: Option<(usize, usize)>,
     /// For an autopilot (#44): the record, the contract and the window.
     pub autopilot: Option<crate::autopilot::AutopilotView>,
+    /// For a delayed send, "send unless you stop it" (#75): the record, the contract and the delay.
+    pub send_after: Option<crate::send_after::SendAfterView>,
     /// What deciding it asks, with Hangar's recommendation (#46); pending ones only.
     pub question: Option<hangar_core::question::Question>,
     /// The fingerprint of what this shows (#62): a decision on it sends it back.
@@ -215,6 +217,8 @@ fn rewrite_facet(s: &Suggestion, text: &str, from: &str, to: &str, rel: &str) ->
     let facet = s.facet.as_str();
     if let Some(action) = crate::contract_tune::action_of(s) {
         crate::contract_tune::rewrite(action, facet, text, from, to, rel)
+    } else if let Some(action) = crate::send_after::action_of(s) {
+        crate::send_after::rewrite(action, text, from, to, rel)
     } else if let Some(action) = crate::autopilot::action_of(s) {
         crate::autopilot::rewrite(action, text, from, to, rel)
     } else if let Some(c) = crate::cap_tune::connector_of(s) {
@@ -237,6 +241,8 @@ fn value_in(s: &Suggestion, text: &str) -> Option<String> {
     let facet = s.facet.as_str();
     if let Some(action) = crate::contract_tune::action_of(s) {
         crate::contract_tune::value_in(action, facet, text, &s.to)
+    } else if let Some(action) = crate::send_after::action_of(s) {
+        crate::send_after::value_in(action, text)
     } else if let Some(action) = crate::autopilot::action_of(s) {
         crate::autopilot::value_in(action, text)
     } else if let Some(c) = crate::cap_tune::connector_of(s) {
@@ -258,6 +264,8 @@ fn value_in(s: &Suggestion, text: &str) -> Option<String> {
 fn words(facet: &str, value: &str) -> String {
     if facet.starts_with(crate::contract_tune::FACET) {
         crate::contract_tune::words(facet, value)
+    } else if facet.starts_with(hangar_core::send_after::FACET) {
+        crate::send_after::words(value)
     } else if facet.starts_with(hangar_core::autopilot::FACET) {
         crate::autopilot::words(value)
     } else if let Some(c) = facet.strip_prefix(crate::cap_tune::FACET) {
@@ -318,7 +326,7 @@ impl Engine {
             }
             self.check_limits(&id).await;
         }
-        made + self.check_contracts().await + self.check_autopilots().await
+        made + self.check_contracts().await + self.check_autopilots().await + self.check_send_afters().await
     }
 }
 
@@ -586,6 +594,28 @@ impl<S: crate::Scope> Engine<S> {
                 grant_measure: None,
                 contract,
                 autopilot: None,
+                send_after: None,
+                question: None,
+                seen: String::new(),
+                suggestion: s,
+            });
+        }
+        if crate::send_after::action_of(&s).is_some() {
+            let send_after = self.send_after_view(&s).await;
+            let reg = self.registry();
+            let a = reg.automations.get(&s.automation_id);
+            return Ok(SuggestionView {
+                name: a.map_or_else(|| s.automation_id.clone(), |a| a.spec.name.clone()),
+                file: a.map(|a| self.layout().relative(&a.dir.join(layout::AUTOMATION_FILE))).unwrap_or_default(),
+                from_words: words(&s.facet, &s.from),
+                to_words: words(&s.facet, &s.to),
+                per_day: [0.0, 0.0],
+                measure: None,
+                model_measure: None,
+                grant_measure: None,
+                contract: None,
+                autopilot: None,
+                send_after,
                 question: None,
                 seen: String::new(),
                 suggestion: s,
@@ -606,6 +636,7 @@ impl<S: crate::Scope> Engine<S> {
                 grant_measure: None,
                 contract: None,
                 autopilot,
+                send_after: None,
                 question: None,
                 seen: String::new(),
                 suggestion: s,
@@ -633,6 +664,7 @@ impl<S: crate::Scope> Engine<S> {
             measure,
             contract: None,
             autopilot: None,
+            send_after: None,
             question: None,
             seen: String::new(),
             grant_measure: if s.status == SuggestionStatus::Applied { self.grant_measure(&s).await } else { None },
@@ -647,6 +679,9 @@ impl<S: crate::Scope> Engine<S> {
         }
         if crate::contract_tune::action_of(s).is_some() {
             return self.contract_no_longer(s).await;
+        }
+        if crate::send_after::action_of(s).is_some() {
+            return self.send_after_no_longer(s).await;
         }
         if crate::autopilot::action_of(s).is_some() {
             return self.autopilot_no_longer(s).await;
@@ -747,6 +782,8 @@ impl Engine {
         let (from, to, facet) = (s.from.clone(), s.to.clone(), s.facet.clone());
         let what = if facet.starts_with(crate::contract_tune::FACET) {
             "this contract rule"
+        } else if facet.starts_with(hangar_core::send_after::FACET) {
+            "this delayed send"
         } else if facet.starts_with(hangar_core::autopilot::FACET) {
             "this autopilot"
         } else if facet.starts_with(crate::cap_tune::FACET) {
@@ -810,7 +847,7 @@ impl Engine {
         let rel = self.layout().relative(&path);
         let what = if s.facet.starts_with(crate::contract_tune::FACET) {
             "the old contract"
-        } else if s.facet.starts_with(hangar_core::autopilot::FACET) {
+        } else if s.facet.starts_with(hangar_core::send_after::FACET) || s.facet.starts_with(hangar_core::autopilot::FACET) {
             "the old policy"
         } else if s.facet.starts_with(crate::cap_tune::FACET) {
             "the old connector level"

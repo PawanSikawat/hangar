@@ -84,10 +84,10 @@ pub struct BatchResult {
 }
 
 /// Recipients each (automation, action) has already sent to: from drafts that went out.
-type Known = HashMap<(String, String), HashSet<String>>;
+pub(crate) type Known = HashMap<(String, String), HashSet<String>>;
 
 impl<S: crate::Scope> Engine<S> {
-    async fn known_recipients(&self) -> Result<Known> {
+    pub(crate) async fn known_recipients(&self) -> Result<Known> {
         let sent = self
             .inner
             .store

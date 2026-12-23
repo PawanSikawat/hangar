@@ -58,6 +58,9 @@ pub struct Line {
     /// For a need: the Inbox row itself, with its question and recommendation (#46).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub need: Option<Need>,
+    /// For a waiting draft with a countdown (#75): when it sends unless the owner stops it, or why it is paused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub countdown: Option<crate::send_after::CountdownView>,
 }
 
 /// What a source that could not be read says.
@@ -159,6 +162,10 @@ pub struct Sources {
     /// The return list (#71) puts what waits in order of deadline and urgency: the waiting drafts' deadlines, by the
     /// href of their line. `None` for the ordinary page, which keeps its order.
     pub deadlines: Option<Vec<(String, DateTime<Utc>)>>,
+    /// The countdowns of waiting drafts (#75), by draft id.
+    pub countdowns: std::collections::HashMap<String, crate::send_after::CountdownView>,
+    /// Drafts a countdown sent that are in `drafts_done` (#75): sent because nobody stopped them.
+    pub countdown_sent: std::collections::HashSet<String>,
 }
 
 fn e2s<T>(r: Result<T>) -> std::result::Result<T, String> {
@@ -263,8 +270,25 @@ impl<S: crate::Scope> Engine<S> {
             }
             Ok(out)
         };
+        // Sent because nobody stopped them (#75): their policy is still `approve`, so they are found by their countdown.
+        let mut countdown_sent = std::collections::HashSet::new();
+        let mut done_extra = Vec::new();
+        for id in store.countdown_sent_since(since).await.unwrap_or_default() {
+            if let Ok(d) = store.get_draft(&id).await {
+                if matches!(d.status, DraftStatus::Sent | DraftStatus::Drafted) && d.decided_at.is_some_and(|t| t > since) {
+                    countdown_sent.insert(id);
+                    done_extra.push(d);
+                }
+            }
+        }
+        let mut countdowns = std::collections::HashMap::new();
+        for (d, v) in self.live_countdown_views().await {
+            countdowns.insert(d.id, v);
+        }
         Sources {
             deadlines: None,
+            countdowns,
+            countdown_sent,
             needs: self.needs().await,
             drafts: match store.list_drafts(waiting).await {
                 Ok(v) => Ok(self.awake_drafts(v).await),
@@ -280,7 +304,12 @@ impl<S: crate::Scope> Engine<S> {
                     ..Default::default()
                 })
                 .await
-                .map_err(Into::into)),
+                .map_err(Into::into))
+            .map(|mut v: Vec<hangar_core::model::Draft>| {
+                v.extend(done_extra);
+                v.sort_by_key(|d| std::cmp::Reverse(d.decided_at));
+                v
+            }),
             proposals: e2s(store
                 .proposals(None, &[hangar_core::analyse::ProposalStatus::Pending])
                 .await
@@ -342,6 +371,7 @@ where
             deadline: None,
             deadline_when: None,
             need: None,
+            countdown: None,
         };
 
     // ---- Now: the Inbox's rows, then overdue items ----
@@ -355,8 +385,9 @@ where
         })
         .collect();
     match &src.drafts {
-        Ok(drafts) => rows.extend(drafts.iter().filter(|d| d.status != DraftStatus::Failed || d.nothing_sent).map(|d| {
-            line(
+        Ok(drafts) => rows.extend(drafts.iter().filter(|d| d.status != DraftStatus::Failed || d.nothing_sent).map(|d| Line {
+            countdown: src.countdowns.get(&d.id).cloned(),
+            ..line(
                 "draft",
                 d.subject.as_deref().unwrap_or(&d.action),
                 format!("{} draft waiting", d.action),
@@ -461,7 +492,11 @@ where
                         line(
                             "auto_sent",
                             d.subject.as_deref().unwrap_or(&d.action),
-                            format!("{} sent on its own", d.action),
+                            if src.countdown_sent.contains(&d.id) {
+                                format!("{} sent because nobody stopped it", d.action)
+                            } else {
+                                format!("{} sent on its own", d.action)
+                            },
                             Some(&d.automation_id),
                             Some(t),
                             Some(past(t)),
@@ -626,7 +661,11 @@ fn decided_auto(src: &Sources) -> std::result::Result<(Vec<hangar_core::model::D
         let read = d.len();
         (
             d.iter()
-                .filter(|d| d.policy == Policy::Auto && !d.shadow && matches!(d.status, DraftStatus::Sent | DraftStatus::Drafted))
+                .filter(|d| {
+                    (d.policy == Policy::Auto || src.countdown_sent.contains(&d.id))
+                        && !d.shadow
+                        && matches!(d.status, DraftStatus::Sent | DraftStatus::Drafted)
+                })
                 .cloned()
                 .collect(),
             read,

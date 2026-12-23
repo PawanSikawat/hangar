@@ -78,6 +78,11 @@ impl Origin {
     pub fn inbox() -> Origin {
         Origin { via: Via::Inbox, expect: None }
     }
+
+    /// A countdown nobody stopped (#75): the send is Hangar's, against the text the countdown started on.
+    pub fn countdown(seen: String) -> Origin {
+        Origin { via: Via::Countdown, expect: Some(seen) }
+    }
 }
 
 /// A button pressed in a chat, as the connection saw it.
@@ -482,6 +487,8 @@ impl<S: crate::Scope> Engine<S> {
             Ok(Posted::Lost) => Ok(Offered::Lost),
             Ok(Posted::Changed) => Ok(Offered::Changed),
             Ok(Posted::Sent) => {
+                // The chat accepted the offer: the owner was told (#75).
+                self.note_delivered(draft_id, channel.as_str()).await;
                 self.close_if_decided_meanwhile(draft_id).await;
                 self.friction_notification(channel.as_str(), AlertKind::Approval.as_str(), Some(&format!("inbox/{}", d.id)), false);
                 self.audit(
@@ -1301,6 +1308,7 @@ fn lock_for<T: Default>(
 pub(crate) fn decided_sentence(verb: Verb, via: Via, d: &Draft, now: chrono::DateTime<Utc>) -> String {
     let subject = cut(d.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&d.action), 80);
     match verb {
+        Verb::Approve if via == Via::Countdown => format!("{subject}: sent, nobody stopped it.{}", approved_note(d, now)),
         Verb::Approve => format!("{subject}: approved in {}.{}", via.label(), approved_note(d, now)),
         Verb::Reject => format!("{subject}: rejected in {}.", via.label()),
     }

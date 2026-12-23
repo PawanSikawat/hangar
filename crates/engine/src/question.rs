@@ -141,7 +141,11 @@ impl<S: crate::Scope> Engine<S> {
             return None;
         }
         let runs = s.runs as usize;
-        let (setting, basis, days) = if let Some(a) = &v.autopilot {
+        let (setting, basis, days) = if let Some(a) = &v.send_after {
+            (Setting::SendAfter, a.count, a.days)
+        } else if crate::send_after::action_of(s).is_some() {
+            (Setting::SendAfter, 0, 0)
+        } else if let Some(a) = &v.autopilot {
             (Setting::Autopilot, a.count, a.days)
         } else if crate::autopilot::action_of(s).is_some() {
             // An autopilot whose record cannot be read: its basis is unknown.

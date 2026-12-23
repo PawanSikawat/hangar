@@ -162,6 +162,15 @@ impl Notifier for MacNotifier {
 #[derive(Debug, Default, Clone)]
 pub struct RecordingNotifier {
     pub sent: Arc<Mutex<Vec<(String, String)>>>,
+    /// Stands in for a desktop that shows what it is given (the default does not, like `notifications: false`).
+    pub shows: bool,
+}
+
+impl RecordingNotifier {
+    /// A recorder that reports the desktop as able to show notifications, so what it records counts as shown.
+    pub fn showing() -> Self {
+        Self { shows: true, ..Self::default() }
+    }
 }
 
 #[async_trait]
@@ -170,6 +179,10 @@ impl Notifier for RecordingNotifier {
         if let Ok(mut s) = self.sent.lock() {
             s.push((title.into(), body.into()));
         }
+    }
+
+    async fn desktop_status(&self) -> DesktopStatus {
+        if self.shows { DesktopStatus::Available } else { DesktopStatus::Off }
     }
 }
 
