@@ -267,6 +267,15 @@ await step("inbox-sendafter-running", async () => {
   await expect(() => b.eval("document.body.textContent.includes('unless you stop it.') && document.body.textContent.includes('Counting since') && document.body.textContent.includes('you opened it here') && !!document.querySelector('.dhead [data-stop]')"), "the banner, the card, and Stop in the header");
   await shoot("sendafter-running");
 });
+// A page the owner leaves within a second and a half has not shown them the draft: its timer dies with the page.
+await step("inbox-sendafter-left-early", async () => {
+  const d = await statusDraft("Status, next week");
+  await go(`#/inbox/${d.id}`);
+  await sleep(400);
+  await go("#/overview");
+  await sleep(2600);
+  if ((await statusDraft("Status, next week")).countdown.state !== "awaiting") throw new Error("a page left within 1.5 s started the countdown");
+});
 // Not started: nothing has shown it with a way to stop it. The page is hidden while it is looked at, so opening it
 // does not start it yet (a hidden tab never counts); then the tab shows, and being open there is what starts it.
 await step("inbox-sendafter-not-started", async () => {
@@ -279,6 +288,22 @@ await step("inbox-sendafter-not-started", async () => {
   await sleep(2000);
   if ((await statusDraft("Status, next week")).countdown.state !== "awaiting") throw new Error("a hidden page started it");
   await b.eval("delete document.visibilityState");
+});
+// Opened while quiet hours hold it: the page says so, nothing starts and nothing is kept; when the hold is over and the
+// tab is shown again, being open there is what starts it.
+await step("inbox-sendafter-held", async () => {
+  const d = await statusDraft("Status, next week");
+  const hour = new Date().getHours();
+  const at = (h) => `${String((h + 24) % 24).padStart(2, "0")}:00`;
+  await api("PUT", "/alerts/quiet/macos", { days: [0, 1, 2, 3, 4, 5, 6], start: at(hour - 1), end: at(hour + 2), critical_through: true });
+  await go("#/inbox");
+  await go(`#/inbox/${d.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Opened here, but quiet hours hold it until') && !document.querySelector('[data-stop]')"), "says it is held, and has nothing to stop yet");
+  await shoot("sendafter-held");
+  if ((await statusDraft("Status, next week")).countdown.state !== "awaiting") throw new Error("an open in quiet hours started it");
+  await api("PUT", "/alerts/quiet/macos", { days: [], critical_through: true });
+  await b.eval("document.dispatchEvent(new Event('visibilitychange'))");
+  await expect(() => b.eval("!!document.querySelector('.dhead [data-stop]')"), "the hold is over and the tab is shown again: it started", 15000);
 });
 await step("inbox-sendafter-opened", async () => {
   const d = await statusDraft("Status, next week");

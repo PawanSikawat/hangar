@@ -19,6 +19,18 @@ export function cdWords(s) {
   return m === 0 ? `${h} h` : `${h} h ${m} min`;
 }
 
+/** What holds a countdown that was not started by an open, in the words of the page (`why` of `POST /drafts/:id/seen`). */
+export const HOLD = { quiet: "quiet hours", away: "away time", paused: "everything being paused", unreadable: "settings Hangar could not read" };
+
+/** The time a paused countdown sends once it counts again, when it is known: when it resumes plus what it had left. */
+export const cdResumeSends = (c) => (c.paused_until && c.resume_left_secs != null ? new Date(new Date(c.paused_until).getTime() + c.resume_left_secs * 1000) : null);
+
+/** Today's words for a countdown that waits: "countdown paused until 07:00, 12 min left", as the mock draws it. */
+export function cdPausedLine(c) {
+  const left = cdWords(c.resume_left_secs ?? c.left_secs ?? 0);
+  return c.paused_until ? `countdown paused until ${hm(c.paused_until)}, ${left} left` : `countdown paused, ${left} left`;
+}
+
 /** How long to wait before asking again once a countdown shows 0: at most every 5 seconds, then backing off to 30. */
 export const nextPoll = (prev) => Math.min(30000, prev ? prev * 2 : 5000);
 

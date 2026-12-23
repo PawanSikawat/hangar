@@ -22,13 +22,13 @@ import { bindQuestion } from "../question-bind.js";
 import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } from "../snooze.js";
 import { when } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
-import { hm, cdLeft, cdWords, nextPoll } from "../countdown.js";
+import { hm, cdLeft, cdWords, nextPoll, HOLD, cdResumeSends, cdPausedLine } from "../countdown.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, actionOf } from "../suggest.js";
 
 // ---- send unless you stop it (#75) ----------------------------------------------------------
 const VIA = { inbox: "the Inbox", telegram: "Telegram", slack: "Slack" };
 const cap = (t) => String(t || "").replace(/^./, (c) => c.toUpperCase());
-const PAUSE = { quiet: "quiet hours", away: "away time", paused: "everything being paused", unreadable: "settings Hangar could not read", stopped: "Hangar not running" };
+const PAUSE = { quiet: "quiet hours", away: "away time", paused: "everything being paused", unreadable: "settings Hangar could not read", stopped: "Hangar not running", stop_gone: "the Stop in the chat being gone" };
 
 /** The Inbox row's note of a countdown (#75). */
 function cdTag(d) {
@@ -43,14 +43,25 @@ function cdTag(d) {
 }
 
 /** The banner for a draft's countdown: what is happening, and what each button does. "" when there is none to say. */
-function cdBanner(d, left) {
+function cdBanner(d, left, held) {
   const c = d.countdown;
   if (!c) return "";
   const pending = d.status === "pending";
   if (pending && c.state === "running") return alert(html`Sends at ${hm(c.sends_at)} unless you stop it.`, html`In <span id="cd-left">${cdWords(cdLeft(c))}</span>. Stop turns it into an ordinary waiting draft; Send approves it now. Nothing leaves before then, and it goes only as exactly this text.`, "info");
+  // Opened here while quiet hours or away time hold it: shown, but nothing started and the open is not kept for later.
+  if (pending && c.state === "awaiting" && held) return alert(`Opened here, but ${HOLD[held.why] || "a hold"} hold${held.why === "paused" ? "s" : ""} it${held.until ? ` until ${hm(held.until)}` : ""}.`, `The countdown did not start, and this open is not kept. It starts when you open this draft again${held.until ? ` after ${hm(held.until)}` : " when it can count"}, or when Slack or Telegram shows it with a Stop button. Until then it waits as any draft does: Send or Reject it here at any time. Nothing sends meanwhile.`, "warn");
+  // A chat showed it with Stop, but something holds the count (quiet hours, away time, a check): it can be stopped now.
+  if (pending && c.state === "awaiting" && c.delivered_at) return alert(`${VIA[c.delivered_via] || "A chat"} showed it with Stop, but it is not counting yet.`, "Quiet hours, away time or a check still running hold the countdown. It starts by itself once it can count, and sends unless you stop it. Stop works now: the draft then waits for you as any draft does. Nothing sends meanwhile.", "warn");
   if (pending && c.state === "awaiting") return alert("The countdown has not started.", "It starts when you open this draft here, or when Slack or Telegram shows it with a Stop button. A desktop notification starts nothing: Hangar cannot know it was seen. Until then this draft waits as any draft does; Send or Reject it here at any time.", "warn");
-  if (pending && c.state === "paused") return alert(`Paused for ${PAUSE[c.paused_for] || "a while"}${c.paused_until ? ` until ${hm(c.paused_until)}` : ""}. ${cdWords(c.left_secs || 0)} left.`, "The countdown does not run while you cannot be told. It resumes with the time it had left, and sends unless you stop it. Stop and Send work now.", "warn");
-  if (pending && c.state === "stopped") return alert("You stopped the countdown.", "This is an ordinary waiting draft now: Send, edit or Reject. It will not start another countdown.", "ok");
+  if (pending && c.state === "paused") {
+    const left = cdWords(c.resume_left_secs ?? c.left_secs ?? 0);
+    const sendsAt = cdResumeSends(c);
+    const head = `Paused for ${PAUSE[c.paused_for] || "a while"}${c.paused_until ? ` until ${hm(c.paused_until)}` : ""}. ${left} left.`;
+    if (c.paused_for === "stop_gone") return alert(head, "The message in the chat that showed this draft with Stop expired, and Hangar could not post a fresh one. The countdown does not run without a Stop you can press. It counts again when a new message with Stop is posted, or when you open this draft here; Stop and Send work here now.", "warn");
+    const when = c.paused_until ? `It resumes at ${hm(c.paused_until)} with the ${left} it had left${sendsAt ? `, and sends at ${hm(sendsAt)}` : ""} unless you stop it.` : `It resumes with the ${left} it had left, and sends unless you stop it.`;
+    return alert(head, `The countdown does not run while you cannot be told. ${when} Stop and Send work now.`, "warn");
+  }
+  if (pending && c.state === "stopped") return alert("You stopped the countdown.", `This is an ordinary waiting draft now: Send, edit or Reject. It will not start another countdown. Stopping does not switch send-after off for ${d.action_name || d.action}; only an undo of a send does that.`, "ok");
   if (pending && c.state === "ended") return alert(`The countdown ended: ${c.why || "it waits for you"}.`, "It waits for you as any draft does. Read it, then Send or Reject.", "warn");
   if (d.status === "sending" && ["sent", "undone"].includes(c.state)) return alert(html`Sent: nobody stopped it. Sending in <span id="send-left">${left()}</span> s.`, "The countdown ended and the draft went through the same check as Send, against exactly the text that was shown. Undo puts it back here, unchanged, and switches send unless you stop it off for this action.", "info");
   if (["sent", "approved", "drafted"].includes(d.status) && ["sent", "undone_off"].includes(c.state)) return alert("Sent: nobody stopped it.", "It counts toward earned autopilot as an unchanged approval.", "ok");
@@ -68,7 +79,7 @@ function cdCard(d) {
     body: html`<div class="pad stack">
       <div class="meter"><i id="cd-bar" style="width:${pct}%"></i></div>
       ${grid(3, [
-        kv(c.state === "awaiting" ? "Will send after" : c.state === "paused" ? "Time left (kept)" : "Time left", c.state === "awaiting" ? c.delay : cdWords(left), running ? `sends at ${hm(c.sends_at)}` : c.state === "awaiting" ? "of a delivered notification" : ""),
+        kv(c.state === "awaiting" ? "Will send after" : c.state === "paused" ? "Time left (kept)" : "Time left", c.state === "awaiting" ? c.delay : cdWords(left), running ? `sends at ${hm(c.sends_at)}` : c.state === "paused" ? (c.paused_until ? `resumes at ${hm(c.paused_until)}` : "resumes when you can be told") : c.state === "awaiting" ? "of a delivered notification" : ""),
         kv("Counting since", c.delivered_at ? hm(c.delivered_at) : "not yet", c.delivered_via ? (c.delivered_via === "inbox" ? "you opened it here" : `${VIA[c.delivered_via] || c.delivered_via} showed it with Stop`) : "not opened here, and no Slack or Telegram offer posted"),
         kv("It goes", "as Send does", "the same check as Send, against exactly this text"),
       ])}</div>`,
@@ -794,6 +805,30 @@ export async function renderInbox(host, params) {
   }
 
   let shown = null; // the draft in the detail pane, even when the list does not hold it
+  let mounted = true; // false once the owner left: nothing queued may touch the page after that
+  let held = null; // an open the countdown could not start on: { id, why, until }
+  let heldTimer = null;
+  /** Ping the server that this draft is open here, after a moment: the countdown starts from being read, not from a flash. */
+  function armSeen(d) {
+    clearTimeout(seenTimer);
+    if (!mounted || !d || d.status !== "pending" || d.countdown?.state !== "awaiting") return;
+    seenTimer = setTimeout(async () => {
+      if (!mounted || shown?.id !== d.id || document.visibilityState !== "visible") return;
+      try {
+        const a = await post(`/drafts/${d.id}/seen`, { seen: d.seen });
+        if (!mounted) return;
+        held = a && !a.started && HOLD[a.why] ? { id: d.id, why: a.why, until: a.until || null } : null;
+        clearTimeout(heldTimer);
+        // The hold ends by itself: ask again once it has, while this page is still open on the draft.
+        if (held?.until) heldTimer = setTimeout(() => { if (mounted && shown?.id === d.id) armSeen(shown); }, Math.max(1000, new Date(held.until) - Date.now() + 1000));
+        await refresh();
+        if (mounted && shown?.id === d.id) await showDetail();
+      } catch { /* it stays waiting */ }
+    }, 1500);
+  }
+  // The page ping is armed once per draw; a tab that was hidden at that moment pings when it is shown again.
+  const onVisible = () => { if (document.visibilityState === "visible" && mounted) armSeen(shown); };
+  document.addEventListener("visibilitychange", onVisible);
   function renderDetail(d) {
     shown = d;
     if (!d) {
@@ -825,7 +860,7 @@ export async function renderInbox(host, params) {
       : chat && d.status === "rejected" ? alert(`Rejected from ${chat}.`, `You pressed Reject in ${chat}; the message there says so.`, "ok")
       : chat && ["sent", "approved", "drafted"].includes(d.status) ? alert(`Approved from ${chat}.`, `You pressed Approve in ${chat}${d.status === "approved" ? "; it is being sent now" : ""}. The Decision card below says what came of it.`, "ok") : "";
     const inboxOnly = pending && d.remote?.inbox_only ? alert(`Inbox only: ${d.remote.inbox_only}`, "Telegram and Slack never offer this draft; decide it here. The decision is recorded as made in the Inbox.", "info") : "";
-    const status = chatNote ? chatNote : cdBanner(d, left) || (d.status === "sending" && d.outcome === "Autopilot: it sends once its undo window is over."
+    const status = chatNote ? chatNote : cdBanner(d, left, held?.id === d.id ? held : null) || (d.status === "sending" && d.outcome === "Autopilot: it sends once its undo window is over."
       ? alert(html`Autopilot: sends in <span id="send-left">${left()}</span> s.`, html`It goes on its own because ${d.action_name || d.action} is on autopilot for ${d.automation_id} and this draft is inside what it may send. <b>Undo</b> puts it back here unchanged and switches autopilot off for this action; so does rejecting it. Send now skips the wait.`, "info")
       : pending && /^Waiting for you: (outside what autopilot|autopilot was switched back)/.test(d.outcome || "") ? alert(String(d.outcome).replace(/^Waiting for you: /, "Waiting for you: ").replace(/^./, (c) => c.toUpperCase()), "Autopilot sends only what its contract allows, and only while the model, skills and guidelines are what the record was made under. Decide this one as you would any draft; it changes nothing about autopilot.", "warn")
       : d.status === "sending"
@@ -860,13 +895,8 @@ export async function renderInbox(host, params) {
       detail.querySelector("[data-stop]")?.addEventListener("click", () => stopCountdown(d));
     }
     // Send unless you stop it (#75): opening the draft where its countdown and Stop are on the page is what starts it.
-    clearTimeout(seenTimer);
-    if (pending && d.countdown?.state === "awaiting") {
-      seenTimer = setTimeout(async () => {
-        if (shown?.id !== d.id || document.visibilityState !== "visible") return;
-        try { await post(`/drafts/${d.id}/seen`); await refresh(); if (shown?.id === d.id) await showDetail(); } catch { /* it stays waiting */ }
-      }, 1500);
-    }
+    if (held && held.id !== d.id) { held = null; clearTimeout(heldTimer); }
+    armSeen(d);
     if (pending && d.countdown?.state === "running") {
       let gap = 0;
       let lastPoll = 0;
@@ -883,8 +913,11 @@ export async function renderInbox(host, params) {
         gap = nextPoll(gap);
         try {
           await refresh();
+          if (!mounted) return;
           const now = drafts.find((x) => x.id === d.id);
-          if (shown?.id === d.id && JSON.stringify([now?.status, now?.countdown]) !== JSON.stringify([d.status, d.countdown])) { clearInterval(countdown); await showDetail(); }
+          // Only what changes what the page says: the time left moves on every poll and is no reason to redraw.
+          const snap = (x) => JSON.stringify([x?.status, x?.countdown?.state, x?.countdown?.sends_at, x?.countdown?.paused_until]);
+          if (shown?.id === d.id && snap(now) !== snap(d)) { clearInterval(countdown); await refreshDetail(showDetail); }
         } catch { /* it asks again later */ }
       }, 1000);
     }
@@ -1115,6 +1148,7 @@ export async function renderInbox(host, params) {
   }
 
   async function showDetail() {
+    if (!mounted) return;
     await showDetailInner();
     decorateSnooze();
   }
@@ -1273,7 +1307,6 @@ export async function renderInbox(host, params) {
   // While any decision is outstanding the page's own update (the server's event for that very decision can arrive before
   // its answer) waits: it runs once the answer is in, so a press that succeeds is never reported as a change.
   let deferred = false;
-  let mounted = true;
   let cancelDeferred = () => {};
   let deferredTimer = null;
   const stop = onChange(["draft", "proposal", "eval", "suggestion", "health", "registry", "alert", "automation", "snooze"], async () => {
@@ -1297,6 +1330,10 @@ export async function renderInbox(host, params) {
       mounted = false;
       cancelDeferred();
       clearTimeout(deferredTimer);
+      clearTimeout(seenTimer);
+      clearTimeout(heldTimer);
+      document.removeEventListener("visibilitychange", onVisible);
+      shown = null;
       stop(); stopChanged(); stopKeys(); clearInterval(countdown);
     },
   };

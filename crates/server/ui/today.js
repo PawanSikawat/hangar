@@ -6,6 +6,7 @@
 
 import { html, card, ring, btn, lnk } from "./components.js";
 import { backNote } from "./away.js";
+import { cdPausedLine } from "./countdown.js";
 
 const KIND = {
   need: "Inbox", draft: "Draft", item: "Action item", suggestions: "Suggestions",
@@ -25,7 +26,7 @@ export function line(l, { question = () => "" } = {}) {
   const c = l.countdown;
   const hm = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   // A waiting draft with a countdown (#75) says when it sends unless stopped, or why it does not count now.
-  const cd = c && c.state === "running" ? `sends at ${hm(c.sends_at)} unless you stop it` : c && c.state === "paused" ? "countdown paused" : c && c.state === "awaiting" ? "countdown not started" : "";
+  const cd = c && c.state === "running" ? `sends at ${hm(c.sends_at)} unless you stop it` : c && c.state === "paused" ? cdPausedLine(c) : c && c.state === "awaiting" ? "countdown not started" : "";
   const sub = [KIND[l.kind] || l.kind, l.kind === "need" || l.kind === "schedule" ? "" : l.detail, cd].filter(Boolean).join(" · ");
   // On the return list (#71) a draft with a deadline says when it is, which is what puts it first.
   const when = l.deadline_when ? `deadline ${l.deadline_when}` : l.when || "";
