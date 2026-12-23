@@ -1109,3 +1109,35 @@ async fn how_a_chat_decided_a_draft_is_written_with_where() {
     s.clear_decided("d1").await.expect("cleared");
     assert_eq!((s.decided_via("d1").await.expect("via"), s.decided_by("d1").await.expect("by")), (None, None));
 }
+
+#[tokio::test]
+async fn the_chats_a_snooze_closed_are_settled_one_by_one_and_the_snooze_when_none_is_left() {
+    let s = Store::in_memory().expect("store");
+    let now = Utc::now();
+    let row = |key: &str| SnoozeRow {
+        key: key.into(),
+        kind: "draft".into(),
+        until: now - Duration::hours(1),
+        silence_critical: false,
+        created_at: now - Duration::hours(2),
+        cause: String::new(),
+        returned_at: None,
+        via: None,
+    };
+    let a = row("draft:a");
+    s.set_snooze(a.clone()).await.expect("snoozed");
+    s.add_reoffer_channels("draft:a", &["telegram".into(), "slack".into()]).await.expect("closed two");
+    s.add_reoffer_channels("draft:a", &["slack".into()]).await.expect("again");
+    assert_eq!(s.reoffer_state("draft:a").await.expect("state").on, ["telegram", "slack"], "each once");
+    // One done: the other waits, and the snooze is not settled.
+    assert!(s.settle_reoffer_channel(&a, "telegram", now).await.expect("one"));
+    let state = s.reoffer_state("draft:a").await.expect("state");
+    assert_eq!((state.on, state.settled_at), (vec!["slack".to_string()], None));
+    assert!(s.settle_reoffer_channel(&a, "slack", now).await.expect("two"));
+    assert!(s.reoffer_state("draft:a").await.expect("state").settled_at.is_some());
+    assert!(!s.settle_reoffer_channel(&a, "slack", now).await.expect("settled"), "once");
+    // A snooze that is not running gains no chats, and a re-snooze starts with none.
+    s.add_reoffer_channels("draft:nothing", &["slack".into()]).await.expect("ignored");
+    s.set_snooze(a).await.expect("again");
+    assert!(s.reoffer_state("draft:a").await.expect("state").on.is_empty());
+}
