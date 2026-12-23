@@ -7,7 +7,7 @@ import { onChange } from "../live.js";
 import { fixProblem } from "../fix.js";
 import { questionOf } from "../question.js";
 import { bindQuestion } from "../question-bind.js";
-import { safeCard, resultCards, bindFixAll, openFixAll, loadFixAll } from "../fixall.js";
+import { safeCard, resultCards, bindFixAll, openFixAll, loadFixAll, adopt as adoptList } from "../fixall.js";
 
 function checksHtml(report) {
   return checkRows(report.checks);
@@ -17,9 +17,10 @@ export async function renderHealth(host, params) {
   const { detail } = layout(host, "canvas");
   // Fix all safe (#74): what it would apply, drawn with the page and worked out again on every draw.
   let safe = null;
-  const refresh = async () => {
+  const adopt = (next, retry = false) => { safe = adoptList(safe, next, retry); };
+  const refresh = async (retry = false) => {
     const [d, f] = await Promise.all([api("/health"), loadFixAll()]);
-    safe = f;
+    adopt(f, retry === true);
     await draw(d);
   };
   const draw = async (data) => {
@@ -48,23 +49,23 @@ export async function renderHealth(host, params) {
   const recheck = async () => {
     toast("Re-checking…", "info");
     const data = await post("/health").catch((e) => { toast(e.message, "bad"); return null; });
-    if (data) { safe = await loadFixAll(); await draw(data); toast("Checked"); }
+    if (data) { adopt(await loadFixAll()); await draw(data); toast("Checked"); }
   };
   if (params.query.get("recheck")) {
     setQuery({ recheck: "" }, { replace: true });
     const data = await load(detail, () => post("/health"), { skel: skelDetail(3), what: "health" });
-    safe = await loadFixAll();
+    adopt(await loadFixAll());
     if (data) await draw(data);
   } else {
     const data = await load(detail, () => api("/health"), { skel: skelDetail(3), what: "health" });
-    safe = await loadFixAll();
+    adopt(await loadFixAll());
     if (data) await draw(data);
   }
   // Shift+A opens Fix all safe: the exact combined change, and nothing is written until Apply.
   const stopKeys = pageKeys({ A: () => { if (!safe?.fixes?.length) return false; openFixAll(refresh); return undefined; } });
   const stopLive = onChange(["health", "registry", "suggestion", "knowledge"], async () => {
     const [d, f] = await Promise.all([api("/health").catch(() => null), loadFixAll()]);
-    safe = f;
+    adopt(f);
     if (d) draw(d);
   }, 800);
   return () => { stopKeys(); stopLive(); };

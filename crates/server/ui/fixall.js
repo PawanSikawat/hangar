@@ -21,8 +21,9 @@ export const memo = { notes: {}, finished: null };
 
 /** One request at a time: a second click while one runs does nothing, and every button says so. */
 let busy = false;
-const lock = (on) => document.querySelectorAll("[data-fixall], [data-fixall-undo], [data-fixall-undo-one]").forEach((b) => { b.disabled = on; });
-async function once(fn) {
+// A button drawn disabled on purpose (Fix all safe (0)) is never enabled again by a request ending: only what a request disabled is.
+export const lock = (on) => document.querySelectorAll("[data-fixall], [data-fixall-undo], [data-fixall-undo-one], [data-fixall-hist]").forEach((b) => { if (on) b.disabled = true; else if (!b.classList.contains("dis")) b.disabled = false; });
+export async function once(fn) {
   if (busy) return;
   busy = true;
   lock(true);
@@ -135,7 +136,12 @@ export const openFixAll = (refresh) => once(async () => {
   html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn(`Apply ${plural(n, "fix", "fixes")}`, { kind: "primary", icon: "check", data: { act: "apply" } })}`, { icon: "check", wide: true });
   if (d?.act !== "apply") return;
   let a;
-  try { a = await post("/health/fix-all/apply", { fixes: s.fixes.map((f) => ({ id: f.id, hash: f.hash })) }); } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return; }
+  try { a = await post("/health/fix-all/apply", { fixes: s.fixes.map((f) => ({ id: f.id, hash: f.hash })) }); } catch (e) {
+    // Only an answer from the server says nothing was written: a dropped connection or a timeout says nothing, so the page looks again.
+    toast(e.status ? `Not changed: ${e.message}` : "Could not confirm what was applied: see the result card.", e.status ? "bad" : "warn");
+    await refresh();
+    return;
+  }
   memo.notes = {};
   memo.finished = null;
   const warned = a.results.filter((r) => r.applied && r.why);
@@ -156,7 +162,11 @@ function keptDialog(u) {
 /** Undo a batch, or one fix of it. */
 export const undoFixAll = (batch, fix, refresh) => once(async () => {
   let u;
-  try { u = await post("/health/fix-all/undo", fix ? { batch, fix } : { batch }); } catch (e) { toast(`Not undone: ${e.message}`, "bad"); return; }
+  try { u = await post("/health/fix-all/undo", fix ? { batch, fix } : { batch }); } catch (e) {
+    toast(e.status ? `Not undone: ${e.message}` : "Could not confirm what was undone: see the result card.", e.status ? "bad" : "warn");
+    await refresh();
+    return;
+  }
   for (const r of u.results) if (!r.undone && r.why) memo.notes[r.id] = r.why;
   memo.finished = u.batches.some((b) => b.batch === u.batch.batch) ? null : u.batch;
   if (u.kept) { await refresh(); await keptDialog(u); return; }
@@ -166,9 +176,19 @@ export const undoFixAll = (batch, fix, refresh) => once(async () => {
 
 /** Wire the card's buttons; `refresh` fetches and draws the page again. */
 export function bindFixAll(root, refresh) {
-  root.querySelector("[data-fixall]")?.addEventListener("click", (e) => (e.currentTarget.dataset.fixall === "retry" ? refresh() : openFixAll(refresh)));
+  // Drawn while a request runs (a live refresh, say): the new buttons are locked too, until it ends.
+  if (busy) lock(true);
+  root.querySelector("[data-fixall]")?.addEventListener("click", (e) => (e.currentTarget.dataset.fixall === "retry" ? refresh(true) : openFixAll(refresh)));
   root.querySelectorAll("[data-fixall-undo]").forEach((b) => b.addEventListener("click", () => undoFixAll(b.dataset.fixallUndo, null, refresh)));
   root.querySelectorAll("[data-fixall-undo-one]").forEach((b) => b.addEventListener("click", () => undoFixAll(b.dataset.fixallBatch, b.dataset.fixallUndoOne, refresh)));
 }
 
 export const loadFixAll = () => api("/health/fix-all").catch((e) => ({ error: e.message || "the list could not be read" }));
+
+/** Which list the page keeps: a list that cannot be read replaces a good one only on the first load or on Retry; otherwise the
+ *  last good card (and its Undo) stays and a toast says it could not be refreshed. */
+export function adopt(prev, next, retry = false) {
+  if (!next.error || retry || !prev || prev.error) return next;
+  toast(`Fix all safe could not be refreshed: ${next.error}. It shows what it knew.`, "warn");
+  return prev;
+}

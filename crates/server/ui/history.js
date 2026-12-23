@@ -5,6 +5,7 @@
 import { api, post } from "./api.js";
 import { html, v, raw, tbl, pill, lnk, btn, alert } from "./components.js";
 import { ago, toast } from "./page.js";
+import { once } from "./fixall.js";
 
 const FOLD = raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>');
 const WHO = { you: () => pill("you"), auto: () => pill("Hangar · auto: low", "info"), startup: () => pill("finished at startup", "warn"), hangar: () => pill("Hangar") };
@@ -36,13 +37,16 @@ export async function showHistory(slot, path, { named = false, aside = "changes 
   slot.onclick = async (e) => {
     const b = e.target.closest("[data-fixall-hist]");
     if (!b || b.disabled) return;
-    b.disabled = true;
-    try {
-      const u = await post("/health/fix-all/undo", { batch: b.dataset.fixallBatch, fix: b.dataset.fixallHist });
-      if (u.kept) toast(`Kept as it is: ${u.results.find((r) => !r.undone)?.why || "the file changed since the fix"}`, "warn");
-      else toast("Undone: the file is as before", "ok");
-    } catch (e) { toast(`Not undone: ${e.message}`, "bad"); }
-    await showHistory(slot, path, { named, aside });
+    // The same one-request-at-a-time guard as the Health card: every Undo button, here and there, is locked while one runs.
+    // The server announces the change, so an open Health page draws its card again by itself.
+    await once(async () => {
+      try {
+        const u = await post("/health/fix-all/undo", { batch: b.dataset.fixallBatch, fix: b.dataset.fixallHist });
+        if (u.kept) toast(`Kept as it is: ${u.results.find((r) => !r.undone)?.why || "the file changed since the fix"}`, "warn");
+        else toast("Undone: the file is as before", "ok");
+      } catch (e) { toast(e.status ? `Not undone: ${e.message}` : "Could not confirm what was undone: the row below shows where it stands.", e.status ? "bad" : "warn"); }
+      await showHistory(slot, path, { named, aside });
+    });
   };
   const older = slot.querySelector("[data-older]");
   let last = h.rows[h.rows.length - 1];
