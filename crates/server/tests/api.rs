@@ -458,7 +458,7 @@ async fn change_proposes_ticks_tries_applies_and_undoes_an_edit_to_the_automatio
     let (s, p3) =
         a.send("POST", &format!("/api/change/{}/refine", p2["id"].as_str().expect("id")), Some(json!({ "suggestions": [0] }))).await;
     assert_eq!(s, StatusCode::OK, "{p3}");
-    assert!(p3["sentence"].as_str().is_some_and(|x| x.contains("Also: Run on weekdays")));
+    assert_eq!((p3["sentence"].clone(), p3["added"].clone()), (json!("Be brief."), json!(["Run on weekdays"])), "the ticked suggestion is kept apart from the owner's sentence");
 }
 
 #[tokio::test]
