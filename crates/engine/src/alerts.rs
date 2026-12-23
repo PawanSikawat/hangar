@@ -945,7 +945,9 @@ impl<S: crate::Scope> Engine<S> {
                     _ => &mut mac.quiet,
                 };
                 bucket.0.push(read);
-                if applies {
+                // A draft the hold (quiet hours or away mode) kept is offered fresh on the desktop notification once the
+                // hold is over (#72), as in a chat; that notification is its own, so it is left out of the folded one.
+                if applies && !(into == 2 && self.reoffer_desktop(&row, now_utc).await) {
                     bucket.1.push(row);
                 }
             }

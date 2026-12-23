@@ -99,6 +99,16 @@ impl<S: crate::Scope> Engine<S> {
         Ok(())
     }
 
+    /// A draft whose alert a hold (quiet hours, away mode) kept, offered fresh with its buttons now that it is over, once
+    /// (`offer_desktop` keeps one live offer per draft). True when it is offered, or already was: then it is not also
+    /// in the folded notification.
+    pub(crate) async fn reoffer_desktop(&self, row: &hangar_store::AlertRow, at: DateTime<Utc>) -> bool {
+        let Some(draft) = row.link.as_deref().and_then(|l| l.strip_prefix("inbox/")).filter(|_| row.kind == AlertKind::Approval) else {
+            return false;
+        };
+        matches!(self.offer_desktop(draft, at).await, Ok(Offered::Handled))
+    }
+
     /// Take an offer's notification away, if the service that has it is the one that owns the name now: a notification
     /// id means something only to the service that issued it, and another one's must not be closed by it.
     pub(crate) async fn close_desktop(&self, offer: &Offer) {

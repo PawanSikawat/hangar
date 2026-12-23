@@ -377,6 +377,38 @@ async fn quiet_hours_and_snoozes_never_get_live_buttons_and_a_daily_summary_is_n
     assert_eq!(offers(&h), 0);
 }
 
+/// Away mode (#71) holds like quiet hours: no button is minted while it runs, and a draft that still waits when
+/// the owner is back is offered fresh, once, instead of being folded into the "welcome back" notification.
+#[tokio::test]
+async fn no_buttons_are_minted_while_away_and_a_waiting_draft_is_offered_fresh_once_after_the_return() {
+    // Notifications on: this Mac's alerts are recorded, so what the hold kept is there to be released.
+    let h = harness_with(|r| write(r, "hangar.yaml", "notifications: true\nclaude_binary: sh\n"), hangar_engine::Clock::manual()).await;
+    on(&h).await;
+    h.e.set_away(h.clock.now() + chrono::Duration::days(1), true, None).await.expect("away");
+    let d = propose(&h, "reply", "Re: away", "text").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!((offers(&h), told(&h).len()), (0, 0), "held: nothing shown, no button");
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty());
+    h.e.offer_checked(&d.id).await;
+    h.e.send_digests_at(h.clock.local()).await;
+    assert_eq!(offers(&h), 0, "still away: no button, by any path");
+
+    // Back: the draft waits still, so it is offered fresh, once, and is not also in the folded message.
+    let episode = h.e.away_state().expect("state").expect("a period").episode;
+    h.e.end_away(Some(&episode)).await.expect("back");
+    h.e.send_digests_at(h.clock.local()).await;
+    until(|| offers(&h) == 1).await;
+    assert_eq!(labels(&offer(&h, 0).1), ["Approve", "Reject", "Open", "Open"]);
+    h.e.send_digests_at(h.clock.local()).await;
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(offers(&h), 1, "once");
+    assert!(!told(&h).iter().any(|t| t.contains("held during quiet hours") && t.contains("Re: away")), "{:?}", told(&h));
+    // And the button decides through the gate.
+    let (id, shown) = offer(&h, 0);
+    press(&h, id, &key_of(&shown, "Approve").expect("approve"), SERVICE);
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+}
+
 #[tokio::test]
 async fn the_kind_muted_on_the_desktop_and_the_switch_off_keep_it_plain() {
     let h = harness().await;
