@@ -4,7 +4,7 @@
 // a link back to this app, never a run's text.
 
 import { api, post, put, del } from "../api.js";
-import { html, v, head, card, tbl, tabs, empty, skelDetail, lnk, btn, pill, alert, field, input, check, select, checkPill } from "../components.js";
+import { html, v, head, card, tbl, tabs, empty, skelDetail, lnk, btn, pill, alert, field, input, check, toggle, select, checkPill } from "../components.js";
 import { layout, load, hashFor, ago, dialog, toast } from "../page.js";
 import { onChange } from "../live.js";
 import { desktopWords, sentWord } from "../desktop.js";
@@ -73,13 +73,45 @@ function channelCard(c) {
     body: html`<div class="pad stack"><div>${c.configured ? html`${timingText(c.when, c.waiting)} · ${kindsList(c.kinds)} · <span class="mono">${c.masked}</span>` : html`<span class="muted">${BLURB[c.channel]}</span>`}</div>${last ? html`<div class="muted">${last}${note}</div>` : ""}${c.configured && CAN_DECIDE.includes(c.channel) ? chatLine(c) : ""}<div class="tune-btns">${actions}</div></div>` });
 }
 
+// #72: deciding a waiting draft from the desktop notification: the owner's switch (Linux, a server with buttons), and what
+// this machine can do now. On macOS a notification from a script cannot carry buttons, so it opens the Inbox.
+const NOTE_NEVER = "never for held, flagged, over-contract or Inbox-only drafts";
+function decideLine(view) {
+  const d = view.desktop_decide;
+  if (!d || d.state === "off") return "";
+  if (d.state === "macos") return html`<div class="muted"><b>Approve from notifications: not on this Mac.</b> A notification from a script cannot carry buttons, and the only way to add them is a signed helper app, which Hangar does not ship. A notification opens the Inbox, where the draft waits.</div>`;
+  const can = d.state === "available" || d.state === "checking";
+  const sw = toggle("Approve from notifications", d.on, { a: { "data-decide": "1", ...(can || d.on ? {} : { disabled: true }) } });
+  if (!can) return html`<div>${sw}</div><div class="warn">${d.on ? "Buttons are not available now: " : "Not available: "}${d.detail}. Notifications still open the Inbox. Hangar checks again each time.</div>`;
+  const last = d.last_press ? ` Last press ${ago(d.last_press, " ago")}.` : "";
+  return d.on
+    ? html`<div>${sw} <span class="muted">· <b>on</b> · each button works once, for 24 hours, for exactly the text shown · ${NOTE_NEVER}</span></div><div class="muted">${d.state === "checking" ? "Asking the notification service." : "Available: your notification server offers buttons."} Only its own answer counts; Hangar ignores a press from anything else.${last}</div>`
+    : html`<div>${sw} <span class="muted">· off. Decide a draft with buttons on the notification itself; the Inbox stays the fallback.</span></div><div class="muted">${d.state === "checking" ? "Asking the notification service." : "Available: your notification server offers buttons."}</div>`;
+}
+
+// What the notification shows (the chats' text, with its limit): Approve only when all of it fits.
+const NOTE_HEAD = ["Hangar: approval needed", "issue-triage proposes: Reply on the dev list", "To: dev@lists.example.org", "Subject: Re: [DISCUSS] Deprecate the legacy plugin API", "", "--- Draft text ---"];
+const NOTE_TEXT = ["┃ Thanks for writing this up. I'm in favour of the direction.", "┃ Could the deprecation warning name the replacement?", "--- Draft text ends ---"];
+async function decidePreview() {
+  const lines = [...NOTE_HEAD, ...NOTE_TEXT];
+  await dialog("Approve from notifications", html`<div class="stack">
+    <div><b>What you will see on ${W.lower}</b></div>
+    <div class="mono ev-diff">${lines.map((l) => html`<div>${l || html`&nbsp;`}</div>`)}</div>
+    <div class="tune-btns">${btn("Approve", { cls: "sm", kind: "primary" })}${btn("Reject", { cls: "sm" })}${btn("Open", { cls: "sm" })}</div>
+    <div class="muted">Too long to read in a notification? Then only Reject and Open are there, and Open goes to the Inbox: you have not seen all of it.</div>
+    <div class="muted">Each button works once, for 24 hours, for exactly the text shown. Approve goes through the same gate as the Inbox: if the draft changed, was decided elsewhere or the button was used, Hangar refuses and says why in a notification. An approval waits out the same undo window; Undo is in the Inbox.</div>
+    ${alert("The draft's text shows on your screen.", "It is on the notification, and in your notification centre until you clear it. Turn this on only where that is fine.", "info")}
+    <div class="muted"><b>Never offered here:</b> drafts from a held automation or a case flagged for possible injection, drafts over their action's contract, actions marked <span class="mono">never_remote: true</span>, actions that use a connector's <span class="mono">destructive</span> tools, and anything during quiet hours or while snoozed. Only the notification server's own answer for a notification Hangar sent counts.</div></div>`,
+  html`${btn("Close", { kind: "quiet", data: { act: "no" } })}`, { icon: "bell", wide: true });
+}
+
 function macCard(view) {
   const muted = view.macos_muted;
   const body = view.notifications
     ? html`${timingText(view.macos_when, view.macos_waiting)} · ${muted.length ? html`every kind but ${muted.join(", ")}` : "every kind"} <span class="muted">· on ${W.lower} only, with the full detail</span>`
     : html`<span class="muted">Off (<span class="mono">notifications: false</span> in hangar.yaml). Alerts are still kept here and sent to channels.</span>`;
   return card({ icon: "bell", title: W.card, aside: checkPill(view.notifications ? "pass" : "skip"), id: "channel-macos",
-    body: html`<div class="pad stack"><div>${body}</div><div class="tune-btns">${btn("Kinds and timing…", { cls: "sm", data: { mutes: "1" } })}</div></div>` });
+    body: html`<div class="pad stack"><div>${body}</div>${decideLine(view)}<div class="tune-btns">${btn("Kinds and timing…", { cls: "sm", data: { mutes: "1" } })}${view.desktop_decide?.on ? btn("What you will see…", { cls: "sm", data: { preview: "1" } }) : ""}</div></div>` });
 }
 
 // #50: urgency is Hangar's, one table for every channel; the owner chooses hours, and whether critical alerts break through them.
@@ -249,6 +281,15 @@ export async function renderAlerts(host, params) {
     });
     detail.querySelectorAll("[data-kinds]").forEach((b) => (b.onclick = () => editKinds(b.dataset.kinds, view, draw)));
     detail.querySelector("[data-mutes]")?.addEventListener("click", () => editMutes(view, draw));
+    detail.querySelector("[data-preview]")?.addEventListener("click", decidePreview);
+    detail.querySelector("[data-decide]")?.addEventListener("change", async (e) => {
+      const on = e.target.checked;
+      try {
+        await put("/alerts/macos/decide", { on });
+        toast(on ? "Approve from notifications is on: the next draft that waits has buttons" : "Approve from notifications is off", "ok");
+      } catch (err) { toast(`Not saved: ${err.message}`, "bad"); }
+      draw();
+    });
     detail.querySelectorAll("[data-test]").forEach((b) => (b.onclick = async () => {
       try { await post(`/alerts/channels/${b.dataset.test}/test`); toast(b.dataset.test === "teams" ? "Teams accepted the test" : `Test sent to ${NAMES[b.dataset.test]}`, "ok"); } catch (e) { toast(`Test failed: ${e.message}`, "bad"); }
       draw();

@@ -913,11 +913,9 @@ impl Engine {
         if offer.channel != p.channel || offer.chat != p.chat {
             return self.refuse_press(p, "wrong_offer", "This button belongs to another chat.").await;
         }
-        if offer.draft_id.starts_with("test-") {
-            return match ch {
-                Some(ch) => self.test_pressed(ch, &offer).await,
-                None => self.refuse_press(p, "wrong_offer", "This button belongs to another chat.").await,
-            };
+        // A test offer exists only in a chat.
+        if let (Some(ch), true) = (ch, offer.draft_id.starts_with("test-")) {
+            return self.test_pressed(ch, &offer).await;
         }
         let id = offer.draft_id.clone();
         let store = &self.inner.store;
