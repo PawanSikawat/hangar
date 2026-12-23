@@ -134,7 +134,10 @@ fn a_change_through_change_is_a_row_in_words_owned_by_its_automation() {
     );
     let bare = words(&e("me", "change.applied", "automation:a", json!({})));
     assert!(bare.contains("0 files") && bare.contains("every change"), "{bare}");
-    assert_eq!(words(&e("me", "change.reverted", "automation:pr-digest", detail)), "Change undone: “also post a summary”; the files are as before");
+    assert_eq!(
+        words(&e("me", "change.reverted", "automation:pr-digest", detail)),
+        "Change undone: “also post a summary”; the files are as before"
+    );
 }
 
 #[test]

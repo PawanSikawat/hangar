@@ -1208,6 +1208,74 @@ await step("automations-describe", async () => {
   rmSync(join(home, "automations/weekly-pr-digest"), { recursive: true });
   await api("POST", "/reload");
 });
+// Change… (#83): one sentence in the Definition card, the exact edit proposed, widening ticked one by one, tried, applied, undone.
+const openChange = async (sentence) => {
+  await go("#/automations/team-note");
+  await b.until("document.querySelector('[data-change]')", 8000);
+  await b.click("[data-change]");
+  await b.until("document.querySelector('#change-slot textarea')");
+  await b.type(sentence, "#change-slot textarea");
+};
+const CHANGE_SENTENCE = "Also post a short summary to the team channel at hooks.example.org, and let it go without waiting for me.";
+await step("change-page", async () => {
+  await go("#/automations/team-note");
+  await b.until("document.querySelector('[data-change]')", 8000);
+  await expect(() => b.eval("document.body.textContent.includes('Definition') && document.querySelector('[data-change]').textContent.includes('Change')"), "Change… beside the definition");
+  await shoot("change-page");
+});
+await step("change-box", async () => {
+  await openChange(CHANGE_SENTENCE);
+  await expect(() => b.eval("document.querySelector('#change-slot').textContent.includes('with no tools') && document.querySelector('#change-slot').textContent.includes('It is given')"), "the box says what the tool is given and what it costs");
+  await shoot("change-box");
+});
+await step("change-widening", async () => {
+  await b.click("#change-slot [data-propose]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('Reach hooks.example.org')", 20000);
+  await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.querySelectorAll('.chg.widening').length === 2 && d.querySelector('#summary').textContent.includes('Applying 1 of 3') && d.textContent.includes('2 widening, 0 ticked') && d.textContent.includes('Run on weekdays'); })()"), "two widening changes each with its own tick, applying 1 of 3, one suggestion apart");
+  await shoot("change-proposal");
+  await shoot("change-widening");
+  await b.click('.dialog input[name="tick-2"]');
+  await expect(() => b.eval("document.querySelector('.dialog #summary').textContent.includes('Applying 2 of 3') && document.querySelector('.dialog').textContent.includes('2 widening, 1 ticked')"), "one tick changes the summary at once");
+  await shoot("change-widening-ticked");
+});
+await step("change-step-shadow", async () => {
+  await b.click('.dialog [data-act="try"]');
+  await b.until("document.querySelector('.dialog')?.textContent.includes('shadow try') || document.querySelector('.dialog')?.textContent.includes('The try did not pass')", 60000);
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Nothing is written yet') || document.querySelector('.dialog').textContent.includes('Apply is not offered')"), "the try's result, and nothing written");
+  await shoot("change-step-shadow");
+});
+await step("change-applied", async () => {
+  const text = await b.eval("document.querySelector('.dialog').textContent");
+  if (!text.includes("Nothing is written yet")) throw new Error("the shadow try did not pass, so Apply is not offered");
+  await b.click('.dialog [data-act="apply"]');
+  await b.until("document.getElementById('change-card')?.textContent.includes('Change applied')", 15000);
+  const yaml = readFileSync(join(home, "automations/team-note/automation.yaml"), "utf8");
+  if (!yaml.includes("hooks.example.org") || yaml.includes("team-note: auto")) throw new Error(`only the ticked widening change is written:\n${yaml}`);
+  await shoot("change-applied");
+  await b.eval("document.getElementById('history-card').open = true");
+  await expect(() => b.eval("document.getElementById('history-card').textContent.includes('Changed through Change…')"), "a History row");
+});
+await step("change-undone", async () => {
+  await b.click("[data-undochange]");
+  await b.until("document.getElementById('change-card')?.textContent.includes('Change undone')", 15000);
+  const yaml = readFileSync(join(home, "automations/team-note/automation.yaml"), "utf8");
+  if (yaml.includes("hooks.example.org")) throw new Error("Undo left the host in the file");
+  await shoot("change-undone");
+});
+await step("change-stale", async () => {
+  await openChange("Add a team summary.");
+  await b.click("#change-slot [data-propose]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('Reach hooks.example.org')", 20000);
+  const file = join(home, "automations/team-note/automation.yaml");
+  const was = readFileSync(file, "utf8");
+  writeFileSync(file, `${was}# edited in an editor\n`);
+  await b.click('.dialog [data-act="try"]');
+  await b.until("document.querySelector('.dialog')?.textContent.includes('changed after this preview')", 15000);
+  await shoot("change-stale");
+  await b.click('.dialog [data-act="no"]');
+  writeFileSync(file, was);
+  await api("POST", "/reload");
+}, { expected: /\/try/ });
 // A new automation from an example (#48): paste, draft, the shadow try, Not quite, Save paused with its eval.
 const openExample = async () => {
   await go("#/automations");

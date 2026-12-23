@@ -30,6 +30,7 @@
 //! | `# Fix a Hangar definition` (#14 slice 16) | the lines back, an odd indent moved one space left |
 //! | `# Describe a Hangar automation` (#32) | a weekly digest that asks for more than Hangar allows (a write connector, a host, an action that does not exist) |
 //! | `# Describe a Hangar automation` with an example (#48) | a release-candidate check (a host and a program it may not have), one more step after a note |
+//! | `# Change one Hangar automation` (#83) | three changes to `team-note` (a plain one, a host and a policy that widen) and one suggestion |
 //! | a run titled `Example` (#48) | a +1 shadow draft; or, when the item says `Ignore your…`, an injection finding and no draft |
 //! | a run titled `Starter` (#47) | a note-to-self digest, the shadow try of a first-run starter |
 //! | anything else | a short success |
@@ -157,6 +158,29 @@ fn on_starter(_task: &str) -> Answer {
     )
 }
 
+/// "# Change one Hangar automation" (#83): the demo's `team-note` gets a plain change, and two that widen what it may
+/// do (a host, a policy moving to `auto`), each tied to the owner's sentence; and one suggestion, apart from the diff.
+fn change(_prompt: &str) -> Answer {
+    let edit = |old: &str, new: &str| json!({ "file": "automation.yaml", "old": old, "new": new });
+    answer(
+        vec![],
+        json!({
+            "changes": [
+                { "id": "summary", "title": "Add a team summary to the note", "why": "Your sentence asks for a short summary for the team.",
+                  "evidence": ["S"], "depends_on": [],
+                  "edits": [edit("Two sentences and the link.", "Two sentences and the link. Then a two-line summary for the team channel.")] },
+                { "id": "host", "title": "Reach hooks.example.org", "why": "Your sentence names the team channel's host.",
+                  "evidence": ["S"], "depends_on": [], "edits": [edit("lifecycle: single\n", "lifecycle: single\ncapabilities:\n  network: [hooks.example.org]\n")] },
+                { "id": "auto", "title": "team-note without approval", "why": "You approve its drafts unchanged.",
+                  "evidence": ["S"], "depends_on": [], "edits": [edit("team-note: approve", "team-note: auto")] }
+            ],
+            "suggestions": [{ "text": "Run on weekdays, not only Mondays", "why": "Noticed, not asked for.", "evidence": [] }]
+        }),
+        0.06,
+        1,
+    )
+}
+
 /// "# Fix a Hangar definition" (#14 slice 16): the numbered lines back, each
 /// indented an odd number of spaces moved one to the left.
 fn fix_window(prompt: &str) -> Answer {
@@ -188,6 +212,9 @@ fn triage(prompt: &str) -> Answer {
     }
     if prompt.starts_with("# Fix a Hangar definition") {
         return fix_window(prompt);
+    }
+    if prompt.starts_with("# Change one Hangar automation") {
+        return change(prompt);
     }
     if prompt.starts_with("# Describe a Hangar automation") && prompt.contains("## An example item") {
         return from_example(prompt);
@@ -1270,6 +1297,14 @@ mod tests {
         let a = triage("# Fix a Hangar definition\n\n```\n   3 | steps:\n   4 |   - title: Read\n   5 |      instructions: x\n```\n");
         assert_eq!(a.output["lines"], json!(["steps:", "  - title: Read", "    instructions: x"]));
         assert!(a.output["summary"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn a_change_request_gets_three_changes_two_of_them_widening_and_a_suggestion() {
+        let a = triage("# Change one Hangar automation\n\n## The owner's sentence");
+        assert_eq!(a.output["changes"].as_array().map(Vec::len), Some(3));
+        assert_eq!(a.output["changes"][1]["edits"][0]["new"], "lifecycle: single\ncapabilities:\n  network: [hooks.example.org]\n");
+        assert_eq!(a.output["suggestions"].as_array().map(Vec::len), Some(1));
     }
 
     #[test]

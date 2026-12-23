@@ -282,7 +282,9 @@ fn tool_covered(old: &[ToolSpec], new: &ToolSpec) -> bool {
     match (o, new) {
         _ if o == new => true,
         (ToolSpec::Name(_), ToolSpec::Limited(_)) => true,
-        (ToolSpec::Limited(a), ToolSpec::Limited(b)) => b.allow.iter().all(|p| a.allow.iter().any(|q| p == q || p.starts_with(&format!("{q} ")))),
+        (ToolSpec::Limited(a), ToolSpec::Limited(b)) => {
+            b.allow.iter().all(|p| a.allow.iter().any(|q| p == q || p.starts_with(&format!("{q} "))))
+        }
         _ => false,
     }
 }
@@ -334,7 +336,11 @@ pub fn widening(old: &AutomationSpec, new: &AutomationSpec) -> Vec<Widen> {
     }
     for (p, a) in &nc.paths {
         match oc.paths.get(p) {
-            None => out.push(Widen::new("path", p.as_str(), format!("let it {} {p}", if *a == PathAccess::Write { "write to" } else { "read" }))),
+            None => out.push(Widen::new(
+                "path",
+                p.as_str(),
+                format!("let it {} {p}", if *a == PathAccess::Write { "write to" } else { "read" }),
+            )),
             Some(PathAccess::Read) if *a == PathAccess::Write => out.push(Widen::new("path", p.as_str(), format!("let it write to {p}"))),
             _ => {}
         }
@@ -432,11 +438,14 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
             refuse(&mut p, format!("an edit to {} is too large or holds a hidden character", e.file));
             continue;
         }
-        let Some(depends_on) = c.depends_on.iter().map(|d| renumber.get(d.as_str()).filter(|n| **n != id).cloned()).collect::<Option<Vec<_>>>() else {
+        let Some(depends_on) =
+            c.depends_on.iter().map(|d| renumber.get(d.as_str()).filter(|n| **n != id).cloned()).collect::<Option<Vec<_>>>()
+        else {
             refuse(&mut p, "it depends on a change that does not exist".into());
             continue;
         };
-        let evidence_ids: Vec<String> = c.evidence.iter().filter(|e| known.contains(*e)).cloned().collect::<BTreeSet<_>>().into_iter().collect();
+        let evidence_ids: Vec<String> =
+            c.evidence.iter().filter(|e| known.contains(*e)).cloned().collect::<BTreeSet<_>>().into_iter().collect();
         let mut change = Change {
             id: id.clone(),
             title: name.clone(),
@@ -458,7 +467,12 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
             refuse(&mut p, "it changes nothing".into());
             continue;
         }
-        if let Some(bad) = alone.iter().filter(|(f, t)| files.get(*f) != Some(*t)).filter_map(|(f, t)| t.as_deref().and_then(|t| file_problem(f, t))).next() {
+        if let Some(bad) = alone
+            .iter()
+            .filter(|(f, t)| files.get(*f) != Some(*t))
+            .filter_map(|(f, t)| t.as_deref().and_then(|t| file_problem(f, t)))
+            .next()
+        {
             refuse(&mut p, format!("it would not load: {bad}"));
             continue;
         }
@@ -482,9 +496,17 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
         match why_not {
             None => p.changes.push(change),
             Some(run_text) => {
-                p.gone.insert(id.clone(), if run_text { "it rests on run text only".into() } else { "no reason tied to your sentence or your runs".into() });
+                p.gone.insert(
+                    id.clone(),
+                    if run_text { "it rests on run text only".into() } else { "no reason tied to your sentence or your runs".into() },
+                );
                 if p.suggestions.len() < MAX_SUGGESTIONS {
-                    p.suggestions.push(Suggestion { text: change.title, why: change.why, evidence: change.evidence, run_text_only: run_text });
+                    p.suggestions.push(Suggestion {
+                        text: change.title,
+                        why: change.why,
+                        evidence: change.evidence,
+                        run_text_only: run_text,
+                    });
                 }
             }
         }
@@ -531,12 +553,8 @@ pub struct Selection {
 /// Which changes are written when the owner ticked `ticked` (change ids): a widening change only when
 /// ticked, and a change only when everything it depends on is too.
 pub fn select(p: &Proposal, ticked: &BTreeSet<String>) -> Selection {
-    let mut left: BTreeMap<String, Left> = p
-        .changes
-        .iter()
-        .filter(|c| !c.widening.is_empty() && !ticked.contains(&c.id))
-        .map(|c| (c.id.clone(), Left::NotTicked))
-        .collect();
+    let mut left: BTreeMap<String, Left> =
+        p.changes.iter().filter(|c| !c.widening.is_empty() && !ticked.contains(&c.id)).map(|c| (c.id.clone(), Left::NotTicked)).collect();
     loop {
         let before = left.len();
         for c in &p.changes {
@@ -566,7 +584,9 @@ pub fn verify(p: &Proposal, files: &Files, sel: &Selection) -> Result<Files, Str
         return Err("no change is left to apply".into());
     }
     let new = apply(files, &chosen)?;
-    if let Some(bad) = new.iter().filter(|(f, t)| files.get(*f) != Some(*t)).filter_map(|(f, t)| t.as_deref().and_then(|t| file_problem(f, t))).next() {
+    if let Some(bad) =
+        new.iter().filter(|(f, t)| files.get(*f) != Some(*t)).filter_map(|(f, t)| t.as_deref().and_then(|t| file_problem(f, t))).next()
+    {
         return Err(format!("it would not load: {bad}"));
     }
     let (old_spec, new_spec) = (spec_of(files)?, spec_of(&new)?);
@@ -603,7 +623,8 @@ pub fn diff(files: &Files, c: &Change) -> Vec<[String; 2]> {
         let text = files.get(&e.file).cloned().flatten().unwrap_or_default();
         let at = text.find(&e.old).unwrap_or(0);
         let before: Vec<&str> = text[..at].lines().collect();
-        let after: Vec<&str> = text[at + e.old.len()..].lines().skip(usize::from(!text[..at + e.old.len()].ends_with('\n') && !e.old.is_empty())).collect();
+        let after: Vec<&str> =
+            text[at + e.old.len()..].lines().skip(usize::from(!text[..at + e.old.len()].ends_with('\n') && !e.old.is_empty())).collect();
         out.extend(before.iter().rev().take(2).rev().map(|l| [String::new(), (*l).to_string()]));
         let (o, n): (Vec<&str>, Vec<&str>) = (e.old.lines().collect(), e.new.lines().collect());
         let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();

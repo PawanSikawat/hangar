@@ -166,12 +166,16 @@ pub fn words(e: &AuditEntry) -> String {
                 Some(c) => c.to_string(),
                 None => String::new(),
             };
+            let which = if n("included") == n("total") {
+                "every change".to_string()
+            } else {
+                format!("{} of {} changes", n("included"), n("total"))
+            };
+            let plural = if files == 1 { "" } else { "s" };
+            let (offered, ticked) = (n("widening_offered"), n("widening_ticked"));
             return format!(
-                "Changed through Change…: “{}” · {files} file{} · {}{}",
-                s("sentence"),
-                if files == 1 { "" } else { "s" },
-                if n("included") == n("total") { "every change".to_string() } else { format!("{} of {} changes", n("included"), n("total")) },
-                format!(" · {how} · widening offered {}, ticked {}", n("widening_offered"), n("widening_ticked")),
+                "Changed through Change…: “{}” · {files} file{plural} · {which} · {how} · widening offered {offered}, ticked {ticked}",
+                s("sentence")
             );
         }
         "change.reverted" => return format!("Change undone: “{}”; the files are as before", s("sentence")),

@@ -403,7 +403,13 @@ async fn change_proposes_ticks_tries_applies_and_undoes_an_edit_to_the_automatio
         ],
         "suggestions": [{ "text": "Run on weekdays", "why": "x", "evidence": [] }]
     }));
-    let (s, p) = a.send("POST", "/api/automations/vote/change", Some(json!({ "sentence": "Keep votes short, and let it write mail.", "flow": "flow-api" }))).await;
+    let (s, p) = a
+        .send(
+            "POST",
+            "/api/automations/vote/change",
+            Some(json!({ "sentence": "Keep votes short, and let it write mail.", "flow": "flow-api" })),
+        )
+        .await;
     assert_eq!(s, StatusCode::OK, "{p}");
     let pid = p["id"].as_str().expect("id").to_string();
     assert_eq!(p["changes"].as_array().map(Vec::len), Some(2), "a change that edits nothing is not offered: {p}");
@@ -413,7 +419,10 @@ async fn change_proposes_ticks_tries_applies_and_undoes_an_edit_to_the_automatio
     // Ticks are worked out on the server; a tick for nothing is refused.
     let (s, sel) = a.send("POST", &format!("/api/change/{pid}/preview"), Some(json!({ "ticked": ["3"] }))).await;
     assert_eq!((s, sel["applying"].clone(), sel["widening_ticked"].clone()), (StatusCode::OK, json!(2), json!(1)));
-    assert_eq!(a.send("POST", &format!("/api/change/{pid}/preview"), Some(json!({ "ticked": ["9"] }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        a.send("POST", &format!("/api/change/{pid}/preview"), Some(json!({ "ticked": ["9"] }))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     assert_eq!(a.send("POST", "/api/change/unknown/preview", Some(json!({}))).await.0, StatusCode::CONFLICT, "not kept");
     // Not tried: refused. A try with no recent run cannot pass, so applying needs the owner's confirmation.
     let hash = p["hash"].clone();
@@ -446,7 +455,8 @@ async fn change_proposes_ticks_tries_applies_and_undoes_an_edit_to_the_automatio
     a.exec.push_json(json!({ "changes": [change("note", json!(["S"]), vec![edit("guidelines/format.md", "+1 (non-binding).", "+1 (non-binding). Be brief.")])], "suggestions": [{ "text": "Run on weekdays", "why": "x", "evidence": [] }] }));
     let (_, p2) = a.send("POST", "/api/automations/vote/change", Some(json!({ "sentence": "Be brief." }))).await;
     a.exec.push_json(json!({ "changes": [change("note", json!(["S"]), vec![edit("guidelines/format.md", "+1 (non-binding).", "+1 (non-binding). Be brief.")])], "suggestions": [] }));
-    let (s, p3) = a.send("POST", &format!("/api/change/{}/refine", p2["id"].as_str().expect("id")), Some(json!({ "suggestions": [0] }))).await;
+    let (s, p3) =
+        a.send("POST", &format!("/api/change/{}/refine", p2["id"].as_str().expect("id")), Some(json!({ "suggestions": [0] }))).await;
     assert_eq!(s, StatusCode::OK, "{p3}");
     assert!(p3["sentence"].as_str().is_some_and(|x| x.contains("Also: Run on weekdays")));
 }
@@ -2009,8 +2019,9 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
     // 16 fixed measures, wait.verify, three New… step times, (#43) notification-to-action in Telegram and in Slack,
     // (#45) seen-to-decided and inputs per draft, one at a time and in a batch, (#46) four question times,
     // (#47) setup to the first starter's shadow draft, (#49) the time to the first action in a sitting,
-    // (#73) failed-run alerts per week, (#71) the time to clear what waited after being away and (#75) decisions per week.
-    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(35));
+    // (#73) failed-run alerts per week, (#71) the time to clear what waited after being away, (#75) decisions per week
+    // and (#83) the time from opening Change… to an applied change.
+    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(36));
     let dead = view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == "nav.dead_ends")).cloned();
     assert_eq!(dead.map(|d| (d["n"].as_u64(), d["of"].as_u64())), Some((Some(1), Some(0))), "a page left, none entered: a count, no rate");
 

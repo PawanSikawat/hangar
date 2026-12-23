@@ -1237,6 +1237,23 @@ Anything more it asked for is listed for you to add yourself.
 
 The preview shows the exact file. **Save** writes `automations/<id>/automation.yaml` in a new folder, and the automation starts **paused**, so its first run is yours. A draft is kept 30 minutes, used once, and refused if the home changed since you saw it.
 
+## Changing an automation with one sentence (#83)
+
+On an automation's page, **Change…** (in the Definition card) takes one sentence about what should change ("also post a short summary to the team channel", "stop flagging documentation-only pull requests"). Your default AI tool (Claude Code, Codex or Antigravity) is asked, with no tools and a fixed cap (at most $0.15 on Claude Code; Codex and Antigravity report no cost, so a three-minute limit bounds them), to propose the exact edit to the automation's **own files**: `automation.yaml`, `skills/<id>/SKILL.md`, `guidelines/<id>.md` (`guidelines/learned.md` included). It reads nothing beyond what it is given: the sentence, those files, and evidence from the last 30 days of runs, in tiers:
+
+1. what you decided: drafts you edited (and how), rejected (with your reason), findings you dropped, re-runs with your note;
+2. failures and refused commands;
+3. last, run summaries and event text, fenced as outside data.
+
+What it returns is a list of changes, each exact edits (the text to replace must occur exactly once), a reason tied to your sentence or to the evidence, and an optional `depends_on`, plus suggestions listed apart. Hangar decides what is offered, after the model:
+
+- **Own files only.** A file outside that list, a change that changes nothing, edits that overlap, or a result that would not load is not offered (and says why).
+- **Widening is never silent.** Hangar works out, from the parsed files before and after, what a change adds: a host, a program, a folder, a secret, a connector level, a looser contract, an `auto` policy, a new autopilot or send-after entry. Each such change is marked **widening** and needs its own tick; an unticked one is left out of what is written (the dialog says "applying N of M changes"), and so is a change that `depends_on` a left-out one. No tick is remembered for next time. The whole result is checked again against the ticks.
+- **Run text alone never becomes the diff.** A change that cites only run summaries or event text, or that adds a reach that appears only in the evidence text (not in your sentence, your own words in a decision, a failure or the file itself), is moved to the suggestions, marked "from run text only".
+- **Ticking a suggestion** adds it to your sentence and asks again (a second call, started by you; the button shows the cost).
+
+Before anything is written, the change is tried: the automation's **evals** run on the changed files (before and after shown), or, with no evals, **one shadow try** on a recent real event, which drafts and never sends (marked `shadow` in Runs). A failed try can be applied anyway only after you confirm, and it is recorded as untried; never when a widening change is ticked. Apply holds the same edit lock as every edit from the app, needs the hash of the files you previewed (a file changed since is refused), writes every file atomically and puts them all back if anything it touched would not load: then nothing is audited. A change is audited as `change.applied`, shown in History, and **Undo** (`change.reverted`) puts the exact text back, only while each file is as the change left it. The friction log counts the time from opening the box to an applied change, how often it was applied as proposed, widening offered against ticked, and refusals.
+
 ## Why it does (not) run
 
 Every automation's page says in one line why it does not run now (paused, held, a budget reached, the disk, its definition), or when it runs next and whether that run will be blocked by a failing health check, and what happened to its last run and, for an event source, its last event. Pausing and `enabled: false` stop it firing on its own; Run still works. A hold, a budget reached or a full disk refuse Run too.

@@ -824,7 +824,9 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         let opened: HashMap<&str, DateTime<Utc>> =
             of_kind(Kind::ChangeOpened).filter_map(|e| Some((e.entity.as_ref()?.as_str(), e.at))).collect();
         for e in of_kind(Kind::ChangeApplied) {
-            if let Some(o) = e.entity.as_ref().and_then(|i| opened.get(i.as_str())).filter(|o| **o <= e.at && e.at - **o <= Duration::hours(1)) {
+            if let Some(o) =
+                e.entity.as_ref().and_then(|i| opened.get(i.as_str())).filter(|o| **o <= e.at && e.at - **o <= Duration::hours(1))
+            {
                 change_time.add(e.at, ms_between(*o, e.at));
             }
         }
@@ -1103,7 +1105,13 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         tally("setup.fix_opened", "Setup and creation", "Fix… opened", count_of(Kind::FixOpened), None),
         tally("setup.fix_applied", "Setup and creation", "Fix… applied", count_of(Kind::FixApplied), Some(count_of(Kind::FixOpened))),
         tally("change.opened", "Changing an automation", "Change… opened", count_of(Kind::ChangeOpened), None),
-        tally("change.applied", "Changing an automation", "Change… applied", count_of(Kind::ChangeApplied), Some(count_of(Kind::ChangeOpened))),
+        tally(
+            "change.applied",
+            "Changing an automation",
+            "Change… applied",
+            count_of(Kind::ChangeApplied),
+            Some(count_of(Kind::ChangeOpened)),
+        ),
         tally(
             "change.unchanged",
             "Changing an automation",

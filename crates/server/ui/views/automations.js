@@ -13,6 +13,7 @@ import { applyGrant } from "../grants.js";
 import { fixProblem } from "../fix.js";
 import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
 import { showHistory } from "../history.js";
+import { openChangeBox, lastChangeCard, wireUndo } from "../change.js";
 import { showScope } from "../scope.js";
 import { showLimits } from "../limits.js";
 import { showWhy } from "../why.js";
@@ -703,6 +704,10 @@ export async function renderAutomations(host, params) {
       ${a.state.last_error ? alert("The trigger's last attempt failed.", ticks(a.state.last_error), "warn") : ""}
       <div class="two">
         <div class="stack">
+          ${a.broken ? "" : card({ icon: "book", title: "Definition", aside: html`<span class="mono">${a.dir}</span>`, right: btn("Change…", { icon: "sparkle", cls: "sm", kind: "primary", data: { change: "1" } }),
+            body: html`<div class="pad stack">${grid(3, [kv("Trigger", a.trigger.detail || label(a.trigger.kind)), kv("Steps", String(s.steps.length)), kv("May draft for", `${a.actions.filter((x) => x.policy !== "never").length} action${a.actions.filter((x) => x.policy !== "never").length === 1 ? "" : "s"}`, a.actions.filter((x) => x.policy !== "never").map((x) => `${x.id} · ${x.policy}`).join(", "))])}<div id="change-slot"></div></div>`,
+            note: "Change… is for what you can say in a sentence. Hangar proposes the exact edit; nothing is written until you apply it." })}
+          <div id="change-card-slot"></div>
           ${card({ icon: "logs", title: "Steps", tag: s.steps.length || "", body: steps })}
           ${lifecycleCard(a)}
           ${a.trigger.kind === "event" ? html`<div id="events-slot"></div>` : ""}
@@ -737,6 +742,13 @@ export async function renderAutomations(host, params) {
         </div>
       </div>`);
     detail.querySelector("[data-run]").onclick = () => startRun(a);
+    detail.querySelector("[data-change]")?.addEventListener("click", () => openChangeBox(detail.querySelector("#change-slot"), a, () => showDetail()));
+    api(`/automations/${a.id}/change/last`).then((c) => {
+      const slot = detail.querySelector("#change-card-slot");
+      if (!slot || !c) return;
+      slot.innerHTML = v(lastChangeCard(c));
+      wireUndo(slot, () => showDetail());
+    }).catch(() => {});
     detail.querySelector("[data-runwith]")?.addEventListener("click", () => startRun(a, { choose: true }));
     detail.querySelector('#tool-card select[name="agent"]')?.addEventListener("change", async (e) => {
       const to = e.target.value;

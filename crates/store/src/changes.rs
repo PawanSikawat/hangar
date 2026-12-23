@@ -107,7 +107,8 @@ impl Store {
     pub async fn revert_change(&self, id: &str, at: DateTime<Utc>) -> Result<bool> {
         let id = id.to_string();
         self.call(move |c| {
-            Ok(c.execute("UPDATE changes SET state = 'reverted', reverted_at = ?2 WHERE id = ?1 AND state = 'applied'", params![id, at])? == 1)
+            Ok(c.execute("UPDATE changes SET state = 'reverted', reverted_at = ?2 WHERE id = ?1 AND state = 'applied'", params![id, at])?
+                == 1)
         })
         .await
     }

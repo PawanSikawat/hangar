@@ -100,6 +100,8 @@ The tiles, spend, recent runs and automations stay below it.
 **Limits** (`ui/limits.js`): each soft limit beside its hard one, with how many of the last measured runs passed it; a run over one says so on its page, against today's limit.
 
 **A change to a definition file is shown before it is written.** Raising a limit, a one-click grant, a suggested setting, Tighten… (`ui/scope.js`: every tick asks for a new preview, so the diff is always for what is ticked) and Fix… on a broken definition all open a dialog with the exact line diff (`diff`). Apply sends the hash the owner saw, so a file changed since is refused, not overwritten. Fix… (`ui/fix.js`) also shows:
+
+**Change… (`ui/change.js`, #83)** is the same rule for a change in a sentence: the box sits in the automation's Definition card; the proposal is one diff per change with its reason, `widening` changes drawn with a warning border and their own tick (`.chg.widening`, `.widen-tick`), the summary line "Applying N of M changes" and the footer link following each tick at once (`ui/change-select.js` mirrors the server's arithmetic; the server works it out again at every step), suggestions apart, then the try (evals before and after, or one shadow try with its dashed drafts), and Apply (or, only after a confirm and never with a widening change in, Apply anyway). A refusal (the files changed, the result would not load) is a dialog with its reason. The last change is a card with Undo.
 - the lines an AI tool would be sent, before it is asked;
 - the tool's own explanation, labelled as not checked;
 - a warning when a changed line is outside plain wording.

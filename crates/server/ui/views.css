@@ -325,3 +325,20 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .away-back { margin-bottom: 4px; }
 .away-error { color: var(--bad); }
 .away-error:empty { display: none; }
+
+/* ---- Change… (#83): one sentence, the exact edit proposed, widening ticked one by one ---- */
+/* The box inside the Definition card. */
+.changebox { border-top: 1px solid var(--line-soft); padding-top: 12px; }
+.row-actions { display: flex; gap: 8px; align-items: center; }
+.sentence-echo { padding: 8px 12px; border-left: 3px solid var(--line-strong); color: var(--text-2); background: var(--panel); border-radius: var(--r-sm); }
+/* One change: its diff, why, and a tick when it widens. */
+.chg { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-sm); }
+.chg .hd { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.chg .why { color: var(--text-2); font-size: var(--fs-sm); }
+.chg.widening { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
+.chg .widen-tick { padding: 8px 12px; border-radius: var(--r-sm); background: var(--panel); border: 1px dashed var(--warn); }
+.sugg { display: grid; gap: 2px; padding: 4px 0; }
+.apply-sum { display: flex; gap: 8px; align-items: flex-start; padding: 8px 12px; border-radius: var(--r-sm); background: var(--panel); }
+.chg.out { opacity: .6; }
+.chg.out .diff { text-decoration: line-through; text-decoration-color: var(--line-strong); }
+.apply-link { margin-right: auto; align-self: center; }
