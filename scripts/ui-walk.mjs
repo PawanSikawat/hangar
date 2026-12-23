@@ -187,7 +187,7 @@ await step("overview-today", async () => {
   await expect(() => b.eval(`document.querySelectorAll('.today .tl-line[data-kind="need"]').length === ${t.now.lines.filter((l) => l.kind === "need").length}`), "Now lists the Inbox's own rows");
   await expect(() => b.eval("!document.querySelector('.today .tl-line[data-kind=\"need\"]') || !!document.querySelector('.today .tl-line[data-kind=\"need\"] .q.has-rec [data-q]')"), "a need carries its recommended answer, from the same question block");
   await expect(() => b.eval("!!document.querySelector('.today .tl-line[data-kind=\"schedule\"]')"), "Next names a scheduled run");
-  await expect(() => b.eval("[...document.querySelectorAll('.today .tl-line')].every((l) => l.matches('[data-kind=unreadable],[data-kind=summary]') || l.querySelector('a.tl-go, [data-q]'))"), "every line has its one action");
+  await expect(() => b.eval("[...document.querySelectorAll('.today .tl-line')].every((l) => l.matches('[data-kind=unreadable],[data-kind=summary]') || l.querySelector('a.tl-go, .tl-go a, [data-q]'))"), "every line has its one action");
   await shoot("overview-today");
 });
 // Enter on Today acts on the first need only once the owner has had it in front of them for a moment (never on one
