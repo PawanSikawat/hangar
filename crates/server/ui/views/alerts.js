@@ -30,7 +30,17 @@ const OWNER_HELP = {
   telegram: "The number from @userinfobot, not your @name. Only presses from this account count; anyone else is refused and recorded.",
   slack: "In Slack: your profile → ⋮ → Copy member ID. Only presses from this account count; anyone else is refused and recorded.",
 };
-const PREVIEW = ["Hangar: approval needed", "issue-triage proposes: Reply on the dev list", "Replies to: [DISCUSS] Deprecate the legacy plugin API from author@example.org", "To: dev@lists.example.org", "Subject: Re: [DISCUSS] Deprecate the legacy plugin API", "", "--- Draft text ---", "┃ Thanks for writing this up. I'm in favour of deprecating the legacy plugin compatibility layer in 3.3 …", "--- Draft text ends ---", "", "Why (the automation's own words): you asked to weigh in on deprecations in your areas.", "", "[ Approve ]  [ Reject ]  [ Open in Hangar ]"];
+const PREVIEW = ["Hangar: approval needed", "issue-triage proposes: Reply on the dev list", "Replies to: [DISCUSS] Deprecate the legacy plugin API from author@example.org", "To: dev@lists.example.org", "Subject: Re: [DISCUSS] Deprecate the legacy plugin API", "", "--- Draft text ---", "┃ Thanks for writing this up. I'm in favour of deprecating the legacy plugin compatibility layer in 3.3 …", "--- Draft text ends ---", "", "Why (the automation's own words): you asked to weigh in on deprecations in your areas.", "", "Reply: snooze 1h · why · reject: reason", "", "[ Approve ]  [ Reject ]  [ Open in Hangar ]"];
+
+/** What replies in the chat do (#80), and, for Slack, how to get them heard: its app must send message events. */
+function repliesLine(c, st) {
+  if (c.channel === "slack" && !st.last_reply) {
+    const s = c.interactive.replies_setup || { event: "message.im", scope: "im:history" };
+    return html`<div class="warn"><b>Replies: no message heard since Hangar started.</b> If a reply in an offer's thread gets no answer, Slack is not sending message events for this conversation: in the app's Event Subscriptions add the bot event <span class="mono">${s.event}</span>, add the scope <span class="mono">${s.scope}</span>, then reinstall the app to the workspace. The buttons work either way.</div>`;
+  }
+  const heard = st.last_reply ? ` Last message heard ${ago(st.last_reply, " ago")}.` : "";
+  return html`<div><b>Replies: on</b> <span class="muted">· snooze, why, reject: reply to a draft's message, from you only. Approve stays a button.${heard}</span></div>`;
+}
 
 function chatLine(c) {
   const i = c.interactive;
@@ -40,7 +50,8 @@ function chatLine(c) {
   const paused = st.state === "paused";
   return html`<div><b>Approve from ${who}: ${paused ? html`<span class="warn">paused</span>` : "on"}</b> · <span class="mono">${i.masked}</span> · never for held, flagged, over-contract or Inbox-only drafts</div>
     ${paused ? html`<div class="warn">Buttons paused: ${st.error || "no connection"} since ${ago(st.since, "")}. The Inbox still works and nothing is decided on a timeout. Retrying${st.retry_secs ? `, next try in ${st.retry_secs} s` : ""}.</div>`
-      : html`<div class="muted">${st.state === "listening" ? "Listening (outbound only)." : "Connecting…"} ${st.last_press ? `Last press ${ago(st.last_press, " ago")}, from you.` : ""}</div>`}`;
+      : html`<div class="muted">${st.state === "listening" ? "Listening (outbound only)." : "Connecting…"} ${st.last_press ? `Last press ${ago(st.last_press, " ago")}, from you.` : ""}</div>`}
+    ${paused ? "" : repliesLine(c, st)}`;
 }
 
 const FILTERS = [["Everything", ""], ["Runs", "run_failed"], ["Held", "held"], ["Budget", "budget"], ["Limits", "limits"], ["Learning", "learning"]];

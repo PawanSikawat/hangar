@@ -2622,6 +2622,7 @@ await step("alerts-chat-on", async () => {
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('a test offer is in Telegram'))"), "saved, with a test offer");
   await b.until("document.getElementById('channel-telegram')?.textContent.includes('Approve from Telegram: on') && document.getElementById('channel-telegram').textContent.includes('Listening')", 10000);
   await expect(() => b.eval("!document.body.textContent.includes('AAEabcdef') && document.getElementById('channel-telegram').textContent.includes('user …89')"), "the owner is shown masked, the token never");
+  await expect(() => b.eval("document.getElementById('channel-telegram').textContent.includes('Replies: on')"), "replies are on beside Approve from chat");
   await shoot("alerts-chat-on");
   // The test offer: a press from a stranger is refused, then the owner's reaches Hangar and decides nothing.
   const offer = await waitFor(() => chatCalls().find((c) => c.method === "sendMessage" && /test offer/.test(c.body.text)), "the test offer was posted");
@@ -2658,6 +2659,46 @@ await step("inbox-via-telegram", async () => {
   await go(`#/inbox/${rejectedId}?show=decided`);
   await expect(() => b.eval("document.body.textContent.includes('Rejected from Telegram')"), "the Inbox says it was rejected from Telegram");
   await shoot("inbox-via-telegram-rejected");
+});
+// Short replies (#80): a message that replies to an offer's message. `message_id` is the stand-in's own id for it.
+const chatSay = (text, replyTo, from = CHAT_OWNER) => writeFileSync(join(home, "state/chat-updates.json"), JSON.stringify([{
+  update_id: Date.now(), message: { message_id: Date.now() % 1000000, from: { id: Number(from) }, chat: { id: Number(CHAT_OWNER) }, text, ...(replyTo ? { reply_to_message: { message_id: replyTo } } : {}) },
+}]));
+const proposals = () => chatCalls().filter((c) => c.method === "sendMessage" && /proposes: Reply on the dev list/.test(c.body.text));
+const answers = () => chatCalls().filter((c) => c.method === "sendMessage" && c.body.reply_parameters);
+const draftNow = async (id) => (await api("GET", "/drafts?limit=1000&include_snoozed=true")).find((x) => x.id === id);
+await step("inbox-replies-telegram", async () => {
+  // Rejected with a reason, by a reply; a stranger and a word that is not in the grammar change nothing first.
+  let seen = proposals().length;
+  const run1 = await freshReply();
+  const offer = await waitFor(() => proposals()[seen], "a fresh offer", 40);
+  await expect(async () => offer.body.text.endsWith("Reply: snooze 1h · why · reject: reason"), "the offer teaches the replies");
+  const d = await waitFor(async () => (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === run1), "its draft");
+  chatSay("reject: not yours", offer.id, "999");
+  await sleep(800);
+  chatSay("approve", offer.id);
+  await waitFor(() => answers().find((c) => /Approve is a button/.test(c.body.text)), "help for text that is not in the grammar");
+  await expect(async () => (await draftNow(d.id)).status === "pending" && answers().length === 1, "a stranger's reply is not answered, and nothing was decided");
+  chatSay("reject: wrong list", offer.id);
+  await waitFor(async () => (await draftNow(d.id)).status === "rejected", "the reply rejects it");
+  await waitFor(() => answers().some((c) => /Your reason is kept:\n┃ wrong list/.test(c.body.text)), "Hangar answers with the reason, quoted");
+  await go(`#/inbox/${d.id}?show=decided`);
+  await expect(() => b.eval("document.body.textContent.includes('Rejected from Telegram') && document.body.textContent.includes('Rejected: wrong list')"), "the Inbox names Telegram and keeps the reason");
+  await shoot("inbox-replies-rejected");
+  // Snoozed by a reply: it leaves the list, says where it was asked, and comes back by itself or by Bring back.
+  seen = proposals().length;
+  const run2 = await freshReply();
+  const offer2 = await waitFor(() => proposals()[seen], "a second offer", 40);
+  const d2 = await waitFor(async () => (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === run2), "its draft");
+  chatSay("snooze until monday", offer2.id);
+  await waitFor(async () => (await api("GET", "/snoozes")).find((x) => x.key === `draft:${d2.id}`)?.via === "telegram", "the reply snoozes it, from Telegram");
+  await go("#/inbox");
+  await b.until("document.querySelector('[data-unsnooze]')", 8000);
+  await expect(() => b.eval("document.body.textContent.includes('snoozed from Telegram')"), "the Snoozed section says where");
+  await shoot("inbox-replies-snoozed");
+  await b.click("[data-unsnooze]");
+  await expect(async () => (await api("GET", "/snoozes")).length === 0, "brought back");
+  await api("POST", `/drafts/${d2.id}/reject`, { reason: "the walk is done with it" });
 });
 await step("inbox-only", async () => {
   const comment = (await api("GET", "/drafts?status=pending&limit=1000")).find((x) => x.action === "github-comment");

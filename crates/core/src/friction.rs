@@ -106,6 +106,9 @@ str_enum! {
         SnoozeSet => "snooze.set",
         /// A snoozed row came back (#50): `element` is its kind, `duration_ms` how long it was away.
         SnoozeReturned => "snooze.returned",
+        /// A short reply to a draft's chat message was read (#80): `element` is what it asked for (`snooze`, `why`,
+        /// `reject`, `help` or `unknown`), never its text. The decision a reply makes is counted as any other.
+        ChatReply => "chat.reply",
         /// The owner came back from being away (#71): `count` is how many rows waited in the Inbox, `duration_ms` how
         /// long they were away.
         AwayReturned => "away.returned",
@@ -1036,6 +1039,14 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             None,
         ),
         tally("notify.snoozed", "Interruptions", "Rows snoozed", count_of(Kind::SnoozeSet), None),
+        tally("chat.replies", "Decisions", "Short replies read in chat", count_of(Kind::ChatReply), None),
+        tally(
+            "chat.reply_unknown",
+            "Decisions",
+            "Replies Hangar did not understand",
+            of_kind(Kind::ChatReply).filter(|e| e.element.as_ref().is_some_and(|t| t.as_str() == "unknown")).count(),
+            Some(count_of(Kind::ChatReply)),
+        ),
         tally(
             "away.waiting",
             "Away",
@@ -1553,6 +1564,22 @@ mod tests {
         for k in [Kind::NotificationFolded, Kind::SnoozeSet, Kind::SnoozeReturned, Kind::NotificationHeld] {
             assert!(!k.from_page(), "{k}: only Hangar records it");
         }
+    }
+
+    /// #80: replies in chat are counted by the verb asked for; only Hangar records them.
+    #[test]
+    fn chat_replies_are_counted_and_the_ones_not_understood_are_a_share_of_them() {
+        let reply = |what: &str| {
+            let mut e = ev(Kind::ChatReply, 0);
+            e.element = Some(tag(what));
+            e
+        };
+        let evs = vec![reply("snooze"), reply("why"), reply("unknown"), reply("reject")];
+        let s = summarise(&evs, at(3));
+        assert_eq!(tally_of(&s, "chat.replies").n, 4);
+        let unknown = tally_of(&s, "chat.reply_unknown");
+        assert_eq!((unknown.n, unknown.of), (1, Some(4)));
+        assert!(!Kind::ChatReply.from_page());
     }
 
     #[test]

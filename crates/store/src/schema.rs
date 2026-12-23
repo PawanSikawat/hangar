@@ -727,6 +727,11 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX changes_automation ON changes (automation_id, applied_at);
     "#,
+    // 47: where a snooze was asked for (#80): `telegram` or `slack` for a short reply in a chat, empty in the Inbox. Only the Inbox
+    // reads it, to say "snoozed from Slack"; nothing decides on it.
+    r#"
+    ALTER TABLE snoozes ADD COLUMN via TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

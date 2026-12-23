@@ -1336,6 +1336,22 @@ Telegram and Slack can carry the decision on a waiting draft, so a draft that is
 - Turning it on routes `approval` ("A draft waits") to the channel: the offer replaces the plain alert there, even for a channel on a daily summary. A channel that cannot post the offer gets the plain alert.
 - **macOS notification buttons are not built.** `osascript` cannot add them (its `display notification` takes a title, a subtitle and a sound only), and they would need a signed native helper app, which is the native macOS wrapper on the roadmap; until then a macOS notification opens the Inbox (the Alerts page says so). On Linux a desktop notification can carry the buttons: see below.
 
+### Short replies in chat (#80)
+
+Where Approve from chat is on, you can answer a draft's message with a few words instead of opening the app. Reply to the draft's own message (Telegram: reply to it; Slack: reply in its thread). The words are fixed and read by a parser, never a model:
+
+| You write | What happens |
+|---|---|
+| `snooze 1h`, `snooze 3h`, `snooze tomorrow`, `snooze monday` (also `snooze until monday`, `snooze for 3h`) | The draft leaves the Inbox until then (09:00 for tomorrow and monday), as **Snooze…** does, and never past its deadline. The message is closed and a fresh one comes when it returns. |
+| `why` | Hangar answers with the run's summary and the automation's reason, quoted like the offer. The buttons stay. |
+| `reject` | Rejects the draft, like the Reject button. |
+| `reject: <reason>` | Rejects it and keeps your reason (at most 500 characters), as one typed in the Inbox. The colon is required. |
+| `help` or `?` | The list above. |
+
+Anything else gets one short help reply and changes nothing. **A typed reply can never approve or send:** there is no such word, so "approve", "yes" and "send it" are only unknown text; Approve is the button, bound to the exact text shown. A reply acts only on the draft whose message it replies to, only from your own account, and only while that message is live (not used, not expired, draft unchanged); otherwise you get one line saying so and nothing is decided. Someone else's reply gets no answer in the chat and one audit line. Replies are recorded by kind, never by text (a rejection's reason is kept as the rejection's). The offer message ends with `Reply: snooze 1h · why · reject: reason` when it is whole.
+
+Slack needs its app to send message events: add the bot event and the scope for the kind of conversation you set it up with (`message.im` and `im:history` for a direct message, `message.channels` and `channels:history` for a public channel, `message.groups` and `groups:history` for a private one), then reinstall the app. Alerts says "Replies: no message heard since Hangar started" until one arrives (it is not kept across restarts), with the steps for your channel. Telegram needs nothing; replies reach the bot even in a group with privacy mode on.
+
 ### Approve from notifications (#72)
 
 On Linux, the desktop notification of a waiting draft can carry the decision too: **Approve**, **Reject** and **Open**. It is opt in (Alerts → the desktop card's **Approve from notifications** switch; off by default) and goes through the same gate as the chat buttons and the Inbox.

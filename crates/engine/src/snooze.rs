@@ -97,6 +97,8 @@ pub struct SnoozedRow {
     pub silence_critical: bool,
     /// It was away and is back: the row shows "snoozed until …, back now".
     pub returned: bool,
+    /// Where it was asked for, when a chat (`telegram` or `slack`): the Inbox says "snoozed from Slack".
+    pub via: Option<String>,
 }
 
 /// `when` as an instant in `tz`, after `now`; `None` for a preset that is not one. A wall-clock time
@@ -124,7 +126,7 @@ impl<S: crate::Scope> Engine<S> {
     /// The most a row may be snoozed until, from `now`, with why: a held automation and a full disk
     /// come back within [`HOLD_SNOOZE_MAX`]; a draft is not snoozed past the deadline of its run or case.
     /// `None`: no limit. An error when the row is not there to be snoozed.
-    async fn snooze_limit(&self, kind: &str, id: &str, now: DateTime<Utc>) -> Result<Option<(DateTime<Utc>, String)>> {
+    pub(crate) async fn snooze_limit(&self, kind: &str, id: &str, now: DateTime<Utc>) -> Result<Option<(DateTime<Utc>, String)>> {
         match kind {
             "draft" => {
                 let d = self.inner.store.get_draft(id).await?;
@@ -176,9 +178,27 @@ impl<S: crate::Scope> Engine<S> {
         self.needs_all().await.into_iter().find(|n| n.key == id).map(|n| need_cause(&n)).unwrap_or_default()
     }
 
+    /// Whether a draft can be snoozed now (it is waiting, and its deadline is ahead), before anything is changed: a short reply
+    /// asks it before it ends its offer.
+    pub(crate) async fn snooze_precheck(&self, draft_id: &str) -> Result<()> {
+        self.snooze_limit("draft", draft_id, self.now()).await.map(|_| ())
+    }
+
     /// Snooze a row until `when`, cut at its limit. `silence_critical` is the owner's explicit word that
     /// critical alerts about it may be silenced too; without it they still go.
     pub async fn snooze(&self, kind: &str, id: &str, when: SnoozeFor, silence_critical: bool) -> Result<SnoozeOutcome> {
+        self.snooze_in(kind, id, when, silence_critical, None).await
+    }
+
+    /// [`Self::snooze`], asked for in `via` (`telegram` or `slack`, a short reply in a chat, #80); `None`: the Inbox.
+    pub(crate) async fn snooze_in(
+        &self,
+        kind: &str,
+        id: &str,
+        when: SnoozeFor,
+        silence_critical: bool,
+        via: Option<&str>,
+    ) -> Result<SnoozeOutcome> {
         let now = self.now();
         let asked = match when {
             SnoozeFor::Preset(p) => until_in(&Local, now, &p)
@@ -205,6 +225,7 @@ impl<S: crate::Scope> Engine<S> {
                 created_at: now,
                 cause,
                 returned_at: None,
+                via: via.map(str::to_string),
             })
             .await?;
         self.inner.snoozing.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -212,7 +233,7 @@ impl<S: crate::Scope> Engine<S> {
             "me",
             "row.snoozed",
             key.clone(),
-            json!({ "until": until, "silence_critical": silence_critical, "clamped": clamped.is_some() }),
+            json!({ "until": until, "silence_critical": silence_critical, "clamped": clamped.is_some(), "via": via }),
         )
         .await;
         self.friction(FrictionKind::SnoozeSet, |e| {
@@ -359,6 +380,7 @@ impl<S: crate::Scope> Engine<S> {
                 until: r.until,
                 silence_critical: r.silence_critical,
                 returned: r.until <= now,
+                via: r.via,
             });
         }
         out
@@ -370,6 +392,37 @@ impl<S: crate::Scope> Engine<S> {
     /// escalated or begun a new episode (a different cause), or whose item was decided, was not hiding anything, and is
     /// removed quietly. Returns how many came back.
     pub async fn return_snoozes(&self, now: DateTime<Utc>) -> usize {
+        let n = self.mark_returned_snoozes(now).await;
+        self.reoffer_returned(now).await;
+        n
+    }
+
+    /// A draft snoozed by a reply in a chat (#80) promised "it comes back here, with fresh buttons": when its snooze has
+    /// ended it is offered again in that chat, through the one gate every offer passes (still waiting, not snoozed, not
+    /// in quiet hours or away time, allowed in a chat). A gate that holds it is asked again on the next pass, so it comes
+    /// when the hours end; an offer posted after the snooze ended (by anything) is the one that was promised. A snooze
+    /// from the Inbox has no chat and posts nothing.
+    async fn reoffer_returned(&self, now: DateTime<Utc>) {
+        let store = &self.inner.store;
+        for s in store.ended_snoozes(now).await.unwrap_or_default() {
+            let channel = match s.via.as_deref() {
+                Some("telegram") => hangar_core::alerts::ChannelKind::Telegram,
+                Some("slack") => hangar_core::alerts::ChannelKind::Slack,
+                _ => continue,
+            };
+            let Some(id) = s.key.strip_prefix("draft:") else { continue };
+            if s.returned_at.is_none() || !store.get_draft(id).await.is_ok_and(|d| d.status == DraftStatus::Pending) {
+                continue;
+            }
+            let offered = store.offers_for(id).await.unwrap_or_default().iter().any(|o| o.channel == channel && o.created_at >= s.until);
+            if !offered {
+                let _ = self.offer_remote(id, channel, now, crate::remote::Fallback::Held).await;
+            }
+        }
+    }
+
+    /// [`Self::return_snoozes`]'s first half: the snoozes that ended are noted as back.
+    async fn mark_returned_snoozes(&self, now: DateTime<Utc>) -> usize {
         let store = &self.inner.store;
         let ended: Vec<SnoozeRow> =
             store.ended_snoozes(now).await.unwrap_or_default().into_iter().filter(|s| s.returned_at.is_none()).collect();

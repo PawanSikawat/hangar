@@ -334,6 +334,7 @@ async fn a_snooze_hides_a_need_by_the_clock_and_comes_back_after_a_restart_with_
             created_at: h.clock.now() - Dur::hours(4),
             cause: "r1||true|".into(),
             returned_at: None,
+            via: None,
         })
         .await
         .expect("ended");
@@ -1094,6 +1095,7 @@ async fn an_expired_snooze_that_stays_absent_is_removed_after_the_keep_period() 
         created_at: h.clock.now() - ago - Dur::hours(3),
         cause: "x".into(),
         returned_at: None,
+        via: None,
     };
     h.e.store().set_snooze(row("need:health:old", Dur::days(8))).await.expect("old");
     h.e.store().set_snooze(row("need:health:recent", Dur::days(1))).await.expect("recent");

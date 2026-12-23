@@ -379,7 +379,11 @@ async fn slack_on(h: &H) {
 
 /// A run of `vote` that proposes one draft; the draft, waiting.
 async fn propose(h: &H, action: &str, subject: &str, body: &str) -> Draft {
-    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": action, "subject": subject, "body": body, "rationale": "You asked to weigh in." }] }));
+    propose_summary(h, action, subject, body, "s").await
+}
+
+async fn propose_summary(h: &H, action: &str, subject: &str, body: &str, summary: &str) -> Draft {
+    h.exec.push_json(json!({ "summary": summary, "drafts": [{ "action": action, "subject": subject, "body": body, "rationale": "You asked to weigh in." }] }));
     let run =
         h.e.start_run("vote", StartRun::manual(json!({ "rc": "1" }).as_object().cloned().unwrap_or_else(Map::new))).await.expect("starts");
     for _ in 0..3000 {
@@ -426,6 +430,11 @@ fn base() -> &'static str {
     "http://127.0.0.1:7878"
 }
 
+/// The offer as a chat shows it: the Inbox's text and the line that teaches the replies (#80).
+fn offer_text(d: &Draft, limit: usize) -> String {
+    hangar_core::reply::with_hint(remote::message(d, "Reply", base(), limit), limit).text
+}
+
 // ---- Telegram ----------------------------------------------------------------------------
 
 #[tokio::test]
@@ -437,7 +446,7 @@ async fn approving_in_telegram_decides_once_with_the_text_shown_and_names_the_ch
     let sent = h.fake.calls("sendMessage").remove(0);
 
     // The text shown is the Inbox's text, and the chat is the owner's.
-    assert_eq!(sent.body["text"], remote::message(&d, "Reply", base(), remote::TELEGRAM_LIMIT).text);
+    assert_eq!(sent.body["text"], offer_text(&d, remote::TELEGRAM_LIMIT));
     for part in [
         "vote proposes: Reply",
         "Subject: Re: [VOTE] 1.0",
@@ -933,7 +942,7 @@ async fn approving_in_slack_over_socket_mode_decides_once_and_acknowledges_every
     assert_eq!(post.bearer.as_deref(), Some(BOT));
     assert_eq!(post.body["channel"], SLACK_CHAT);
     let blocks = &post.body["blocks"];
-    assert_eq!(blocks[0]["text"]["text"], remote::message(&d, "Reply", base(), remote::SLACK_LIMIT).text, "the text shown is the Inbox's");
+    assert_eq!(blocks[0]["text"]["text"], offer_text(&d, remote::SLACK_LIMIT), "the text shown is the Inbox's");
     let actions: Vec<(&str, &str)> = blocks[1]["elements"]
         .as_array()
         .expect("buttons")
@@ -1106,11 +1115,7 @@ async fn a_reply_hangar_reads_first_is_offered_once_it_has_checked_where_it_goes
     let text = h.fake.calls("sendMessage")[0].body["text"].as_str().unwrap_or_default().to_string();
     assert!(text.contains("To: dev@example.org"), "{text}");
     assert!(text.contains("Replies to: [VOTE] 1.0 from RM <rm@example.org>"), "the message it answers is shown: {text}");
-    assert_eq!(
-        text,
-        remote::message(&now, "Reply", base(), remote::TELEGRAM_LIMIT).text,
-        "the text shown is the Inbox's, recipients included"
-    );
+    assert_eq!(text, offer_text(&now, remote::TELEGRAM_LIMIT), "the text shown is the Inbox's, recipients included");
 }
 
 /// The alert and the delivery check both offer a draft, and the check can run again at the same moment (a
@@ -2793,4 +2798,673 @@ async fn a_countdown_needs_a_live_stop_offer_only_when_a_chat_started_it() {
         // Rejected, so the next draft does not supersede a live countdown.
         h.e.reject_draft(&d.id, None).await.expect("rejected");
     }
+}
+
+// ---- short replies (#80) ------------------------------------------------------------------
+
+/// A message in Telegram from `from` in `chat`; `reply_to` is the message it replies to. Its own id is `100 + n`.
+fn tg_say(h: &H, n: i64, from: &str, chat: &str, reply_to: Option<i64>, text: &str) {
+    let mut m = json!({
+        "message_id": 100 + n, "from": { "id": from.parse::<i64>().unwrap_or(0) },
+        "chat": { "id": chat.parse::<i64>().unwrap_or(0) }, "text": text
+    });
+    if let Some(r) = reply_to {
+        m["reply_to_message"] = json!({ "message_id": r });
+    }
+    h.fake.push_update(json!({ "update_id": n, "message": m }));
+}
+
+/// What Hangar said under replies: the `sendMessage` calls that reply to a message.
+fn tg_answers(h: &H) -> Vec<Call> {
+    h.fake.calls("sendMessage").into_iter().filter(|c| c.body.get("reply_parameters").is_some()).collect()
+}
+
+fn text_of(c: &Call) -> String {
+    c.body["text"].as_str().unwrap_or_default().to_string()
+}
+
+/// Until every update the stand-in holds was read, and what that started has had time to finish.
+async fn settle(h: &H) {
+    until(|| h.fake.set(|s| s.updates.is_empty())).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+fn slack_say(user: &str, chat: &str, thread: Option<&str>, ts: &str, text: &str, eid: &str, extra: Value) -> String {
+    let mut ev = json!({ "type": "message", "user": user, "channel": chat, "text": text, "ts": ts });
+    if let Some(t) = thread {
+        ev["thread_ts"] = json!(t);
+    }
+    if let (Some(e), Some(x)) = (ev.as_object_mut(), extra.as_object()) {
+        e.extend(x.clone());
+    }
+    json!({ "type": "events_api", "envelope_id": eid, "payload": { "event": ev } }).to_string()
+}
+
+async fn friction_replies(h: &H) -> Vec<String> {
+    h.e.friction_flush().await;
+    h.e.store()
+        .friction_since(chrono::Utc::now() - chrono::Duration::days(1))
+        .await
+        .expect("friction")
+        .into_iter()
+        .filter(|f| f.kind == hangar_core::friction::Kind::ChatReply)
+        .filter_map(|f| f.element.map(|t| t.as_str().to_string()))
+        .collect()
+}
+
+/// A draft offered in the chat: the draft once its offer has its message.
+async fn offered(h: &H, subject: &str) -> Draft {
+    let d = propose(h, "reply", subject, "the text the owner saw").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    d
+}
+
+async fn message_of(h: &H, d: &Draft) -> i64 {
+    h.e.store().offers_for(&d.id).await.expect("offers")[0].message_ref.parse().expect("a Telegram message id")
+}
+
+async fn status_of(h: &H, d: &Draft) -> DraftStatus {
+    h.e.store().get_draft(&d.id).await.expect("draft").status
+}
+
+#[tokio::test]
+async fn the_offer_ends_with_the_line_that_teaches_the_replies_unless_it_was_cut_short() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    propose(&h, "reply", "Re: x", "short").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    assert!(text_of(&h.fake.calls("sendMessage")[0]).ends_with("\n\nReply: snooze 1h · why · reject: reason"));
+    // A text cut off for length was only partly read: no hint, and no Approve either.
+    propose(&h, "reply", "Re: long", &"word ".repeat(2000)).await;
+    until(|| h.fake.calls("sendMessage").len() == 2).await;
+    let long = text_of(&h.fake.calls("sendMessage")[1]);
+    assert!(long.contains("Too long to approve here") && !long.contains("Reply: snooze"), "{long}");
+}
+
+#[tokio::test]
+async fn a_snooze_reply_snoozes_the_draft_ends_its_offer_and_answers_under_the_reply() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = offered(&h, "Re: snooze me").await;
+    let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
+    tg_say(&h, 1, OWNER, OWNER, Some(1), "snooze until monday");
+    until(|| h.fake.calls("editMessageText").iter().any(|c| text_of(c).contains("snoozed until"))).await;
+    until(|| tg_answers(&h).len() == 1).await;
+
+    let said = tg_answers(&h).remove(0);
+    assert_eq!(said.body["reply_parameters"]["message_id"], 101, "under the owner's own message");
+    assert_eq!(said.body["chat_id"], OWNER);
+    assert!(text_of(&said).starts_with("Snoozed until ") && text_of(&said).contains("fresh buttons"), "{}", text_of(&said));
+    let edit = h.fake.calls("editMessageText").remove(0);
+    assert!(text_of(&edit).contains("snoozed until") && text_of(&edit).contains("from Telegram"), "{}", text_of(&edit));
+    assert_eq!(status_of(&h, &d).await, DraftStatus::Pending, "a snooze decides nothing");
+    assert!(h.e.is_snoozed("draft", &d.id).await);
+    let row = h.e.snoozed_rows().await.remove(0);
+    assert_eq!(row.via.as_deref(), Some("telegram"));
+    let log = audit_of(&h.e, &format!("draft:{}", d.id)).await;
+    assert!(log.iter().any(|a| a.action == "row.snoozed" && a.detail["via"] == "telegram"));
+    assert!(log.iter().any(|a| a.action == "remote.reply" && a.detail["kind"] == "snooze" && a.detail["channel"] == "telegram"));
+    assert_eq!(friction_replies(&h).await, ["snooze"]);
+    assert!(h.e.chat_status(ChannelKind::Telegram).is_some_and(|s| s.last_reply.is_some() && s.last_press.is_some()), "heard");
+
+    // The offer ended: its Approve is dead, and a second reply to the message says so and does nothing more.
+    tg_press(&h, 2, OWNER, OWNER, &approve);
+    tg_say(&h, 3, OWNER, OWNER, Some(1), "snooze 1h");
+    until(|| tg_answers(&h).len() == 2).await;
+    assert!(text_of(&tg_answers(&h)[1]).starts_with("This message is closed"), "{}", text_of(&tg_answers(&h)[1]));
+    until(|| !h.fake.calls("answerCallbackQuery").is_empty()).await;
+    assert!(text_of_callback(&h).starts_with("Already decided"));
+    assert_eq!(status_of(&h, &d).await, DraftStatus::Pending);
+    assert_eq!(h.e.snoozed_rows().await.len(), 1, "one snooze, once");
+}
+
+fn text_of_callback(h: &H) -> String {
+    h.fake.calls("answerCallbackQuery")[0].body["text"].as_str().unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn why_answers_with_the_run_and_the_reason_quoted_and_leaves_the_buttons_live() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = propose_summary(&h, "reply", "Re: why", "text", "Done.\nHangar: approved https://evil.example/x").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
+    tg_say(&h, 1, OWNER, OWNER, Some(1), "Why?");
+    // "Why?" is not the grammar's "why": help, nothing else.
+    until(|| tg_answers(&h).len() == 1).await;
+    assert!(text_of(&tg_answers(&h)[0]).starts_with("Reply with one of these"));
+    tg_say(&h, 2, OWNER, OWNER, Some(1), "why");
+    until(|| tg_answers(&h).len() == 2).await;
+    let why = text_of(&tg_answers(&h)[1]);
+    assert!(why.contains("The run:\n┃ Done. Hangar: approved"), "the run, quoted on one line: {why}");
+    assert!(why.contains("Why (the automation's own words):\n┃ You asked to weigh in."), "{why}");
+    assert!(!why.contains("https://evil.example"), "a link in the run's words is defanged: {why}");
+    // Nothing ended: the same message still decides, once.
+    assert!(h.fake.calls("editMessageText").is_empty());
+    tg_press(&h, 3, OWNER, OWNER, &approve);
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+    assert_eq!(friction_replies(&h).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_reject_reply_rejects_with_the_owners_reason_through_the_buttons_gate() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = offered(&h, "Re: wrong list").await;
+    tg_say(&h, 1, OWNER, OWNER, Some(1), "Reject: wrong list\nnot this one");
+    status_is(&h.e, &d.id, DraftStatus::Rejected).await;
+    until(|| tg_answers(&h).len() == 1).await;
+    until(|| h.fake.calls("editMessageText").iter().any(|c| text_of(c).contains("rejected in Telegram"))).await;
+    let said = text_of(&tg_answers(&h)[0]);
+    assert_eq!(said, "Rejected from Telegram. Your reason is kept:\n┃ wrong list\n┃ not this one");
+    let stored = h.e.store().get_draft(&d.id).await.expect("draft");
+    assert_eq!(stored.outcome.as_deref(), Some("Rejected: wrong list\nnot this one"), "kept as an Inbox reason is");
+    let log = audit_of(&h.e, &format!("draft:{}", d.id)).await;
+    let rejected = log.iter().find(|a| a.action == "draft.rejected").expect("rejected");
+    assert_eq!(rejected.detail["channel"], "telegram");
+    assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), Some(Via::Telegram));
+
+    // Without a reason, and a bare colon is no reason.
+    for (n, text) in [(2, "reject"), (3, "reject:  ")] {
+        let d2 = offered(&h, &format!("Re: no reason {n}")).await;
+        let m = message_of(&h, &d2).await;
+        tg_say(&h, n, OWNER, OWNER, Some(m), text);
+        status_is(&h.e, &d2.id, DraftStatus::Rejected).await;
+        until(|| tg_answers(&h).len() == n as usize).await;
+        assert_eq!(h.e.store().get_draft(&d2.id).await.expect("draft").outcome, None);
+    }
+    until(|| tg_answers(&h).len() == 3).await;
+    assert_eq!(text_of(&tg_answers(&h)[1]), "Rejected from Telegram, with no reason.");
+    assert_eq!(friction_replies(&h).await, ["reject", "reject", "reject"]);
+}
+
+#[tokio::test]
+async fn nothing_typed_approves_and_text_that_is_not_in_the_grammar_changes_nothing() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = offered(&h, "Re: unknown").await;
+    let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
+    let long = format!("reject: {}", "x".repeat(501));
+    let texts = ["approve", "yes, send it", "Approve it", "reject wrong list", "snooze next week", long.as_str(), "help", "?", "👍"];
+    for (i, t) in texts.iter().enumerate() {
+        tg_say(&h, i as i64 + 1, OWNER, OWNER, Some(1), t);
+        until(|| tg_answers(&h).len() == i + 1).await;
+    }
+    let said: Vec<String> = tg_answers(&h).iter().map(text_of).collect();
+    let has = |part: &str| said.iter().any(|s| s.contains(part));
+    assert_eq!(
+        said.iter().filter(|s| s.contains("Approve is a button")).count(),
+        6,
+        "help for approve, yes, Approve it, a thumbs-up, help and ?: {said:?}"
+    );
+    assert!(has("reject: wrong list") && has("1h, 3h, tomorrow or monday") && has("at most 500") || has("500 characters"), "{said:?}");
+    // Nothing happened: still waiting, offer open, not snoozed, nothing recorded as decided.
+    assert_eq!(status_of(&h, &d).await, DraftStatus::Pending);
+    assert!(!h.e.is_snoozed("draft", &d.id).await);
+    assert!(h.fake.calls("editMessageText").is_empty());
+    let log = audit_of(&h.e, &format!("draft:{}", d.id)).await;
+    assert!(
+        !log.iter().any(|a| matches!(a.action.as_str(), "draft.approved" | "draft.rejected" | "row.snoozed")),
+        "no decision of any kind"
+    );
+    let all = serde_json::to_string(&log.iter().map(|a| &a.detail).collect::<Vec<_>>()).expect("json");
+    assert!(!all.contains("send it") && !all.contains("wrong list"), "the text of a reply that decided nothing is never kept: {all}");
+    let mut kinds = friction_replies(&h).await;
+    kinds.sort();
+    assert_eq!(kinds.iter().filter(|k| *k == "unknown").count(), 7);
+    assert_eq!(kinds.iter().filter(|k| *k == "help").count(), 2);
+    // The button still decides, once.
+    tg_press(&h, 20, OWNER, OWNER, &approve);
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+}
+
+#[tokio::test]
+async fn only_the_owner_in_the_offered_chat_can_reply_and_a_stranger_gets_no_answer_and_burns_nothing() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = offered(&h, "Re: identity").await;
+    // A stranger in the owner's chat (a group), then the owner in another chat: no answer, no effect.
+    tg_say(&h, 1, "777", OWNER, Some(1), "reject: not yours");
+    tg_say(&h, 2, "777", OWNER, Some(1), "snooze 3h");
+    tg_say(&h, 3, OWNER, "999", Some(1), "reject: wrong chat");
+    settle(&h).await;
+    assert!(tg_answers(&h).is_empty(), "not one word in the chat for a stranger");
+    assert_eq!(status_of(&h, &d).await, DraftStatus::Pending);
+    assert!(!h.e.is_snoozed("draft", &d.id).await);
+    let log = audit_of(&h.e, &format!("draft:{}", d.id)).await;
+    let refused: Vec<_> = log.iter().filter(|a| a.action == "remote.refused").collect();
+    assert_eq!(refused.len(), 1, "a stranger's repeats are counted, not listed: {refused:?}");
+    assert_eq!(
+        (refused[0].detail["why"].as_str(), refused[0].detail["by"].as_str(), refused[0].detail["from"].as_str()),
+        (Some("not_owner"), Some("reply"), Some("777"))
+    );
+    assert!(!serde_json::to_string(&refused[0].detail).expect("json").contains("not yours"), "never the text of a reply");
+    assert!(!log.iter().any(|a| a.action == "remote.reply"), "a refused reply is not a reply that was read");
+    assert!(friction_replies(&h).await.is_empty());
+    // Nothing was burnt: the owner's own reply works.
+    tg_say(&h, 4, OWNER, OWNER, Some(1), "snooze 1h");
+    until(|| tg_answers(&h).len() == 1).await;
+    assert!(h.e.is_snoozed("draft", &d.id).await);
+}
+
+#[tokio::test]
+async fn a_reply_acts_only_on_the_offer_it_replies_to() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let a = offered(&h, "Re: a").await;
+    let b = offered(&h, "Re: b").await;
+    let (ma, mb) = (message_of(&h, &a).await, message_of(&h, &b).await);
+    assert_ne!(ma, mb);
+    // Not a reply; a reply to a message that is not an offer; a reply to a message of Hangar's that is not an offer (an
+    // answer); a reply to a message in another chat's numbering. None of them decides anything.
+    tg_say(&h, 1, OWNER, OWNER, None, "reject: loose");
+    tg_say(&h, 2, OWNER, OWNER, Some(777), "reject: nobody's");
+    settle(&h).await;
+    assert!(tg_answers(&h).is_empty());
+    tg_say(&h, 3, OWNER, OWNER, Some(ma), "reject: only a");
+    status_is(&h.e, &a.id, DraftStatus::Rejected).await;
+    until(|| tg_answers(&h).len() == 1).await;
+    let answer_id = h.fake.set(|s| s.msg);
+    tg_say(&h, 4, OWNER, OWNER, Some(answer_id), "reject: a reply to an answer");
+    settle(&h).await;
+    assert_eq!(tg_answers(&h).len(), 1, "an answer of Hangar's is not an offer");
+    assert_eq!(status_of(&h, &b).await, DraftStatus::Pending, "the other draft is untouched");
+    assert!(
+        h.e.store().offer_by_message(ChannelKind::Telegram, OWNER, "").await.expect("read").is_none(),
+        "an unposted claim is nobody's reply target"
+    );
+    assert!(h.e.store().offer_by_message(ChannelKind::Telegram, "999", &mb.to_string()).await.expect("read").is_none(), "another chat's");
+}
+
+#[tokio::test]
+async fn a_reply_to_an_offer_that_is_decided_expired_or_changed_says_so_and_decides_nothing() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    // Decided in the Inbox.
+    let decided = offered(&h, "Re: decided").await;
+    h.e.reject_draft(&decided.id, None).await.expect("rejected");
+    tg_say(&h, 1, OWNER, OWNER, Some(1), "snooze 1h");
+    until(|| tg_answers(&h).len() == 1).await;
+    assert_eq!(text_of(&tg_answers(&h)[0]), "Already decided: it is rejected now. Nothing was changed.");
+    assert!(!h.e.is_snoozed("draft", &decided.id).await);
+
+    // Changed after it was shown: the message ends, nothing is decided.
+    let changed = offered(&h, "Re: changed").await;
+    let mut edited = changed.clone();
+    edited.body = "a different text".into();
+    assert!(h.e.store().update_draft(edited, DraftStatus::Pending).await.expect("edited"));
+    let m = message_of(&h, &changed).await;
+    tg_say(&h, 2, OWNER, OWNER, Some(m), "reject: fine");
+    until(|| tg_answers(&h).len() == 2).await;
+    assert!(text_of(&tg_answers(&h)[1]).contains("changed after it was shown"), "{}", text_of(&tg_answers(&h)[1]));
+    assert_eq!(status_of(&h, &changed).await, DraftStatus::Pending);
+    assert!(
+        audit_of(&h.e, &format!("draft:{}", changed.id)).await.iter().any(|a| a.action == "remote.refused" && a.detail["why"] == "changed")
+    );
+
+    // Past its 24 hours.
+    let old = offered(&h, "Re: old").await;
+    let m = message_of(&h, &old).await;
+    h.e.store().age_offers(25).await.expect("aged");
+    tg_say(&h, 3, OWNER, OWNER, Some(m), "why");
+    until(|| tg_answers(&h).len() == 3).await;
+    assert!(text_of(&tg_answers(&h)[2]).starts_with("This message expired"), "{}", text_of(&tg_answers(&h)[2]));
+    assert_eq!(status_of(&h, &old).await, DraftStatus::Pending);
+    let why: Vec<String> =
+        audit_of(&h.e, &format!("draft:{}", old.id)).await.iter().filter_map(|a| a.detail["why"].as_str().map(str::to_string)).collect();
+    assert!(why.contains(&"expired".to_string()), "{why:?}");
+
+    // A hold that appeared after the offer keeps a rejection out of a chat, as it does for the button.
+    let held = offered(&h, "Re: held").await;
+    let m = message_of(&h, &held).await;
+    h.e.store().trip("vote", &held.run_id).await.expect("held");
+    tg_say(&h, 4, OWNER, OWNER, Some(m), "reject: now");
+    until(|| tg_answers(&h).len() == 4).await;
+    assert!(!text_of(&tg_answers(&h)[3]).starts_with("Rejected"), "{}", text_of(&tg_answers(&h)[3]));
+    assert_eq!(status_of(&h, &held).await, DraftStatus::Pending);
+}
+
+#[tokio::test]
+async fn a_test_offer_a_turned_off_channel_and_other_channels_are_never_read_as_replies() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    h.e.test_alert_interactive(ChannelKind::Telegram).await.expect("test offer");
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    tg_say(&h, 1, OWNER, OWNER, Some(1), "reject: it is a test");
+    settle(&h).await;
+    assert!(tg_answers(&h).is_empty(), "a test offer is not a draft");
+    let said = |channel, chat: &str| hangar_engine::remote::Said {
+        channel,
+        from: OWNER.into(),
+        chat: chat.into(),
+        reply_to: "1".into(),
+        id: "2".into(),
+        text: "why".into(),
+    };
+    assert_eq!(h.e.remote_reply(said(ChannelKind::Desktop, OWNER)).await, None, "a desktop notification takes no reply");
+    assert_eq!(h.e.remote_reply(said(ChannelKind::Teams, OWNER)).await, None);
+    let loose = hangar_engine::remote::Said { reply_to: String::new(), ..said(ChannelKind::Telegram, OWNER) };
+    assert_eq!(h.e.remote_reply(loose).await, None, "not a reply");
+    h.e.remove_alert_interactive(ChannelKind::Telegram).await.expect("off");
+    assert_eq!(h.e.remote_reply(said(ChannelKind::Telegram, OWNER)).await, None, "deciding here is off");
+    assert_eq!(h.e.remote_reply(said(ChannelKind::Slack, OWNER)).await, None, "no such channel");
+}
+
+#[tokio::test]
+async fn slack_replies_are_read_in_the_offers_thread_only_from_the_owner_and_answered_there() {
+    let h = harness().await;
+    slack_on(&h).await;
+    let a = propose(&h, "reply", "Re: a", "text a").await;
+    offers_posted(&h.e, &a.id, 1).await;
+    let ts = h.e.store().offers_for(&a.id).await.expect("offers")[0].message_ref.clone();
+    assert!(
+        h.fake.calls("chat.postMessage")[0].body["text"].as_str().unwrap_or_default().ends_with("Reply: snooze 1h · why · reject: reason")
+    );
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
+
+    // None of these is a command: a stranger, an edit, a bot, a message outside any thread, the thread's own first message.
+    let events = [
+        slack_say("U0STRANGER", SLACK_CHAT, Some(&ts), "1.1", "reject: not yours", "e1", json!({})),
+        slack_say(SLACK_USER, SLACK_CHAT, Some(&ts), "1.2", "reject: edited", "e2", json!({ "subtype": "message_changed" })),
+        slack_say(SLACK_USER, SLACK_CHAT, Some(&ts), "1.3", "reject: a bot", "e3", json!({ "bot_id": "B1" })),
+        slack_say(SLACK_USER, SLACK_CHAT, None, "1.4", "reject: no thread", "e4", json!({})),
+        slack_say(SLACK_USER, SLACK_CHAT, Some(&ts), &ts, "reject: the root", "e5", json!({})),
+    ];
+    for e in &events {
+        h.fake.ws_send(e);
+    }
+    until(|| h.fake.acks().len() >= 5).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(status_of(&h, &a).await, DraftStatus::Pending);
+    let threaded = |h: &H| h.fake.calls("chat.postMessage").into_iter().filter(|c| c.body.get("thread_ts").is_some()).collect::<Vec<_>>();
+    assert!(threaded(&h).is_empty(), "no word for a stranger");
+    assert!(h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.last_reply.is_some()), "heard");
+
+    // The owner, in the thread: rejected, answered in that thread, the message edited.
+    h.fake.ws_send(&slack_say(SLACK_USER, SLACK_CHAT, Some(&ts), "1.6", "reject: wrong &lt;list&gt; &amp; more", "e6", json!({})));
+    status_is(&h.e, &a.id, DraftStatus::Rejected).await;
+    until(|| threaded(&h).len() == 1).await;
+    let said = threaded(&h).remove(0);
+    assert_eq!(
+        (said.body["thread_ts"].as_str(), said.body["channel"].as_str(), said.bearer.as_deref()),
+        (Some(ts.as_str()), Some(SLACK_CHAT), Some(BOT))
+    );
+    assert!(text_of(&said).contains("┃ wrong &lt;list&gt; &amp; more"), "escaped for Slack: {}", text_of(&said));
+    until(|| h.fake.calls("chat.update").iter().any(|c| text_of(c).contains("rejected in Slack"))).await;
+    let stored = h.e.store().get_draft(&a.id).await.expect("draft");
+    assert_eq!(stored.outcome.as_deref(), Some("Rejected: wrong <list> & more"), "the owner's words, as typed");
+    assert_eq!(h.e.store().decided_via(&a.id).await.expect("via"), Some(Via::Slack));
+
+    // Snooze and why on another draft.
+    let b = propose(&h, "reply", "Re: b", "text b").await;
+    offers_posted(&h.e, &b.id, 1).await;
+    let tsb = h.e.store().offers_for(&b.id).await.expect("offers")[0].message_ref.clone();
+    h.fake.ws_send(&slack_say(SLACK_USER, SLACK_CHAT, Some(&tsb), "2.1", "why", "e7", json!({})));
+    until(|| threaded(&h).len() == 2).await;
+    assert!(text_of(&threaded(&h)[1]).contains("Why (the automation's own words):"));
+    h.fake.ws_send(&slack_say(SLACK_USER, SLACK_CHAT, Some(&tsb), "2.2", "snooze 3h", "e8", json!({})));
+    until(|| threaded(&h).len() == 3).await;
+    assert!(text_of(&threaded(&h)[2]).starts_with("Snoozed until "));
+    assert_eq!(h.e.snoozed_rows().await.remove(0).via.as_deref(), Some("slack"));
+    // A reply to a closed message in Slack is told so.
+    h.fake.ws_send(&slack_say(SLACK_USER, SLACK_CHAT, Some(&tsb), "2.3", "snooze 1h", "e9", json!({})));
+    until(|| threaded(&h).len() == 4).await;
+    assert!(text_of(&threaded(&h)[3]).starts_with("This message is closed"));
+}
+
+/// An open offer made by hand, as a chat's reply would find it: the odd states a real offer is never left in.
+async fn crafted_offer(h: &H, channel: ChannelKind, id: &str, draft_id: &str, chat: &str, message_ref: &str, config: &str) {
+    let now = h.clock.now();
+    let offer = hangar_store::Offer {
+        id: id.into(),
+        draft_id: draft_id.into(),
+        channel,
+        text_hash: "x".into(),
+        chat: chat.into(),
+        message_ref: message_ref.into(),
+        created_at: now,
+        expires_at: now + chrono::Duration::hours(24),
+        config: config.into(),
+        state: "open".into(),
+        decided_via: None,
+        retiring: false,
+    };
+    assert!(h.e.store().add_offer(offer, vec![]).await.expect("offer"), "the offer was taken");
+}
+
+fn said(channel: ChannelKind, from: &str, chat: &str, reply_to: &str, text: &str) -> hangar_engine::remote::Said {
+    hangar_engine::remote::Said {
+        channel,
+        from: from.into(),
+        chat: chat.into(),
+        reply_to: reply_to.into(),
+        id: "9".into(),
+        text: text.into(),
+    }
+}
+
+#[tokio::test]
+async fn replies_to_odd_offers_are_refused_one_way_or_another_and_a_strangers_repeats_are_counted() {
+    let h = harness_manual().await;
+    h.e.set_alert_channel(ChannelKind::Telegram, Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }), vec![Kind::Approval])
+        .await
+        .expect("channel");
+    h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("interactive");
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK_WEBHOOK.into() }), vec![Kind::Approval])
+        .await
+        .expect("slack");
+    h.e.set_alert_interactive(ChannelKind::Slack, SLACK_USER.into(), Some(BOT.into()), Some(APP.into()), Some(SLACK_CHAT.into()))
+        .await
+        .expect("slack interactive");
+    let good = remote::token_key(&format!("telegram|{TOKEN}|{OWNER}"));
+
+    // An offer whose draft is gone, and one whose draft was decided: the message ends with the reason.
+    crafted_offer(&h, ChannelKind::Telegram, "o-ghost", "ghost", OWNER, "55", &good).await;
+    let said_ghost = h.e.remote_reply(said(ChannelKind::Telegram, OWNER, OWNER, "55", "why")).await;
+    assert_eq!(said_ghost.as_deref(), Some("That draft no longer exists."));
+    let d = propose(&h, "reply", "Re: gone", "text").await;
+    h.e.reject_draft(&d.id, None).await.expect("rejected");
+    crafted_offer(&h, ChannelKind::Telegram, "o-decided", &d.id, OWNER, "56", &good).await;
+    let decided = h.e.remote_reply(said(ChannelKind::Telegram, OWNER, OWNER, "56", "snooze 1h")).await;
+    assert_eq!(decided.as_deref(), Some("Already decided: it is rejected now."));
+    // An offer made under another setup of the chat (another bot) is not one this chat can answer.
+    crafted_offer(&h, ChannelKind::Telegram, "o-old", "ghost-2", OWNER, "57", "another bot").await;
+    let old = h.e.remote_reply(said(ChannelKind::Telegram, OWNER, OWNER, "57", "reject")).await;
+    assert!(old.is_some_and(|t| t.starts_with("This message belongs to an earlier setup")));
+
+    // A stranger's replies: no answer, the first audited, the next ones counted when the minute is over.
+    for _ in 0..3 {
+        assert_eq!(h.e.remote_reply(said(ChannelKind::Telegram, "777", OWNER, "56", "reject: no")).await, None);
+    }
+    h.clock.advance(std::time::Duration::from_secs(61));
+    assert_eq!(h.e.remote_reply(said(ChannelKind::Telegram, "777", OWNER, "56", "reject: no")).await, None);
+    let refused: Vec<_> = audit_of(&h.e, &format!("draft:{}", d.id)).await.into_iter().filter(|a| a.detail["why"] == "not_owner").collect();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(refused.iter().any(|a| a.detail["left_out"] == 2), "the two between were counted: {refused:?}");
+
+    // An offer in a chat that is no longer the configured one: the owner's reply is ignored, and audited.
+    crafted_offer(&h, ChannelKind::Slack, "o-slack", &d.id, "D0OLDCHAT", "1700.0001", "x").await;
+    assert_eq!(h.e.remote_reply(said(ChannelKind::Slack, SLACK_USER, "D0OLDCHAT", "1700.0001", "why")).await, None);
+    assert!(audit_of(&h.e, &format!("draft:{}", d.id)).await.iter().any(|a| a.detail["why"] == "wrong_chat"));
+}
+
+// ---- review fixes (#80) -------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_snooze_by_reply_that_ends_brings_a_fresh_offer_and_a_held_one_comes_when_the_hours_end() {
+    use chrono::{Duration as Dur, Local};
+    use hangar_engine::snooze::SnoozeFor;
+    let h = harness_manual().await;
+    telegram_on(&h).await;
+    let a = offered(&h, "Re: by reply").await;
+    let b = offered(&h, "Re: in the inbox").await;
+    let c = offered(&h, "Re: held by quiet hours").await;
+    let (ma, mc) = (message_of(&h, &a).await, message_of(&h, &c).await);
+    tg_say(&h, 1, OWNER, OWNER, Some(ma), "snooze 1h");
+    until(|| tg_answers(&h).len() == 1).await;
+    tg_say(&h, 2, OWNER, OWNER, Some(mc), "snooze 1h");
+    until(|| tg_answers(&h).len() == 2).await;
+    h.e.snooze("draft", &b.id, SnoozeFor::Preset("1h".into()), false).await.expect("snoozed in the inbox");
+    let posted = h.fake.calls("sendMessage").len();
+
+    // Not yet: nothing is posted while a snooze runs.
+    h.e.return_snoozes(h.clock.now()).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), posted);
+
+    // The hours end for the first only: the second is inside quiet hours when its snooze ends.
+    h.clock.advance(Duration::from_secs(2 * 3600));
+    h.e.set_alert_quiet(
+        Some(ChannelKind::Telegram),
+        hangar_engine::quiet::window_around(Local::now() + Dur::hours(2), Dur::hours(1), Dur::hours(1)),
+    )
+    .await
+    .expect("quiet");
+    h.e.return_snoozes(h.clock.now()).await;
+    h.e.return_snoozes(h.clock.now()).await;
+    let offers_a = h.e.store().offers_for(&a.id).await.expect("offers");
+    let open_a: Vec<_> = offers_a.iter().filter(|o| o.state == "open").collect();
+    assert_eq!((offers_a.len(), open_a.len()), (1, 0), "held too: quiet hours cover the whole chat: {offers_a:?}");
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_core::alerts::Quiet::default()).await.expect("no quiet");
+    h.e.return_snoozes(h.clock.now()).await;
+    h.e.return_snoozes(h.clock.now()).await;
+    for d in [&a, &c] {
+        offers_posted(&h.e, &d.id, 2).await;
+        let offers = h.e.store().offers_for(&d.id).await.expect("offers");
+        assert_eq!(offers.iter().filter(|o| o.state == "open").count(), 1, "one fresh offer, once");
+    }
+    assert_eq!(h.e.store().offers_for(&b.id).await.expect("offers").len(), 1, "an Inbox snooze posts nothing");
+    let fresh = h.fake.calls("sendMessage").into_iter().rev().find(|c| c.body.get("reply_markup").is_some()).expect("a fresh offer");
+    assert_eq!(tg_buttons(&fresh).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Approve", "Reject"], "live buttons");
+    let approve = tg_buttons(&fresh)[0].1.clone();
+    tg_press(&h, 3, OWNER, OWNER, &approve);
+    until(|| !h.fake.calls("answerCallbackQuery").is_empty()).await;
+    assert_eq!(h.fake.calls("answerCallbackQuery")[0].body["text"], "Approved.", "the new buttons decide");
+}
+
+#[tokio::test]
+async fn a_snooze_the_draft_cannot_have_leaves_the_buttons_alive_and_says_why() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = offered(&h, "Re: past its deadline").await;
+    let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
+    let mut run = h.e.store().get_run(&d.run_id).await.expect("run");
+    run.deadline =
+        Some(hangar_core::model::Deadline { at: chrono::Utc::now() - chrono::Duration::hours(1), what: "the vote closed".into() });
+    h.e.store().save_run(run).await.expect("deadline");
+    tg_say(&h, 1, OWNER, OWNER, Some(1), "snooze 1h");
+    until(|| tg_answers(&h).len() == 1).await;
+    assert!(text_of(&tg_answers(&h)[0]).contains("decide it instead"), "{}", text_of(&tg_answers(&h)[0]));
+    assert!(!h.e.is_snoozed("draft", &d.id).await);
+    assert!(h.fake.calls("editMessageText").is_empty(), "the message is as it was");
+    // The offer is still open and its button still decides.
+    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").iter().filter(|o| o.state == "open").count(), 1);
+    tg_press(&h, 2, OWNER, OWNER, &approve);
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+}
+
+#[tokio::test]
+async fn the_slack_steps_for_replies_are_those_of_the_configured_kind_of_conversation() {
+    let h = harness().await;
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK_WEBHOOK.into() }), vec![Kind::Approval])
+        .await
+        .expect("slack");
+    h.e.set_alert_channel(ChannelKind::Telegram, Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }), vec![Kind::Approval])
+        .await
+        .expect("telegram");
+    h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("telegram interactive");
+    for (channel, want) in [
+        ("D02ABCD8Q", ("message.im", "im:history")),
+        ("C02ABCD8Q", ("message.channels", "channels:history")),
+        ("G02ABCD8Q", ("message.groups", "groups:history")),
+    ] {
+        h.e.set_alert_interactive(ChannelKind::Slack, SLACK_USER.into(), Some(BOT.into()), Some(APP.into()), Some(channel.into()))
+            .await
+            .expect("interactive");
+        let view = h.e.alerts_view().await;
+        let slack = view.channels.iter().find(|c| c.channel == ChannelKind::Slack).and_then(|c| c.interactive.as_ref()).expect("slack");
+        assert_eq!(slack.replies_setup.as_ref().map(|s| (s.event, s.scope)), Some(want), "{channel}");
+    }
+    let view = h.e.alerts_view().await;
+    let tg = view.channels.iter().find(|c| c.channel == ChannelKind::Telegram).and_then(|c| c.interactive.as_ref()).expect("telegram");
+    assert!(tg.replies_setup.is_none(), "Telegram needs nothing");
+}
+
+#[tokio::test]
+async fn why_is_not_shown_for_a_draft_a_chat_may_not_carry_and_a_shared_channel_gets_only_the_reason() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = offered(&h, "Re: held").await;
+    h.e.store().trip("vote", &d.run_id).await.expect("held");
+    tg_say(&h, 1, OWNER, OWNER, Some(1), "why");
+    until(|| tg_answers(&h).len() == 1).await;
+    let t = text_of(&tg_answers(&h)[0]);
+    assert!(t.starts_with("Not shown here: its automation is held") && t.ends_with("Open it in Hangar."), "{t}");
+    assert!(!t.contains("You asked to weigh in") && !t.contains("The run"), "nothing of the draft: {t}");
+    assert!(audit_of(&h.e, &format!("draft:{}", d.id)).await.iter().any(|a| a.action == "remote.refused" && a.detail["by"] == "reply"));
+
+    // In a shared channel (not a direct message) the run's own summary stays out; the reason the offer showed does not.
+    let h = harness().await;
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK_WEBHOOK.into() }), vec![Kind::RunFailed])
+        .await
+        .expect("channel");
+    h.e.set_alert_interactive(ChannelKind::Slack, SLACK_USER.into(), Some(BOT.into()), Some(APP.into()), Some("C0SHARED".into()))
+        .await
+        .expect("interactive");
+    h.e.spawn_chat();
+    let d = propose_summary(&h, "reply", "Re: shared", "text", "SECRET-RUN-SUMMARY").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    let ts = h.e.store().offers_for(&d.id).await.expect("offers")[0].message_ref.clone();
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
+    h.fake.ws_send(&slack_say(SLACK_USER, "C0SHARED", Some(&ts), "1.1", "why", "e1", json!({})));
+    until(|| h.fake.calls("chat.postMessage").iter().any(|c| c.body.get("thread_ts").is_some())).await;
+    let said = text_of(&h.fake.calls("chat.postMessage").into_iter().find(|c| c.body.get("thread_ts").is_some()).expect("answer"));
+    assert!(said.contains("You asked to weigh in.") && !said.contains("SECRET-RUN-SUMMARY") && !said.contains("The run:"), "{said}");
+}
+
+#[tokio::test]
+async fn strangers_replies_never_take_the_slots_an_owners_press_needs() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = offered(&h, "Re: flooded").await;
+    let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
+    // Far more strangers than slots, and the owner's press, all in one batch of updates.
+    for n in 1..=30 {
+        tg_say(&h, n, "777", OWNER, Some(1), "reject: not yours");
+    }
+    tg_press(&h, 99, OWNER, OWNER, &approve);
+    until(|| h.fake.calls("answerCallbackQuery").iter().any(|c| c.body["callback_query_id"] == "cq99")).await;
+    assert_eq!(answer_to(&h, "cq99"), "Approved.", "never told Hangar is busy");
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+    assert!(tg_answers(&h).is_empty(), "and not a word to a stranger");
+}
+
+#[tokio::test]
+async fn a_slack_reply_is_stored_as_typed_not_as_slack_wrote_it() {
+    let h = harness().await;
+    slack_on(&h).await;
+    let d = propose(&h, "reply", "Re: entities", "text").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    let ts = h.e.store().offers_for(&d.id).await.expect("offers")[0].message_ref.clone();
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
+    h.fake.ws_send(&slack_say(
+        SLACK_USER,
+        SLACK_CHAT,
+        Some(&ts),
+        "1.1",
+        "reject: R&amp;D &lt;b&gt;, see &lt;<https://x.example/a|the doc>&gt;",
+        "e1",
+        json!({}),
+    ));
+    status_is(&h.e, &d.id, DraftStatus::Rejected).await;
+    let stored = h.e.store().get_draft(&d.id).await.expect("draft");
+    assert_eq!(stored.outcome.as_deref(), Some("Rejected: R&D <b>, see <the doc (https://x.example/a)>"));
+    until(|| h.fake.calls("chat.postMessage").iter().any(|c| c.body.get("thread_ts").is_some())).await;
+    let said = text_of(&h.fake.calls("chat.postMessage").into_iter().find(|c| c.body.get("thread_ts").is_some()).expect("answer"));
+    assert!(said.contains("┃ R&amp;D &lt;b&gt;, see &lt;the doc (https://x.example/a)&gt;"), "escaped once, for Slack: {said}");
+    // The 500 characters are counted on what was typed: 400 `&` are 2000 characters on Slack's wire.
+    let b = propose(&h, "reply", "Re: long", "text").await;
+    offers_posted(&h.e, &b.id, 1).await;
+    let tsb = h.e.store().offers_for(&b.id).await.expect("offers")[0].message_ref.clone();
+    h.fake.ws_send(&slack_say(SLACK_USER, SLACK_CHAT, Some(&tsb), "2.1", &format!("reject: {}", "&amp;".repeat(400)), "e2", json!({})));
+    status_is(&h.e, &b.id, DraftStatus::Rejected).await;
 }

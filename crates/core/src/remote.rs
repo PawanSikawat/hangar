@@ -161,7 +161,7 @@ fn line_count(text: &str) -> usize {
 }
 
 /// `text` with [`QUOTE`] before every line, whichever way its lines end.
-fn quoted(text: &str) -> String {
+pub fn quoted(text: &str) -> String {
     unified_breaks(text).split('\n').map(|l| format!("{QUOTE}{l}").trim_end().to_string()).collect::<Vec<_>>().join("\n")
 }
 
@@ -346,7 +346,7 @@ fn defang(word: &str) -> String {
 /// The agent's "why" as the chat shows it: one line, hidden and format characters
 /// gone, and every word defanged ([`defang`]) so no link can be made of it (it is
 /// the one part nobody checks against a contract).
-fn clean_why(s: &str) -> String {
+pub(crate) fn clean_why(s: &str) -> String {
     let clean: String = crate::kindex::strip_hidden(s).chars().filter(|c| !is_format(*c)).collect();
     let words: Vec<String> = clean.split_whitespace().map(defang).collect();
     clip(&words.join(" "), WHY_CHARS).0

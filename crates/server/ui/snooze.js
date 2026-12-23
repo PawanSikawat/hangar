@@ -10,6 +10,10 @@ import { PRESETS, keyOf, when, snoozeBody, limitNote, snoozedToast } from "./qui
 
 export { keyOf };
 
+/** `snoozed` or, for one asked for by a short reply in a chat (#80), `snoozed from Slack`. */
+const CHATS = { telegram: "Telegram", slack: "Slack" };
+export const snoozedWord = (s) => (CHATS[s.via] ? `snoozed from ${CHATS[s.via]}` : "snoozed");
+
 /** Ask how long, then snooze. Resolves true when the row was snoozed. */
 export async function snoozeRow({ kind, id, critical = false, held = false, deadline = "" }) {
   const note = limitNote({ held, deadline });
@@ -39,7 +43,7 @@ export function snoozedBlock(rows, hrefFor) {
   const items = rows.map((s) => {
     const sub = s.returned
       ? html`<span class="snz-back">snoozed until ${when(s.until)}, back now</span>`
-      : html`<span class="info">snoozed</span>`;
+      : html`<span class="info">${snoozedWord(s)}</span>`;
     const button = btn(s.returned ? "Dismiss note" : "Bring back", { cls: "sm", data: { unsnooze: `${s.kind}/${s.id}` } });
     return row(s.returned ? runRing("queued") : checkRing("warn"), html`<a href="${hrefFor(s)}">${s.title}</a>`,
       s.returned ? "now" : `until ${when(s.until)}`, meta([sub, button]), { id: s.id });

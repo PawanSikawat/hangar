@@ -871,7 +871,7 @@ export async function renderInbox(host, params) {
     // #43: decided from Telegram or Slack, and why a draft is Inbox only.
     const chat = CHATS[d.remote?.decided_via];
     const chatNote = chat && d.status === "sending" ? alert(html`Approved from ${chat}. Sending in <span id="send-left">${left()}</span> s.`, html`You pressed Approve in ${chat} on exactly this text. The undo window is the same as in the Inbox: Undo puts it back here, unchanged, and the button in ${chat} stays used. Send now skips the wait.`, "info")
-      : chat && d.status === "rejected" ? alert(`Rejected from ${chat}.`, `You pressed Reject in ${chat}; the message there says so.`, "ok")
+      : chat && d.status === "rejected" ? alert(`Rejected from ${chat}.`, `You rejected it in ${chat}, with the button or a reply; the message there says so. A reason you gave is the Outcome below.`, "ok")
       : chat && ["sent", "approved", "drafted"].includes(d.status) ? alert(`Approved from ${chat}.`, `You pressed Approve in ${chat}${d.status === "approved" ? "; it is being sent now" : ""}. The Decision card below says what came of it.`, "ok") : "";
     const inboxOnly = pending && d.remote?.inbox_only ? alert(`Inbox only: ${d.remote.inbox_only}`, "No chat or notification offers buttons for this draft; decide it here. The decision is recorded as made in the Inbox.", "info") : "";
     const status = chatNote ? chatNote : cdBanner(d, left, seenSt.held?.id === d.id ? seenSt.held : null) || (d.status === "sending" && d.outcome === "Autopilot: it sends once its undo window is over."
@@ -1173,7 +1173,7 @@ export async function renderInbox(host, params) {
     // A snoozed row is not in any list: say so, rather than looking it up as something that is gone (#50).
     const away = snoozed.find((x) => x.id === want && !x.returned);
     if (away) {
-      detail.innerHTML = v(empty("Snoozed", `Away until ${when(away.until)}; it comes back by itself.`, { icon: "clock", btns: btn("Bring back now", { cls: "sm", data: { unsnooze: `${away.kind}/${away.id}` } }) }));
+      detail.innerHTML = v(empty("Snoozed", `${away.via ? `Snoozed from ${away.via === "slack" ? "Slack" : "Telegram"} by a reply. ` : ""}Away until ${when(away.until)}; it comes back by itself.`, { icon: "clock", btns: btn("Bring back now", { cls: "sm", data: { unsnooze: `${away.kind}/${away.id}` } }) }));
       wireSnoozed(detail, async () => { await refresh(); await showDetail(); });
       return;
     }

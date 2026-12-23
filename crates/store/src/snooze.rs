@@ -30,6 +30,8 @@ pub struct SnoozeRow {
     pub cause: String,
     /// When it was seen to have ended (the note "snoozed, now back"), once it has.
     pub returned_at: Option<DateTime<Utc>>,
+    /// Where it was asked for, when not in the Inbox: `telegram` or `slack` (a short reply, #80). Only displayed.
+    pub via: Option<String>,
 }
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<SnoozeRow> {
@@ -41,6 +43,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<SnoozeRow> {
         created_at: r.get("created_at")?,
         cause: r.get("cause")?,
         returned_at: r.get("returned_at")?,
+        via: r.get("via")?,
     })
 }
 
@@ -49,10 +52,10 @@ impl Store {
     pub async fn set_snooze(&self, s: SnoozeRow) -> Result<()> {
         self.call(move |c| {
             c.execute(
-                "INSERT INTO snoozes (key, kind, until, silence_critical, created_at, cause, returned_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)
+                "INSERT INTO snoozes (key, kind, until, silence_critical, created_at, cause, returned_at, via) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)
                  ON CONFLICT(key) DO UPDATE SET kind = excluded.kind, until = excluded.until,
-                   silence_critical = excluded.silence_critical, created_at = excluded.created_at, cause = excluded.cause, returned_at = NULL",
-                params![s.key, s.kind, s.until, i64::from(s.silence_critical), s.created_at, s.cause],
+                   silence_critical = excluded.silence_critical, created_at = excluded.created_at, cause = excluded.cause, returned_at = NULL, via = excluded.via",
+                params![s.key, s.kind, s.until, i64::from(s.silence_critical), s.created_at, s.cause, s.via],
             )?;
             Ok(())
         })
@@ -185,6 +188,7 @@ mod tests {
             created_at: Utc::now() - Duration::hours(1),
             cause: String::new(),
             returned_at: None,
+            via: None,
         }
     }
 

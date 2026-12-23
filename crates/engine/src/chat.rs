@@ -130,7 +130,8 @@ impl ChatHttp for DirectChat {
 /// recorded as a line of `chat-calls.jsonl` in its folder (the method and the
 /// body; never the URL or the token), and button presses are read from
 /// `chat-updates.json` there, the way Telegram's `getUpdates` would hand them
-/// over. `hangar test` uses it, so the walkthrough can press a button.
+/// over, and a reply the same way (a `message` update). A recorded call carries the id the stand-in gave its message (`id`),
+/// which a reply names. `hangar test` uses it, so the walkthrough can press a button and answer a message.
 #[derive(Debug)]
 pub struct RecordingChat {
     dir: std::path::PathBuf,
@@ -142,9 +143,10 @@ impl RecordingChat {
         RecordingChat { dir: dir.to_path_buf(), next: std::sync::atomic::AtomicI64::new(1) }
     }
 
-    fn record(&self, method: &str, body: &str) {
+    fn record(&self, method: &str, body: &str, id: i64) {
         use std::io::Write;
-        let line = serde_json::json!({ "method": method, "body": serde_json::from_str::<serde_json::Value>(body).unwrap_or_default() });
+        let line =
+            serde_json::json!({ "method": method, "id": id, "body": serde_json::from_str::<serde_json::Value>(body).unwrap_or_default() });
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("chat-calls.jsonl")) {
             let _ = writeln!(f, "{line}");
         }
@@ -176,7 +178,7 @@ impl ChatHttp for RecordingChat {
                 _ => serde_json::json!({ "ok": true }),
             };
             if method != "getUpdates" {
-                self.record(&method, &c.body);
+                self.record(&method, &c.body, n);
             }
             Ok(ChatReply { status: 200, body: answer.to_string() })
         })

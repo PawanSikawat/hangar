@@ -57,6 +57,9 @@ use crate::deliver::Deliver;
 use crate::drafts::DraftEdit;
 use crate::{Engine, EngineError, Result};
 
+mod reply;
+pub use reply::Said;
+
 /// A Socket Mode connection that stays silent this long is dropped and
 /// opened again (Slack pings far more often).
 const SILENCE: Duration = Duration::from_secs(120);
@@ -119,6 +122,16 @@ pub struct ListenerStatus {
     pub retry_secs: Option<u64>,
     /// The last press from the owner.
     pub last_press: Option<DateTime<Utc>>,
+    /// The last message of any kind the connection heard in a chat (#80): replies are heard only when the channel delivers
+    /// message events, so the page says "not heard yet" until one has come.
+    pub last_reply: Option<DateTime<Utc>>,
+}
+
+/// The event and scope a Slack app needs for replies.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RepliesSetup {
+    pub event: &'static str,
+    pub scope: &'static str,
 }
 
 /// A channel's interactivity as the page shows it: masked, with its connection.
@@ -126,6 +139,9 @@ pub struct ListenerStatus {
 pub struct InteractiveView {
     pub masked: String,
     pub status: Option<ListenerStatus>,
+    /// What a Slack app must send for replies to be heard in the configured conversation: the bot event and the scope, by the
+    /// kind of its id (#80). `None` for Telegram, which needs nothing.
+    pub replies_setup: Option<RepliesSetup>,
 }
 
 /// What the Inbox shows about a draft and the chats.
@@ -563,6 +579,8 @@ impl<S: crate::Scope> Engine<S> {
             countdown = None;
             m = remote::message(&d, &name, &base, limit);
         }
+        // The line that teaches the replies (#80), only on a message that is whole and has room.
+        let m = hangar_core::reply::with_hint(m, limit);
         let link = format!("{}/#/inbox/{}", base.trim_end_matches('/'), d.id);
         let chat = self.chat_target(&ch);
         let shown = self.draft_seen(&d).await;
@@ -1268,7 +1286,14 @@ impl<S: crate::Scope> Engine<S> {
 
     pub(crate) fn interactive_view(&self, channel: ChannelKind, c: Option<&Channel>) -> Option<InteractiveView> {
         let i = c?.interactive.as_ref()?;
-        Some(InteractiveView { masked: i.masked(), status: self.chat_status(channel) })
+        let replies_setup = match i {
+            Interactive::Slack { channel, .. } => {
+                let (event, scope) = hangar_core::reply::slack_setup(channel);
+                Some(RepliesSetup { event, scope })
+            }
+            Interactive::Telegram { .. } => None,
+        };
+        Some(InteractiveView { masked: i.masked(), status: self.chat_status(channel), replies_setup })
     }
 
     // ---- the connections --------------------------------------------------------------
@@ -1276,11 +1301,15 @@ impl<S: crate::Scope> Engine<S> {
     fn set_status(&self, channel: ChannelKind, state: &'static str, error: Option<String>, retry: Option<Duration>) {
         if let Ok(mut s) = self.inner.chat_state.status.lock() {
             let keep = s.get(&channel).and_then(|o| o.last_press);
+            let keep_reply = s.get(&channel).and_then(|o| o.last_reply);
             let since = match s.get(&channel) {
                 Some(o) if o.state == state => o.since,
                 _ => self.now(),
             };
-            s.insert(channel, ListenerStatus { state, since, error, retry_secs: retry.map(|d| d.as_secs()), last_press: keep });
+            s.insert(
+                channel,
+                ListenerStatus { state, since, error, retry_secs: retry.map(|d| d.as_secs()), last_press: keep, last_reply: keep_reply },
+            );
             drop(s);
             self.inner.bus.publish("alert", None);
         }
@@ -1414,11 +1443,53 @@ impl Engine {
         });
     }
 
+    /// A message was heard on `channel` (any message: it proves the channel delivers them).
+    fn heard(&self, channel: ChannelKind) {
+        if let Ok(mut s) = self.inner.chat_state.status.lock()
+            && let Some(st) = s.get_mut(&channel)
+        {
+            st.last_reply = Some(self.now());
+        }
+    }
+
+    /// A message that replies to something: the owner's, in the offered chat, takes a slot and is handled in a task of its own;
+    /// anyone else's is refused here, in the connection's own loop (one lookup and at most one audit line), so strangers
+    /// can never use up the slots a press needs.
+    async fn route_reply(&self, said: Said) {
+        let mine = self
+            .alert_settings()
+            .ok()
+            .and_then(|s| s.channels.get(&said.channel).cloned())
+            .is_some_and(|ch| ch.interactive.as_ref().is_some_and(|i| i.owner() == said.from) && self.chat_target(&ch) == said.chat);
+        if mine {
+            self.spawn_reply(said);
+        } else {
+            let _ = self.remote_reply(said).await;
+        }
+    }
+
+    /// Handle a reply in a task of its own, in the same slots as presses. Busy: nothing is read and nothing is said (a flood
+    /// of replies from a stranger gets no answer; the owner has the buttons).
+    fn spawn_reply(&self, said: Said) {
+        let e = self.clone();
+        let Ok(permit) = self.inner.chat_state.press_slots.clone().try_acquire_owned() else { return };
+        tokio::spawn(async move {
+            let _held = permit;
+            let Some(text) = e.remote_reply(said.clone()).await else { return };
+            let ch = e.alert_settings().ok().and_then(|s| s.channels.get(&said.channel).cloned());
+            if let Some(ch) = ch
+                && let Err(err) = e.say_in_reply(&ch, &said, &text).await
+            {
+                tracing::warn!("could not answer a reply in {}: {err}", said.channel);
+            }
+        });
+    }
+
     /// Telegram: ask for button presses (long polling) until it fails.
     async fn telegram_session(&self, token: &str, cancel: &CancellationToken, offset: &mut i64) -> std::result::Result<(), String> {
         let kit = &self.inner.chat;
         loop {
-            let body = json!({ "offset": *offset, "timeout": kit.poll_secs, "allowed_updates": ["callback_query"] });
+            let body = json!({ "offset": *offset, "timeout": kit.poll_secs, "allowed_updates": ["callback_query", "message"] });
             let v = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
                 v = self.chat_post(self.telegram_url(token, "getUpdates"), None, body, kit.poll_secs + 10) => v?,
@@ -1427,6 +1498,14 @@ impl Engine {
             for u in v["result"].as_array().into_iter().flatten() {
                 if let Some(n) = u["update_id"].as_i64() {
                     *offset = (*offset).max(n + 1);
+                }
+                // A message (#80): heard, and read only when it is a reply to an offer.
+                if u["message"].is_object() {
+                    self.heard(ChannelKind::Telegram);
+                    if let Some(said) = telegram_said(&u["message"]) {
+                        self.route_reply(said).await;
+                    }
+                    continue;
                 }
                 let cq = &u["callback_query"];
                 let (Some(id), Some(data)) = (cq["id"].as_str(), cq["data"].as_str()) else { continue };
@@ -1494,8 +1573,46 @@ impl Engine {
                     self.spawn_press(press, |_, _| async {});
                 }
             }
+            // A message in the chat (#80): heard, and read only when it is a reply in an offer's thread.
+            if env["type"] == "events_api" && env["payload"]["event"]["type"] == "message" {
+                self.heard(ChannelKind::Slack);
+                if let Some(said) = slack_said(&env["payload"]["event"]) {
+                    self.route_reply(said).await;
+                }
+            }
         }
     }
+}
+
+/// A Telegram `message` as what was said, when it is a reply to another message (#80).
+fn telegram_said(m: &Value) -> Option<Said> {
+    let reply_to = m["reply_to_message"]["message_id"].as_i64()?;
+    Some(Said {
+        channel: ChannelKind::Telegram,
+        from: m["from"]["id"].as_i64().map(|n| n.to_string()).unwrap_or_default(),
+        chat: m["chat"]["id"].as_i64().map(|n| n.to_string()).unwrap_or_default(),
+        reply_to: reply_to.to_string(),
+        id: m["message_id"].as_i64().map(|n| n.to_string()).unwrap_or_default(),
+        text: m["text"].as_str().unwrap_or_default().to_string(),
+    })
+}
+
+/// A Slack `message` event as what was said, when it is a human's reply in a thread (#80): no subtype (an edit, a join, a
+/// bot's post), no bot, and a thread that is not its own start. A message that is not in a thread is not a reply.
+fn slack_said(ev: &Value) -> Option<Said> {
+    let (ts, thread) = (ev["ts"].as_str()?, ev["thread_ts"].as_str()?);
+    if ts == thread || ev.get("subtype").is_some_and(|s| !s.is_null()) || ev.get("bot_id").is_some_and(|b| !b.is_null()) {
+        return None;
+    }
+    Some(Said {
+        channel: ChannelKind::Slack,
+        from: ev["user"].as_str().unwrap_or_default().to_string(),
+        chat: ev["channel"].as_str().unwrap_or_default().to_string(),
+        reply_to: thread.to_string(),
+        id: ts.to_string(),
+        // As typed: Slack's entities and link brackets decoded before the parser reads it (and before a reason is stored).
+        text: hangar_core::reply::slack_plain(ev["text"].as_str().unwrap_or_default()),
+    })
 }
 
 /// What an approval means for the sender, in a few words: the undo window.

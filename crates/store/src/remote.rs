@@ -378,6 +378,26 @@ impl Store {
         .await
     }
 
+    /// The offer, open or closed, that `chat` gave `message_ref` as its message (a reply names its message only by that
+    /// id, #80): how a reply finds the offer it answers, and how one to a closed message still says so. `None`: no offer
+    /// of Hangar's was ever posted there under that id (or it is forgotten), so the message is not a reply to one.
+    pub async fn offer_by_message(&self, channel: ChannelKind, chat: &str, message_ref: &str) -> Result<Option<Offer>> {
+        // A claim not posted yet has an empty message: it is nobody's reply target.
+        if message_ref.is_empty() {
+            return Ok(None);
+        }
+        let (chat, r) = (chat.to_string(), message_ref.to_string());
+        self.call(move |c| {
+            Ok(c.query_row(
+                &format!("SELECT {COLUMNS} FROM remote_offers WHERE channel = ?1 AND chat = ?2 AND message_ref = ?3 ORDER BY created_at DESC LIMIT 1"),
+                params![channel.as_str(), chat, r],
+                offer,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
     /// Where a draft was decided, when a chat offer says it was decided in one.
     pub async fn decided_via(&self, draft_id: &str) -> Result<Option<Via>> {
         let id = draft_id.to_string();

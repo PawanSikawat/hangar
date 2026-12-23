@@ -54,6 +54,7 @@ pub mod question;
 pub mod reference;
 pub mod registry;
 pub mod remote;
+pub mod reply;
 pub mod result;
 pub mod scope;
 pub mod secrets;
