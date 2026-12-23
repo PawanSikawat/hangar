@@ -454,6 +454,7 @@ Asked for by the owner (2026-12-23): ten more ways for Hangar to need the owner 
 - **Findings you keep dropping (#78):** one learned rule instead of the same drop every run.
 - **A weekly recap (#79):** what Hangar did, the owner's own time, and the one next step.
 - **Short replies in chat (#80):** snooze, why, and reject with a reason, read by a parser, never a model.
+- **Change an automation with one sentence (#83):** a Change… box that proposes the exact edit to its files, informed by its recent runs and the owner's decisions; widening is never silent, and run text alone never becomes part of the change.
 
 
 ### Platforms (#81, #82)
