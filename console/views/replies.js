@@ -192,11 +192,10 @@ function alertsPage({ missing = false } = {}) {
   const on = html`<div><b>Replies: on</b> <span class="muted">· snooze, why, reject: reply to a draft's message, from you only. Approve stays a button.</span></div>`;
   const line = (who, owner, hint) => html`<div><b>Approve from ${who}: on</b> · owner ${mono(owner)} · never for held, flagged, over-contract or Inbox-only drafts</div>
     <div class="muted">Listening (outbound only). Last press 12m ago, from you.</div>${hint || on}`;
-  const slackHint = html`<div class="warn"><b>Replies: not heard.</b> Slack: in the app's Event Subscriptions add the bot event ${mono("message.im")}, add the scope ${mono("im:history")}, then reinstall the app to the workspace. Replies work in a direct message with the app (the configured channel), as the buttons do. The buttons still work.</div>`;
-  const tgHint = html`<div class="warn"><b>Replies: not heard in a group.</b> Telegram: Hangar now asks for ${mono("message")} updates (${mono("allowed_updates")}); nothing to do for a direct chat with the bot. In a group, turn the bot's privacy mode off in BotFather (${mono("/setprivacy")} → Disable), then remove and re-add the bot. The buttons still work.</div>`;
+  const slackHint = html`<div class="warn"><b>Replies: no message heard since Hangar started.</b> Slack: in the app's Event Subscriptions add the bot event for the configured conversation and its scope, then reinstall the app to the workspace: a direct message (${mono("D…")}) needs ${mono("message.im")} and ${mono("im:history")}; a channel (${mono("C…")}) ${mono("message.channels")} and ${mono("channels:history")}; a private channel (${mono("G…")}) ${mono("message.groups")} and ${mono("groups:history")}. The buttons still work.</div>`;
   layout("canvas").detail(html`${head("Alerts", ["where Hangar tells you"], "Channels, kinds and quiet hours.")}
     ${card({ title: "Channels", body: tbl(["Channel", "State", "Kinds", "Status"], [
-      ["Telegram", pill("pass", "ok"), html`budget, disk, held · bot ${mono("•••••:AAE…")}, chat ${mono("5123…")}`, line("Telegram", "5123…", missing ? tgHint : "")],
+      ["Telegram", pill("pass", "ok"), html`budget, disk, held · bot ${mono("•••••:AAE…")}, chat ${mono("5123…")}`, line("Telegram", "5123…", "")],
       ["Slack", pill("pass", "ok"), html`held, run_failed, budget · ${mono("hooks.slack.com/…/•••••")}`, line("Slack", "U02…8Q", missing ? slackHint : "")],
     ]), note: "Replies have no setting of their own: they work wherever Approve from chat is on, and are heard only from its owner." })}`);
 }
@@ -232,7 +231,7 @@ view("replies", {
     snoozed: { label: "Inbox: snoozed by a Slack reply, in the Snoozed section", sel: true, tall: true, covers: ["draft snoozed via slack", "Bring back now"], render: () => snoozedPage("Slack") },
     audit: { label: "Audit log: reject with a reason, snooze, why, refusals and an unknown reply", shape: "canvas", nav: "audit", tall: true, covers: ["draft.rejected {reason, via}", "draft.snoozed", "remote.reply", "remote.refused"], render: auditPage },
     alerts: { label: "Alerts: Replies on, beside Approve from chat", shape: "canvas", nav: "alerts", covers: ["Replies line per channel"], render: () => alertsPage() },
-    "alerts-not-heard": { label: "Alerts: replies not heard yet (Slack events missing, Telegram group privacy)", shape: "canvas", nav: "alerts", covers: ["listener sees no message events", "what to change"], render: () => alertsPage({ missing: true }) },
+    "alerts-not-heard": { label: "Alerts: no reply heard since Hangar started (Slack events missing; the steps follow the conversation kind)", shape: "canvas", nav: "alerts", covers: ["listener sees no message events", "what to change"], render: () => alertsPage({ missing: true }) },
     friction: { label: "Friction log: decisions made in chat, by kind", shape: "canvas", nav: "settings", covers: ["friction kind chat.reply, element snooze|why|reject|help|unknown; the decision itself stays draft.decided (how, via)", "snooze.set for a snooze"], render: frictionPage },
   },
 });
