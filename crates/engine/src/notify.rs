@@ -92,6 +92,12 @@ pub trait Notifier: Send + Sync + Debug {
     /// Take a notification away (a decision was made elsewhere). Best effort.
     async fn close_notification(&self, _id: u32) {}
 
+    /// The program that answers as the notification service (its executable), for the Alerts card: a same-user
+    /// process can claim the name when no daemon holds it. Best effort; none when it cannot be told.
+    async fn service_program(&self) -> Option<String> {
+        None
+    }
+
     /// Open Hangar's own link (the Inbox) in the owner's browser. Best effort.
     fn open_link(&self, _url: &str) {}
 
@@ -277,6 +283,10 @@ pub struct RecordingNotifier {
     pub closed: Arc<Mutex<Vec<u32>>>,
     pub opened: Arc<Mutex<Vec<String>>>,
     status: Arc<Mutex<ActionsStatus>>,
+    /// What `service_program` answers (a test's).
+    pub program: Arc<Mutex<Option<String>>>,
+    /// Held by a test to keep `show_offer` from answering, while something else happens.
+    pub gate: Arc<tokio::sync::Mutex<()>>,
     events: broadcast::Sender<DesktopEvent>,
     /// A test's knobs: the service refuses an offer, or names another owner than the status did.
     refuse: Arc<std::sync::atomic::AtomicBool>,
@@ -293,6 +303,8 @@ impl Default for RecordingNotifier {
             closed: Default::default(),
             opened: Default::default(),
             status: Arc::new(Mutex::new(ActionsStatus::Off)),
+            program: Default::default(),
+            gate: Default::default(),
             events: broadcast::channel(64).0,
             refuse: Default::default(),
             shown_owner: Default::default(),
@@ -359,8 +371,13 @@ impl Notifier for RecordingNotifier {
         self.status.lock().map(|s| s.clone()).unwrap_or(ActionsStatus::Off)
     }
 
+    async fn service_program(&self) -> Option<String> {
+        self.program.lock().ok().and_then(|p| p.clone())
+    }
+
     async fn show_offer(&self, offer: &DesktopOffer) -> Result<Shown, String> {
         let ActionsStatus::Available { owner } = self.actions_status().await else { return Err("no buttons here".into()) };
+        let _answering = self.gate.lock().await;
         if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("the service refused".into());
         }

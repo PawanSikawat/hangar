@@ -3,12 +3,14 @@
 //! D-Bus side (who may press) is tested in `notify_dbus` against an in-test service; these tests
 //! start from what the notifier hands the engine.
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use hangar_core::alerts::ChannelKind;
-use hangar_core::enums::DraftStatus;
+use hangar_core::enums::{Agent, CheckStatus, DraftStatus};
 use hangar_core::model::Draft;
 use hangar_core::remote::{self, Via};
 use hangar_engine::executor::{Executors, ScriptedExecutor};
@@ -20,6 +22,45 @@ use serde_json::{Map, json};
 
 /// The unique bus name of the stand-in notification service.
 const SERVICE: &str = ":1.50";
+
+/// A fake Claude Code at `<home>/fake-claude` (the only tool installed: Codex and Antigravity point nowhere), and what
+/// `hangar.yaml` says about it.
+fn yaml(r: &Path, notifications: bool) -> String {
+    let bin = r.join("fake-claude");
+    common::tool_saying(&bin, "9.8.7 (Claude Code)", r#"{"loggedIn":true}"#);
+    format!(
+        "notifications: {notifications}\nclaude_binary: {}\nmin_free_disk_gb: 0\nagents:\n  codex: {{ binary: no-codex-here }}\n  antigravity: {{ binary: no-agy-here }}\n",
+        bin.display()
+    )
+}
+
+/// What Verify safety recorded for the fake Claude Code on its current version: every line passed, and the session
+/// bus line as `bus` (none: the line was never run, as for a version verified before it existed).
+async fn verified(e: &Engine, bus: Option<CheckStatus>) {
+    let check = |id: &str, status| hangar_core::model::CheckResult {
+        id: id.into(),
+        category: "x".into(),
+        label: id.into(),
+        status,
+        detail: String::new(),
+        remedy: None,
+    };
+    let mut checks = vec![check("ran", CheckStatus::Pass)];
+    checks.extend(bus.map(|s| check(hangar_confine::probe::SESSION_BUS_CHECK, s)));
+    checks.push(hangar_engine::agents::standin_hard_link_check("refused"));
+    let v = hangar_engine::agents::Verification {
+        agent: Agent::Claude,
+        version: "9.8.7".into(),
+        probe: hangar_engine::agents::PROBE,
+        at: chrono::Utc::now(),
+        passed: !checks.iter().any(|c| c.status == CheckStatus::Fail),
+        checks,
+        tokens: None,
+        cost_usd: None,
+        started_by: Default::default(),
+    };
+    e.save_agent_verification(&v).await.expect("saved");
+}
 
 struct H {
     home: tempfile::TempDir,
@@ -42,7 +83,7 @@ async fn harness() -> H {
 async fn harness_with(extra: impl FnOnce(&Path), clock: hangar_engine::Clock) -> H {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
-    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(r, "hangar.yaml", &yaml(r, false));
     write(
         r,
         "actions.yaml",
@@ -60,6 +101,8 @@ async fn harness_with(extra: impl FnOnce(&Path), clock: hangar_engine::Clock) ->
         .build()
         .expect("engine");
     assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
+    // Every installed tool has shown it cannot reach the session bus: buttons may be offered.
+    verified(&e, Some(CheckStatus::Pass)).await;
     H { home, e, exec, notifier, clock }
 }
 
@@ -377,12 +420,138 @@ async fn quiet_hours_and_snoozes_never_get_live_buttons_and_a_daily_summary_is_n
     assert_eq!(offers(&h), 0);
 }
 
+/// Some notification daemons let any bus client invoke a notification's action, and the signal then comes from the
+/// real service, so the sender check is not enough: Approve exists only while every installed tool has shown, on its
+/// current version, that a run cannot reach the bus.
+#[tokio::test]
+async fn buttons_need_every_installed_tool_to_have_passed_the_session_bus_line_on_its_current_version() {
+    let h = harness().await;
+    for (bus, label) in [
+        (None, "never run (a version verified before the line existed)"),
+        (Some(CheckStatus::Warn), "could not run"),
+        (Some(CheckStatus::Fail), "failed"),
+    ] {
+        verified(&h.e, bus).await;
+        // The switch cannot be turned on, and says which tool to verify.
+        let Err(EngineError::Invalid(m)) = h.e.set_desktop_decide(true).await else { panic!("turned on: {label}") };
+        assert!(m.contains("verify Claude Code again first"), "{label}: {m}");
+        let view = h.e.alerts_view().await.desktop_decide;
+        assert!(!view.on && view.verify_first == ["Claude Code"], "{label}: {view:?}");
+    }
+    // A pass for another version of the tool is not this one's.
+    let mut other = h.e.agent_verification(Agent::Claude).await.expect("recorded");
+    other.version = "9.8.6".into();
+    other.checks.push(hangar_core::model::CheckResult {
+        id: hangar_confine::probe::SESSION_BUS_CHECK.into(),
+        category: "x".into(),
+        label: "x".into(),
+        status: CheckStatus::Pass,
+        detail: String::new(),
+        remedy: None,
+    });
+    h.e.save_agent_verification(&other).await.expect("saved");
+    assert!(h.e.set_desktop_decide(true).await.is_err(), "a pass for an older version counts for nothing");
+    verified(&h.e, Some(CheckStatus::Pass)).await;
+    on(&h).await;
+    assert!(h.e.alerts_view().await.desktop_decide.verify_first.is_empty());
+
+    // Verified, offered; then the tool's line stops holding (a new version, or a verify that failed): no new offer, the open
+    // one is taken away on the next tick, and a press that still arrives is refused without touching its token.
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| offers(&h) == 1).await;
+    let (id, shown) = offer(&h, 0);
+    verified(&h.e, Some(CheckStatus::Fail)).await;
+    let d2 = propose(&h, "reply", "Re: y", "text").await;
+    until(|| told(&h).len() == 1).await;
+    assert_eq!(offers(&h), 1, "no new offer: the plain notification went");
+    assert!(h.e.store().offers_for(&d2.id).await.expect("offers").is_empty());
+    press(&h, id, &key_of(&shown, "Approve").expect("approve"), SERVICE);
+    told_has(&h, "verify Claude Code again first").await;
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    assert_eq!(offered(&h.e, &d.id).await, 1, "the refusal burned nothing");
+    h.e.remote_upkeep().await;
+    assert!(h.notifier.closed.lock().expect("closed").contains(&id));
+    assert_eq!(offered(&h.e, &d.id).await, 0);
+    // Verified again: offered again (the delivery check path), with a fresh button.
+    verified(&h.e, Some(CheckStatus::Pass)).await;
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(offers(&h), 2);
+}
+
+/// The card says which program answers as the notification service.
+#[tokio::test]
+async fn the_view_says_which_program_answers_as_the_service_only_while_it_is_available() {
+    let h = harness().await;
+    *h.notifier.program.lock().expect("program") = Some("/usr/bin/mako".into());
+    assert_eq!(h.e.alerts_view().await.desktop_decide.answered_by.as_deref(), Some("/usr/bin/mako"));
+    h.notifier.set_status(ActionsStatus::NoActions("no buttons".into()));
+    assert_eq!(h.e.alerts_view().await.desktop_decide.answered_by, None);
+}
+
+/// A decision that lands while the service is still answering `Notify` closes the offer before it has a message:
+/// the notification is taken away by the id the service then gives it. And the alert is recorded, and the chats'
+/// offers are made, without waiting on a service that is slow.
+#[tokio::test]
+async fn a_draft_decided_while_its_notification_is_being_shown_has_it_taken_away_and_a_slow_service_holds_nothing_up() {
+    let h = harness().await;
+    on(&h).await;
+    let slow = h.notifier.gate.clone().lock_owned().await;
+    let d = propose(&h, "reply", "Re: slow", "text").await;
+    // The offer is claimed and waiting on the service; the alert is recorded all the same.
+    for _ in 0..3000 {
+        let claimed = !h.e.store().offers_for(&d.id).await.expect("offers").is_empty();
+        let recorded = !h.e.store().list_alerts(Some(hangar_core::alerts::Kind::Approval), None, 10).await.expect("alerts").is_empty();
+        if claimed && recorded {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!h.e.store().list_alerts(Some(hangar_core::alerts::Kind::Approval), None, 10).await.expect("alerts").is_empty());
+    h.e.approve_draft(&d.id, Default::default()).await.expect("approved in the Inbox");
+    assert!(h.notifier.closed.lock().expect("closed").is_empty(), "nothing to close yet: the service has not answered");
+    drop(slow);
+    until(|| h.notifier.closed.lock().expect("closed").contains(&1)).await;
+    assert_eq!(offered(&h.e, &d.id).await, 0);
+}
+
+/// A close that cannot be made yet (the service is still being asked, or just failed) is tried again, a few times.
+#[tokio::test]
+async fn closing_a_notification_is_tried_again_when_the_service_could_not_be_asked_yet() {
+    let h = harness_with(|_| {}, hangar_engine::Clock::manual()).await;
+    on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| offers(&h) == 1).await;
+    let (id, _) = offer(&h, 0);
+    h.notifier.set_status(ActionsStatus::Checking);
+    h.e.approve_draft(&d.id, Default::default()).await.expect("approved");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(h.notifier.closed.lock().expect("closed").is_empty(), "the service could not be asked");
+    // Still failing at the first retry, then it answers.
+    h.notifier.set_status(ActionsStatus::Unavailable("just failed".into()));
+    h.clock.until_timers(1).await;
+    h.clock.advance(Duration::from_secs(10));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(h.notifier.closed.lock().expect("closed").is_empty());
+    h.notifier.set_status(ActionsStatus::Available { owner: SERVICE.into() });
+    h.clock.until_timers(1).await;
+    h.clock.advance(Duration::from_secs(10));
+    until(|| h.notifier.closed.lock().expect("closed").contains(&id)).await;
+    // A service that will never carry buttons is not retried.
+    let d2 = propose(&h, "reply", "Re: y", "text").await;
+    until(|| offers(&h) == 2).await;
+    h.notifier.set_status(ActionsStatus::NoActions("no buttons".into()));
+    let waiting = h.clock.timers_waiting();
+    h.e.approve_draft(&d2.id, Default::default()).await.expect("approved");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.clock.timers_waiting(), waiting, "nothing new waits to try again");
+}
+
 /// Away mode (#71) holds like quiet hours: no button is minted while it runs, and a draft that still waits when
 /// the owner is back is offered fresh, once, instead of being folded into the "welcome back" notification.
 #[tokio::test]
 async fn no_buttons_are_minted_while_away_and_a_waiting_draft_is_offered_fresh_once_after_the_return() {
     // Notifications on: this Mac's alerts are recorded, so what the hold kept is there to be released.
-    let h = harness_with(|r| write(r, "hangar.yaml", "notifications: true\nclaude_binary: sh\n"), hangar_engine::Clock::manual()).await;
+    let h = harness_with(|r| write(r, "hangar.yaml", &yaml(r, true)), hangar_engine::Clock::manual()).await;
     on(&h).await;
     h.e.set_away(h.clock.now() + chrono::Duration::days(1), true, None).await.expect("away");
     let d = propose(&h, "reply", "Re: away", "text").await;
@@ -403,6 +572,15 @@ async fn no_buttons_are_minted_while_away_and_a_waiting_draft_is_offered_fresh_o
     h.e.offer_checked(&d.id).await;
     assert_eq!(offers(&h), 1, "once");
     assert!(!told(&h).iter().any(|t| t.contains("held during quiet hours") && t.contains("Re: away")), "{:?}", told(&h));
+    // The fresh notification is one the owner was sent: counted once, as sent, by the pass that offered it.
+    h.e.friction_flush().await;
+    let events = h.e.store().friction_since(chrono::Utc::now() - chrono::Duration::days(2)).await.expect("friction");
+    let sent = |e: &&hangar_core::friction::Event| {
+        e.kind == hangar_core::friction::Kind::NotificationSent
+            && e.element.as_ref().is_some_and(|t| t.as_str() == "macos.approval")
+            && e.entity.as_ref().is_some_and(|t| t.as_str() == d.id)
+    };
+    assert_eq!(events.iter().filter(sent).count(), 1, "{events:?}");
     // And the button decides through the gate.
     let (id, shown) = offer(&h, 0);
     press(&h, id, &key_of(&shown, "Approve").expect("approve"), SERVICE);

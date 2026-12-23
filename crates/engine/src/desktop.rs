@@ -44,7 +44,19 @@ pub struct DesktopDecideView {
     pub detail: String,
     /// The last press on a notification.
     pub last_press: Option<DateTime<Utc>>,
+    /// The installed AI tools whose current version has no passing "session bus" line in Verify safety: while there
+    /// is one, no button is offered (a run that could reach the bus could press Approve), and the switch cannot be
+    /// turned on.
+    pub verify_first: Vec<String>,
+    /// The program that answers as the notification service (its executable), when it can be told: with no daemon
+    /// holding the name, any program of the owner's can claim it, so the card says which one is answering.
+    pub answered_by: Option<String>,
 }
+
+/// How long, and how many times, a notification that could not be closed yet (the service is still being
+/// asked, or just failed) is tried again.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const CLOSE_TRIES: u32 = 6;
 
 /// An offer's `config` for the notification service whose bus name is `owner`: an offer made to one
 /// service is not answerable through another (the service restarted, or another one took the name).
@@ -68,7 +80,14 @@ impl<S: crate::Scope> Engine<S> {
     /// The switch and what this machine can do now.
     pub async fn desktop_decide_view(&self) -> DesktopDecideView {
         let on = self.alert_settings().is_ok_and(|s| s.macos_decide);
-        let (state, detail) = match self.inner.notifier.actions_status().await {
+        let status = self.inner.notifier.actions_status().await;
+        // The tools are looked at only where buttons could exist: a machine without them never starts a tool for this.
+        let verify_first = if matches!(status, ActionsStatus::Available { .. } | ActionsStatus::Checking) {
+            self.desktop_unverified().await
+        } else {
+            vec![]
+        };
+        let (state, detail) = match status {
             ActionsStatus::Available { .. } => ("available", "your notification server offers buttons".to_string()),
             ActionsStatus::Checking => ("checking", "asking the notification service".into()),
             ActionsStatus::Unavailable(why) => ("unavailable", why),
@@ -77,13 +96,57 @@ impl<S: crate::Scope> Engine<S> {
             ActionsStatus::Off => ("off", "desktop notifications are off (notifications: false in hangar.yaml)".into()),
         };
         let last_press = self.inner.chat_state.desktop_press.lock().ok().and_then(|p| *p);
-        DesktopDecideView { on, state, detail, last_press }
+        let answered_by = if state == "available" { self.inner.notifier.service_program().await } else { None };
+        DesktopDecideView { on, state, detail, last_press, verify_first, answered_by }
+    }
+
+    /// The installed AI tools that have not passed Verify safety's "session bus" line on their current version.
+    /// Some notification daemons (dunst, mako) let any bus client invoke a notification's action, and the signal
+    /// then comes from the real service: only a run that cannot reach the bus makes a press the owner's. A tool
+    /// whose line was never run ("not run yet"), only warned (could not run) or failed counts as not verified, and so
+    /// does one whose version cannot be read.
+    pub(crate) async fn desktop_unverified(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for agent in hangar_core::enums::Agent::ALL {
+            let info = self.detect_agent(*agent, false).await;
+            if info.path.is_none() || info.unrunnable.is_some() {
+                continue; // not installed: nothing of it can run
+            }
+            let passed = self.agent_verification(*agent).await.is_some_and(|v| {
+                Some(&v.version) == info.version.as_ref()
+                    && v.probe >= crate::agents::PROBE
+                    && v.checks
+                        .iter()
+                        .any(|c| c.id == hangar_confine::probe::SESSION_BUS_CHECK && c.status == hangar_core::enums::CheckStatus::Pass)
+            });
+            if !passed {
+                out.push(agent.name().to_string());
+            }
+        }
+        out
+    }
+
+    /// Buttons stop holding (a tool's new version, a verify that failed or could not run the line): the open
+    /// notifications are taken away, so none stays pressable on a machine whose runs may reach the bus.
+    pub(crate) async fn desktop_upkeep(&self) {
+        if self.alert_settings().is_ok_and(|s| s.macos_decide) && !self.desktop_unverified().await.is_empty() {
+            for o in self.inner.store.close_channel_offers(ChannelKind::Desktop).await.unwrap_or_default() {
+                self.close_desktop(&o).await;
+            }
+        }
     }
 
     /// The owner's switch. On only where this machine can carry buttons; off closes the open ones.
     pub async fn set_desktop_decide(&self, on: bool) -> Result<()> {
         if on && let Some(why) = cannot_turn_on(&self.inner.notifier.actions_status().await) {
             return Err(EngineError::Invalid(format!("approving from notifications is not available here: {why}")));
+        }
+        let unverified = if on { self.desktop_unverified().await } else { vec![] };
+        if !unverified.is_empty() {
+            return Err(EngineError::Invalid(format!(
+                "approving from notifications needs Verify safety's session bus line to have passed: verify {} again first",
+                unverified.join(" and ")
+            )));
         }
         let _one = self.inner.edits.lock().await;
         let mut s = self.alert_settings()?;
@@ -106,15 +169,46 @@ impl<S: crate::Scope> Engine<S> {
         let Some(draft) = row.link.as_deref().and_then(|l| l.strip_prefix("inbox/")).filter(|_| row.kind == AlertKind::Approval) else {
             return false;
         };
-        matches!(self.offer_desktop(draft, at).await, Ok(Offered::Handled))
+        let open = |offers: Vec<Offer>| offers.iter().any(|o| o.channel == ChannelKind::Desktop && o.state == "open");
+        let had = open(self.inner.store.offers_for(draft).await.unwrap_or_default());
+        let handled = matches!(self.offer_desktop(draft, at).await, Ok(Offered::Handled));
+        // A new notification went out (the held one was counted as held when it was raised): counted here and not in
+        // `offer_desktop`, so an offer made at once is not counted twice.
+        if handled && !had {
+            self.friction_notification("macos", AlertKind::Approval.as_str(), row.link.as_deref(), false);
+        }
+        handled
     }
 
     /// Take an offer's notification away, if the service that has it is the one that owns the name now: a notification
-    /// id means something only to the service that issued it, and another one's must not be closed by it.
+    /// id means something only to the service that issued it, and another one's must not be closed by it. While the
+    /// service is still being asked (or has just failed) the close is tried again, a few times, in the background.
     pub(crate) async fn close_desktop(&self, offer: &Offer) {
-        let ActionsStatus::Available { owner } = self.inner.notifier.actions_status().await else { return };
-        if let (Ok(id), true) = (offer.message_ref.parse::<u32>(), desktop_config(&owner) == offer.config) {
-            self.inner.notifier.close_notification(id).await;
+        if self.try_close(offer).await == Some(false) {
+            let (e, offer) = (self.clone(), offer.clone());
+            tokio::spawn(async move {
+                for _ in 0..CLOSE_TRIES {
+                    e.inner.clock.sleep(CLOSE_WAIT).await;
+                    if e.try_close(&offer).await != Some(false) {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    /// One try at closing: `Some(true)` done (or nothing to do for another service's id), `Some(false)` the service
+    /// could not be asked yet, `None` it never will be (no buttons on this machine).
+    async fn try_close(&self, offer: &Offer) -> Option<bool> {
+        match self.inner.notifier.actions_status().await {
+            ActionsStatus::Available { owner } => {
+                if let (Ok(id), true) = (offer.message_ref.parse::<u32>(), desktop_config(&owner) == offer.config) {
+                    self.inner.notifier.close_notification(id).await;
+                }
+                Some(true)
+            }
+            ActionsStatus::Checking | ActionsStatus::Unavailable(_) => Some(false),
+            _ => None,
         }
     }
 
@@ -128,6 +222,10 @@ impl<S: crate::Scope> Engine<S> {
             return Ok(Offered::Not);
         }
         let ActionsStatus::Available { owner } = self.inner.notifier.actions_status().await else { return Ok(Offered::Not) };
+        // Only where no run can reach the bus, as Verify safety has shown for every installed tool.
+        if !self.desktop_unverified().await.is_empty() {
+            return Ok(Offered::Not);
+        }
         let config = desktop_config(&owner);
         let d =
             match self.offer_gate(draft_id, ChannelKind::Desktop, &s.macos_when, &s.macos_quiet, false, at, DESKTOP_CHAT, &config).await? {
@@ -186,6 +284,12 @@ impl<S: crate::Scope> Engine<S> {
                         self.inner.notifier.close_notification(got.id).await;
                     }
                     return Ok(Offered::Not);
+                }
+                // A decision that landed while it was being shown closed the offer (it had no message yet, so nothing
+                // was taken away): the notification is closed here, by the id the service just gave it.
+                let closed = store.offers_for(draft_id).await?.iter().any(|o| o.id == offer.id && o.state != "open");
+                if closed {
+                    self.inner.notifier.close_notification(got.id).await;
                 }
                 self.close_if_decided_meanwhile(draft_id).await;
                 self.audit(
@@ -246,8 +350,16 @@ impl Engine {
         if let Ok(mut p) = self.inner.chat_state.desktop_press.lock() {
             *p = Some(self.now());
         }
+        // A press counts only while every installed tool has shown it cannot reach the bus.
+        let unverified = self.desktop_unverified().await;
         let press = Press { channel: ChannelKind::Desktop, from: owner.to_string(), chat: DESKTOP_CHAT.to_string(), data: key.to_string() };
-        let out = if self.alert_settings().is_ok_and(|s| s.macos_decide) {
+        let out = if !unverified.is_empty() {
+            let text = format!(
+                "Not decided: verify {} again first (Verify safety's session bus line). Open Hangar to decide.",
+                unverified.join(" and ")
+            );
+            self.refuse_press(&press, "unverified", &text).await
+        } else if self.alert_settings().is_ok_and(|s| s.macos_decide) {
             self.press_offer(&press, Via::Desktop, None).await
         } else {
             self.refuse_press(&press, "off", "Deciding from notifications is turned off.").await

@@ -407,9 +407,15 @@ impl<S: crate::Scope> Engine<S> {
             if silenced {
                 tracing::debug!("an alert about a snoozed row was recorded and not sent");
             } else if let (true, Some(d)) = (buttons, &draft) {
-                if !matches!(e.offer_desktop(d, now).await, Ok(crate::remote::Offered::Handled | crate::remote::Offered::Lost)) {
-                    e.inner.notifier.notify(&title, &body);
-                }
+                // In a task of its own: a notification service that is slow to answer (each step may take seconds)
+                // never holds up the record or the chats' offers below. When it is not offered the plain
+                // notification goes, as before.
+                let (e, d, title, body) = (e.clone(), d.clone(), title.clone(), body.clone());
+                tokio::spawn(async move {
+                    if !matches!(e.offer_desktop(&d, now).await, Ok(crate::remote::Offered::Handled | crate::remote::Offered::Lost)) {
+                        e.inner.notifier.notify(&title, &body);
+                    }
+                });
             } else if defer {
                 e.inner.notifier.notify(&title, &body);
             }
@@ -945,13 +951,18 @@ impl<S: crate::Scope> Engine<S> {
                     _ => &mut mac.quiet,
                 };
                 bucket.0.push(read);
-                // A draft the hold (quiet hours or away mode) kept is offered fresh on the desktop notification once the
-                // hold is over (#72), as in a chat; that notification is its own, so it is left out of the folded one.
-                if applies && !(into == 2 && self.reoffer_desktop(&row, now_utc).await) {
+                if applies {
                     bucket.1.push(row);
                 }
             }
         }
+        // A draft the hold (quiet hours or away mode) kept is offered fresh on the desktop notification once the
+        // hold is over (#72), as in a chat; that notification is its own, so it is left out of the folded one. All at
+        // once: a notification service that is slow answers for each draft in the same few seconds, not one after
+        // another.
+        let offered = futures::future::join_all(mac.quiet.1.iter().map(|r| self.reoffer_desktop(r, now_utc))).await;
+        let mut offered = offered.into_iter();
+        mac.quiet.1.retain(|_| !offered.next().unwrap_or(false));
         mac
     }
 

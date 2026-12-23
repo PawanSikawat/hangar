@@ -4,6 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -3040,10 +3042,53 @@ async fn approving_from_notifications_is_a_switch_the_server_refuses_where_butto
     assert!(v.to_string().contains("macOS notifications cannot carry buttons"), "{v}");
     let view = a.get("/api/alerts/settings").await;
     assert_eq!((view["desktop_decide"]["on"].clone(), view["desktop_decide"]["state"].clone()), (json!(false), json!("macos")));
-    // A server with buttons: on, and the page gets its state.
+    // A server with buttons, but Verify safety has not shown that a run cannot reach the session bus: refused, naming the tool.
     notifier.set_status(ActionsStatus::Available { owner: ":1.50".into() });
+    let home = a._home.path();
+    let bin = common::stand_in(
+        &home.join("fake-claude"),
+        &json!({ "rules": [{ "args": "--version", "say": "9.8.7 (Claude Code)\n" }], "default": "{\"loggedIn\":true}\n" }),
+    );
+    write(
+        home,
+        "hangar.yaml",
+        &format!(
+            "claude_binary: {}\nagents:\n  codex: {{ binary: no-codex-here }}\n  antigravity: {{ binary: no-agy-here }}\n",
+            bin.display()
+        ),
+    );
+    assert!(a.engine.reload_if_changed(), "reloaded");
+    let (s, v) = put(true).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(v.to_string().contains("verify Claude Code again first"), "{v}");
+    let view = a.get("/api/alerts/settings").await;
+    assert_eq!(view["desktop_decide"]["verify_first"], json!(["Claude Code"]));
+    // Verified, with the line passed: on, and the page gets its state.
+    let check = |id: &str| hangar_core::model::CheckResult {
+        id: id.into(),
+        category: "x".into(),
+        label: id.into(),
+        status: hangar_core::enums::CheckStatus::Pass,
+        detail: String::new(),
+        remedy: None,
+    };
+    let verification = hangar_engine::agents::Verification {
+        agent: hangar_core::enums::Agent::Claude,
+        version: "9.8.7".into(),
+        probe: hangar_engine::agents::PROBE,
+        at: chrono::Utc::now(),
+        passed: true,
+        checks: vec![check("ran"), check("session-bus"), hangar_engine::agents::standin_hard_link_check("refused")],
+        tokens: None,
+        cost_usd: None,
+        started_by: Default::default(),
+    };
+    a.engine.save_agent_verification(&verification).await.expect("saved");
+    // (A tool's detection is reused for two minutes: asked again here because the binary was just swapped.)
+    a.engine.detect_agent(hangar_core::enums::Agent::Claude, true).await;
     let (s, v) = put(true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["desktop_decide"]["verify_first"], json!([]));
     assert_eq!((v["desktop_decide"]["on"].clone(), v["desktop_decide"]["state"].clone()), (json!(true), json!("available")));
     notifier.set_status(ActionsStatus::NoActions("the notification server has no buttons".into()));
     let view = a.get("/api/alerts/settings").await;

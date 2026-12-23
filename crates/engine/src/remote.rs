@@ -1076,6 +1076,7 @@ impl<S: crate::Scope> Engine<S> {
                 }
             }
         }
+        self.desktop_upkeep().await;
         self.sweep_abandoned_claims(now).await;
         let _ = self.inner.store.prune_offers(now - chrono::Duration::days(KEEP_OFFERS_DAYS)).await;
     }
