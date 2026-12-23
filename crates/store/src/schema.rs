@@ -742,8 +742,8 @@ const MIGRATIONS: &[&str] = &[
     -- How a draft was decided in a chat when it was not a button: `reply` (#80, #85). NULL for a button.
     ALTER TABLE remote_offers ADD COLUMN decided_by TEXT;
     "#,
-    // 48: Fix all safe (#74). One row per fix a batch applied: a definition fix keeps the exact text before and after (Undo
-    // puts exactly that back, only while the file is as the fix left it), a connector level the suggestion it applied.
+    // 48: Fix all safe (#74). One row per fix a batch made or refused, and the journal of each: written `pending` before the
+    // file is, with the changed lines and the hash of the file before and after (all Undo keeps of a file), then `applied`.
     r#"
     CREATE TABLE batch_fixes (
         id            TEXT PRIMARY KEY,
@@ -753,11 +753,12 @@ const MIGRATIONS: &[&str] = &[
         subject       TEXT NOT NULL,
         file          TEXT,
         words         TEXT NOT NULL,
-        suggestion_id TEXT,
-        before_text   TEXT,
-        after_text    TEXT,
+        suggestions   TEXT NOT NULL,
+        patch         TEXT,
+        before_hash   TEXT,
         after_hash    TEXT,
-        state         TEXT NOT NULL CHECK (state IN ('applied', 'reverted')),
+        state         TEXT NOT NULL CHECK (state IN ('pending', 'applied', 'reverted', 'refused')),
+        why           TEXT,
         applied_at    TEXT NOT NULL,
         reverted_at   TEXT
     );

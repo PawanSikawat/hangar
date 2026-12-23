@@ -86,6 +86,38 @@ fn a_level_fix_that_changes_nothing_or_breaks_a_file_is_refused() {
 
 #[test]
 fn every_reason_a_fix_stays_out_has_a_tag() {
-    let tags: Vec<&str> = [Left::NeedsTool, Left::Widens, Left::Remote, Left::Held, Left::OwnClick].iter().map(|l| l.tag()).collect();
-    assert_eq!(tags, ["Needs an AI tool", "Widens", "Remote pack", "Held", "Its own click"]);
+    let tags: Vec<&str> =
+        [Left::NeedsTool, Left::Widens, Left::Remote, Left::Held, Left::OwnClick, Left::WouldRun].iter().map(|l| l.tag()).collect();
+    assert_eq!(tags, ["Needs an AI tool", "Widens", "Remote pack", "Held", "Its own click", "Would start running"]);
+}
+
+#[test]
+fn a_patch_is_only_the_changed_lines_and_puts_the_exact_text_back() {
+    for (old, new) in [
+        (BROKEN, FIXED),
+        ("a\nb\nc\n", "a\nB\nc\n"),
+        ("a\r\nb\r\nc\r\n", "a\r\nB\r\nc\r\n"),
+        ("a\nb\nc", "a\nB\nc"),
+        ("a\nb\n", "a\nb\nc\nd\n"),
+        ("a\nb\nc\nd\n", "a\nd\n"),
+        ("a\nb\n", "x\ny\n"),
+    ] {
+        let p = make_patch(old, new);
+        assert_eq!(restore(new, &p, &text_hash(old), &text_hash(new)).as_deref(), Ok(old), "{old:?} -> {new:?}");
+    }
+    let p = make_patch(BROKEN, FIXED);
+    assert_eq!((p.start, p.removed.len(), p.added.len()), (3, 1, 1), "one line, not the file");
+}
+
+#[test]
+fn undo_refuses_a_file_that_is_not_as_the_fix_left_it_or_cannot_be_rebuilt_exactly() {
+    let p = make_patch(BROKEN, FIXED);
+    let (b, a) = (text_hash(BROKEN), text_hash(FIXED));
+    let edited = format!("{FIXED}# mine\n");
+    assert!(restore(&edited, &p, &b, &a).expect_err("changed").contains("not as the fix left it"));
+    // The hash matches a text whose window is not where the patch says: refused, never guessed.
+    let moved = Patch { start: 9, ..p.clone() };
+    assert!(restore(FIXED, &moved, &b, &a).expect_err("moved").contains("not where"));
+    let wrong = Patch { start: 0, added: vec!["name: Weekly PR digest".into()], removed: vec!["name: other".into()] };
+    assert!(restore(FIXED, &wrong, &b, &a).expect_err("inexact").contains("rebuilt exactly"));
 }

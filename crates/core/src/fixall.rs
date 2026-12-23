@@ -31,6 +31,9 @@ pub enum Left {
     Held,
     /// It narrows, but has its own click and list (Tighten…).
     OwnClick,
+    /// An automation whose file does not load has not been running: fixing it makes it run again, which is not a
+    /// narrowing, so it is Fix…'s own click.
+    WouldRun,
 }
 
 impl Left {
@@ -42,8 +45,61 @@ impl Left {
             Left::Remote => "Remote pack",
             Left::Held => "Held",
             Left::OwnClick => "Its own click",
+            Left::WouldRun => "Would start running",
         }
     }
+}
+
+/// The hash of a file's text, as Undo and the journal compare it.
+pub fn text_hash(text: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a fix changed, as one window of lines: the lines `removed` at `start` (0-based) became `added`. This is all Undo
+/// keeps of a file (with the hash before and after), so the journal is as large as the change and never the file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Patch {
+    pub start: usize,
+    pub removed: Vec<String>,
+    pub added: Vec<String>,
+}
+
+/// The window of lines in which `old` and `new` differ.
+pub fn make_patch(old: &str, new: &str) -> Patch {
+    let (a, b) = (deffix::lines(old), deffix::lines(new));
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
+    Patch {
+        start: pre,
+        removed: a[pre..a.len() - suf].iter().map(|l| (*l).to_string()).collect(),
+        added: b[pre..b.len() - suf].iter().map(|l| (*l).to_string()).collect(),
+    }
+}
+
+/// The text before a fix, rebuilt from the text it left: only when `current` hashes to `after_hash`, only when the
+/// window still holds what the fix added, and only when the result hashes to `before_hash`: exact, or refused.
+pub fn restore(current: &str, patch: &Patch, before_hash: &str, after_hash: &str) -> Result<String, String> {
+    if text_hash(current) != after_hash {
+        return Err("the file is not as the fix left it".into());
+    }
+    let lines = deffix::lines(current);
+    let end = patch.start + patch.added.len();
+    if end > lines.len() || lines[patch.start..end].iter().zip(&patch.added).any(|(a, b)| *a != b.as_str()) {
+        return Err("the fixed lines are not where the fix put them".into());
+    }
+    let mut out: Vec<&str> = lines[..patch.start].to_vec();
+    out.extend(patch.removed.iter().map(String::as_str));
+    out.extend_from_slice(&lines[end..]);
+    let nl = if current.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut text = out.join(nl);
+    if current.ends_with('\n') {
+        text.push_str(nl);
+    }
+    if text_hash(&text) != before_hash {
+        return Err("the text before the fix cannot be rebuilt exactly".into());
+    }
+    Ok(text)
 }
 
 /// A fix that is not safe: which kind of "left out" it is, and why in words.

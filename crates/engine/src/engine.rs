@@ -959,6 +959,11 @@ impl Engine {
         if skips > 0 {
             tracing::warn!("{skips} skip(s) were being written when Hangar stopped; settled from the files");
         }
+        // Before the suggestions: a level fix finished here takes its own suggestions from `applying` to `applied`.
+        let fixed = self.settle_pending_batch_fixes().await;
+        if fixed > 0 {
+            tracing::warn!("{fixed} fix(es) of Fix all safe were being written when Hangar stopped; settled from the files");
+        }
         let tuned = self.settle_applying_suggestions().await;
         if tuned > 0 {
             tracing::warn!("{tuned} suggested setting(s) were being written when Hangar stopped; settled from the files");

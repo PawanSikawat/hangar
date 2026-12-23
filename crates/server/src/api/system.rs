@@ -289,7 +289,8 @@ pub struct FixApply {
     fix_id: Option<String>,
 }
 
-/// Fix all safe (#74): what it would apply now, and what stays out. Reads only.
+/// Fix all safe (#74): what it would apply now, and what stays out. Writes nothing to a definition; judging the pending
+/// grant suggestions again can mark one stale, as every list of them does.
 pub async fn fix_all(State(e): State<Engine>) -> ApiResult<hangar_engine::fixall::SafeFixes> {
     Ok(Json(e.safe_fixes().await?))
 }
@@ -300,6 +301,7 @@ pub async fn fix_all_preview(State(e): State<Engine>) -> ApiResult<hangar_engine
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FixAllApply {
     fixes: Vec<hangar_engine::fixall::Pick>,
 }
@@ -310,6 +312,7 @@ pub async fn fix_all_apply(State(e): State<Engine>, Json(b): Json<FixAllApply>) 
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FixAllUndo {
     batch: String,
     /// One fix of the batch, or all of it.

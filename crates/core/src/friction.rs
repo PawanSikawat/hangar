@@ -132,6 +132,8 @@ str_enum! {
         /// A Fix all safe batch was applied (#74): `count` how many fixes went in, `flag` whether every one the preview
         /// showed did.
         FixAllApplied => "fixall.applied",
+        /// A fix of a Fix all safe batch was refused (#74): `element` why (`stale`, `no_load`, `unsafe`, `gone`, `failed`).
+        FixAllRefused => "fixall.refused",
         /// The Change… box was opened on an automation (#83): `entity` is the flow's id, which the other steps share.
         ChangeOpened => "change.opened",
         /// A change was proposed (#83): `entity` the flow, `count` how many of its changes widen what the automation may do.
@@ -841,6 +843,8 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         }
     }
     let refused_for = |why: &str| of_kind(Kind::ChangeRefused).filter(|e| e.element.as_ref().is_some_and(|t| t.as_str() == why)).count();
+    let fixall_refused_for =
+        |why: &str| of_kind(Kind::FixAllRefused).filter(|e| e.element.as_ref().is_some_and(|t| t.as_str() == why)).count();
     let change_sum = |k: Kind| of_kind(k).map(|e| e.count.unwrap_or(0) as usize).sum::<usize>();
     let saved = first(Kind::NewSaved);
     let after_saved = |k: Kind| {
@@ -1132,6 +1136,9 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
             Some(count_of(Kind::FixAllApplied)),
         ),
         tally("fixall.fixes", "Fix all safe", "Fixes applied together", change_sum(Kind::FixAllApplied), None),
+        tally("fixall.refused", "Fix all safe", "Fixes refused", count_of(Kind::FixAllRefused), None),
+        tally("fixall.refused_stale", "Fix all safe", "Fixes refused: the file changed", fixall_refused_for("stale"), None),
+        tally("fixall.refused_no_load", "Fix all safe", "Fixes refused: it would not load", fixall_refused_for("no_load"), None),
         tally("change.opened", "Change…", "Change… opened", count_of(Kind::ChangeOpened), None),
         tally("change.applied", "Change…", "Change… applied", count_of(Kind::ChangeApplied), Some(count_of(Kind::ChangeOpened))),
         tally(
@@ -1923,6 +1930,15 @@ mod tests {
         assert_eq!((t("fixall.opened").n, t("fixall.applied").n, t("fixall.applied").of), (3, 2, Some(3)));
         assert_eq!((t("fixall.whole").n, t("fixall.whole").of), (1, Some(2)));
         assert_eq!(t("fixall.fixes").n, 6);
+        let refused = |why: &str| {
+            let mut e = ev(Kind::FixAllRefused, 1);
+            e.element = Some(tag(why));
+            e
+        };
+        let s = summarise(&[refused("stale"), refused("stale"), refused("no_load"), refused("gone")], at(5));
+        let t = |k: &str| tally_of(&s, k);
+        assert_eq!((t("fixall.refused").n, t("fixall.refused_stale").n, t("fixall.refused_no_load").n), (4, 2, 1));
+        assert!(!Kind::FixAllRefused.from_page());
         assert!(!Kind::FixAllOpened.from_page() && !Kind::FixAllApplied.from_page(), "only Hangar says it, never the page");
         assert_eq!(Kind::FixAllOpened.as_str(), "fixall.opened");
     }

@@ -12,7 +12,10 @@ fn a_fix_names_whom_it_is_about_from_its_file() {
 #[test]
 fn an_audit_detail_says_which_batch_it_was_one_of() {
     let note = BatchNote { batch: "b1".into(), n: 2, of: 4 };
-    let d = with_batch(json!({ "file": "x" }), Some(&note));
-    assert_eq!((d["batch"].as_str(), d["batch_n"].as_u64(), d["batch_of"].as_u64()), (Some("b1"), Some(2), Some(4)));
-    assert_eq!(with_batch(json!({ "file": "x" }), None), json!({ "file": "x" }));
+    let d = with_batch(json!({ "file": "x" }), Some(&note), Some("row1"));
+    assert_eq!(
+        (d["batch"].as_str(), d["batch_n"].as_u64(), d["batch_of"].as_u64(), d["fix"].as_str()),
+        (Some("b1"), Some(2), Some(4), Some("row1"))
+    );
+    assert_eq!(with_batch(json!({ "file": "x" }), None, None), json!({ "file": "x" }));
 }

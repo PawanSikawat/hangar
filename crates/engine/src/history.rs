@@ -34,6 +34,8 @@ pub struct HistoryRow {
     pub from: Option<(&'static str, String)>,
     /// How it did, in words, where Hangar measures it; with a tone (`ok`, `bad`).
     pub since: Option<(String, &'static str)>,
+    /// A fix of Fix all safe (#74) that can still be undone from this row: `(batch, fix)`.
+    pub undo: Option<(String, String)>,
 }
 
 /// A page of history.
@@ -115,6 +117,14 @@ impl<S: crate::Scope> Engine<S> {
                 }
             }
         }
+        // A row made by Fix all safe (#74) names its journal row: it can be undone here while that fix is still applied.
+        let fix_ids: Vec<String> = mine
+            .iter()
+            .filter(|(_, e)| matches!(e.action.as_str(), "definition.fixed" | "definition.tuned"))
+            .filter_map(|(_, e)| e.detail.get("fix").and_then(serde_json::Value::as_str).map(String::from))
+            .collect();
+        let fix_states =
+            if fix_ids.is_empty() { Default::default() } else { self.inner.store.batch_fix_states(&fix_ids).await.unwrap_or_default() };
         let rows = mine
             .into_iter()
             .map(|(el, mut e)| {
@@ -135,6 +145,13 @@ impl<S: crate::Scope> Engine<S> {
                     file: core::shown_file(&e),
                     from,
                     since,
+                    undo: e
+                        .detail
+                        .get("fix")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|id| fix_states.get(id))
+                        .filter(|(_, state)| state == "applied")
+                        .and_then(|(batch, _)| e.detail["fix"].as_str().map(|id| (batch.clone(), id.to_string()))),
                 }
             })
             .collect();

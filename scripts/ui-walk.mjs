@@ -3229,70 +3229,126 @@ await step("overview-away-change", async () => {
   await expect(async () => (await api("GET", "/away")).on === false, "the stale change did not switch it back on");
 }, { expected: /409|Conflict/ });
 
-// #74: Fix all safe on Health. Two files that do not load, each with a fix of Hangar's own that changes wording only.
-const fixallNote = "name: Release notes\ndescription: Notes for each release\nsteps:\n  - title: Summarise\n    instructions: Summarise each merged PR: title, author, why it matters.\nlifecycle: single\n";
-const fixallOtherFile = join(home, "automations/walk-other/automation.yaml");
-const fixallOther = "name: Walk other\ndescription: Other: a second file that does not load\nsteps:\n  - title: Read\n    instructions: Read it.\nlifecycle: single\n";
-const fixallBreak = async () => {
-  writeFileSync(notesFile, fixallNote);
-  mkdirSync(dirname(fixallOtherFile), { recursive: true });
-  writeFileSync(fixallOtherFile, fixallOther);
+// #74: Fix all safe on Health. Seeded inside these steps, so they depend on nothing earlier: three knowledge packs and one
+// skill that do not load, each with a fix of Hangar's own that changes wording only (an automation's own file is never in:
+// it would start running), one local pack whose index is behind (a reindex), and a guideline whose file name looks like
+// markup, which must stay text. A level fix needs a pending lowering suggestion, which the demo has exactly one of (the
+// Inbox step above spends it), and no API can make another: engine and API tests cover it.
+const fixallPack = mkdtempSync(join(tmpdir(), "hangar-walk-pack-"));
+writeFileSync(join(fixallPack, "guide.md"), "# Install\nRun the installer.\n");
+const fixallFiles = {
+  [join(home, "knowledge/walk-broken/knowledge.yaml")]: 'name: Walk broken: one\nsources: [{ type: url, url: "https://example.org/walk" }]\n',
+  [join(home, "knowledge/walk-second/knowledge.yaml")]: 'name: Walk second: two\nsources: [{ type: url, url: "https://example.org/walk2" }]\n',
+  [join(home, "automations/pr-digest/skills/walk-skill/SKILL.md")]: "---\nname: Walk skill\ndescription: Sorts: pull requests\n---\nBody\n",
+};
+const fixallXss = join(home, "guidelines", "<img src=x onerror=window.__xss=1>.md");
+const fixallSeed = async () => {
+  for (const [f, text] of Object.entries(fixallFiles)) { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, text); }
+  mkdirSync(join(home, "knowledge/walk-pack"), { recursive: true });
+  writeFileSync(join(home, "knowledge/walk-pack/knowledge.yaml"), `name: Walk pack\nsources: [{ type: dir, path: ${fixallPack} }]\naccess: lookup\n`);
+  writeFileSync(fixallXss, "no front matter here\n");
   await api("POST", "/reload");
   await go("#/health");
-  await b.until("!!document.querySelector('[data-fixall]')");
+  await b.until("!!document.getElementById('fixall-card')");
+};
+const fixallBack = async () => {
+  for (const f of Object.keys(fixallFiles)) rmSync(f, { force: true });
+  rmSync(join(home, "knowledge/walk-pack"), { recursive: true, force: true });
+  rmSync(fixallXss, { force: true });
+  await api("POST", "/reload");
 };
 await step("fixall-page", async () => {
-  await fixallBreak();
-  await expect(() => b.eval("Number(document.querySelector('[data-fixall]').textContent.match(/\\((\\d+)\\)/)?.[1]) >= 2"), "the button with its count");
+  await fixallSeed();
+  await expect(() => b.eval("Number(document.querySelector('[data-fixall]').textContent.match(/\\((\\d+)\\)/)?.[1]) >= 4"), "the button with its count (three definitions and a reindex)");
+  await expect(() => b.eval("document.querySelector('[data-fixall] kbd')?.textContent === '⇧A'"), "the key is shown as Shift+A");
   await expect(() => b.eval("document.getElementById('fixall-card').textContent.includes('What counts as safe')"), "what counts as safe is explained");
+  // The Left out fold names each reason; a file name that looks like markup stays text and runs nothing.
+  await b.eval("document.querySelectorAll('#fixall-card details').forEach((d) => { d.open = true; }); true");
+  await expect(() => b.eval("document.getElementById('fixall-card').textContent.includes('Left out (')"), "the Left out fold");
+  await expect(() => b.eval("!window.__xss && !document.querySelector('#fixall-card img') && document.getElementById('fixall-card').textContent.includes('<img src=x onerror=window.__xss=1>')"), "a markup-looking file name is shown as text");
   await shoot("fixall-page");
 });
 await step("fixall-preview", async () => {
-  await b.eval("document.querySelector('[data-fixall]').click(); true");
+  // Shift+A opens it, and a second click while it is opening opens nothing more.
+  await b.key("A", 8);
   await b.until("document.querySelector('.dialog')?.textContent.includes('No AI tool is asked')");
-  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('\"Summarise each merged PR: title, author, why it matters.\"') && document.querySelector('.dialog').textContent.includes('narrows only')"), "the exact combined change, each fix with its proof");
-  await expect(async () => readFileSync(notesFile, "utf8") === fixallNote && readFileSync(fixallOtherFile, "utf8") === fixallOther, "nothing is written before the confirm");
+  await expect(() => b.eval("document.querySelectorAll('.scrim').length === 1"), "one preview");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('\"Walk broken: one\"') && document.querySelector('.dialog').textContent.includes('wording only') && document.querySelector('.dialog').textContent.includes('neutral')"), "the exact combined change, each fix with its proof");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('appears in the Audit log, not in a History')"), "which fixes are in the Audit log, not a History");
+  await expect(async () => readFileSync(join(home, "knowledge/walk-broken/knowledge.yaml"), "utf8") === fixallFiles[join(home, "knowledge/walk-broken/knowledge.yaml")], "nothing is written before the confirm");
   await shoot("fixall-preview");
 });
 await step("fixall-applied", async () => {
-  await b.click('.dialog [data-act="apply"]');
+  // A double click on Apply sends one request: the second is ignored while the first runs.
+  await b.eval("(() => { const a = document.querySelector('.dialog [data-act=\"apply\"]'); a.click(); a.click(); return true; })()");
   await b.until("document.getElementById('fixall-result')?.textContent.includes('applied')");
-  await expect(async () => readFileSync(notesFile, "utf8").includes('instructions: "Summarise') && readFileSync(fixallOtherFile, "utf8").includes('description: "Other: a second'), "each file is fixed");
+  await expect(async () => readFileSync(join(home, "knowledge/walk-broken/knowledge.yaml"), "utf8").includes('name: "Walk broken: one"') && readFileSync(join(home, "automations/pr-digest/skills/walk-skill/SKILL.md"), "utf8").includes('description: "Sorts: pull requests"'), "each file is fixed");
+  await expect(() => b.eval("document.querySelectorAll('[id=fixall-result]').length === 1 && [...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Undo all'))"), "one batch, and the toast offers Undo all");
+  await expect(() => b.eval("document.getElementById('fixall-result').textContent.includes('ago') && document.getElementById('fixall-result').textContent.includes('nothing to undo: reindex again to go back')"), "its age, and the reindex has nothing to undo");
   await shoot("fixall-applied");
 });
+await step("fixall-history", async () => {
+  // The skill belongs to an automation, so its fix is a row in that automation's History, with Undo.
+  await go("#/automations/pr-digest");
+  await b.until("document.getElementById('history-card')", 8000);
+  await b.eval("document.getElementById('history-card').open = true; true");
+  await b.until("document.querySelector('#history-card [data-fixall-hist]')", 8000);
+  await expect(() => b.eval("document.getElementById('history-card').textContent.includes('in one Fix all safe')"), "the row says which batch it was one of");
+  await shoot("fixall-history");
+  await b.click("#history-card [data-fixall-hist]");
+  await expect(async () => readFileSync(join(home, "automations/pr-digest/skills/walk-skill/SKILL.md"), "utf8") === fixallFiles[join(home, "automations/pr-digest/skills/walk-skill/SKILL.md")], "Undo from the row puts the file back exactly");
+  await b.until("!document.querySelector('#history-card [data-fixall-hist]')", 8000);
+  await shoot("fixall-history-undone");
+});
 await step("fixall-undone", async () => {
+  await go("#/health");
+  await b.until("document.querySelector('[data-fixall-undo-one]')");
+  // One fix on its own, then the rest.
+  await b.eval("document.querySelector('[data-fixall-undo-one]').click(); true");
+  await b.until("document.querySelectorAll('[data-fixall-undo-one]').length === 1", 8000);
   await b.click("[data-fixall-undo]");
   await b.until("document.getElementById('fixall-result')?.textContent.includes('Fix all safe undone')");
-  await expect(async () => readFileSync(notesFile, "utf8") === fixallNote && readFileSync(fixallOtherFile, "utf8") === fixallOther, "Undo puts every file back exactly");
+  await expect(async () => Object.entries(fixallFiles).every(([f, text]) => readFileSync(f, "utf8") === text), "every file is exactly as before");
+  await expect(() => b.eval("document.getElementById('fixall-result').querySelectorAll('tbody tr').length >= 3"), "the batch's own rows are listed after the last Undo");
   await shoot("fixall-undone");
 });
 await step("fixall-partly", async () => {
-  await fixallBreak();
-  await b.eval("document.querySelector('[data-fixall]').click(); true");
+  await fixallSeed();
+  await b.key("A", 8);
   await b.until("document.querySelector('.dialog')?.textContent.includes('No AI tool is asked')");
-  // The file changes after the preview: that fix is refused with nothing written, the other goes on.
-  writeFileSync(notesFile, `${fixallNote}# edited after the preview\n`);
+  // The file changes after the preview: that fix is refused with nothing written, the others go on.
+  const stale = join(home, "knowledge/walk-second/knowledge.yaml");
+  writeFileSync(stale, `${fixallFiles[stale]}# edited after the preview\n`);
   await b.click('.dialog [data-act="apply"]');
   await b.until("document.getElementById('fixall-result')?.textContent.includes('not applied')");
-  await expect(async () => readFileSync(notesFile, "utf8") === `${fixallNote}# edited after the preview\n`, "the stale file was not written");
-  await expect(async () => readFileSync(fixallOtherFile, "utf8").includes('description: "Other: a second'), "the other fix went in");
+  await expect(async () => readFileSync(stale, "utf8") === `${fixallFiles[stale]}# edited after the preview\n`, "the stale file was not written");
   await expect(() => b.eval("document.getElementById('fixall-result').textContent.includes('the file changed since the preview')"), "the reason is named");
+  // A reload still shows the refusal: the server kept it.
+  await go("#/health");
+  await b.until("document.getElementById('fixall-result')?.textContent.includes('not applied')");
   await shoot("fixall-partly");
+  // Undo all keeps a file changed since, and a dialog names it.
+  writeFileSync(join(home, "knowledge/walk-broken/knowledge.yaml"), `${readFileSync(join(home, "knowledge/walk-broken/knowledge.yaml"), "utf8")}# mine\n`);
   await b.click("[data-fixall-undo]");
-  await b.until("!document.querySelector('[data-fixall-undo]')");
-  await expect(async () => readFileSync(fixallOtherFile, "utf8") === fixallOther, "Undo of the one that went in is exact");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('could be put back')");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Walk broken') || document.querySelector('.dialog').textContent.includes('kept')"), "the kept file is named");
+  await shoot("fixall-undo-partly");
+  await b.click('.dialog [data-act="no"]');
+});
+await step("fixall-friction", async () => {
+  await go("#/settings/friction");
+  await b.until("document.body.textContent.includes('Fix all safe')", 8000);
+  await expect(() => b.eval("document.body.textContent.includes('Fixes applied together') && document.body.textContent.includes('Refused')"), "the Fix all safe card, with refusals by why");
+  await shoot("fixall-friction");
 });
 await step("fixall-nothing", async () => {
-  rmSync(dirname(fixallOtherFile), { recursive: true, force: true });
-  writeFileSync(notesFile, fixallNote.replace("Summarise each merged PR: title, author, why it matters.", '"Summarise each merged PR: title, author, why it matters."'));
-  await api("POST", "/reload");
+  await fixallBack();
   await go("#/health");
   await b.until("!!document.getElementById('fixall-card')");
   await expect(() => b.eval("!document.querySelector('[data-fixall]') || document.querySelector('[data-fixall]').disabled"), "no Fix all safe to press");
   await shoot("fixall-nothing");
-  writeFileSync(notesFile, notesOriginal);
-  await api("POST", "/reload");
 });
+
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {

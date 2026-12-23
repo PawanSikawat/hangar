@@ -2,30 +2,36 @@
 //! on one confirm.
 //!
 //! - **What is offered** is worked out from the files and the store on every call, never remembered: Hangar's own
-//!   definition fixes that touch wording only, a connector level lowered to what its runs used, a local knowledge pack
-//!   whose index is behind. Everything else is named apart with why (`hangar_core::fixall`).
+//!   wording fixes of a knowledge pack, skill or guideline that does not load (never an automation's own file: it has
+//!   not been running, so fixing it would start it, which is Fix…'s own click), connector levels lowered to what their
+//!   runs used (a file's levels are one fix), local packs whose index is behind. Everything else is named apart with why
+//!   (`hangar_core::fixall`). Listing can mark a grant suggestion stale: it judges each pending one again first.
 //! - **Applying** is per fix, never all-or-nothing: each fix takes the edits lock, checks the hash of the file the owner
-//!   previewed inside it, proves the fix safe again on the file as it is, writes atomically, reloads, and puts the file
-//!   back if it would not load. A fix that fails any of that writes nothing, is named with why, and the others go on.
-//!   Two fixes in one file are one chained fix.
-//! - **Undo** puts each file back to its exact text, only while it is as the fix left it; one changed since is kept and
-//!   named. A reindex has nothing to undo: indexing again is the way back.
-//! - Every fix keeps its own audit entry (the existing kinds, with the batch it was one of) and History row; the batch
-//!   adds one `health.fix_all` entry holding counts only.
+//!   previewed inside it, proves the fix safe again on the file as it is, and checks it in a private copy of the
+//!   definitions (a dry run) before the live registry is ever reloaded. The journal comes first: a `pending` row with
+//!   the changed lines and the hash before and after is written, then the file, then the row is flipped to `applied`
+//!   (a compare-and-set). A stop in between is settled at startup from the file. A fix that fails any step writes
+//!   nothing, or puts its file back, and is named with why; the others go on.
+//! - **Undo** rebuilds the text before from the journal's changed lines, only while the file hashes to what the fix left;
+//!   one changed since is kept and named. A reindex has nothing to undo: indexing again is the way back.
+//! - Every fix keeps its own audit entry (the existing kinds, with the batch and the journal row it was one of) and its
+//!   History row, from which it can be undone; the batch adds one `health.fix_all` entry holding counts only, and only
+//!   when something was applied.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use hangar_core::change::file_diff;
 use hangar_core::deffix::{self, FileKind};
-use hangar_core::fixall::{self, Left};
+use hangar_core::fixall::{self, Left, make_patch, restore, text_hash};
 use hangar_core::model::new_id;
 use hangar_core::tune::SuggestionStatus;
 use hangar_store::BatchFix;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::definitions::{file_error, read_lf, write_atomic};
+use crate::definitions::{file_error, in_shape, lf_text, write_atomic};
 use crate::fix::{chain, put_back_reason, sha};
 use crate::{Engine, EngineError, Result};
 
@@ -33,6 +39,12 @@ use crate::{Engine, EngineError, Result};
 const MAX_BYTES: u64 = 128 * 1024;
 /// The most fixes one confirm may carry.
 pub const MAX_PICKS: usize = 200;
+/// How many open batches the result card lists.
+const MAX_OPEN: usize = 10;
+/// What a dry run copies of the definitions: at most this many files, each this small, this deep.
+const COPY_FILES: usize = 5000;
+const COPY_BYTES: u64 = 1024 * 1024;
+const COPY_DEPTH: usize = 8;
 
 /// Which batch a fix was one of, for its audit entry.
 #[derive(Debug, Clone)]
@@ -43,12 +55,17 @@ pub(crate) struct BatchNote {
     pub of: usize,
 }
 
-/// `detail` with the batch an entry was one of, when it was one.
-pub(crate) fn with_batch(mut detail: Value, note: Option<&BatchNote>) -> Value {
-    if let (Some(n), Some(o)) = (note, detail.as_object_mut()) {
-        o.insert("batch".into(), json!(n.batch));
-        o.insert("batch_n".into(), json!(n.n));
-        o.insert("batch_of".into(), json!(n.of));
+/// `detail` with the batch and journal row an entry was one of, when it was one.
+pub(crate) fn with_batch(mut detail: Value, note: Option<&BatchNote>, fix: Option<&str>) -> Value {
+    if let Some(o) = detail.as_object_mut() {
+        if let Some(n) = note {
+            o.insert("batch".into(), json!(n.batch));
+            o.insert("batch_n".into(), json!(n.n));
+            o.insert("batch_of".into(), json!(n.of));
+        }
+        if let Some(f) = fix {
+            o.insert("fix".into(), json!(f));
+        }
     }
     detail
 }
@@ -56,7 +73,7 @@ pub(crate) fn with_batch(mut detail: Value, note: Option<&BatchNote>) -> Value {
 /// One fix Fix all safe would make.
 #[derive(Debug, Clone, Serialize)]
 pub struct SafeFix {
-    /// `definition:<file>`, `level:<suggestion id>` or `reindex:<pack>`.
+    /// `definition:<file>`, `level:<suggestion ids, comma-separated>` or `reindex:<pack>`.
     pub id: String,
     /// `definition`, `level` or `reindex`.
     pub kind: &'static str,
@@ -69,8 +86,8 @@ pub struct SafeFix {
     pub diff: Vec<[String; 2]>,
     /// What was checked.
     pub proof: String,
-    /// The automation did not load, so it has not been running: applying makes it live on its trigger again.
-    pub goes_live: bool,
+    /// Whether the fix appears in an automation's History; one for a global skill, guideline or pack is in the Audit log.
+    pub history: bool,
     /// What the owner saw; the apply is refused when it is no longer so.
     pub hash: String,
 }
@@ -95,11 +112,11 @@ fn left_out(what: impl Into<String>, kind: Left, why: impl Into<String>, link: O
 pub struct SafeFixes {
     pub fixes: Vec<SafeFix>,
     pub left_out: Vec<LeftOut>,
-    /// The newest batch that still has something to undo.
-    pub last: Option<BatchView>,
+    /// Every batch that still has a file fix to undo, newest first.
+    pub batches: Vec<BatchView>,
 }
 
-/// One applied fix, as the result shows it.
+/// One fix of a batch, as the result shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchRow {
     pub id: String,
@@ -107,8 +124,12 @@ pub struct BatchRow {
     pub who: String,
     pub words: String,
     pub file: Option<String>,
-    /// `applied` or `reverted`.
+    /// `applied`, `reverted` or `refused`.
     pub state: String,
+    /// Why a refused fix was refused.
+    pub why: Option<String>,
+    /// What Undo would do that the owner should know ("widens github again to write").
+    pub note: Option<String>,
 }
 
 /// A batch that was applied.
@@ -121,6 +142,7 @@ pub struct BatchView {
 
 /// One fix the owner confirmed, with the hash of what they saw.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pick {
     pub id: String,
     pub hash: String,
@@ -137,18 +159,20 @@ pub struct Outcome {
     pub applied: bool,
     /// `stale`, `no_load`, `unsafe`, `gone` or `failed`, when it was not applied.
     pub refusal: Option<&'static str>,
+    /// Why it was refused, or what the owner should know about a fix that did go in.
     pub why: Option<String>,
 }
 
 /// What an apply did.
 #[derive(Debug, Clone, Serialize)]
 pub struct Applied {
+    /// The batch's id; empty when nothing was applied (then nothing was recorded).
     pub batch: String,
     pub results: Vec<Outcome>,
     pub applied: usize,
     pub refused: usize,
     pub left_out: usize,
-    pub last: Option<BatchView>,
+    pub batches: Vec<BatchView>,
 }
 
 /// How one fix's Undo went.
@@ -167,7 +191,9 @@ pub struct Undone {
     pub results: Vec<UndoOutcome>,
     pub undone: usize,
     pub kept: usize,
-    pub last: Option<BatchView>,
+    /// The batch as it is now, every row with its state, open or not.
+    pub batch: BatchView,
+    pub batches: Vec<BatchView>,
 }
 
 /// Why a fix was not applied.
@@ -190,6 +216,12 @@ impl From<EngineError> for Refusal {
     }
 }
 
+/// A fix that went in, and what the owner should know about it (it could not be recorded at once, or put back).
+struct Done {
+    fix: BatchFix,
+    note: Option<String>,
+}
+
 /// The automation or pack a definition file is about.
 fn who_of(file: &str) -> String {
     let parts: Vec<&str> = file.split('/').collect();
@@ -202,9 +234,12 @@ fn who_of(file: &str) -> String {
 
 /// Hangar's own fixes in words, as one sentence start: "Quote the value on line 9, then rename …".
 fn fix_words(done: &[hangar_core::yaml_fix::Fix]) -> String {
-    let w = done.iter().map(|f| f.what.clone()).collect::<Vec<_>>().join(", then ");
+    upper_first(&done.iter().map(|f| f.what.clone()).collect::<Vec<_>>().join(", then "))
+}
+
+fn upper_first(w: &str) -> String {
     let mut c = w.chars();
-    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or(w)
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
 /// `words` read in the middle of a sentence ("Fix undone: quote the value …").
@@ -213,7 +248,7 @@ fn lower_first(words: &str) -> String {
     c.next().map(|f| f.to_lowercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-fn read_text(path: &std::path::Path, rel: &str) -> Result<String> {
+fn read_text(path: &Path, rel: &str) -> Result<String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| file_error(rel, e))?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return Err(EngineError::Invalid(format!("{rel} is not a plain file of a size Hangar fixes in a batch")));
@@ -221,9 +256,49 @@ fn read_text(path: &std::path::Path, rel: &str) -> Result<String> {
     std::fs::read_to_string(path).map_err(|e| file_error(rel, e))
 }
 
+/// The definition files of `from` (yaml and Markdown only), copied into `to`.
+fn copy_tree(from: &Path, to: &Path, depth: usize, count: &mut usize) -> std::io::Result<()> {
+    if depth > COPY_DEPTH || !from.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        let name = entry.file_name();
+        if meta.is_dir() {
+            copy_tree(&entry.path(), &to.join(&name), depth + 1, count)?;
+        } else if meta.is_file()
+            && meta.len() <= COPY_BYTES
+            && matches!(Path::new(&name).extension().and_then(|e| e.to_str()), Some("yaml" | "yml" | "md"))
+        {
+            *count += 1;
+            if *count > COPY_FILES {
+                return Err(std::io::Error::other("too many definition files"));
+            }
+            std::fs::copy(entry.path(), to.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Why a file would still have a problem, or lose something that loaded, with `after` in place of what is loaded.
+fn judge_after(kind: FileKind, rel: &str, key: &str, before: &hangar_core::Registry, after: &hangar_core::Registry) -> Option<String> {
+    put_back_reason(kind, rel, key, before, after)
+        .or_else(|| after.problems.iter().find(|q| q.file == rel).map(|q| format!("the file would still have a problem: {}", q.message)))
+}
+
 impl Engine {
-    async fn is_held(&self, automation: &str) -> bool {
-        self.inner.store.trigger_state(automation).await.ok().is_some_and(|s| s.tripped_by.is_some())
+    /// Why an automation may not be changed now: held after a possible prompt injection, or its hold state cannot be
+    /// read (fails closed). `None` when it is free.
+    async fn hold_reason(&self, automation: &str) -> Option<String> {
+        match self.inner.store.trigger_state(automation).await {
+            Ok(s) if s.tripped_by.is_some() => {
+                Some(format!("{automation} is held after a possible prompt injection: nothing is changed on it"))
+            }
+            Ok(_) => None,
+            Err(_) => Some(format!("could not check its hold state ({automation}): nothing is changed on it")),
+        }
     }
 
     /// The home-relative file's automation, when it belongs to one.
@@ -231,14 +306,66 @@ impl Engine {
         hangar_core::history::file_owner(file).and_then(|e| e.strip_prefix("automation:").map(str::to_string))
     }
 
-    /// Every fix Fix all safe would make now, and what stays out.
+    /// The definitions as they would be with `rel` holding `text`, loaded from a private copy: nothing live changes.
+    fn dry_load(&self, rel: &str, text: &str) -> Result<hangar_core::Registry> {
+        let tmp = tempfile::tempdir().map_err(|e| EngineError::Io(e.to_string()))?;
+        let root = self.layout().root();
+        let mut count = 0;
+        let io = |e: std::io::Error| EngineError::Io(format!("a private copy of the definitions: {e}"));
+        for name in [
+            hangar_core::layout::SETTINGS_FILE,
+            hangar_core::layout::CONNECTORS_FILE,
+            hangar_core::layout::ACTIONS_FILE,
+            hangar_core::profile::PROFILE_FILE,
+        ] {
+            let from = root.join(name);
+            if std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
+                std::fs::copy(&from, tmp.path().join(name)).map_err(io)?;
+            }
+        }
+        for dir in [
+            hangar_core::layout::AUTOMATIONS_DIR,
+            hangar_core::layout::SKILLS_DIR,
+            hangar_core::layout::GUIDELINES_DIR,
+            hangar_core::layout::KNOWLEDGE_DIR,
+        ] {
+            copy_tree(&root.join(dir), &tmp.path().join(dir), 0, &mut count).map_err(io)?;
+        }
+        let target = tmp.path().join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(io)?;
+        }
+        std::fs::write(&target, text).map_err(io)?;
+        Ok(hangar_core::Registry::load(tmp.path()))
+    }
+
+    /// Whether `fixed` in place of `rel` would load whole and start nothing running, judged in a dry run.
+    fn judge_definition(&self, kind: FileKind, rel: &str, key: &str, fixed: &str) -> std::result::Result<(), (Left, String)> {
+        let before = self.registry();
+        let dry = self.dry_load(rel, fixed).map_err(|e| (Left::OwnClick, format!("it could not be checked first: {e}")))?;
+        if let Some(why) = judge_after(kind, rel, key, &before, &dry) {
+            return Err((Left::OwnClick, why));
+        }
+        if let Some(id) = dry.automations.keys().find(|id| !before.automations.contains_key(*id)) {
+            return Err((
+                Left::WouldRun,
+                format!(
+                    "it would start {id} running again: it has not been running while a file it links did not load, so that is for you to decide; use Fix… on it"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every fix Fix all safe would make now, and what stays out. Judging the pending grant suggestions again can mark
+    /// one stale, so this is a read with that one side effect.
     pub async fn safe_fixes(&self) -> Result<SafeFixes> {
         let (mut fixes, mut left) = (Vec::new(), Vec::new());
         self.definition_candidates(&mut fixes, &mut left).await;
         self.level_candidates(&mut fixes, &mut left).await?;
         self.reindex_candidates(&mut fixes, &mut left).await;
         self.knowledge_notes(&mut left);
-        Ok(SafeFixes { fixes, left_out: left, last: self.last_batch().await? })
+        Ok(SafeFixes { fixes, left_out: left, batches: self.open_batch_views().await? })
     }
 
     async fn definition_candidates(&self, fixes: &mut Vec<SafeFix>, left: &mut Vec<LeftOut>) {
@@ -253,17 +380,6 @@ impl Engine {
             let Ok((path, _, _)) = self.fix_target(&p.file, &key) else { continue };
             let what = format!("{} does not load", p.file);
             let who = who_of(&p.file);
-            if let Some(a) = Self::automation_of_file(&p.file).filter(|_| kind == FileKind::Automation) {
-                if self.is_held(&a).await {
-                    left.push(left_out(
-                        what,
-                        Left::Held,
-                        format!("{a} is held after a possible prompt injection: nothing is changed on it."),
-                        None,
-                    ));
-                    continue;
-                }
-            }
             let Ok(text) = read_text(&path, &p.file) else {
                 left.push(left_out(
                     what,
@@ -295,6 +411,29 @@ impl Engine {
                 left.push(left_out(what, kind, why, None));
                 continue;
             }
+            // An automation's own file has not been running while it did not load: fixing it would start it.
+            if kind == FileKind::Automation {
+                left.push(left_out(
+                    what,
+                    Left::WouldRun,
+                    format!("it would start {who} running again: it has not been running, so that is for you to decide; use Fix… on it."),
+                    Some(format!("#/automations/{who}")),
+                ));
+                continue;
+            }
+            let owner = Self::automation_of_file(&p.file);
+            if let Some(why) = match &owner {
+                Some(a) => self.hold_reason(a).await,
+                None => None,
+            } {
+                left.push(left_out(what, Left::Held, format!("{why}."), None));
+                continue;
+            }
+            if let Err((kind, why)) = self.judge_definition(kind, &p.file, &key, &fixed) {
+                let link = owner.as_ref().map(|a| format!("#/automations/{a}"));
+                left.push(left_out(what, kind, format!("{why}."), link));
+                continue;
+            }
             let (old_l, new_l) = (deffix::lines(&text), deffix::lines(&fixed));
             let mut diff = Vec::new();
             for f in &done {
@@ -303,61 +442,72 @@ impl Engine {
                 diff.push(["+".to_string(), f.after.clone()]);
             }
             let n = (0..old_l.len()).filter(|&i| old_l[i] != new_l[i]).count();
-            let live = kind == FileKind::Automation;
             fixes.push(SafeFix {
                 id: format!("definition:{}", p.file),
                 kind: "definition",
-                who: who.clone(),
+                who,
                 file: Some(p.file.clone()),
                 words: fix_words(&done),
                 reason: format!(
-                    "Hangar's own fix makes the file load. It changes {n} line{} of wording and nothing a run may do.{}",
-                    if n == 1 { "" } else { "s" },
-                    if live {
-                        format!(" {who} has not been running while its file did not load: it runs again on its trigger.")
-                    } else {
-                        String::new()
-                    }
+                    "Hangar's own fix makes the file load. It changes {n} line{} of wording and nothing a run may do; no automation starts running because of it.",
+                    if n == 1 { "" } else { "s" }
                 ),
                 diff,
                 proof: "wording only".into(),
-                goes_live: live,
+                history: owner.is_some(),
                 hash: sha(&text),
             });
         }
     }
 
+    /// The pending connector-level suggestions of one automation as one fix: its levels are one file, one write.
     async fn level_candidates(&self, fixes: &mut Vec<SafeFix>, left: &mut Vec<LeftOut>) -> Result<()> {
         let pending = self.suggestions(None, &[SuggestionStatus::Pending]).await?;
+        let mut groups: BTreeMap<String, Vec<hangar_core::tune::Suggestion>> = BTreeMap::new();
         for v in pending {
-            let s = v.suggestion;
-            let Some(connector) = crate::cap_tune::connector_of(&s).map(str::to_string) else { continue };
+            if crate::cap_tune::connector_of(&v.suggestion).is_some() {
+                groups.entry(v.suggestion.automation_id.clone()).or_default().push(v.suggestion);
+            }
+        }
+        for (automation, mut group) in groups {
+            group.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
             let reg = self.registry();
-            let Some(a) = reg.automations.get(&s.automation_id) else { continue };
+            let Some(a) = reg.automations.get(&automation) else { continue };
             let path = a.dir.join(hangar_core::layout::AUTOMATION_FILE);
             let rel = self.layout().relative(&path);
-            let what = format!("Lower {connector} on {} from {} to {}", a.spec.name, s.from, s.to);
             // A held automation's suggestions are judged stale before they get here (`suggestions`), so none is listed.
-            let Ok(original) = read_lf(&path, &rel) else { continue };
-            let Ok(edited) = crate::cap_tune::rewrite(&connector, &original, &s.from, &s.to, &rel) else { continue };
-            if let Err((kind, why)) = fixall::level_safe(&original, &edited) {
+            let Ok(raw) = read_text(&path, &rel) else { continue };
+            let Ok((lf, shape)) = lf_text(&rel, &raw) else { continue };
+            let Some((edited, used)) = lower_all(&group, &lf, &rel) else { continue };
+            let what = format!("Lower {} on {}", words_of_levels(&used), a.spec.name);
+            if let Err((kind, why)) = fixall::level_safe(&lf, &edited) {
                 left.push(left_out(what, kind, why, None));
                 continue;
             }
+            let Ok(after) = in_shape(&rel, &edited, shape) else { continue };
+            let ids: Vec<&str> = used.iter().map(|s| s.id.as_str()).collect();
             fixes.push(SafeFix {
-                id: format!("level:{}", s.id),
+                id: format!("level:{}", ids.join(",")),
                 kind: "level",
-                who: s.automation_id.clone(),
+                who: automation.clone(),
                 file: Some(rel.clone()),
-                words: format!("Lower {connector} from {} to {}", s.from, s.to),
+                words: upper_first(&format!("lower {}", words_of_levels(&used))),
                 reason: format!(
-                    "Its runs never used more than {} of {connector} ({} runs looked at). One step down; nothing else in the file changes.",
-                    s.to, s.runs
+                    "{} One step down each; nothing else in the file changes.",
+                    used.iter()
+                        .map(|s| format!(
+                            "Its runs never used more than {} of {} ({} runs looked at).",
+                            s.to,
+                            crate::cap_tune::connector_of(s).unwrap_or_default(),
+                            s.runs
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 ),
-                diff: file_diff(&rel, Some(&original), &edited),
-                proof: format!("narrowing: connector level {} → {}", s.from, s.to),
-                goes_live: false,
-                hash: sha(&original),
+                diff: file_diff(&rel, Some(&raw), &after),
+                proof: format!("narrowing: {}", used.iter().map(|s| format!("{} → {}", s.from, s.to)).collect::<Vec<_>>().join(", ")),
+                history: true,
+                hash: sha(&raw),
             });
         }
         Ok(())
@@ -401,7 +551,7 @@ impl Engine {
                 reason: "Its files changed since it was last indexed. Hangar rebuilds the search index from the pack's own local files; it fetches nothing and changes no definition file.".into(),
                 diff: vec![],
                 proof: "no definition file changes".into(),
-                goes_live: false,
+                history: false,
                 hash,
             });
         }
@@ -431,20 +581,38 @@ impl Engine {
         }
     }
 
-    /// The newest batch that still has something to undo, with each fix's state.
-    pub async fn last_batch(&self) -> Result<Option<BatchView>> {
-        let Some(id) = self.inner.store.last_open_batch().await? else { return Ok(None) };
-        self.batch_view(&id).await.map(Some)
+    /// Every batch that still has a file fix to undo (at most [`MAX_OPEN`]), newest first.
+    async fn open_batch_views(&self) -> Result<Vec<BatchView>> {
+        let mut out = Vec::new();
+        for id in self.inner.store.open_batches(MAX_OPEN).await? {
+            out.push(self.batch_view(&id).await?);
+        }
+        Ok(out)
     }
 
     async fn batch_view(&self, batch: &str) -> Result<BatchView> {
         let rows = self.inner.store.batch_fixes(batch).await?;
-        let at = rows.first().map_or_else(|| self.now(), |r| r.applied_at);
-        let fixes = rows
-            .into_iter()
-            .map(|r| BatchRow { id: r.id, kind: r.kind, who: r.subject, words: r.words, file: r.file, state: r.state })
-            .collect();
+        let at = rows.iter().map(|r| r.applied_at).min().unwrap_or_else(|| self.now());
+        let mut fixes = Vec::new();
+        for r in rows {
+            let note = self.undo_note(&r).await;
+            fixes.push(BatchRow { id: r.id, kind: r.kind, who: r.subject, words: r.words, file: r.file, state: r.state, why: r.why, note });
+        }
         Ok(BatchView { batch: batch.to_string(), at, fixes })
+    }
+
+    /// What Undo of a level fix does to the grant: it widens it again.
+    async fn undo_note(&self, f: &BatchFix) -> Option<String> {
+        if f.kind != "level" || f.state != "applied" {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for sid in &f.suggestions {
+            if let Ok(s) = self.inner.store.get_suggestion(sid).await {
+                parts.push(format!("{} again to {}", crate::cap_tune::connector_of(&s).unwrap_or_default(), s.from));
+            }
+        }
+        (!parts.is_empty()).then(|| format!("Undo widens {}", parts.join(", ")))
     }
 
     /// The preview the owner is about to confirm: the same list, and the opening counted for the friction log.
@@ -453,8 +621,9 @@ impl Engine {
         self.safe_fixes().await
     }
 
-    /// Apply the fixes the owner confirmed (`picks`: what they saw), one at a time. Nothing is applied that is not
-    /// proved safe again on the file as it is now; a fix that is stale or would not load writes nothing and is named.
+    /// Apply the fixes the owner confirmed (`picks`: what they saw), one at a time. Nothing is applied that is not proved
+    /// safe again on the file as it is now; a fix that is stale or would not load writes nothing and is named. A batch
+    /// in which nothing was applied is not recorded (no audit entry, no friction event of success, no rows).
     pub async fn apply_safe_fixes(&self, picks: &[Pick]) -> Result<Applied> {
         if picks.is_empty() {
             return Err(EngineError::Invalid("no fix was confirmed".into()));
@@ -479,28 +648,30 @@ impl Engine {
                 _ => refuse("gone", "this is not a fix Hangar knows"),
             };
             match done {
-                Ok(f) => {
+                Ok(d) => {
                     applied += 1;
                     results.push(Outcome {
                         id: p.id.clone(),
-                        fix: Some(f.id),
-                        words: f.words,
-                        who: f.subject,
+                        fix: Some(d.fix.id),
+                        words: d.fix.words,
+                        who: d.fix.subject,
                         applied: true,
                         refusal: None,
-                        why: None,
+                        why: d.note,
                     });
                 }
                 Err(r) => {
                     let (words, who) = match kind {
                         "definition" => (format!("Fix {rest}"), who_of(rest)),
                         "level" => {
-                            let who = self.inner.store.get_suggestion(rest).await.map(|s| s.automation_id).unwrap_or_default();
+                            let first = rest.split(',').next().unwrap_or_default();
+                            let who = self.inner.store.get_suggestion(first).await.map(|s| s.automation_id).unwrap_or_default();
                             ("Lower a connector level".to_string(), who)
                         }
                         "reindex" => (format!("Reindex {rest}"), rest.to_string()),
                         _ => (p.id.clone(), String::new()),
                     };
+                    self.friction(hangar_core::friction::Kind::FixAllRefused, |e| e.element = crate::friction::tag(r.kind));
                     results.push(Outcome {
                         id: p.id.clone(),
                         fix: None,
@@ -514,6 +685,33 @@ impl Engine {
             }
         }
         let refused = results.len() - applied;
+        if applied == 0 {
+            return Ok(Applied { batch: String::new(), results, applied, refused, left_out: 0, batches: self.open_batch_views().await? });
+        }
+        // The refusals are kept beside what went in, so the batch reads the same after a reload.
+        for (i, r) in results.iter().enumerate().filter(|(_, r)| !r.applied) {
+            let kind = r.id.split_once(':').map_or("definition", |(k, _)| k);
+            let row = BatchFix {
+                id: new_id(),
+                batch: batch.clone(),
+                seq: u32::try_from(i + 1).unwrap_or(u32::MAX),
+                kind: kind.to_string(),
+                subject: r.who.clone(),
+                file: None,
+                words: r.words.clone(),
+                suggestions: vec![],
+                patch: None,
+                before_hash: None,
+                after_hash: None,
+                state: "refused".into(),
+                why: r.why.clone(),
+                applied_at: self.now(),
+                reverted_at: None,
+            };
+            if let Err(e) = self.inner.store.add_batch_fix(row).await {
+                tracing::warn!("could not keep a refused fix of a Fix all safe batch: {e}");
+            }
+        }
         let left_out = self.safe_fixes().await.map(|s| s.left_out.len()).unwrap_or(0);
         self.audit(
             "me",
@@ -527,16 +725,94 @@ impl Engine {
             e.flag = Some(refused == 0);
         });
         self.inner.bus.publish("health", None);
-        Ok(Applied { batch, results, applied, refused, left_out, last: self.last_batch().await? })
+        Ok(Applied { batch, results, applied, refused, left_out, batches: self.open_batch_views().await? })
     }
 
-    async fn record(&self, note: &BatchNote, f: BatchFix) -> std::result::Result<BatchFix, Refusal> {
-        let f = BatchFix { batch: note.batch.clone(), seq: u32::try_from(note.n).unwrap_or(u32::MAX), ..f };
-        self.inner.store.add_batch_fix(f.clone()).await.map_err(|e| Refusal { kind: "failed", why: e.to_string() })?;
-        Ok(f)
+    /// A journal row for a fix about to be written, `pending`.
+    #[allow(clippy::too_many_arguments)]
+    fn journal(
+        &self,
+        note: &BatchNote,
+        kind: &str,
+        subject: &str,
+        file: &str,
+        words: String,
+        suggestions: Vec<String>,
+        before: &str,
+        after: &str,
+    ) -> BatchFix {
+        BatchFix {
+            id: new_id(),
+            batch: note.batch.clone(),
+            seq: u32::try_from(note.n).unwrap_or(u32::MAX),
+            kind: kind.into(),
+            subject: subject.into(),
+            file: Some(file.into()),
+            words,
+            suggestions,
+            patch: Some(make_patch(before, after)),
+            before_hash: Some(text_hash(before)),
+            after_hash: Some(text_hash(after)),
+            state: "pending".into(),
+            why: None,
+            applied_at: self.now(),
+            reverted_at: None,
+        }
     }
 
-    async fn apply_definition(&self, file: &str, hash: &str, note: &BatchNote) -> std::result::Result<BatchFix, Refusal> {
+    /// Journal, write and judge one file edit; the caller holds the edits lock and has proved the edit safe. The journal
+    /// row is written first (`pending`), then the file, then the real registry is reloaded and judged by `judge`; a file
+    /// that fails is put back and its row dropped. When it cannot be put back the file stays changed and the outcome
+    /// says so (the fix is reported as made, never as "not applied"). The row is flipped to `applied` by the caller.
+    async fn write_journalled(
+        &self,
+        row: BatchFix,
+        path: &Path,
+        rel: &str,
+        before: &str,
+        after: &str,
+        judge: impl FnOnce(&hangar_core::Registry, &hangar_core::Registry) -> Option<String>,
+    ) -> std::result::Result<(BatchFix, Option<String>), Refusal> {
+        if let Err(e) = self.inner.store.add_batch_fix(row.clone()).await {
+            return refuse("failed", format!("it could not be journalled ({e}): nothing was written"));
+        }
+        let drop_row = || async { self.inner.store.drop_pending_batch_fix(&row.id).await };
+        let regs_before = self.registry();
+        if let Err(e) = write_atomic(path, after, before) {
+            let _ = drop_row().await;
+            return Err(Refusal::from(file_error(rel, e)));
+        }
+        let regs_after = self.reload();
+        let Some(why) = judge(&regs_before, &regs_after) else { return Ok((row, None)) };
+        match write_atomic(path, before, after) {
+            Ok(()) => {
+                self.reload();
+                let _ = drop_row().await;
+                refuse("no_load", format!("{rel} was put back: {why}. Nothing was changed."))
+            }
+            Err(e) => {
+                self.reload();
+                Ok((
+                    row,
+                    Some(format!(
+                        "{rel} would not load ({why}) and could not be put back ({e}): it is left as fixed; undo it or restore it by hand"
+                    )),
+                ))
+            }
+        }
+    }
+
+    /// Flip a journalled fix to `applied`; a failure leaves it `pending` for the next start to settle, and says so.
+    async fn finish_row(&self, id: &str) -> Option<String> {
+        match self.inner.store.move_batch_fix(id, "pending", "applied").await {
+            Ok(true) => None,
+            Ok(false) | Err(_) => {
+                Some("it was made but could not be recorded at once: Hangar finishes recording it at its next start".into())
+            }
+        }
+    }
+
+    async fn apply_definition(&self, file: &str, hash: &str, note: &BatchNote) -> std::result::Result<Done, Refusal> {
         let _one_at_a_time = self.inner.edits.lock().await;
         let reg = self.registry();
         let Some(p) = reg.problems.iter().find(|p| p.file == file) else {
@@ -548,9 +824,12 @@ impl Engine {
         if sha(&text) != hash {
             return refuse("stale", "the file changed since the preview: nothing was written");
         }
-        if let Some(a) = Self::automation_of_file(file).filter(|_| kind == FileKind::Automation) {
-            if self.is_held(&a).await {
-                return refuse("unsafe", format!("{a} is held: nothing is changed on it"));
+        if kind == FileKind::Automation {
+            return refuse("unsafe", "an automation's own file would start it running again: use Fix… on it");
+        }
+        if let Some(a) = Self::automation_of_file(file) {
+            if let Some(why) = self.hold_reason(&a).await {
+                return refuse("unsafe", why);
             }
         }
         let (fixed, done, rest) = chain(kind, &text);
@@ -563,19 +842,13 @@ impl Engine {
         if let Err((_, why)) = fixall::definition_safe(kind, &text, &fixed) {
             return refuse("unsafe", why);
         }
-        let before = self.registry();
-        write_atomic(&path, &fixed, &text).map_err(|e| file_error(file, e))?;
-        let after = self.reload();
-        // Unlike Fix… (which keeps a fix that leaves another problem), a batch keeps only a file that loads whole.
-        let still =
-            || after.problems.iter().find(|q| q.file == file).map(|q| format!("the file would still have a problem: {}", q.message));
-        if let Some(why) = put_back_reason(kind, file, &key, &before, &after).or_else(still) {
-            write_atomic(&path, &text, &fixed).map_err(|e| file_error(file, e))?;
-            self.reload();
-            return refuse("no_load", format!("{file} was put back: {why}. Nothing was changed."));
+        // The dry run comes before anything live is touched: the registry is reloaded only for a fix that passed it.
+        if let Err((_, why)) = self.judge_definition(kind, file, &key, &fixed) {
+            return refuse("unsafe", why);
         }
-        let words = done.iter().map(|f| f.what.clone()).collect::<Vec<_>>();
-        let shown = fix_words(&done);
+        let words = fix_words(&done);
+        let row = self.journal(note, "definition", &who_of(file), file, words.clone(), vec![], &text, &fixed);
+        let (row, warning) = self.write_journalled(row, &path, file, &text, &fixed, |b, a| judge_after(kind, file, &key, b, a)).await?;
         let (old_l, new_l) = (deffix::lines(&text), deffix::lines(&fixed));
         let lines = (0..old_l.len()).filter(|&i| old_l[i] != new_l[i]).count();
         self.audit(
@@ -583,84 +856,119 @@ impl Engine {
             "definition.fixed",
             format!("file:{file}"),
             with_batch(
-                json!({ "file": file, "problem": p.message, "source": "hangar", "fixes": words, "lines": lines, "access": false }),
+                json!({ "file": file, "problem": p.message, "source": "hangar", "fixes": done.iter().map(|f| f.what.clone()).collect::<Vec<_>>(), "lines": lines, "access": false }),
                 Some(note),
+                Some(&row.id),
             ),
         )
         .await;
-        let f = BatchFix {
-            id: new_id(),
-            batch: String::new(),
-            seq: 0,
-            kind: "definition".into(),
-            subject: who_of(file),
-            file: Some(file.to_string()),
-            words: shown,
-            suggestion_id: None,
-            before: Some(text),
-            after: Some(fixed),
-            after_hash: None,
-            state: "applied".into(),
-            applied_at: self.now(),
-            reverted_at: None,
-        };
-        self.record(note, f).await
+        let late = self.finish_row(&row.id).await;
+        Ok(Done { fix: BatchFix { state: "applied".into(), ..row }, note: warning.or(late) })
     }
 
-    async fn apply_level(&self, suggestion: &str, hash: &str, note: &BatchNote) -> std::result::Result<BatchFix, Refusal> {
+    async fn apply_level(&self, ids: &str, hash: &str, note: &BatchNote) -> std::result::Result<Done, Refusal> {
         let _one_at_a_time = self.inner.edits.lock().await;
-        let s = self
-            .inner
-            .store
-            .get_suggestion(suggestion)
-            .await
-            .map_err(|_| Refusal { kind: "gone", why: "this suggestion is gone".into() })?;
-        if s.status != SuggestionStatus::Pending {
-            return refuse("stale", format!("this suggestion is {} now", s.status));
+        let sids: Vec<&str> = ids.split(',').filter(|s| !s.is_empty()).collect();
+        if sids.is_empty() {
+            return refuse("gone", "no suggestion is named");
         }
-        let Some(connector) = crate::cap_tune::connector_of(&s).map(str::to_string) else {
-            return refuse("unsafe", "this is not a connector level");
-        };
+        let mut group = Vec::new();
+        for sid in &sids {
+            let Ok(s) = self.inner.store.get_suggestion(sid).await else { return refuse("gone", "this suggestion is gone") };
+            if s.status != SuggestionStatus::Pending {
+                return refuse("stale", format!("this suggestion is {} now", s.status));
+            }
+            if crate::cap_tune::connector_of(&s).is_none() {
+                return refuse("unsafe", "this is not a connector level");
+            }
+            group.push(s);
+        }
+        let automation = group[0].automation_id.clone();
+        if group.iter().any(|s| s.automation_id != automation) {
+            return refuse("unsafe", "the suggestions are not all one automation's");
+        }
         let reg = self.registry();
-        let Some(a) = reg.automations.get(&s.automation_id) else { return refuse("gone", "the automation is gone") };
-        if self.is_held(&s.automation_id).await {
-            return refuse("unsafe", format!("{} is held: nothing is changed on it", a.spec.name));
+        let Some(a) = reg.automations.get(&automation) else { return refuse("gone", "the automation is gone") };
+        if let Some(why) = self.hold_reason(&automation).await {
+            return refuse("unsafe", why);
         }
         let path = a.dir.join(hangar_core::layout::AUTOMATION_FILE);
         let rel = self.layout().relative(&path);
-        let original = read_lf(&path, &rel)?;
-        if sha(&original) != hash {
+        let raw = read_text(&path, &rel)?;
+        if sha(&raw) != hash {
             return refuse("stale", format!("{rel} changed since the preview: nothing was written"));
         }
-        let edited = crate::cap_tune::rewrite(&connector, &original, &s.from, &s.to, &rel)?;
-        if let Err((_, why)) = fixall::level_safe(&original, &edited) {
+        let (lf, shape) = lf_text(&rel, &raw)?;
+        let Some((edited, used)) = lower_all(&group, &lf, &rel) else {
+            return refuse("stale", "the levels are not as the suggestions say any more");
+        };
+        if used.len() != group.len() {
+            return refuse("stale", "a level is not as its suggestion says any more");
+        }
+        if let Err((_, why)) = fixall::level_safe(&lf, &edited) {
             return refuse("unsafe", why);
         }
-        self.apply_suggestion_in(suggestion, Some(&sha(&original)), false, Some(note)).await.map_err(|e| match e {
-            EngineError::Invalid(m) if m.contains("would not load") => Refusal { kind: "no_load", why: m },
-            e => Refusal::from(e),
-        })?;
-        let after = read_lf(&path, &rel)?;
-        let f = BatchFix {
-            id: new_id(),
-            batch: String::new(),
-            seq: 0,
-            kind: "level".into(),
-            subject: s.automation_id.clone(),
-            file: Some(rel),
-            words: format!("Lowered {connector} from {} to {}", s.from, s.to),
-            suggestion_id: Some(s.id.clone()),
-            before: None,
-            after: None,
-            after_hash: Some(sha(&after)),
-            state: "applied".into(),
-            applied_at: self.now(),
-            reverted_at: None,
+        let after = in_shape(&rel, &edited, shape)?;
+        // Claim every suggestion first, as a single Change does: another decision cannot take one meanwhile.
+        let mut claimed = Vec::new();
+        for s in &group {
+            match self.inner.store.transition_suggestion(&s.id, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await {
+                Ok(true) => claimed.push(s.id.clone()),
+                _ => {
+                    self.release_claims(&claimed).await;
+                    return refuse("stale", "a suggestion was just decided");
+                }
+            }
+        }
+        let words = upper_first(&format!("lowered {}", words_of_levels(&group)));
+        let row = self.journal(note, "level", &automation, &rel, words, sids.iter().map(ToString::to_string).collect(), &raw, &after);
+        let problems =
+            |r: &hangar_core::Registry| r.problems.iter().filter(|p| p.file == rel).map(|p| p.message.clone()).collect::<Vec<_>>();
+        let written = self
+            .write_journalled(row, &path, &rel, &raw, &after, |b, a| {
+                let old = problems(b);
+                problems(a).into_iter().find(|p| !old.contains(p)).map(|p| format!("the file would have a new problem: {p}"))
+            })
+            .await;
+        let (row, warning) = match written {
+            Ok(w) => w,
+            Err(r) => {
+                self.release_claims(&claimed).await;
+                return Err(r);
+            }
         };
-        self.record(note, f).await
+        self.mark_levels_applied(&row, Some(note)).await;
+        let late = self.finish_row(&row.id).await;
+        Ok(Done { fix: BatchFix { state: "applied".into(), ..row }, note: warning.or(late) })
     }
 
-    async fn apply_reindex(&self, pack: &str, hash: &str, note: &BatchNote) -> std::result::Result<BatchFix, Refusal> {
+    /// Give claimed suggestions back, after a fix that was not made.
+    async fn release_claims(&self, ids: &[String]) {
+        for id in ids {
+            let _ = self.inner.store.transition_suggestion(id, SuggestionStatus::Applying, SuggestionStatus::Pending, None).await;
+        }
+    }
+
+    /// The suggestions of a written level fix are applied: each is audited as the change it was, and counted.
+    async fn mark_levels_applied(&self, row: &BatchFix, note: Option<&BatchNote>) {
+        for sid in &row.suggestions {
+            let Ok(s) = self.inner.store.get_suggestion(sid).await else { continue };
+            // A fix finished at startup finds its suggestions still `applying` (or, if the stop came first, `pending`).
+            let from = if s.status == SuggestionStatus::Applying { SuggestionStatus::Applying } else { SuggestionStatus::Pending };
+            if !self.inner.store.transition_suggestion(sid, from, SuggestionStatus::Applied, None).await.unwrap_or(false) {
+                continue;
+            }
+            let mut detail = json!({ "automation": s.automation_id, "facet": s.facet, "file": row.file, "from": s.from, "to": s.to, "evidence": s.evidence });
+            if note.is_none() {
+                detail["after_stop"] = json!(true);
+            }
+            self.audit("me", "definition.tuned", format!("suggestion:{sid}"), with_batch(detail, note, Some(&row.id))).await;
+            self.friction_suggestion(hangar_core::friction::Kind::SuggestionAccepted, &s.facet);
+            self.inner.bus.publish("suggestion", Some(sid));
+        }
+    }
+
+    async fn apply_reindex(&self, pack: &str, hash: &str, note: &BatchNote) -> std::result::Result<Done, Refusal> {
         let reg = self.registry();
         let Some(k) = reg.knowledge.get(pack) else { return refuse("gone", "the pack is gone") };
         if k.spec.sources.iter().any(hangar_core::spec::knowledge::SourceSpec::remote) {
@@ -677,21 +985,25 @@ impl Engine {
         }
         let f = BatchFix {
             id: new_id(),
-            batch: String::new(),
-            seq: 0,
+            batch: note.batch.clone(),
+            seq: u32::try_from(note.n).unwrap_or(u32::MAX),
             kind: "reindex".into(),
             subject: pack.to_string(),
             file: None,
             words: format!("Reindexed {pack}"),
-            suggestion_id: None,
-            before: None,
-            after: None,
+            suggestions: vec![],
+            patch: None,
+            before_hash: None,
             after_hash: None,
             state: "applied".into(),
+            why: None,
             applied_at: self.now(),
             reverted_at: None,
         };
-        self.record(note, f).await
+        // The index is rebuilt; only the record of it can fail now, and the owner is told.
+        let warning =
+            self.inner.store.add_batch_fix(f.clone()).await.err().map(|e| format!("it was indexed but could not be recorded: {e}"));
+        Ok(Done { fix: f, note: warning })
     }
 
     /// Undo a batch (or one of its fixes, `only`): each file goes back to its exact text, and only while it is as the
@@ -707,7 +1019,7 @@ impl Engine {
             }
         }
         let mut results = Vec::new();
-        for f in rows.iter().rev().filter(|r| only.is_none_or(|id| r.id == id)) {
+        for f in rows.iter().rev().filter(|r| r.state != "refused" && only.is_none_or(|id| r.id == id)) {
             let out = match f.state.as_str() {
                 "applied" => self.undo_one(f).await,
                 _ => Err("it is already undone".to_string()),
@@ -721,7 +1033,7 @@ impl Engine {
         let undone = results.iter().filter(|r| r.undone).count();
         let kept = results.len() - undone;
         self.inner.bus.publish("health", None);
-        Ok(Undone { results, undone, kept, last: self.last_batch().await? })
+        Ok(Undone { results, undone, kept, batch: self.batch_view(batch).await?, batches: self.open_batch_views().await? })
     }
 
     /// Undo one fix: `Ok` with a note when there was nothing to put back, `Err` with why it was kept.
@@ -731,29 +1043,39 @@ impl Engine {
                 self.inner.store.revert_batch_fix(&f.id, self.now()).await.map_err(|e| e.to_string())?;
                 Ok(Some("nothing to undo: reindex again to go back".into()))
             }
-            "level" => self.undo_level(f).await.map(|()| None),
-            _ => self.undo_definition(f).await.map(|()| None),
+            _ => self.undo_file_fix(f).await,
         }
     }
 
-    async fn undo_definition(&self, f: &BatchFix) -> std::result::Result<(), String> {
+    /// Put a file fix back. The file is written first and the record flipped after it, so a stop in between is settled
+    /// when Undo is tried again (the file is then already as before). A level fix also gives its suggestions back.
+    async fn undo_file_fix(&self, f: &BatchFix) -> std::result::Result<Option<String>, String> {
         let _one_at_a_time = self.inner.edits.lock().await;
-        let (Some(file), Some(before), Some(after)) = (f.file.as_deref(), f.before.as_deref(), f.after.as_deref()) else {
-            return Err("Hangar did not keep the text of this fix, so it will not guess".into());
+        let (Some(file), Some(patch), Some(before_hash), Some(after_hash)) =
+            (f.file.as_deref(), f.patch.as_ref(), f.before_hash.as_deref(), f.after_hash.as_deref())
+        else {
+            return Err("Hangar did not keep what this fix wrote, so it will not guess".into());
         };
         let path = self.layout().root().join(file);
         let current = read_text(&path, file).map_err(|e| e.to_string())?;
-        if current == before {
-            // Put back already, by hand: only the record is settled.
+        let hash = text_hash(&current);
+        let settle = |note: &str| note.to_string();
+        if hash == after_hash {
+            let text = restore(&current, patch, before_hash, after_hash).map_err(|e| format!("{file}: {e}, so it was kept as it is"))?;
+            write_atomic(&path, &text, &current).map_err(|e| file_error(file, e).to_string())?;
+            self.reload();
+        } else if hash == before_hash {
+            // Put back already (by hand, or by an Undo a stop interrupted): only the record is settled.
+        } else if f.kind == "level" && self.levels_undone_elsewhere(f).await {
+            // Its suggestions were undone from their own cards and the file moved on since: nothing of this fix is left.
             self.inner.store.revert_batch_fix(&f.id, self.now()).await.map_err(|e| e.to_string())?;
-            return Ok(());
-        }
-        if current != after {
+            return Ok(Some(settle("already undone from its own card")));
+        } else {
             return Err(format!("{file} changed since the fix, so it was kept as it is"));
         }
-        write_atomic(&path, before, after).map_err(|e| file_error(file, e).to_string())?;
-        self.reload();
-        if self.inner.store.revert_batch_fix(&f.id, self.now()).await.map_err(|e| e.to_string())? {
+        if f.kind == "level" {
+            self.mark_levels_undone(f).await;
+        } else {
             self.audit(
                 "me",
                 "definition.fix_undone",
@@ -762,23 +1084,102 @@ impl Engine {
             )
             .await;
         }
-        Ok(())
+        self.inner.store.revert_batch_fix(&f.id, self.now()).await.map_err(|e| e.to_string())?;
+        Ok(None)
     }
 
-    async fn undo_level(&self, f: &BatchFix) -> std::result::Result<(), String> {
-        let _one_at_a_time = self.inner.edits.lock().await;
-        let (Some(file), Some(sid), Some(after_hash)) = (f.file.as_deref(), f.suggestion_id.as_deref(), f.after_hash.as_deref()) else {
-            return Err("Hangar did not keep what this fix wrote, so it will not guess".into());
-        };
-        let path = self.layout().root().join(file);
-        let current = read_lf(&path, file).map_err(|e| e.to_string())?;
-        if sha(&current) != after_hash {
-            return Err(format!("{file} changed since the fix, so it was kept as it is"));
+    /// Whether every suggestion of a level fix is no longer `applied` (it was undone from its own card).
+    async fn levels_undone_elsewhere(&self, f: &BatchFix) -> bool {
+        for sid in &f.suggestions {
+            match self.inner.store.get_suggestion(sid).await {
+                Ok(s) if s.status == SuggestionStatus::Applied => return false,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
         }
-        self.undo_suggestion_in(sid, true).await.map_err(|e| e.to_string())?;
-        self.inner.store.revert_batch_fix(&f.id, self.now()).await.map_err(|e| e.to_string())?;
-        Ok(())
+        true
     }
+
+    /// The suggestions of a level fix that was put back are undone, each audited as an undo.
+    async fn mark_levels_undone(&self, f: &BatchFix) {
+        for sid in &f.suggestions {
+            let Ok(s) = self.inner.store.get_suggestion(sid).await else { continue };
+            let moved = self
+                .inner
+                .store
+                .transition_suggestion(sid, SuggestionStatus::Applied, SuggestionStatus::Undone, Some("Undone by you.".into()))
+                .await
+                .unwrap_or(false);
+            if !moved {
+                continue;
+            }
+            self.audit(
+                "me",
+                "definition.untuned",
+                format!("suggestion:{sid}"),
+                json!({ "file": f.file, "from": s.to, "to": s.from, "automation": s.automation_id, "facet": s.facet }),
+            )
+            .await;
+            self.friction_suggestion(hangar_core::friction::Kind::SuggestionReverted, &s.facet);
+            self.inner.bus.publish("suggestion", Some(sid));
+        }
+    }
+
+    /// At startup: a fix whose journal row still says `pending` was caught by a stop. A file at the text the fix left:
+    /// the fix took effect, so it is finished and audited (marked as finished at startup). Any other file: nothing of the
+    /// fix is in it, so the row goes (what the file holds is the owner's). Returns how many rows were settled.
+    pub async fn settle_pending_batch_fixes(&self) -> usize {
+        let Ok(rows) = self.inner.store.pending_batch_fixes().await else { return 0 };
+        let mut settled = 0;
+        for f in rows {
+            let at =
+                f.file.as_deref().and_then(|file| std::fs::read_to_string(self.layout().root().join(file)).ok()).map(|t| text_hash(&t));
+            if at.is_some() && at == f.after_hash {
+                if f.kind == "level" {
+                    self.mark_levels_applied(&f, None).await;
+                } else {
+                    let file = f.file.clone().unwrap_or_default();
+                    self.audit(
+                        "me",
+                        "definition.fixed",
+                        format!("file:{file}"),
+                        with_batch(json!({ "file": file, "source": "hangar", "fixes": [lower_first(&f.words)], "access": false, "after_stop": true }), None, Some(&f.id)),
+                    )
+                    .await;
+                }
+                let _ = self.inner.store.move_batch_fix(&f.id, "pending", "applied").await;
+            } else {
+                let _ = self.inner.store.drop_pending_batch_fix(&f.id).await;
+            }
+            settled += 1;
+        }
+        if settled > 0 {
+            self.reload();
+        }
+        settled
+    }
+}
+
+/// Lower every suggested level in `lf` one after the other; the text then, and the suggestions that applied.
+fn lower_all(group: &[hangar_core::tune::Suggestion], lf: &str, rel: &str) -> Option<(String, Vec<hangar_core::tune::Suggestion>)> {
+    let mut edited = lf.to_string();
+    let mut used = Vec::new();
+    for s in group {
+        let connector = crate::cap_tune::connector_of(s)?;
+        if let Ok(next) = crate::cap_tune::rewrite(connector, &edited, &s.from, &s.to, rel) {
+            edited = next;
+            used.push(s.clone());
+        }
+    }
+    (!used.is_empty()).then_some((edited, used))
+}
+
+/// "github from write to read, slack from draft to read".
+fn words_of_levels(used: &[hangar_core::tune::Suggestion]) -> String {
+    used.iter()
+        .map(|s| format!("{} from {} to {}", crate::cap_tune::connector_of(s).unwrap_or_default(), s.from, s.to))
+        .collect::<Vec<_>>()
+        .join(", then ")
 }
 
 #[cfg(test)]

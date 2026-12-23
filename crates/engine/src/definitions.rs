@@ -297,12 +297,6 @@ impl Engine {
     /// (#24); a file that mixes both is refused before the edit runs.
     pub(crate) async fn edit_definition(&self, path: &Path, edit: impl FnOnce(&str) -> Result<String>, what: &str) -> Result<String> {
         let _one_at_a_time = self.inner.edits.lock().await;
-        self.edit_definition_held(path, edit, what)
-    }
-
-    /// [`Engine::edit_definition`] for a caller that already holds the edits lock (Fix all safe checks the previewed
-    /// hash inside it, then edits without letting another edit in between).
-    pub(crate) fn edit_definition_held(&self, path: &Path, edit: impl FnOnce(&str) -> Result<String>, what: &str) -> Result<String> {
         let before = self.registry();
         let rel = self.layout().relative(path);
         let io = |e: std::io::Error| file_error(&rel, e);
