@@ -115,18 +115,10 @@ impl Engine {
     /// On the owner's click: ask for one rule for a step they keep re-running.
     /// Serialised with the other proposals, so two clicks make one.
     pub async fn propose_step(&self, automation_id: &str, title: &str) -> Result<Option<Proposal>> {
-        {
-            let Ok(mut busy) = self.inner.analysing.lock() else { return Err(EngineError::Conflict("busy".into())) };
-            if busy.is_some() {
-                return Err(EngineError::Conflict("a proposal is being made for an automation: try again in a moment".into()));
-            }
-            *busy = Some(automation_id.to_string());
-        }
-        let out = self.propose_step_locked(automation_id, title).await;
-        if let Ok(mut busy) = self.inner.analysing.lock() {
-            *busy = None;
-        }
-        out
+        let _busy = self
+            .begin_analysing(automation_id)
+            .ok_or_else(|| EngineError::Conflict("a proposal is being made for an automation: try again in a moment".into()))?;
+        self.propose_step_locked(automation_id, title).await
     }
 
     async fn propose_step_locked(&self, automation_id: &str, title: &str) -> Result<Option<Proposal>> {

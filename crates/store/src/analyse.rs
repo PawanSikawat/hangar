@@ -270,6 +270,16 @@ impl Store {
         .await
     }
 
+    /// Claim the one notice that a rule turned out worse: true only for the
+    /// call that set the mark (compare-and-set; migration 49).
+    pub async fn claim_worse_notice(&self, id: &str) -> Result<bool> {
+        let (id, now) = (id.to_string(), Utc::now());
+        self.call(move |c| {
+            Ok(c.execute("UPDATE proposals SET worse_told_at = ?2 WHERE id = ?1 AND worse_told_at IS NULL", params![id, now])? == 1)
+        })
+        .await
+    }
+
     /// Change the rule of a pending proposal (the owner edited it).
     pub async fn set_proposal_rule(&self, id: &str, rule: &str) -> Result<bool> {
         let (id, rule) = (id.to_string(), rule.to_string());

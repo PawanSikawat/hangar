@@ -573,6 +573,10 @@ async fn signals_are_used_once_and_proposals_move_by_compare_and_set() {
     assert!(s.transition_proposal("p1", ProposalStatus::Pending, ProposalStatus::Applying, None, None).await.expect("claim"));
     assert!(!s.transition_proposal("p1", ProposalStatus::Pending, ProposalStatus::Rejected, Some("no".into()), None).await.expect("lost"));
     assert!(!s.set_proposal_rule("p1", "x").await.expect("too late"));
+    // The notice that a rule turned out worse is claimed once (migration 49), by whoever sets the mark first.
+    assert!(s.claim_worse_notice("p1").await.expect("claim"));
+    assert!(!s.claim_worse_notice("p1").await.expect("second"));
+    assert!(!s.claim_worse_notice("nope").await.expect("unknown"));
     assert!(s.transition_proposal("p1", ProposalStatus::Applying, ProposalStatus::Accepted, None, None).await.expect("done"));
     let got = s.get_proposal("p1").await.expect("get");
     assert_eq!((got.status, got.rule.as_str(), got.decided_at.is_some()), (ProposalStatus::Accepted, "Lead with your vote.", true));

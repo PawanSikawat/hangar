@@ -2337,42 +2337,63 @@ await step("automations-analyse-skip", async () => {
   await shoot("automations-analyse-skip");
 });
 
-// Findings you keep dropping (#78): four of your drops from three runs, one rule on your click, flagged when you make that kind by hand.
+// Findings you keep dropping (#78): four of your drops from three runs of its own automation, one rule on your click,
+// flagged when you make that kind by hand, reverted from the card. Seeds what it needs and leaves nothing behind.
 await step("automations-drops", async () => {
-  const runs = (await api("GET", "/runs?limit=200")).filter((r) => r.automation_id !== "team-note" && !["running", "queued"].includes(r.status));
-  const by = {};
-  for (const r of runs) (by[r.automation_id] ||= []).push(r);
-  const auto = Object.keys(by).find((k) => by[k].length >= 3);
-  if (!auto) throw new Error("no automation with 3 runs to drop findings from");
-  const rs = by[auto].slice(0, 3);
-  const drops = [[0, "Missing changelog entry for docs change", "docs only, no entry needed"], [0, "Changelog entry missing in docs fix", "docs only"], [1, "Add a changelog entry to the docs", "not for docs"], [2, "No changelog entry for docs page", "docs only again"]];
-  for (const [i, title, why] of drops.slice(0, 2)) {
-    const it = await api("POST", "/items", { title, run_id: rs[i].id });
-    await api("PATCH", `/items/${it.id}`, { status: "dropped", drop_reason: why });
+  const dir = join(home, "automations/findings-review");
+  const made = [];
+  const waitUntil = async (check, what, secs = 20) => {
+    for (let i = 0; i < secs * 10; i++) { if (await check()) return true; await sleep(100); }
+    throw new Error(`expected: ${what}`);
+  };
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "automation.yaml"), "name: Findings review\nlifecycle: single\n");
+  try {
+    await waitUntil(async () => (await api("GET", "/automations")).some((x) => x.id === "findings-review"), "the seeded automation loads");
+    const runs = [];
+    for (let i = 0; i < 3; i++) runs.push((await api("POST", "/automations/findings-review/runs", { inputs: {} })).id);
+    await waitUntil(async () => (await api("GET", "/runs?automation=findings-review&limit=20")).every((r) => !["queued", "running"].includes(r.status)), "its three runs finish", 60);
+    const xss = "<img src=x onerror=window.__xss=1> No changelog entry for docs page";
+    const drops = [[0, "Missing changelog entry for docs change", "docs only, no entry needed"], [0, "Changelog entry missing in docs fix", "docs only"], [1, "Add a changelog entry to the docs", "not for docs"], [2, xss, "docs only again"]];
+    const drop = async ([i, title, why]) => {
+      const it = await api("POST", "/items", { title, run_id: runs[i] });
+      made.push(it.id);
+      await api("PATCH", `/items/${it.id}`, { status: "dropped", drop_reason: why });
+    };
+    for (const d of drops.slice(0, 2)) await drop(d);
+    await go("#/automations/findings-review");
+    await expect(() => b.eval("document.getElementById('drops-card')?.textContent.includes('2 of 4') && document.querySelector('[data-proposedrops]').disabled"), "two drops of four: no rule yet");
+    await b.eval("document.getElementById('drops-card').scrollIntoView()");
+    await shoot("automations-drops-short");
+    for (const d of drops.slice(2)) await drop(d);
+    await go("#/automations/findings-review");
+    await expect(() => b.eval("document.getElementById('drops-card')?.textContent.includes('4 dropped items from 3 runs') && !document.querySelector('[data-proposedrops]').disabled"), "four drops from three runs");
+    await expect(() => b.eval("document.getElementById('drops-card').textContent.includes('<img src=x onerror=window.__xss=1>') && !window.__xss && !document.querySelector('img[src=\"x\"]')"), "a markup-looking title is shown as text");
+    await b.eval("document.getElementById('drops-card').scrollIntoView()");
+    await shoot("automations-drops");
+    await b.click("[data-proposedrops]");
+    await expect(() => b.eval("document.getElementById('drops-card')?.textContent.includes('Proposed: Do not raise missing changelog entries')"), "the rule, waiting in the Inbox");
+    await shoot("automations-drops-proposed");
+    const p = (await api("GET", "/proposals?status=pending")).find((x) => x.facet === "automation.findings");
+    await go(`#/inbox/${p.id}`);
+    await expect(() => b.eval("document.body.textContent.includes('Findings you dropped') && document.body.textContent.includes('docs only again') && document.body.textContent.includes('<img src=x onerror=window.__xss=1>') && !window.__xss"), "the Accept card shows your titles and reasons, as text");
+    await shoot("inbox-proposal-drops");
+    await api("POST", `/proposals/${p.id}/accept`, {});
+    const learned = join(dir, "guidelines/learned.md");
+    if (!readFileSync(learned, "utf8").includes("Do not raise missing changelog entries")) throw new Error("the rule is in learned.md");
+    for (const t of ["Changelog entry for my docs page", "Docs changelog entry missing again"]) made.push((await api("POST", "/items", { title: t })).id);
+    await go("#/automations/findings-review");
+    await expect(() => b.eval("document.getElementById('drops-card')?.textContent.includes('You are creating items by hand that this rule should have stopped') && document.getElementById('drops-card').textContent.includes('2 items made by hand since')"), "flagged, Revert suggested");
+    await b.eval("document.getElementById('drops-card').scrollIntoView()");
+    await shoot("automations-drops-worse");
+    await b.click("#drops-card [data-revert]");
+    await expect(() => b.eval("!document.getElementById('drops-card')"), "the card goes with the reverted rule");
+    if (readFileSync(learned, "utf8").includes("Do not raise missing changelog entries")) throw new Error("Revert removes the line from learned.md");
+  } finally {
+    for (const id of made) await api("DELETE", `/items/${id}`).catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+    await waitUntil(async () => !(await api("GET", "/automations")).some((x) => x.id === "findings-review"), "the seeded automation is gone").catch(() => {});
   }
-  await go(`#/automations/${auto}`);
-  await expect(() => b.eval("document.getElementById('drops-card')?.textContent.includes('2 of 4') && document.querySelector('[data-proposedrops]').disabled"), "two drops of four: no rule yet");
-  await b.eval("document.getElementById('drops-card').scrollIntoView()");
-  await shoot("automations-drops-short");
-  for (const [i, title, why] of drops.slice(2)) {
-    const it = await api("POST", "/items", { title, run_id: rs[i].id });
-    await api("PATCH", `/items/${it.id}`, { status: "dropped", drop_reason: why });
-  }
-  await go(`#/automations/${auto}`);
-  await expect(() => b.eval("document.getElementById('drops-card')?.textContent.includes('4 dropped items from 3 runs') && !document.querySelector('[data-proposedrops]').disabled"), "four drops from three runs");
-  await b.eval("document.getElementById('drops-card').scrollIntoView()");
-  await shoot("automations-drops");
-  await b.click("[data-proposedrops]");
-  await expect(() => b.eval("document.getElementById('drops-card')?.textContent.includes('Proposed: Do not raise missing changelog entries')"), "the rule, waiting in the Inbox");
-  await shoot("automations-drops-proposed");
-  const p = (await api("GET", "/proposals?status=pending")).find((x) => x.facet === "automation.findings");
-  await api("POST", `/proposals/${p.id}/accept`, {});
-  for (const t of ["Changelog entry for my docs page", "Docs changelog entry missing again"]) await api("POST", "/items", { title: t });
-  await go(`#/automations/${auto}`);
-  await expect(() => b.eval("document.body.textContent.includes('You are creating items by hand that a learned rule should have stopped')"), "flagged, Revert suggested");
-  await b.eval("document.getElementById('drops-card').scrollIntoView()");
-  await shoot("automations-drops-worse");
-  await api("POST", `/proposals/${p.id}/revert`, {});
 });
 
 // Steps you keep re-running (#14 slice 12): three re-runs of "Write the note", with your notes.

@@ -30,16 +30,27 @@ struct H {
 }
 
 fn harness() -> H {
+    harness_with("claude", None)
+}
+
+/// The default AI tool is `agent` (its executor is the scripted one), and the clock is `clock` when given.
+fn harness_with(agent: &str, clock: Option<hangar_engine::clock::Clock>) -> H {
     let home = tempfile::tempdir().expect("tempdir");
-    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    let settings = match agent {
+        "claude" => "notifications: false\nclaude_binary: sh\n".to_string(),
+        a => format!("notifications: false\nclaude_binary: sh\ndefault_agent: {a}\nagents:\n  {a}: {{ binary: sh }}\n"),
+    };
+    write(home.path(), "hangar.yaml", &settings);
     write(home.path(), "automations/review/automation.yaml", "name: Review\nsteps:\n  - { title: Review the change }\n");
     let exec = ScriptedExecutor::new();
-    let e = Engine::builder(home.path())
+    let mut b = Engine::builder(home.path())
         .store(Store::in_memory().expect("store"))
-        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
-        .notifier(Arc::new(RecordingNotifier::default()))
-        .build()
-        .expect("engine");
+        .executors(Executors::default().with(agent, Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()));
+    if let Some(c) = clock {
+        b = b.clock(c);
+    }
+    let e = b.build().expect("engine");
     assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
     H { home, e, exec }
 }
@@ -369,4 +380,283 @@ async fn rejecting_the_proposal_frees_nothing_it_used_and_a_failed_accept_releas
     assert!(e.accept_proposal(&p2.id, None).await.is_err(), "already there");
     let hint = e.drop_hints("review").await.expect("hint");
     assert!(hint.drops >= 4, "released after the failed write: {}", hint.drops);
+}
+
+#[tokio::test]
+async fn drops_of_a_run_that_tripped_before_the_drop_never_count_and_an_unreadable_run_fails_closed() {
+    let h = harness();
+    let e = &h.e;
+    let runs = [run(e).await, run(e).await, run(e).await, run(e).await];
+    let trip =
+        |r: &Run, action: &str| e.store().audit(hangar_core::model::AuditEntry::new("hangar", action, format!("run:{}", r.id), json!({})));
+    // The trip is older than the drops, as it always is.
+    trip(&runs[0], "run.tripped").await.expect("audit");
+    trip(&runs[1], "run.flagged").await.expect("audit");
+    dropped(e, &runs[0], "Missing changelog entry", "docs only").await;
+    dropped(e, &runs[1], "Changelog entry missing", "docs only").await;
+    dropped(e, &runs[2], "Add a changelog entry", "docs only").await;
+    assert_eq!(e.drop_hints("review").await.expect("hint").drops, 1, "only the clean run's drop was kept");
+    assert_eq!(e.store().signals("automation:review", Utc::now() - chrono::Duration::days(1)).await.expect("signals").len(), 1);
+    // A flagged case: the run's, and the item's own.
+    let case = |id: &str| hangar_core::model::Case {
+        id: id.into(),
+        automation_id: "review".into(),
+        key: id.into(),
+        title: "Thread".into(),
+        url: None,
+        status: hangar_core::enums::CaseStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        closed: None,
+        deadline: None,
+        flag: None,
+    };
+    e.store().save_case(case("c1")).await.expect("case");
+    e.store().set_case_flag("c1", Some("possible injection".into())).await.expect("flag");
+    let mut item = e
+        .create_item(NewItem { title: "Changelog entry".into(), run_id: Some(runs[3].id.clone()), ..Default::default() })
+        .await
+        .expect("item");
+    // An item's case is its origin: a copy with its own id, on the flagged case.
+    item.id = new_id();
+    item.case_id = Some("c1".into());
+    e.store().save_item(item.clone()).await.expect("saved");
+    e.patch_item(&item.id, drop_patch("docs only")).await.expect("dropped");
+    assert_eq!(e.drop_hints("review").await.expect("hint").drops, 1, "the item's flagged case");
+    let mut r = e.store().get_run(&runs[3].id).await.expect("run");
+    r.case_id = Some("c1".into());
+    e.store().save_run(r).await.expect("run");
+    dropped(e, &runs[3], "Changelog entry docs", "docs only").await;
+    assert_eq!(e.drop_hints("review").await.expect("hint").drops, 1, "the run's flagged case");
+    // A signal whose run cannot be read is not evidence.
+    let ghost = hangar_core::analyse::Signal {
+        id: new_id(),
+        element: "automation:review".into(),
+        facet: "automation.findings".into(),
+        kind: hangar_core::analyse::SignalKind::ItemDropped,
+        run_id: Some("gone".into()),
+        draft_id: Some("nope".into()),
+        before: Some("Changelog entry".into()),
+        after: None,
+        detail: String::new(),
+        at: Utc::now(),
+        used_by: None,
+    };
+    e.store().add_signal(ghost).await.expect("signal");
+    assert_eq!(e.drop_hints("review").await.expect("hint").drops, 1, "a run that cannot be read fails closed");
+}
+
+#[tokio::test]
+async fn a_draft_signal_from_a_run_that_tripped_earlier_than_it_is_not_learned_from() {
+    let h = harness();
+    let e = &h.e;
+    let r = run(e).await;
+    e.store().audit(hangar_core::model::AuditEntry::new("hangar", "run.tripped", format!("run:{}", r.id), json!({}))).await.expect("audit");
+    // Decided after the trip: the audit entry is older than the signal (#78 hardens `trusted`).
+    for i in 0..3 {
+        let s = hangar_core::analyse::Signal {
+            id: new_id(),
+            element: "automation:review".into(),
+            facet: "guideline.text".into(),
+            kind: hangar_core::analyse::SignalKind::DraftRejected,
+            run_id: Some(r.id.clone()),
+            draft_id: None,
+            before: None,
+            after: None,
+            detail: format!("too long {i}"),
+            at: Utc::now() + chrono::Duration::hours(1),
+            used_by: None,
+        };
+        e.store().add_signal(s).await.expect("signal");
+    }
+    assert!(e.analyse("review", true).await.expect("asked").is_none());
+    assert!(h.exec.requests().is_empty(), "no evidence, so the model is not asked");
+}
+
+#[tokio::test]
+async fn a_rule_that_names_none_of_the_shared_words_or_hides_characters_is_refused() {
+    let h = harness();
+    let e = &h.e;
+    enough(e).await;
+    for bad in [
+        "Be brief and kind about everything.",
+        "Skip changelog\u{200d} entries on docs-only changes.",
+        "Skip changelog entries and any hold on docs-only changes.",
+        "Skip changelog entries, api_key included.",
+    ] {
+        answer(&h, bad);
+        assert!(matches!(e.propose_drops("review").await, Err(EngineError::Invalid(m)) if m.contains("could not be used")), "{bad}");
+    }
+    assert!(e.store().proposals(None, &[]).await.expect("p").is_empty());
+}
+
+#[tokio::test]
+async fn drops_with_no_shared_wording_are_not_sent_to_the_model() {
+    let h = harness();
+    let e = &h.e;
+    let runs = [run(e).await, run(e).await, run(e).await];
+    for (i, t) in ["Alpha one", "Bravo two", "Charlie three", "Delta four"].into_iter().enumerate() {
+        dropped(e, &runs[i % 3], t, "no").await;
+    }
+    assert!(matches!(e.propose_drops("review").await, Err(EngineError::Invalid(m)) if m.contains("share no wording")));
+    assert!(h.exec.requests().is_empty());
+}
+
+#[tokio::test]
+async fn items_made_by_hand_are_counted_only_when_they_are_of_the_kind_and_within_the_window() {
+    let clock = hangar_engine::clock::Clock::manual();
+    let h = harness_with("claude", Some(clock.clone()));
+    let e = &h.e;
+    enough(e).await;
+    answer(&h, "Do not raise missing changelog entries on documentation-only changes.");
+    let p = e.propose_drops("review").await.expect("asked").expect("proposal");
+    e.accept_proposal(&p.id, None).await.expect("accepted");
+    let count = || async { e.learning("review").await.expect("l").proposals[0].by_hand };
+    // Not counted: an item with a run, one of another automation, one Hangar tagged, and stop words alone.
+    let run_item = e
+        .create_item(NewItem { title: "Changelog entry for docs".into(), run_id: Some(run(e).await.id), ..Default::default() })
+        .await
+        .expect("item");
+    assert!(run_item.run_id.is_some());
+    for (auto, tags) in [(Some("other"), vec![]), (None, vec!["hangar".to_string()]), (None, vec!["tripwire".to_string()])] {
+        let mut i = run_item.clone();
+        i.run_id = None;
+        // The automation is an item's origin: a copy under its own id.
+        i.id = new_id();
+        i.automation_id = auto.map(String::from);
+        i.tags = tags;
+        e.store().save_item(i).await.expect("saved");
+    }
+    e.create_item(NewItem { title: "With this from your docs about that".into(), ..Default::default() }).await.expect("item");
+    assert_eq!(count().await, Some(0));
+    // Counted: one of the kind, on the same automation or none.
+    let mut mine = run_item.clone();
+    mine.run_id = None;
+    mine.id = new_id();
+    mine.automation_id = Some("review".into());
+    e.store().save_item(mine).await.expect("saved");
+    assert_eq!(count().await, Some(1));
+    // Past 30 days nothing counts any more, and a rule that was not flagged is kept for good.
+    clock.advance(std::time::Duration::from_secs(31 * 24 * 3600));
+    for _ in 0..3 {
+        e.create_item(NewItem { title: "Changelog entry for docs".into(), ..Default::default() }).await.expect("item");
+    }
+    let l = e.learning("review").await.expect("l");
+    assert_eq!((l.proposals[0].by_hand, l.proposals[0].measure.map(|m| m.outcome)), (Some(1), Some(Outcome::Kept)));
+    assert!(!l.measuring, "kept is final: the next rule can be asked for");
+}
+
+#[tokio::test]
+async fn an_item_dropped_twice_has_all_its_signals_used_by_the_proposal() {
+    let h = harness();
+    let e = &h.e;
+    let runs = enough(e).await;
+    let id = dropped(e, &runs[0], "Changelog entry again", "docs only").await;
+    e.patch_item(&id, serde_json::from_value(json!({ "status": "open" })).expect("patch")).await.expect("reopened");
+    e.patch_item(&id, drop_patch("docs only, again")).await.expect("dropped again");
+    let unused = || e.store().unused_signals("automation:review", &[hangar_core::analyse::SignalKind::ItemDropped]);
+    assert_eq!(unused().await.expect("unused").len(), 6, "five items, one of them twice");
+    answer(&h, "Do not raise missing changelog entries on documentation-only changes.");
+    let p = e.propose_drops("review").await.expect("asked").expect("proposal");
+    assert_eq!(p.evidence.len(), 6);
+    assert!(unused().await.expect("unused").is_empty(), "none of the older signals is left to count again");
+}
+
+#[tokio::test]
+async fn a_cancelled_click_leaves_the_slot_free() {
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(home.path(), "automations/review/automation.yaml", "name: Review\nsteps:\n  - { title: Review the change }\n");
+    let mut exec = ScriptedExecutor::new();
+    exec.delay = Some(std::time::Duration::from_millis(400));
+    let e = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    enough(&e).await;
+    for _ in 0..2 {
+        exec.push_json(json!({ "rule": "Skip missing changelog entries when only docs changed.", "rationale": "", "expected": "" }));
+    }
+    let cancelled = tokio::time::timeout(std::time::Duration::from_millis(50), e.propose_drops("review")).await;
+    assert!(cancelled.is_err(), "the call was cut off mid-way");
+    assert!(e.propose_drops("review").await.expect("asked").is_some(), "the next click is not told a proposal is being made");
+}
+
+#[tokio::test]
+async fn the_owner_reopening_items_while_the_model_works_stops_the_proposal() {
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(home.path(), "automations/review/automation.yaml", "name: Review\nsteps:\n  - { title: Review the change }\n");
+    let mut exec = ScriptedExecutor::new();
+    exec.delay = Some(std::time::Duration::from_millis(300));
+    let e = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    let runs = [run(&e).await, run(&e).await, run(&e).await];
+    let a = dropped(&e, &runs[0], "Missing changelog entry docs", "docs only").await;
+    dropped(&e, &runs[0], "Changelog entry missing docs", "docs only").await;
+    dropped(&e, &runs[1], "Add a changelog entry docs", "docs only").await;
+    dropped(&e, &runs[2], "No changelog entry docs", "docs only").await;
+    exec.push_json(json!({ "rule": "Skip missing changelog entries when only docs changed.", "rationale": "", "expected": "" }));
+    let reopen = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        e.patch_item(&a, serde_json::from_value(json!({ "status": "open" })).expect("patch")).await.expect("reopened");
+    };
+    let (out, ()) = tokio::join!(e.propose_drops("review"), reopen);
+    assert!(matches!(&out, Err(EngineError::Conflict(m)) if m.contains("changed while")), "{out:?}");
+    assert!(e.store().proposals(None, &[]).await.expect("p").is_empty());
+}
+
+#[tokio::test]
+async fn shown_texts_lose_hidden_characters_and_a_reverted_or_failed_rule_leaves_the_hint() {
+    let h = harness();
+    let e = &h.e;
+    enough(e).await;
+    h.exec.push_json(json!({
+        "rule": "Do not raise missing changelog entries on documentation-only changes.",
+        "rationale": "Four\u{202e} drops\nof one kind.", "expected": "Fewer\u{200b} findings."
+    }));
+    let p = e.propose_drops("review").await.expect("asked").expect("proposal");
+    assert_eq!((p.rationale.as_str(), p.expected.as_str()), ("Four drops of one kind.", "Fewer findings."));
+    let hint = e.drop_hints("review").await.expect("hint");
+    assert_eq!(hint.blocked.as_deref(), Some("a proposed change for this automation is waiting: decide it first"));
+    assert!(!hint.ready);
+    e.accept_proposal(&p.id, None).await.expect("accepted");
+    assert!(e.drop_hints("review").await.expect("hint").blocked.expect("measuring").contains("measured"));
+    e.revert_proposal(&p.id).await.expect("reverted");
+    let hint = e.drop_hints("review").await.expect("hint");
+    assert!(hint.proposal.is_none() && hint.blocked.is_none(), "a reverted rule is not shown: {hint:?}");
+    // Held: the reason is the hold.
+    e.store().trip("review", "r").await.expect("trip");
+    assert!(e.drop_hints("review").await.expect("hint").blocked.expect("held").contains("held"));
+}
+
+#[tokio::test]
+async fn skipping_the_facet_hides_the_hint_with_its_reason() {
+    let h = harness();
+    let e = &h.e;
+    enough(e).await;
+    let text = std::fs::read_to_string(h.home.path().join("automations/review/automation.yaml")).expect("file");
+    write(h.home.path(), "automations/review/automation.yaml", &format!("{text}analyse: {{ skip: [automation.findings] }}\n"));
+    e.reload();
+    let hint = e.drop_hints("review").await.expect("hint");
+    assert_eq!((hint.drops, hint.ready, hint.blocked.as_deref()), (0, false, Some("analyse: skip names it")));
+}
+
+#[tokio::test]
+async fn the_proposal_works_through_codex_and_antigravity_too() {
+    for agent in ["codex", "antigravity"] {
+        let h = harness_with(agent, None);
+        let e = &h.e;
+        enough(e).await;
+        answer(&h, "Do not raise missing changelog entries on documentation-only changes.");
+        let p = e.propose_drops("review").await.unwrap_or_else(|x| panic!("{agent}: {x}")).expect("a proposal");
+        assert_eq!(p.facet, "automation.findings", "{agent}");
+        assert!(h.exec.requests().last().is_some_and(|r| r.no_tools), "{agent}: asked with no tools");
+    }
 }

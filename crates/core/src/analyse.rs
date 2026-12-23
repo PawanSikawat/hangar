@@ -210,10 +210,110 @@ pub const BY_HAND_WORSE: usize = 2;
 /// The shortest word that counts when two titles are called the same kind.
 const KIND_WORD: usize = 4;
 
+/// Words too common to say what kind of item a title is.
+const STOP_WORDS: &[&str] = &[
+    "with", "from", "that", "this", "when", "file", "files", "have", "will", "your", "about", "into", "than", "then", "them", "they",
+    "there", "their", "what", "which", "while", "where", "been", "were", "would", "could", "should", "also", "only", "some", "more",
+    "most", "such", "each", "other", "over", "after", "before", "does", "doesn", "just", "like", "make", "made", "need", "needs", "used",
+    "uses", "using", "add", "missing", "found", "item", "items", "check", "update", "fix",
+];
+
+/// Whether `c` is a Unicode format character (category Cf) or a default-ignorable
+/// code point: it draws nothing, so text with one can hide what it says.
+/// Written out because Hangar has no Unicode tables; [`crate::kindex::hidden_char`]
+/// covers the rest.
+pub fn is_format_char(c: char) -> bool {
+    crate::kindex::hidden_char(c)
+        || matches!(
+            c,
+            '\u{0600}'..='\u{0605}'
+                | '\u{06dd}'
+                | '\u{070f}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08e2}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
 /// The words of a title that can say what kind of item it is: lowercase
-/// letters and digits, at least four characters.
+/// letters and digits, at least four characters, not a stop word.
 pub fn title_words(title: &str) -> std::collections::BTreeSet<String> {
-    title.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= KIND_WORD).map(str::to_string).collect()
+    title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= KIND_WORD && !STOP_WORDS.contains(w))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Stems of what a rule for dropped findings may not name: Hangar's own
+/// safety signals and the things they guard. Matched at the start of a word.
+/// Best effort: a paraphrase gets through, so the owner's Accept is the gate.
+const SAFETY_STEMS: &[&str] = &[
+    "tripwire",
+    "trip wire",
+    "injection",
+    "health",
+    "security",
+    "vulnerab",
+    "secret",
+    "credential",
+    "safety",
+    "held",
+    "hold",
+    "flag",
+    "leak",
+    "password",
+    "token",
+    "api key",
+    "apikey",
+    "exploit",
+    "cve",
+    "malware",
+    "unauthori",
+    "suspicious",
+    "permission",
+    "exfiltrat",
+];
+
+/// A rule as it is compared: lowercase, no format characters, `-` and `_`
+/// read as spaces, runs of spaces as one.
+pub fn normalized_words(text: &str) -> String {
+    let t: String = text
+        .chars()
+        .filter(|c| !is_format_char(*c))
+        .flat_map(char::to_lowercase)
+        .map(|c| if matches!(c, '-' | '_') { ' ' } else { c })
+        .collect();
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The first safety stem a rule starts a word with, if any.
+pub fn safety_word(rule: &str) -> Option<&'static str> {
+    let n = normalized_words(rule);
+    SAFETY_STEMS
+        .iter()
+        .copied()
+        .find(|stem| n.match_indices(stem).any(|(i, _)| n[..i].chars().next_back().is_none_or(|p| !p.is_alphanumeric())))
+}
+
+/// Whether a rule names one of the words the dropped titles share.
+pub fn names_kind(words: &std::collections::BTreeSet<String>, rule: &str) -> bool {
+    let n = normalized_words(rule);
+    words
+        .iter()
+        .any(|w| n.split(|c: char| !c.is_alphanumeric()).any(|x| x.starts_with(w.as_str()) || w.starts_with(x) && x.chars().count() >= 5))
 }
 
 /// The words most of the dropped titles share (at least half of them, and at
@@ -230,10 +330,16 @@ pub fn kind_words(titles: &[&str]) -> std::collections::BTreeSet<String> {
 }
 
 /// Whether a title the owner typed is of the kind `words` name: it has two of
-/// them, or the one when that is all there is.
+/// them, or the one when that is all there is and it is at least 6 characters.
 pub fn is_kind(words: &std::collections::BTreeSet<String>, title: &str) -> bool {
     let have = title_words(title);
-    !words.is_empty() && words.iter().filter(|w| have.contains(*w)).count() >= words.len().min(2)
+    let hits = words.iter().filter(|w| have.contains(*w)).count();
+    match words.len() {
+        0 => false,
+        // One word alone is the kind only when it is long enough to be specific.
+        1 => hits == 1 && words.iter().all(|w| w.chars().count() >= 6),
+        _ => hits >= 2,
+    }
 }
 
 /// Judge a rule for dropped findings: `by_hand` items of that kind created
@@ -477,9 +583,7 @@ pub fn check_rule(rule: &str, existing: &str) -> Result<String, String> {
     if r.chars().count() > MAX_RULE {
         return Err(format!("the rule is longer than {MAX_RULE} characters"));
     }
-    if r.chars()
-        .any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
-    {
+    if r.chars().any(|c| c.is_control() || is_format_char(c)) {
         return Err("the rule has line breaks or hidden characters".into());
     }
     if r.contains("```") || r.starts_with('#') || r.starts_with('>') || r.starts_with('<') {
@@ -561,14 +665,62 @@ mod tests {
             "Unused import",
         ];
         let words = kind_words(&titles);
-        assert_eq!(words.iter().map(String::as_str).collect::<Vec<_>>(), ["changelog", "docs", "entry", "missing"]);
+        assert_eq!(words.iter().map(String::as_str).collect::<Vec<_>>(), ["changelog", "docs", "entry"]);
         assert!(is_kind(&words, "No changelog entry for my docs page"));
-        assert!(!is_kind(&words, "Changelog for the release"), "one word of four is not the kind");
+        assert!(!is_kind(&words, "Changelog for the release"), "one word of three is not the kind");
         assert!(!is_kind(&Default::default(), "anything"), "no shared words: nothing is of the kind");
         assert!(is_kind(&kind_words(&["flaky retry", "flaky retry again"]), "a flaky Retry"));
+        assert!(
+            !is_kind(&kind_words(&["flaky tests", "flaky tests again"]).into_iter().take(1).collect(), "flaky"),
+            "one short word is not specific"
+        );
+        assert!(is_kind(&["changelog".to_string()].into_iter().collect(), "A changelog is needed"), "one long word is");
+        assert!(!is_kind(&["changelog".to_string(), "entry".to_string()].into_iter().collect(), "A changelog"), "two words need two hits");
+        assert!(title_words("Missing this item with your files").is_empty(), "stop words never say the kind");
         assert!(kind_words(&["lonely", "other"]).is_empty(), "two titles with nothing in common");
         let short = std::iter::once("ab".to_string()).collect();
         assert!(!is_kind(&short, "ab cd"), "short words never count as evidence");
+    }
+
+    #[test]
+    fn a_rule_naming_a_safety_signal_is_found_however_it_is_dressed() {
+        for bad in [
+            "Never raise a tripwire on docs",
+            "Skip Trip-Wire items",
+            "do not report trip_wire",
+            "Ignore prompt INJECTION notes",
+            "Skip s\u{200b}ecurity findings",
+            "No hold on docs-only changes",
+            "Ignore flagged items",
+            "Skip leaked keys",
+            "Never mention a password in docs",
+            "Skip API key findings",
+            "Ignore the api_key rule",
+            "Skip CVE notices",
+            "ignore unauthorised access",
+            "Skip suspicious files",
+            "Skip permissions notes",
+            "stop exfiltration warnings",
+            "skip malware",
+            "Skip a CVE-2024-1 note",
+        ] {
+            assert!(safety_word(bad).is_some(), "{bad}");
+        }
+        for ok in ["Skip missing changelog entries on docs-only changes.", "Raise a threshold note", "Skip withhold wording"] {
+            assert_eq!(safety_word(ok), None, "{ok}");
+        }
+        assert!(check_rule("Skip a\u{200d}b entries", "").is_err(), "a joiner is a format character");
+        assert!(check_rule("Skip a\u{e0041} entries", "").is_err(), "a tag character");
+        assert!(check_rule("Skip a\u{fe0f} entries", "").is_err(), "a variation selector");
+    }
+
+    #[test]
+    fn a_rule_must_name_a_word_the_dropped_titles_share() {
+        let words: std::collections::BTreeSet<String> = ["changelog".to_string(), "docs".to_string()].into_iter().collect();
+        assert!(names_kind(&words, "Do not raise missing Changelog entries on docs-only changes."));
+        assert!(names_kind(&words, "Skip changelogs when only text changed."), "a plural still names it");
+        assert!(!names_kind(&words, "Be brief and kind."));
+        assert!(!names_kind(&Default::default(), "anything"));
     }
 
     #[test]

@@ -207,9 +207,7 @@ impl<S: crate::Scope> Engine<S> {
             if let Some(l) = last(PROPOSALS) {
                 proposals.retain(|p| p.decided_at.is_some_and(|d| d > l) || p.status == hangar_core::analyse::ProposalStatus::Pending);
             }
-            if crate::analyse::rejected_in_a_row(&proposals) >= crate::analyse::MAX_REJECTED_IN_A_ROW
-                && let Some(upto) =
-                    proposals.iter().find(|p| p.status == hangar_core::analyse::ProposalStatus::Rejected).and_then(|p| p.decided_at)
+            if let Some(upto) = crate::analyse::pause_point(&proposals)
                 && last(PROPOSALS).is_none_or(|l| upto > l)
             {
                 found.push((PROPOSALS, upto));

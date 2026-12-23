@@ -1047,6 +1047,49 @@ await scenario(31, "Automatic retries: a 429 is retried by itself across a resta
   } finally { await s.kill(); }
 });
 
+await scenario(32, "Findings you keep dropping: only your own drops count, one rule on your click, flagged when you make that kind by hand, reverted exactly", async () => {
+  const dir = fresh("s32");
+  const s = await new Server(["test", "--dir", dir, "--listen", `127.0.0.1:${PORT + 4}`, "--no-open"], PORT + 4).start();
+  try {
+    mkdirSync(join(dir, "automations/review"), { recursive: true });
+    writeFileSync(join(dir, "automations/review/automation.yaml"), "name: Review\nlifecycle: single\n");
+    await s.api("POST", "/reload");
+    const runs = [];
+    for (let i = 0; i < 3; i++) runs.push((await runDone(s, (await s.api("POST", "/automations/review/runs", { inputs: {} })).json.id)).id);
+    const drop = async (run, title, why) => {
+      const it = await s.api("POST", "/items", { title, run_id: run });
+      return s.api("PATCH", `/items/${it.json.id}`, { status: "dropped", drop_reason: why });
+    };
+    await drop(runs[0], "Missing changelog entry for docs change", "docs only");
+    await drop(runs[0], "Changelog entry missing in docs fix", "docs only");
+    await drop(runs[1], "Add a changelog entry to the docs", "not for docs");
+    let hint = await s.get("/automations/review/drops");
+    check(hint.drops === 3 && hint.runs === 2 && !hint.ready, "three drops from two runs: not enough", JSON.stringify(hint));
+    check((await s.api("POST", "/automations/review/drops/propose")).status === 422, "a click is refused with too little evidence");
+    await drop(runs[2], "No changelog entry for docs page", "docs only again");
+    hint = await s.get("/automations/review/drops");
+    check(hint.drops === 4 && hint.runs === 3 && hint.ready && hint.blocked == null, "four drops from three runs: ready", JSON.stringify(hint));
+    const p = await s.api("POST", "/automations/review/drops/propose");
+    check(p.status === 200 && p.json?.facet === "automation.findings" && /changelog/i.test(p.json.rule), "one rule, as a proposal", JSON.stringify(p.json));
+    const learned = join(dir, "automations/review/guidelines/learned.md");
+    check(!existsSync(learned), "nothing is written until you accept");
+    check((await s.api("POST", "/automations/review/drops/propose")).status === 409, "one at a time");
+    check((await s.api("POST", `/proposals/${p.json.id}/accept`, {})).status === 200 && readFileSync(learned, "utf8").includes(p.json.rule), "written to learned.md on Accept");
+    const made = (title) => s.api("POST", "/items", { title });
+    await made("Buy milk");
+    await made("Changelog entry for my docs page");
+    let l = (await s.get("/automations/review/learning")).proposals.find((x) => x.id === p.json.id);
+    check(l.by_hand === 1 && l.measure.outcome === "measuring", "one item of that kind made by hand: measuring", JSON.stringify(l.measure));
+    await made("Docs changelog entry is missing");
+    l = (await s.get("/automations/review/learning")).proposals.find((x) => x.id === p.json.id);
+    check(l.by_hand === 2 && l.measure.outcome === "worse", "two: flagged, Revert suggested", JSON.stringify(l.measure));
+    check((await s.get("/alerts?kind=learning&automation=review")).length >= 1, "told");
+    check((await s.api("POST", `/proposals/${p.json.id}/revert`)).status === 200 && !readFileSync(learned, "utf8").includes(p.json.rule), "reverted exactly");
+    hint = await s.get("/automations/review/drops");
+    check(hint.proposal == null && hint.blocked == null, "a reverted rule leaves the card", JSON.stringify(hint));
+  } finally { await s.kill(); }
+});
+
 await scenario(10, "Real end to end: Claude Code + Gmail + Hangar's approver + read-back (to HANGAR_SCENARIO_MAIL)", async () => {
   // Outside any temp folder: Claude Code lets every run write to temp folders, so a home there fails Verify safety (as it should).
   const home = join(homedir(), `.hangar-scenario-${process.pid}`);

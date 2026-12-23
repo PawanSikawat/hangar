@@ -298,6 +298,7 @@ Slice 12, steps you keep re-running (`hangar_engine::steps`):
 
 Slice 12b, findings you keep dropping (#78, `hangar_engine::drops`):
 - `record_drop` (from `patch_item_seen`, the owner's edit only) stores an `item_dropped` signal (item id in `draft_id`, no migration); `counted_drops` reads the unused ones through `trusted` (tripped runs, flagged cases) and skips reopened items.
+- `trusted` asks the audit for the evidence's runs by name (`suspect_among`, no time window) and fails closed on a run it cannot read; `begin_analysing` is the one-slot RAII guard shared by all three proposal makers.
 - `propose_drops` (the owner's click) asks through `ask_rule` and saves a slice 1 proposal (facet `automation.findings`), so accept, evals, revert and the proposal pause are the shared code. `after_proposed` never starts `auto: low` for this facet.
 - `measured` judges it with `by_hand` (owner-created items of the kind, `core::kind_words`/`is_kind`) and `judge_drops`; `create_item` without a run calls `check_drop_measures`, which reuses the one-time `rule.worse` notice.
 

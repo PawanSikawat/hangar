@@ -765,6 +765,12 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX batch_fixes_batch ON batch_fixes (batch, seq);
     CREATE INDEX batch_fixes_open ON batch_fixes (state, applied_at);
     "#,
+    // 49: A learned rule that turned out worse tells the owner once (#78): the notice is claimed by compare-and-set on this
+    // mark, not read back from the audit log. Rules already told about keep their notice.
+    r#"
+    ALTER TABLE proposals ADD COLUMN worse_told_at TEXT;
+    UPDATE proposals SET worse_told_at = (SELECT min(at) FROM audit WHERE action = 'rule.worse' AND subject = 'proposal:' || proposals.id);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

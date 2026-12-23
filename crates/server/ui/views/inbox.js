@@ -166,7 +166,11 @@ function supersededNote(d) {
 /** A proposed change's evidence: your edits (removed and approved lines) and reasons. */
 function evidenceRows(p) {
   const lines = (t, cls, sign) => (t || "").split("\n").filter((l) => l.trim()).map((l) => html`<div class="${cls}">${sign} ${l}</div>`);
-  return p.evidence_signals.map((s) => [
+  return p.evidence_signals.map((s) => s.kind === "item_dropped" ? [
+    pill("dropped", "warn"),
+    html`<div>${s.before || "(no title)"}</div><div class="muted">Your reason: ${s.detail || "(none given)"}</div>`,
+    "",
+  ] : [
     pill(s.kind === "draft_edited" ? "edited" : "rejected", s.kind === "draft_edited" ? "warn" : "bad"),
     s.kind === "draft_edited" ? html`<div class="mono ev-diff">${lines(s.before, "del", "−")}${lines(s.after, "add", "+")}</div>` : html`<span class="muted">Your reason:</span> ${s.detail || "(none given)"}`,
     s.draft_id ? lnk("the draft", `#/inbox/${s.draft_id}?show=decided`) : "",
@@ -350,7 +354,7 @@ export async function renderInbox(host, params) {
       <div id="check-slot"></div>
       ${x.rationale ? alert("Why:", x.rationale) : ""}
       ${x.expected ? alert("Expected:", x.expected) : ""}
-      ${card({ icon: "inbox", title: "Your decisions it learned from", tag: x.evidence_signals.length, body: x.evidence_signals.length ? tbl(["Decision", "What you changed", "Draft"], evidenceRows(x)) : html`<div class="empty-line">None recorded.</div>`, note: "Only what you removed and what you approved are shown to the AI tool, never the drafts whole." })}`);
+      ${card({ icon: "inbox", title: x.facet === "automation.findings" ? "Findings you dropped" : "Your decisions it learned from", tag: x.evidence_signals.length, body: x.evidence_signals.length ? tbl(x.facet === "automation.findings" ? ["Decision", "The item and your reason", ""] : ["Decision", "What you changed", "Draft"], evidenceRows(x)) : html`<div class="empty-line">None recorded.</div>`, note: x.facet === "automation.findings" ? "The titles (from the runs) and your reasons were sent to the AI tool as data. Hangar's check for safety words is best effort: you decide here." : "Only what you removed and what you approved are shown to the AI tool, never the drafts whole." })}`);
     const slot = detail.querySelector("#check-slot");
     api(`/proposals/${x.id}/check`).then((c) => {
       if (shown !== x) return;

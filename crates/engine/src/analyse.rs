@@ -293,9 +293,8 @@ impl<S: crate::Scope> Engine<S> {
         let Ok(rules) = self.measured(&el, &proposals).await else { return };
         for r in rules.into_iter().filter(|r| r.measure.is_some_and(|m| m.outcome == Outcome::Worse)) {
             let subject = format!("proposal:{}", r.proposal.id);
-            let told =
-                self.inner.store.list_audit(hangar_store::AuditFilter { subject: Some(subject.clone()), ..Default::default() }).await;
-            if told.is_ok_and(|a| a.iter().any(|e| e.action == "rule.worse")) {
+            // Once, by compare-and-set on the proposal (two decisions at once tell one).
+            if !self.inner.store.claim_worse_notice(&r.proposal.id).await.unwrap_or(false) {
                 continue;
             }
             self.audit("hangar", "rule.worse", subject, json!({ "rule": r.proposal.rule, "measure": r.measure })).await;
@@ -352,18 +351,32 @@ impl Engine {
     /// the pause after rejections, needs only one piece of evidence).
     pub async fn analyse(&self, automation_id: &str, again: bool) -> Result<Option<Proposal>> {
         let el = element(automation_id);
-        {
-            let Ok(mut busy) = self.inner.analysing.lock() else { return Ok(None) };
-            if busy.is_some() {
-                return Ok(None);
-            }
-            *busy = Some(automation_id.to_string());
-        }
-        let out = self.analyse_locked(automation_id, &el, again).await;
-        if let Ok(mut busy) = self.inner.analysing.lock() {
+        let Some(_busy) = self.begin_analysing(automation_id) else { return Ok(None) };
+        self.analyse_locked(automation_id, &el, again).await
+    }
+}
+
+/// The one proposal in flight: cleared when dropped, so a call that is
+/// cancelled or panics (a request that goes away mid-way) never leaves it set.
+pub(crate) struct Analysing<'a>(&'a std::sync::Mutex<Option<String>>);
+
+impl Drop for Analysing<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.0.lock() {
             *busy = None;
         }
-        out
+    }
+}
+
+impl<S: crate::Scope> Engine<S> {
+    /// Take the one proposal slot, or `None` when it is taken.
+    pub(crate) fn begin_analysing(&self, automation_id: &str) -> Option<Analysing<'_>> {
+        let mut busy = self.inner.analysing.lock().ok()?;
+        if busy.is_some() {
+            return None;
+        }
+        *busy = Some(automation_id.to_string());
+        Some(Analysing(&self.inner.analysing))
     }
 }
 
@@ -373,8 +386,11 @@ impl<S: crate::Scope> Engine<S> {
     /// be flagged afterwards, and then what was learned from it is suspect too
     /// (#40 EDIT-F04). The rest stay unused and are never asked about.
     pub(crate) async fn trusted(&self, signals: Vec<Signal>) -> Result<Vec<Signal>> {
-        let Some(oldest) = signals.iter().map(|s| s.at).min() else { return Ok(signals) };
-        let suspect = self.inner.store.suspect_runs(oldest).await?;
+        // A run that tripped before the owner decided is as suspect as one that tripped after,
+        // so the audit is asked for these runs by name, with no time window (#78).
+        let runs: Vec<String> =
+            signals.iter().filter_map(|s| s.run_id.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let suspect = self.inner.store.suspect_among(&runs).await?;
         let flagged = self.inner.store.flagged_case_ids(None).await?;
         let mut kept = Vec::with_capacity(signals.len());
         for s in signals {
@@ -382,8 +398,9 @@ impl<S: crate::Scope> Engine<S> {
                 if suspect.contains(run_id) {
                     continue;
                 }
-                let case = self.inner.store.get_run(run_id).await.ok().and_then(|r| r.case_id);
-                if case.is_some_and(|c| flagged.contains(&c)) {
+                // A run that cannot be read fails closed.
+                let Ok(run) = self.inner.store.get_run(run_id).await else { continue };
+                if run.case_id.is_some_and(|c| flagged.contains(&c)) {
                     continue;
                 }
             }
@@ -800,7 +817,34 @@ pub(crate) fn learned_text(existing: Option<&str>, rule: &str) -> std::result::R
 
 /// Proposals rejected in a row, newest first (pending ones do not count).
 pub(crate) fn rejected_in_a_row(proposals: &[Proposal]) -> usize {
-    proposals.iter().filter(|p| p.status != ProposalStatus::Pending).take_while(|p| p.status == ProposalStatus::Rejected).count()
+    streak(proposals, false)
+}
+
+/// Rejected proposals in a row of one stream: rules for findings you drop
+/// (#78) or the rules from your draft decisions and re-runs. Turning down one
+/// never pauses the other.
+fn streak(proposals: &[Proposal], findings: bool) -> usize {
+    proposals
+        .iter()
+        .filter(|p| (p.facet == core::AUTOMATION_FINDINGS.id) == findings && p.status != ProposalStatus::Pending)
+        .take_while(|p| p.status == ProposalStatus::Rejected)
+        .count()
+}
+
+/// When the pause that offers Stop began: the newest rejection of a stream
+/// that was turned down [`MAX_REJECTED_IN_A_ROW`] times in a row.
+pub(crate) fn pause_point(proposals: &[Proposal]) -> Option<chrono::DateTime<Utc>> {
+    [false, true]
+        .into_iter()
+        .filter(|f| streak(proposals, *f) >= MAX_REJECTED_IN_A_ROW)
+        .filter_map(|f| {
+            proposals
+                .iter()
+                .filter(|p| (p.facet == core::AUTOMATION_FINDINGS.id) == f)
+                .find(|p| p.status == ProposalStatus::Rejected)
+                .and_then(|p| p.decided_at)
+        })
+        .max()
 }
 
 /// The analysis prompt: the guidelines, the owner's decisions, earlier
@@ -972,5 +1016,28 @@ mod tests {
             2
         );
         assert_eq!(rejected_in_a_row(&[st(ProposalStatus::Accepted), st(ProposalStatus::Rejected)]), 0);
+        // Rules for findings you drop (#78) are a stream of their own: turning them down never pauses the others, nor the reverse.
+        let mut found = st(ProposalStatus::Rejected);
+        found.facet = core::AUTOMATION_FINDINGS.id.into();
+        found.decided_at = Some(Utc::now());
+        let mut mine = st(ProposalStatus::Rejected);
+        mine.decided_at = Some(Utc::now());
+        assert_eq!(rejected_in_a_row(&[found.clone(), found.clone(), mine.clone()]), 1);
+        assert_eq!(pause_point(&[found.clone(), mine.clone()]), None, "one of each is no pause");
+        assert!(pause_point(&[found.clone(), mine.clone(), found.clone()]).is_some(), "two of one stream is, whatever lies between");
+        assert!(pause_point(&[mine.clone(), found.clone(), mine.clone()]).is_some());
+        assert_eq!(pause_point(&[]), None);
+    }
+
+    /// The slot for the one proposal in flight is freed by whatever ends the call, a cancelled one included.
+    #[test]
+    fn the_proposal_slot_is_freed_when_its_guard_is_dropped() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        let e = Engine::builder(home.path()).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        let first = e.begin_analysing("a").expect("free");
+        assert!(e.begin_analysing("b").is_none(), "taken");
+        drop(first);
+        assert!(e.begin_analysing("b").is_some(), "free again");
     }
 }

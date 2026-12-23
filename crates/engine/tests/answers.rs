@@ -109,7 +109,7 @@ async fn two_rejected_proposals_offer_stop_which_is_shown_written_and_undone_exa
     let o = &offers[0];
     assert_eq!(
         (o.offer.family.as_str(), o.offer.words.clone()),
-        ("proposals", vec!["guideline.text".to_string(), "automation.steps".to_string()])
+        ("proposals", vec!["guideline.text".to_string(), "automation.steps".to_string(), "automation.findings".to_string()])
     );
     assert_eq!(o.reasons, ["The RM asks for it", "Some RCs need the full list"]);
     assert_eq!(h.notes.sent.lock().expect("lock").len(), 1, "told once");
@@ -117,7 +117,7 @@ async fn two_rejected_proposals_offer_stop_which_is_shown_written_and_undone_exa
     assert_eq!(h.notes.sent.lock().expect("lock").len(), 1);
 
     let dry = h.e.apply_skip(&o.offer.id, true, None).await.expect("dry run");
-    assert!(dry.diff.contains("+ analyse: { skip: [guideline.text, automation.steps] }"), "{}", dry.diff);
+    assert!(dry.diff.contains("+ analyse: { skip: [guideline.text, automation.steps, automation.findings] }"), "{}", dry.diff);
     let file = h.home.path().join("automations/vote/automation.yaml");
     assert_eq!(std::fs::read_to_string(&file).expect("read"), AUTO, "a dry run writes nothing");
     let err = h.e.apply_skip(&o.offer.id, false, Some("stale")).await.expect_err("stale hash");
@@ -253,7 +253,11 @@ async fn a_stop_cut_short_is_settled_from_the_file_and_a_hand_skip_meanwhile_mak
     assert_eq!(h.e.store().get_skip_offer(&o.id).await.expect("get").status, SkipStatus::Pending);
     // The words made it into the file: applied.
     assert!(h.e.store().transition_skip_offer(&o.id, SkipStatus::Pending, SkipStatus::Applying, None).await.expect("claim"));
-    write(h.home.path(), "automations/vote/automation.yaml", &format!("{AUTO}analyse: {{ skip: [guideline.text, automation.steps] }}\n"));
+    write(
+        h.home.path(),
+        "automations/vote/automation.yaml",
+        &format!("{AUTO}analyse: {{ skip: [guideline.text, automation.steps, automation.findings] }}\n"),
+    );
     h.e.reload();
     assert_eq!(h.e.settle_applying_skips().await, 1);
     assert_eq!(h.e.store().get_skip_offer(&o.id).await.expect("get").status, SkipStatus::Applied);

@@ -456,10 +456,11 @@ Asked for by the owner (2026-12-23): ten more ways for Hangar to need the owner 
     - *Enough evidence is 4 drops from 3 runs in 60 days, counted per item:* the issue's own numbers; one item dropped twice counts once, a reopened one not at all.
     - *Only the owner's edit records a drop (`item_dropped` signal), never the engine's close:* a run (or a rejected draft's item) cannot cause one, and a signal of its own survives a deleted item or run, so nothing can hide one.
     - *The click proposes, nothing is automatic:* it costs a model call and suppresses findings, so it is the owner's, like step rules (slice 12).
-    - *No migration:* the signal keeps the item id in `draft_id`; adding a column would touch every `Signal` construction for no gain.
+    - *One small migration (49):* a `worse_told_at` mark on proposals, so the "worse" notice is claimed by compare-and-set instead of read back from the audit log. The signal itself keeps the item id in `draft_id`: a new column would touch every `Signal` construction for no gain.
+    - *Best-effort safety words, the owner's Accept is the gate:* the deny-list is matched after reading away hidden characters, `-` and `_` (no NFKC: Hangar has no Unicode tables), the rule must name a word the dropped titles share, and the Inbox card shows the titles and reasons.
     - *Safety is excluded by construction and by words:* items Hangar tags (tripwire, engine), runs that tripped or were flagged and flagged cases never count (the existing trusted-evidence rule); a rule that names safety words is refused; tripwires, holds, flags and health are Hangar's checks, which no prompt rule can turn off.
     - *Never applied by `auto: low`:* suppressing a finding is always the owner's accept, though checked with evals like any rule.
-    - *The kind is computed, not asked of a model:* the words at least half of the dropped titles share; "made by hand" is an item with no run having at least two of them. Two such items since acceptance (30 days) flag the rule and suggest Revert; nothing changes by itself.
+    - *The kind is computed, not asked of a model:* the words at least half of the dropped titles share; "made by hand" is an item with no run and no Hangar tag, of no other automation, having at least two of them (or one of 6+ characters), created within 30 days of acceptance. Two such items flag the rule and suggest Revert; nothing changes by itself.
     - *Reasons are outside text:* titles and reasons are fenced in the prompt and never reach the automation except as the checked rule.
     - *All three AI tools:* it uses `ask_rule` and the default tool, like every learned rule.
 - **A weekly recap (#79):** what Hangar did, the owner's own time, and the one next step.

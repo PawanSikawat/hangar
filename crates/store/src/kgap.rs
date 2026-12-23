@@ -172,6 +172,26 @@ impl Store {
         .await
     }
 
+    /// Which of these runs a tripwire tripped or flagged, whenever it was.
+    pub async fn suspect_among(&self, run_ids: &[String]) -> Result<HashSet<String>> {
+        let subjects: Vec<String> = run_ids.iter().map(|r| format!("run:{r}")).collect();
+        self.call(move |c| {
+            let mut out = HashSet::new();
+            // Chunks keep the statement under SQLite's variable limit.
+            for chunk in subjects.chunks(500) {
+                let sql = format!(
+                    "SELECT subject FROM audit WHERE action IN ('run.tripped', 'run.flagged') AND subject IN ({})",
+                    crate::codec::placeholders(chunk.len())
+                );
+                let mut q = c.prepare(&sql)?;
+                let rows = q.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.get::<_, String>(0))?;
+                out.extend(rows.filter_map(|s| s.ok().and_then(|s| s.strip_prefix("run:").map(str::to_string))));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Runs a tripwire tripped or flagged since `since`.
     pub async fn suspect_runs(&self, since: DateTime<Utc>) -> Result<HashSet<String>> {
         self.call(move |c| {

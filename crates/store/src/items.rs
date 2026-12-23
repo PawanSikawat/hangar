@@ -265,6 +265,17 @@ impl Store {
         .await
     }
 
+    /// Items made by hand (no run) created in `[from, to]`, oldest first.
+    pub async fn hand_items(&self, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> Result<Vec<ActionItem>> {
+        self.call(move |c| {
+            let mut st = c.prepare(&format!(
+                "SELECT {COLUMNS} FROM action_items WHERE run_id IS NULL AND created_at >= ?1 AND created_at <= ?2 ORDER BY created_at"
+            ))?;
+            Ok(st.query_map(params![from, to], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     /// Every tag in use, with how many unresolved items carry it.
     pub async fn item_tags(&self) -> Result<Vec<(String, u64)>> {
         self.call(|c| {

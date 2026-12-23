@@ -310,20 +310,25 @@ function stepsCard(hints) {
     note: "From your own Re-run… with the step in focus and a note: 2 or more different runs in 60 days. The proposal is a learned rule for that step, written to learned.md only when you accept it; your notes and the step as written are sent to the default AI tool, nothing else." });
 }
 
-/** #78: findings you keep dropping, with your reasons, and one rule for them on your click. */
-function dropsCard(h) {
+/** #78: findings you keep dropping, with your reasons, and one rule for them on your click. `rules`: the Learning card's proposals, for the written rule's measure. */
+function dropsCard(h, rules = []) {
   const p = h.proposal;
   const [need, runs] = h.needed;
   const head = h.ready ? html`<b>${h.drops}</b> dropped items from <b>${h.runs}</b> runs in 60 days` : html`<b>${h.drops} of ${need}</b> dropped items, from <b>${h.runs} of ${runs}</b> runs`;
+  const written = p?.status === "accepted" ? rules.find((r) => r.id === p.id) : null;
+  const worse = written?.measure?.outcome === "worse";
   const action = p?.status === "pending" || p?.status === "snoozed" ? alert(`Proposed: ${p.rule}`, html`Waiting in ${lnk("the Inbox", `#/inbox/${p.id}`)}: Accept writes it to learned.md, checked with this automation's evals like any learned rule.`, "info")
-    : p?.status === "accepted" ? html`<div class="muted">Its rule is in learned.md: ${p.rule}</div>`
-      : html`<div class="tune-btns">${btn("Propose a rule", { cls: "sm", icon: "sparkle", kind: h.ready ? "primary" : "", disabled: !h.ready, data: { proposedrops: "1" } })}</div>`;
+    : p?.status === "accepted" ? html`${worse ? alert("You are creating items by hand that this rule should have stopped.", `${written.by_hand} items you made since you accepted it look like the ones you dropped. Nothing was changed: Revert removes that line.`, "warn") : ""}
+      <div class="sub2">Its rule is in learned.md: ${p.rule}</div>
+      ${written?.measure ? html`<div class="sub2">${pill(worse ? "worse" : written.measure.outcome === "kept" ? "kept" : "measuring", worse ? "bad" : written.measure.outcome === "kept" ? "ok" : "info")} ${written.by_hand} item${written.by_hand === 1 ? "" : "s"} made by hand since, of the kind you dropped${worse ? ": Revert suggested" : "; 30 days, and one rule is measured at a time"}</div>` : ""}
+      <div class="tune-btns">${btn("Revert", { cls: "sm", icon: "refresh", kind: worse ? "primary" : "", data: { revert: p.id } })}</div>`
+      : html`<div class="tune-btns">${btn("Propose a rule", { cls: "sm", icon: "sparkle", kind: h.ready ? "primary" : "", disabled: !h.ready, title: h.blocked || "", data: { proposedrops: "1" } })}</div>${h.blocked && h.drops >= need ? html`<div class="sub2">${h.blocked}</div>` : ""}`;
   // With a rule waiting or written, its evidence is used up: only newer drops are listed.
   const live = p && ["pending", "snoozed", "accepted"].includes(p.status);
   const body = html`<div class="pad stack">${live && !h.items.length ? "" : html`<div>${head} <span class="muted">· needs ${need} from ${runs} different runs</span></div>`}
     ${h.items.length ? tbl(["Dropped item", "Your reason", ""], h.items.map((d) => [d.title, html`<span class="muted">“${d.reason}”</span>`, ago(d.at, " ago")])) : ""}${action}</div>`;
   return card({ icon: "sparkle", title: "Learning", aside: "findings you keep dropping", id: "drops-card", body,
-    note: "Only your own drops count (a tripwire, a hold, a flag or a health problem never does, nor an item Hangar closed). The proposal is one learned rule, written to learned.md only when you accept it and measured by items of that kind you then make by hand; the titles and your reasons are sent to the default AI tool as fenced data, nothing else. Hangar never applies it on its own." });
+    note: "Only your own drops count (a tripwire, a hold, a flag or a health problem never does, nor an item Hangar closed). The proposal is one learned rule, written to learned.md only when you accept it and measured by items of that kind you then make by hand; the titles and your reasons are sent to the default AI tool as fenced data, nothing else. Hangar never applies it on its own. The check for safety words is best effort: your Accept is the gate." });
 }
 
 /** #14 slice 11: grants its runs never used. A connector level is suggested
@@ -841,7 +846,7 @@ export async function renderAutomations(host, params) {
         // Soft limits (#25) are on the Limits card.
         const settings = { ...l, suggestions: l.suggestions.filter((x) => !isGrant(x) && !isLimit(x) && !isAutopilot(x)) };
         const inCard = !scheduled || decided;
-        learnSlot.innerHTML = v(html`${offers.length && !inCard ? html`<div id="skip-offers">${offersBlock(offers)}</div>` : ""}${inCard ? learningCard(l, offers) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${l.skip?.length ? skipCard(a, l.skip) : ""}${hints.length ? stepsCard(hints) : ""}${drops && (drops.drops || drops.proposal) ? dropsCard(drops) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
+        learnSlot.innerHTML = v(html`${offers.length && !inCard ? html`<div id="skip-offers">${offersBlock(offers)}</div>` : ""}${inCard ? learningCard(l, offers) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${l.skip?.length ? skipCard(a, l.skip) : ""}${hints.length ? stepsCard(hints) : ""}${drops && (drops.drops || drops.proposal) ? dropsCard(drops, l.proposals) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
         wireOffers(learnSlot, offers, () => showDetail());
         learnSlot.querySelectorAll("[data-proposestep]").forEach((b) => (b.onclick = async () => {
           b.disabled = true;
