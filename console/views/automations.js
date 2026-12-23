@@ -122,7 +122,7 @@ function learningCard(mode = "history") {
     ])}
     ${rows.length ? tbl(["Status", "Rule", ["When", "nw"], ""], rows) : html`<div class="empty-line">No proposals yet.</div>`}`,
     note: auto ? html`<span class="mono">analyse: { auto: low }</span>: Hangar checks each rule it proposes with this automation's evals and applies it only when every eval passes with it and none is flaky. Revert removes exactly that line, and Hangar then applies nothing itself here for 30 days.`
-      : mode === "paused" ? "You rejected the last two proposals, so Hangar waits until you ask again." : mode === "stop" ? html`Stop writes <span class="mono">analyse: { skip: [guideline.text, automation.steps] }</span> to its automation.yaml, after showing the change; Undo removes exactly those words. Keep suggesting asks again only after two more rejections.` : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">guidelines/learned.md</span>, one line each; Revert removes exactly that line.`,
+      : mode === "paused" ? "You rejected the last two proposals, so Hangar waits until you ask again." : mode === "stop" ? html`Stop writes <span class="mono">analyse: { skip: [guideline.text, automation.steps, automation.findings] }</span> to its automation.yaml, after showing the change; Undo removes exactly those words. Keep suggesting asks again only after two more rejections.` : html`Hangar proposes at most one rule a day. Accepted rules go into this automation's own <span class="mono">guidelines/learned.md</span>, one line each; Revert removes exactly that line.`,
   });
 }
 
@@ -244,6 +244,7 @@ function voteDetail(opts = {}) {
         ${card({ icon: "alert", title: "When it finds something", body: tbl(["When", "Then"], [["a required check fails", "draft a request for changes for approval with the failing output, and a required item"], ["a licence or NOTICE gap", "a recommended item for Claude to open a follow-up PR"], ["something only I can judge", "a required item for me, with how to check it"]]) })}
         ${opts.gaps ? gapsCard(opts.gaps) : ""}
         ${opts.steps ? stepsCard(opts.steps) : ""}
+        ${opts.drops ? dropsCard(opts.drops) : ""}
         ${learningCard(opts.learning || "history")}
         ${opts.history ? historyCard(opts.history) : ""}
         ${evalsCard(opts.evals || "passing")}
@@ -388,7 +389,7 @@ function digestDetail(opts = {}) {
         body: opts.skip === "hangar"
           ? html`<div class="pad">Hangar does not propose <b>rules</b> for this automation (<span class="mono">analyse: skip</span>): you stopped it after rejecting two proposals, 2h ago. ${btn("Undo", { cls: "sm", icon: "refresh" })}</div>`
           : html`<div class="pad">Hangar does not suggest <b>a slower schedule</b> for this automation (<span class="mono">analyse: skip</span>). Everything else it may still suggest, each waiting for you.</div>`,
-        note: opts.skip === "hangar" ? html`Written by Hangar: <span class="mono">analyse: { skip: [guideline.text, automation.steps] }</span>. Undo removes exactly those words, and is refused if you changed the list since.` : html`Set in <span class="mono">automations/pr-digest/automation.yaml</span>: <span class="mono">analyse: { skip: [trigger.schedule] }</span>. A suggestion already applied keeps its Undo.` }) : ""}
+        note: opts.skip === "hangar" ? html`Written by Hangar: <span class="mono">analyse: { skip: [guideline.text, automation.steps, automation.findings] }</span>. Undo removes exactly those words, and is refused if you changed the list since.` : html`Set in <span class="mono">automations/pr-digest/automation.yaml</span>: <span class="mono">analyse: { skip: [trigger.schedule] }</span>. A suggestion already applied keeps its Undo.` }) : ""}
     </div><div class="stack">
       ${opts.autopilot ? card({ icon: "send", title: "Permissions", aside: "default: never", body: tbl(["Action", "Kind", "Policy"], [[lnk("Team note", "#"), "agent", html`${pill("auto", "warn")}<span class="ap-tag">auto since 18 Dec · undo window 10 min</span>`]]), note: "auto runs without asking, inside its contract, after the undo window · approve waits in the Inbox · never refuses the draft." }) : ""}
       ${card({ icon: "book", title: "Skills", tag: 1, body: html`<div class="links">${docRow("Summarize a thread", false, "Summarize a mailing-list or GitHub thread: positions, open questions, who decides.")}</div>` })}
@@ -517,6 +518,60 @@ function stepsCard(mode = "hint") {
       : html`<div class="tune-btns">${btn("Propose a rule for this step", { cls: "sm", icon: "sparkle", kind: "primary" })}</div>`}</div>`;
   return card({ icon: "sparkle", title: "Learning", aside: "steps you keep re-running", id: "steps-card", body,
     note: "From your own Re-run… with the step in focus and a note: 2 or more different runs in 60 days. The proposal is a learned rule for that step, written to learned.md only when you accept it; your notes are sent to the default AI tool, nothing else." });
+}
+
+/** #78: findings you keep dropping, and one rule for them, on your click. */
+function dropsCard(mode = "ready") {
+  const drops = [["1d", "Missing changelog entry for docs change", "docs only, no entry needed"], ["3d", "Changelog entry missing in docs fix", "docs only"], ["6d", "Add a changelog entry to the docs", "not for docs"], ["9d", "No changelog entry for docs page", "docs only again"]];
+  const shown = mode === "short" ? drops.slice(0, 2) : drops;
+  const rule = "Do not raise missing changelog entries on documentation-only changes.";
+  const head = mode === "short" ? html`<b>2 of 4</b> dropped items, from <b>2 of 3</b> runs`
+    : html`<b>4</b> dropped items from <b>3</b> runs in 60 days`;
+  const accepted = mode === "measuring" || mode === "worse";
+  const blocked = mode === "blocked" ? "a learned rule is still being measured: one at a time" : "";
+  const action = mode === "proposed" ? alert(`Proposed: ${rule}`, html`Waiting in ${lnk("the Inbox", "#")}: Accept writes it to learned.md, checked with this automation's evals like any learned rule.`, "info")
+    : accepted ? html`${mode === "worse" ? alert("You are creating items by hand that this rule should have stopped.", "2 items you made since you accepted it look like the ones you dropped (“Changelog entry for my docs page”). Nothing was changed: Revert removes that line.", "warn") : ""}
+      <div class="sub2">${pill(mode === "worse" ? "worse" : "measuring", mode === "worse" ? "bad" : "info")} ${mode === "worse" ? "2 items made by hand since, of the kind you dropped: Revert suggested" : "0 items made by hand since, of the kind you dropped; 30 days, and one rule is measured at a time"}</div>
+      <div class="tune-btns">${btn("Revert", { cls: "sm", icon: "refresh", kind: mode === "worse" ? "primary" : "" })}</div>`
+      : html`<div class="tune-btns">${btn("Propose a rule", { cls: "sm", icon: "sparkle", kind: mode === "ready" ? "primary" : "", disabled: mode === "short" || !!blocked, title: blocked })}</div>${blocked ? html`<div class="sub2">${blocked}</div>` : ""}`;
+  // With a rule waiting or written, its evidence is used up: only newer drops would be listed.
+  const live = mode === "proposed" || accepted;
+  const body = html`<div class="pad stack">${live ? "" : html`<div>${head} <span class="muted">· needs 4 from 3 different runs</span></div>
+    ${tbl(["Dropped item", "Your reason", ""], shown.map(([w, t, r]) => [t, html`<span class="muted">“${r}”</span>`, `${w} ago`]))}`}${action}</div>`;
+  return card({ icon: "sparkle", title: "Learning", aside: "findings you keep dropping", id: "drops-card", body,
+    note: "Only your own drops count (a tripwire, a hold, a flag or a health problem never does, nor an item Hangar closed). The proposal is one learned rule, written to learned.md only when you accept it and measured by items of that kind you then make by hand; the titles and your reasons are sent to the default AI tool as fenced data, nothing else. Hangar never applies it on its own." });
+}
+
+/** #77: a schedule for an automation you start by hand every day. `mode`: "pending" (with a run it usually follows),
+ * "cap" (the cost passes its monthly cap), "applied", "stop" (turned down three times: Stop suggesting). */
+const ROUTINE_ENTRY = [["-", "trigger: { type: manual }  # by hand"], ["+", "trigger: { type: schedule, cron: \"0 9 * * 1-5\", catch_up: skip }"]];
+const ROUTINE_Q = { kind: "suggestion", recommended: "change", reason: "you started it by hand on 11 days in the last 3 weeks, at about the same time",
+  choices: [{ id: "change", label: "Change…", effect: "Widens: Docs link check then starts on its own weekdays at 09:00, without you; Undo puts back the way you start it (started by hand).", widens: true },
+    { id: "keep", label: "Keep as is", effect: "Changes nothing and is not suggested again.", widens: false }] };
+function routineCard(mode = "pending") {
+  const applied = mode === "applied";
+  const rows = applied
+    ? [[pill("applied", "ok"), html`Run it weekdays at 09:00<div class="sub2">replaces “started by hand” · applied 2h ago · next run Fri 09:00</div>`, btn("Undo", { cls: "sm", icon: "refresh" })]]
+    : [[pill("suggested", "info"), html`${lnk("Run it weekdays at 09:00", "#")}<div class="sub2">you started it by hand on 11 days in 3 weeks, between 09:00 and 09:40 · about 22 runs a month · about $4.35 a month · 2h ago</div>${diff(ROUTINE_ENTRY)}${mode === "cap" ? alert("It would pass its monthly cap.", "Its monthly budget is $3.00 (budget.monthly_usd in automation.yaml), so about $1.35 of that would stop at the cap and Hangar would tell you then. Raise it yourself if you want it.", "warn") : ""}${mode === "pending" ? html`<div class="sub2">${pill("note", "info")} You usually start it right after Prep finishes (9 of 10 times). Hangar only points this out: it has no “after another automation” trigger, so the schedule is on the clock.</div>` : ""}${questionBlock(ROUTINE_Q, null, { compact: true })}`, ""]];
+  const stop = mode === "stop" ? html`<div class="pad">${alert("You turned down the last three schedules here.", "Hangar can stop suggesting a schedule for this automation; everything else it may suggest stays.", "info", html`${btn("Keep suggesting", { cls: "sm" })}${btn("Stop suggesting schedules…", { cls: "sm", kind: "primary", icon: "x" })}`)}</div>` : "";
+  return card({ icon: "sparkle", title: "Learning", aside: "a schedule, from your own starts", id: "routine-card",
+    body: html`${stop}${mode === "stop" ? "" : tbl(["Status", "Setting", ""], rows)}`,
+    note: html`Only your own starts count, made in the app with the Run button (<span class="mono">hangar run</span> never does, since a crontab line may call it), at about the same time (within an hour), on at least 5 different days in 3 weeks, and every weekday of the schedule in at least 2 of the 3 weeks. Never re-runs, retries, evals, event or scheduled runs. A schedule starts runs without you, so it is written only when you click Change, after showing the exact line, and Undo puts back what was there. Only <span class="mono">trigger:</span> changes; <span class="mono">catch_up: skip</span> means a run missed while Hangar was off is not made up.` });
+}
+function briefDetail(opts = {}) {
+  const scheduled = opts.routine === "applied";
+  return html`
+    ${dhead(html`${checkPill("pass")}${tag(scheduled ? "schedule" : "manual")}`, html`${btn("Check health", { icon: "pulse", kbd: "h" })}${btn("Run", { kind: "primary", icon: "play", kbd: "r" })}`, { href: "#", label: "Automations" })}
+    ${head("Docs link check", [scheduled ? "weekdays at 09:00" : "started by hand", "claude executor", html`<span class="mono">~/Hangar/automations/docs-links</span>`], "Checks the links in the docs and drafts a note for what broke.")}
+    ${routineCard(opts.routine)}
+    <div class="two"><div class="stack">
+      ${card({ icon: "runs", title: "Recent runs", right: lnk("all runs", "#"), body: runsTable([["succeeded", "Docs link check", scheduled ? "schedule" : "manual", "closed", "1d"], ["succeeded", "Docs link check", "manual", "closed", "2d"], ["succeeded", "Docs link check", "manual", "closed", "3d"]]) })}
+    </div><div class="stack">
+      ${card({ icon: "shield", title: "Budget", aside: opts.routine === "cap" ? "$3.00 a month" : "", body: html`<div class="empty-line">${opts.routine === "cap" ? "$1.40 spent this month of $3.00." : "No monthly budget set for this automation."}</div>` })}
+    </div></div>`;
+}
+export function routineConfirm() {
+  dialog("Run Docs link check weekdays at 09:00?", html`<div>Hangar changes one line in <span class="mono">automations/docs-links/automation.yaml</span>:</div>${diff(ROUTINE_ENTRY)}<div class="muted"><b>This starts runs without you:</b> about 22 runs a month, about $4.35 a month (from its recent runs, $0.20 a run). The time is your local time, as for every schedule. It runs only while Hangar does; a run missed while it was off is skipped. Undo puts the old line back exactly, from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
 }
 
 /** #14 slice 11: grants its runs never used. Connector levels are suggested
@@ -719,7 +774,7 @@ function page(sel, opts = {}) {
   list(listPane(sel, opts));
   if (!sel) detail(opts.autos && !opts.autos.length ? empty("Nothing here yet.", "An automation is a folder: automations/<id>/automation.yaml, with an optional runbook, skills/ and guidelines/. Run hangar init to start from two examples.", { icon: "bot" }) : empty("Select an automation", "You will see its trigger, steps, linked skills, knowledge and guidelines, what it may do, its health and its runs.", { icon: "bot" }));
   else if (sel === "release-notes") detail(html`${head("release-notes", ["cannot load", html`<span class="mono">~/Hangar/automations/release-notes/automation.yaml</span>`])}${alert("This automation's definition cannot be loaded.", html`<div>line 9, column 14: mapping values are not allowed here</div><div class="muted">A value containing “: ” needs quotes, or a folded block (&gt;).</div>`, "bad")}`);
-  else detail(sel === "ci-watch" ? ciDetail(opts) : sel === "example-script" ? scriptDetail() : sel === "pr-digest" ? digestDetail(opts) : sel === "issue-triage" ? discussDetail(opts) : voteDetail(opts));
+  else detail(sel === "ci-watch" ? ciDetail(opts) : sel === "example-script" ? scriptDetail() : sel === "docs-links" && opts.routine ? briefDetail(opts) : sel === "pr-digest" ? digestDetail(opts) : sel === "issue-triage" ? discussDetail(opts) : voteDetail(opts));
 }
 
 view("automations", {
@@ -768,7 +823,7 @@ view("automations", {
     "history-empty": { label: "History: none yet", sel: true, tall: true, render: () => page("pr-review", { history: "empty" }) },
     "history-broken": { label: "History when the audit chain is broken", sel: true, tall: true, covers: ["cached app health"], render: () => page("pr-review", { history: "broken" }) },
     "learning-stop": { label: "Two rejected in a row: Stop proposing here, or keep suggesting", sel: true, tall: true, covers: ["the pause's own count (2)", "your reasons as text", "no model"], render: () => page("pr-review", { learning: "stop" }) },
-    "learning-stop-confirm": { label: "Stop proposing: the exact change first", sel: true, tall: true, covers: ["POST /automations/:id/skip {dry_run}", "one list, two words", "hash, compare-and-set, audited"], render: () => { page("pr-review", { learning: "stop" }); dialog("Stop proposing rules for Lumen pull-request review?", html`<div>Hangar adds one line to <span class="mono">automations/pr-review/automation.yaml</span>:</div>${diff([["+", "analyse: { skip: [guideline.text, automation.steps] }"]])}<div class="muted">Its evidence is still recorded, and a rule already accepted keeps its Revert. Undo removes exactly these words.</div>`, dialogActions("Stop proposing", { icon: "x" }), { icon: "sparkle" }); } },
+    "learning-stop-confirm": { label: "Stop proposing: the exact change first", sel: true, tall: true, covers: ["POST /automations/:id/skip {dry_run}", "one list, three words", "hash, compare-and-set, audited"], render: () => { page("pr-review", { learning: "stop" }); dialog("Stop proposing rules for Lumen pull-request review?", html`<div>Hangar adds one line to <span class="mono">automations/pr-review/automation.yaml</span>:</div>${diff([["+", "analyse: { skip: [guideline.text, automation.steps, automation.findings] }"]])}<div class="muted">Its evidence is still recorded, and a rule already accepted keeps its Revert. Undo removes exactly these words.</div>`, dialogActions("Stop proposing", { icon: "x" }), { icon: "sparkle" }); } },
     "learning-measuring": { label: "Learning: a rule is being measured", sel: true, tall: true, covers: ["decisions on drafts written since it was accepted", "no new rule while one is measured"], render: () => page("pr-review", { learning: "measuring" }) },
     "learning-worse": { label: "Learning: a rule made drafts worse", sel: true, tall: true, covers: ["by a clear margin over 5 decisions", "notified once", "Revert suggested, nothing changed"], render: () => page("pr-review", { learning: "worse" }) },
     "learning-auto": { label: "Learning: a rule Hangar applied after its evals passed", sel: true, tall: true, covers: ["analyse: { auto: low }", "applied by Hangar", "measured like any rule", "Revert"], render: () => { page("pr-review", { learning: "auto" }); toasts([["Hangar applied a learned rule to pr-review after its 3 evals passed. Revert it from the Learning card.", "ok"]]); } },
@@ -777,6 +832,11 @@ view("automations", {
     "tune-confirm": { label: "Changing the schedule: the exact one-line change first", sel: true, tall: true, covers: ["POST /suggestions/:id/apply {dry_run}", "the file's hash", "cron inside trigger: only"], render: () => { page("ci-watch", { tune: "pending" }); tuneConfirm(); } },
     "tune-applied": { label: "Settings: an applied change, measured, with Undo", sel: true, tall: true, covers: ["definition.tuned", "since: runs and finds", "a dismissed value"], render: () => { page("ci-watch", { tune: "applied" }); toasts([[html`Schedule changed to hourly · saved to automations/ci-watch/automation.yaml`, "ok"]]); } },
     "tune-undo-edited": { label: "Undo refused: you edited the schedule since", sel: true, tall: true, covers: ["POST /suggestions/:id/undo → 409", "nothing changed"], render: () => { page("ci-watch", { tune: "applied" }); toasts([["Not undone: automations/ci-watch/automation.yaml no longer has cron '0 * * * *' (you changed it). Nothing was changed.", "bad"]]); } },
+    "routine": { label: "A schedule for what you start by hand every day: the line, the cost, a run it follows (#77)", sel: true, tall: true, covers: ["facet trigger.routine", "11 days in 3 weeks within an hour", "monthly cost from recent runs", "chaining is only pointed out"], render: () => page("docs-links", { routine: "pending" }) },
+    "routine-confirm": { label: "Changing to a schedule: the exact line, and that it starts runs without you (#77)", sel: true, tall: true, covers: ["POST /suggestions/:id/apply {dry_run}", "widening shown", "catch_up: skip"], render: () => { page("docs-links", { routine: "pending" }); routineConfirm(); } },
+    "routine-cap": { label: "The schedule would pass its monthly cap (#77)", sel: true, tall: true, covers: ["budget.monthly_usd", "cost versus cap"], render: () => page("docs-links", { routine: "cap" }) },
+    "routine-applied": { label: "A schedule applied from a routine, with Undo (#77)", sel: true, tall: true, covers: ["definition.tuned", "exact Undo"], render: () => { page("docs-links", { routine: "applied" }); toasts([["Scheduled weekdays at 09:00 · saved to automations/docs-links/automation.yaml", "ok"]]); } },
+    "routine-stop": { label: "Three schedules turned down: Stop suggesting them (#77)", sel: true, tall: true, covers: ["trigger.routine in the Stop streak", "analyse: skip"], render: () => page("docs-links", { routine: "stop" }) },
     "tune-remind": { label: "Settings: remind later, from your Too early clicks", sel: true, tall: true, covers: ["lifecycle.stale_after_days", "Keep as is, Change"], render: () => page("pr-review", { tune: "remind" }) },
     "gaps": { label: "Knowledge gaps: searches that found nothing", sel: true, tall: true, covers: ["GET /automations/:id/gaps", "at least 2 cases", "plain-text terms", "Dismiss"], render: () => page("pr-review", { gaps: "gaps" }) },
     "gaps-checked": { label: "Knowledge gaps after Check again", sel: true, tall: true, covers: ["POST /automations/:id/gaps/check", "answered now", "untrusted only", "can't check", "missed again"], render: () => page("pr-review", { gaps: "checked" }) },
@@ -785,6 +845,12 @@ view("automations", {
     "analyse-skip-undo": { label: "A skip Hangar wrote, with Undo", sel: true, covers: ["skip_offers applied", "Undo: compare-and-set on the words"], render: () => page("pr-digest", { skip: "hangar" }) },
     "analyse-skip": { label: "A facet you told Hangar not to suggest", sel: true, tall: true, covers: ["analyse: { skip: [...] }", "the line on the Learning card"], render: () => page("pr-digest", { skip: true }) },
     "steps": { label: "A step you keep re-running, with your notes", sel: true, tall: true, covers: ["your re-runs with focus and a note", "Propose a rule for this step"], render: () => page("pr-review", { steps: "hint" }) },
+    "drops-short": { label: "Findings you drop: 2 of 4 so far, no rule yet", sel: true, tall: true, covers: ["GET /automations/:id/drops", "needs 4 drops from 3 runs", "your reasons as text"], render: () => page("pr-review", { drops: "short" }) },
+    drops: { label: "Findings you keep dropping, with your reasons", sel: true, tall: true, covers: ["4 drops from 3 runs", "Propose a rule (POST /automations/:id/drops/propose)", "titles and reasons are data"], render: () => page("pr-review", { drops: "ready" }) },
+    "drops-blocked": { label: "Findings you drop: ready, but a click would be refused, with why", sel: true, tall: true, covers: ["blocked: pending, measuring, held, skip", "button disabled with the reason"], render: () => page("pr-review", { drops: "blocked" }) },
+    "drops-proposed": { label: "A rule for the dropped findings, waiting in the Inbox", sel: true, tall: true, covers: ["one learned rule", "checked with evals on Accept", "never applied by Hangar itself"], render: () => page("pr-review", { drops: "proposed" }) },
+    "drops-measuring": { label: "A rule for dropped findings is being measured", sel: true, tall: true, covers: ["items made by hand since", "one rule at a time", "Revert"], render: () => page("pr-review", { drops: "measuring" }) },
+    "drops-worse": { label: "You keep creating that kind of item by hand: Revert suggested", sel: true, tall: true, covers: ["2 items made by hand since", "notified once", "nothing changed, Revert removes the line"], render: () => page("pr-review", { drops: "worse" }) },
     "steps-proposed": { label: "A rule for the step, waiting in the Inbox", sel: true, tall: true, covers: ["When doing “…”: …", "learned.md on Accept"], render: () => page("pr-review", { steps: "proposed" }) },
     "limits": { label: "Limits: soft and hard, cost and time, all within", sel: true, tall: true, covers: ["limits.cost.soft", "limits.time.soft", "hard from the existing keys"], render: () => page("pr-review", { limits: "within" }) },
     "limits-warn": { label: "A soft limit passed again and again: warned, a new soft limit suggested", sel: true, tall: true, covers: ["3 of 10 runs on 3 days", "Change / Keep as is", "never above hard"], render: () => page("pr-review", { limits: "warn" }) },

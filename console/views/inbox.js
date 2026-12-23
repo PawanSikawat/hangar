@@ -2,7 +2,7 @@ import { view, layout, top, html, raw, alert, row, tabs, dhead, head, card, kv, 
 import { desktopWords } from "../desktop.js";
 import { DRAFTS, RUNS, CONTRACT } from "../data.js";
 import { questionBlock } from "../question.js";
-import { tuneConfirm } from "./automations.js";
+import { tuneConfirm, routineConfirm } from "./automations.js";
 
 // The action's contract, ticked against the draft's current text. `broken`
 // maps a rule's index to what broke it.
@@ -129,7 +129,14 @@ function checkCard(mode) {
   });
 }
 
-function proposalDetail({ editing = false, status = "pending", check = "" } = {}) {
+/** #78: the Accept card of a rule for findings you dropped shows the titles and your reasons, as text. */
+function dropsEvidence() {
+  const rows = [["Missing changelog entry for docs change", "docs only, no entry needed"], ["Changelog entry missing in docs fix", "docs only"], ["Add a changelog entry to the docs", "not for docs"], ["<img src=x onerror=…> No changelog entry for docs page", "docs only again"]]
+    .map(([t, r]) => [pill("dropped", "warn"), html`<div>${t}</div><div class="muted">Your reason: ${r}</div>`, ""]);
+  return card({ icon: "inbox", title: "Findings you dropped", tag: 4, body: tbl(["Decision", "The item and your reason", ""], rows), note: "The titles (from the runs) and your reasons were sent to the AI tool as data. Hangar's check for safety words is best effort: you decide here." });
+}
+
+function proposalDetail({ editing = false, status = "pending", check = "", drops = false } = {}) {
   const pending = status === "pending";
   const ev = EVIDENCE.map(([kind, removed, kept, draft]) => [
     pill(kind, kind === "rejected" ? "bad" : "warn"),
@@ -151,7 +158,7 @@ function proposalDetail({ editing = false, status = "pending", check = "" } = {}
     ${checkCard(check)}
     ${alert("Why:", PROPOSAL.rationale)}
     ${alert("Expected:", PROPOSAL.expected)}
-    ${card({ icon: "inbox", title: "Your decisions it learned from", tag: 3, body: tbl(["Decision", "What you changed", "Draft"], ev), note: "Only what you removed and what you approved are shown to the AI tool, never the drafts whole." })}`;
+    ${drops ? dropsEvidence() : card({ icon: "inbox", title: "Your decisions it learned from", tag: 3, body: tbl(["Decision", "What you changed", "Draft"], ev), note: "Only what you removed and what you approved are shown to the AI tool, never the drafts whole." })}`;
 }
 
 function proposalPage(opts = {}) {
@@ -425,6 +432,43 @@ function remindConfirm() {
   dialog("Remind about pr-review cases after 21 days?", html`<div>Hangar changes one line in <span class="mono">${REMIND.file}</span>:</div><div class="mono ev-diff"><div class="del">−   stale_after_days: 14</div><div class="add">+   stale_after_days: 21</div></div><div class="muted">Cases of pr-review will be reminded after 21 days instead of 14: a quieter safety net. Undo it from the automation's Learning card.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock" });
 }
 
+// A suggested setting (#77): a schedule for what the owner starts by hand
+// every day. A widening: it starts runs without the owner.
+const ROUTINE = { id: "s6", automation: "docs-links", name: "Docs link check", age: "2h", file: "automations/docs-links/automation.yaml" };
+const ROUTINE_Q = { kind: "suggestion", recommended: "change", reason: "you started it by hand on 11 days in the last 3 weeks, at about the same time",
+  choices: [ch("change", "Change", "Widens: Docs link check then starts on its own weekdays at 09:00, without you; Undo puts back the way you start it (started by hand).", true), ch("keep", "Keep as is", "Changes nothing and is not suggested again.")] };
+function routineRow(on) {
+  return row(runRing("queued"), html`<a href="#">Run ${ROUTINE.name} weekdays at 09:00</a>`, ROUTINE.age, meta([html`<span class="info">suggested setting</span>`, "from 11 of your own starts"]), { on, id: "s6" });
+}
+/** `status`: "pending", "applied", "stale"; `cap`: the cost passes its monthly cap. */
+function routineDetail({ status = "pending", cap = false } = {}) {
+  const pending = status === "pending";
+  return html`
+    ${dhead(html`${pill(pending ? "suggested setting" : status, pending ? "info" : status === "applied" ? "ok" : "")}<span class="muted">from your own starts · medium risk, it starts runs without you</span>`,
+      "",
+      { href: "#", label: "Inbox" })}
+    ${head(`Run ${ROUTINE.name} weekdays at 09:00`, [lnk(ROUTINE.automation, "#"), "you started it by hand on 11 days in 3 weeks", html`suggested ${ROUTINE.age} ago`])}
+    ${pending ? questionBlock(ROUTINE_Q) : ""}
+    ${status === "applied" ? alert("Changed: it now runs weekdays at 09:00.", html`Undo it from ${lnk("the automation's Learning card", "#")} while the file still says so; the line that was there goes back exactly.`, "ok") : ""}
+    ${status === "stale" ? alert("No longer suggested.", "It is held after a possible prompt injection. Nothing was changed.", "warn") : ""}
+    ${status === "undone" ? alert("Undone: it is started by hand again.", "The line that was there is back exactly. Hangar will not suggest this schedule again.") : ""}
+    ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${ROUTINE.file}</span>`,
+      body: html`<div class="pad"><div class="mono ev-diff"><div class="del">− trigger: { type: manual }  # by hand</div><div class="add">+ trigger: { type: schedule, cron: "0 9 * * 1-5", catch_up: skip }</div></div></div>`,
+      note: html`Only <span class="mono">trigger:</span> changes, when you click Change. A schedule starts runs without you, so Hangar checks the parsed file before and after, and Undo puts back exactly what was there. <span class="mono">catch_up: skip</span>: a run missed while Hangar was off is not made up. Times are your local time, as for every schedule.` })}
+    ${alert("Why:", "You started it by hand on 11 different days in the last 3 weeks, between 09:00 and 09:40 (local time), on most of the days it would run. Only your own starts count, made in the app: not re-runs, retries, evals, event or scheduled runs, nor hangar run, and not a start made with other inputs or another AI tool than a schedule would use.")}
+    ${alert("What it would cost:", cap ? "About 22 runs a month, about $4.35 a month (from its recent runs, $0.20 a run). Its monthly budget is $3.00 (budget.monthly_usd in automation.yaml), so about $1.35 of that would stop at the cap and Hangar would tell you then. Raise it yourself if you want it." : "About 22 runs a month, about $4.35 a month (from its recent runs, $0.20 a run). No monthly budget applies.", cap ? "warn" : "info")}
+    ${alert("A pattern:", "You usually start it right after Prep finishes (9 of 10 times). Hangar only points this out: it has no “after another automation” trigger, so the schedule is on the clock.", "info")}
+    ${card({ icon: "runs", title: "Your starts", tag: 11, body: tbl(["When", "Run", "Cost"], [[html`1d ago <span class="muted">09:07</span>`, lnk("Docs link check", "#"), "$0.19"], [html`2d ago <span class="muted">09:12</span>`, lnk("Docs link check", "#"), "$0.21"], [html`3d ago <span class="muted">09:05</span>`, lnk("Docs link check", "#"), "$0.20"], ["", html`<span class="muted">and 8 more</span>`, ""]]),
+      note: "Counted: runs you started yourself in the app (the Run button) in the last 3 weeks, newest on each day." })}`;
+}
+function routinePage(opts = {}, confirm = false) {
+  top(["Work", "Inbox", `Run ${ROUTINE.name} weekdays at 09:00`]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], "pending", "", { hrefFor: () => "#" })}</div><div class="rows">${routineRow(true)}</div>${keys([["j k", "move"], ["a", "change"], ["r", "keep"]])}`);
+  D(routineDetail(opts));
+  if (confirm) routineConfirm();
+}
+
 function suggestionPage(opts = {}) {
   top(["Work", "Inbox", `Run ${SUGGESTION.automation} less often`]);
   const { list: L, detail: D } = layout("split", { sel: true });
@@ -677,12 +721,19 @@ view("inbox", {
     "suggestion-remind-confirm": { label: "Change: says the safety net gets quieter", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { remindPage(); remindConfirm(); } },
     "suggestion-remind-applied": { label: "Changed: reminders after 21 days", sel: true, covers: ["definition.tuned", "Undo"], render: () => { remindPage({ status: "applied" }); toasts([["Reminders now after 21 days · saved to automations/issue-triage/automation.yaml", "ok"]]); } },
     "suggestion-remind-stale": { label: "No longer suggested: the value changed", sel: true, covers: ["re-checked on read"], render: () => remindPage({ status: "stale" }) },
+    "suggestion-routine": { label: "A schedule for what you start by hand every day: the line, the cost, the pattern (#77)", sel: true, covers: ["GET /suggestions?status=pending", "trigger.routine", "the exact line", "cost a month from recent runs", "chaining only pointed out", "Change (a), Keep as is (r)"], render: () => routinePage() },
+    "suggestion-routine-confirm": { label: "Change to a schedule: the exact line, and what it widens (#77)", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}", "widening words"], render: () => routinePage({}, true) },
+    "suggestion-routine-cap": { label: "A schedule that would pass its monthly cap (#77)", sel: true, covers: ["budget.monthly_usd", "cost versus cap"], render: () => routinePage({ cap: true }) },
+    "suggestion-routine-applied": { label: "A schedule written, with Undo (#77)", sel: true, covers: ["definition.tuned", "exact Undo"], render: () => { routinePage({ status: "applied" }); toasts([["Scheduled weekdays at 09:00 · saved to automations/docs-links/automation.yaml", "ok"]]); } },
+    "suggestion-routine-undone": { label: "A schedule undone: started by hand again (#77)", sel: true, covers: ["definition.untuned", "exact Undo", "not suggested again"], render: () => { routinePage({ status: "undone" }); toasts([["Undone: Docs link check is started by hand again", "ok"]]); } },
+    "suggestion-routine-stale": { label: "No longer suggested: the automation is held (#77)", sel: true, covers: ["re-checked on read", "stale, nothing changed"], render: () => routinePage({ status: "stale" }) },
     "suggestion-confirm": { label: "Change: the exact line first", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { suggestionPage(); tuneConfirm(); } },
     "suggestion-applied": { label: "Changed: the schedule is written", sel: true, covers: ["atomic edit, reload, undo on a broken file", "definition.tuned"], render: () => { suggestionPage({ status: "applied" }); toasts([["Schedule changed to hourly · saved to automations/ci-watch/automation.yaml", "ok"]]); } },
     "suggestion-kept": { label: "Kept as is: never suggested again", sel: true, covers: ["POST /suggestions/:id/dismiss"], render: () => { page("pending", "", { sug: false }); toasts([["Kept as is. Hangar will not suggest hourly for ci-watch again.", "ok"]]); } },
     "suggestion-stale": { label: "No longer suggested: a run found something", sel: true, covers: ["re-checked on read", "stale, nothing changed"], render: () => suggestionPage({ status: "stale" }) },
     "suggestion-conflict": { label: "Change refused: the file changed since", sel: true, covers: ["409: hash or cron differs"], render: () => { suggestionPage(); toasts([["Not changed: automations/ci-watch/automation.yaml changed since this was shown. Open it again to see the current suggestion.", "bad"]]); } },
     proposal: { label: "A proposed change: one rule learned from your decisions", sel: true, covers: ["GET /proposals?status=pending", "the one line", "why and expected", "the decisions behind it", "Accept (a), Edit (e), Reject (r), Snooze"], render: () => proposalPage() },
+    "proposal-drops": { label: "A rule for findings you dropped: your titles and reasons beside it, as text (#78)", sel: true, covers: ["the dropped items and your reasons", "markup shown as text", "safety words check is best effort: Accept is the gate"], render: () => proposalPage({ check: "unchecked", drops: true }) },
     "proposal-check": { label: "Not checked yet: Check with evals", sel: true, covers: ["POST /proposals/:id/verify", "up to $N", "nothing written"], render: () => proposalPage({ check: "unchecked" }) },
     "proposal-checking": { label: "Checking: the evals run with the rule", sel: true, covers: ["one set at a time"], render: () => proposalPage({ check: "running" }) },
     "proposal-auto-checking": { label: "Checking by itself: analyse: auto: low", sel: true, covers: ["started by Hangar when proposed", "applies only on a clean check"], render: () => proposalPage({ check: "auto-running" }) },
