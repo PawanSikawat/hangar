@@ -91,6 +91,21 @@ struct Session {
     _watch: Arc<Watch>,
 }
 
+/// Records when the listener task ended, whichever way: it is dropped with the task's future (the stream ended, an abort, or
+/// a panic unwinding), so a quick death is never mistaken for a long life for want of a record.
+struct EndGuard {
+    at: Arc<std::sync::Mutex<Option<Mono>>>,
+    clock: Clock,
+}
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        if let Ok(mut at) = self.at.lock() {
+            at.get_or_insert(self.clock.mono());
+        }
+    }
+}
+
 /// Aborts its task when dropped.
 #[derive(Debug)]
 struct Watch(tokio::task::JoinHandle<()>, Arc<std::sync::Mutex<Option<Mono>>>);
@@ -174,7 +189,18 @@ impl LinuxNotifier {
     fn note_ended(&self, session: &Session) {
         let ended = session._watch.1.lock().ok().and_then(|at| *at).unwrap_or_else(|| self.inner.clock.mono());
         if ended.since(session.opened) < RETRY_AFTER {
-            self.note(Some(&bus_closed()));
+            self.note_at(&bus_closed(), ended);
+        }
+    }
+
+    /// Remember a failure as of `at`: the wait runs from then, so a death seen late is not waited on for a whole new
+    /// [`RETRY_AFTER`], and one seen after that long is not waited on at all. A later failure already remembered stays.
+    fn note_at(&self, failure: &SendError, at: Mono) {
+        if let Ok(mut failed) = self.inner.failed.lock() {
+            if failed.as_ref().is_some_and(|(then, _)| then.since(at) > Duration::ZERO) {
+                return;
+            }
+            *failed = Some((at, failure.to_string()));
         }
     }
 
@@ -247,18 +273,16 @@ impl LinuxNotifier {
         let mut stream = self.inner.clock.timeout(self.inner.timeout, subscribing).await.map_err(|_| SendError::TimedOut)?.map_err(step)?;
         let (conn, events, timeout, clock) = (conn.clone(), self.inner.events.clone(), self.inner.timeout, self.inner.clock.clone());
         let ended = Arc::new(std::sync::Mutex::new(None));
-        let said = ended.clone();
+        let said = EndGuard { at: ended.clone(), clock: clock.clone() };
         let task = tokio::spawn(async move {
+            // Dropped however the task ends: the stream ended, it was aborted, or something in it panicked.
+            let _end = said;
             // A message that fails to read is skipped, not the end of the listener.
             while let Some(msg) = stream.next().await {
                 let Ok(msg) = msg else { continue };
                 if let Some(event) = signal(&conn, &msg, timeout, &clock).await {
                     let _ = events.send(event);
                 }
-            }
-            // The stream ended: when, so a look long after is not mistaken for a quick death.
-            if let Ok(mut at) = said.lock() {
-                *at = Some(clock.mono());
             }
         });
         Ok(Arc::new(Watch(task, ended)))
@@ -282,9 +306,13 @@ impl LinuxNotifier {
             Err(_) => SendError::TimedOut,
         };
         // A bus that went away is reconnected to, a minute on: a hung service is not waited on
-        // again by every alert queued behind this one.
-        *self.inner.session.lock().await = None;
-        self.note(Some(&failed));
+        // again by every alert queued behind this one. Only when the session that failed is the one in the slot: a stale
+        // copy's failure must not throw away a newer healthy session or throttle the bus.
+        let mut slot = self.inner.session.lock().await;
+        if slot.as_ref().is_some_and(|s| Arc::ptr_eq(&s._watch, &session._watch)) {
+            *slot = None;
+            self.note(Some(&failed));
+        }
         Err(failed)
     }
 }
@@ -1282,6 +1310,30 @@ mod tests {
         s.task.abort();
     }
 
+    /// The wait runs from the death: a quick death seen halfway through it leaves only the other half, not a whole new minute.
+    #[tokio::test]
+    async fn a_quick_death_seen_late_is_throttled_from_the_death_not_from_the_look() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let clock = Clock::manual();
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), clock.clone());
+        let connections = || s.conns.lock().expect("ok").len();
+        let session = n.session().await.expect("session");
+        end_listener(&session).await;
+        drop(session);
+        clock.advance(RETRY_AFTER / 2);
+        assert!(matches!(n.actions_status().await, ActionsStatus::Unavailable(_)), "half the wait has passed: still waiting");
+        clock.advance(RETRY_AFTER / 2 - Duration::from_millis(1));
+        assert!(matches!(n.actions_status().await, ActionsStatus::Unavailable(_)), "a moment before the wait since the death is over");
+        for _ in 0..1_000 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(connections(), 1);
+        clock.advance(Duration::from_millis(1));
+        n.send("plain", "goes").await.expect("the wait since the death is over: a plain send reconnects and goes");
+        assert_eq!(connections(), 2);
+        s.task.abort();
+    }
+
     /// A listener that dies right after each open is the bus closing connections: reconnected at most once per `RETRY_AFTER`.
     #[tokio::test]
     async fn a_listener_that_dies_right_after_each_open_is_reconnected_at_most_once_per_wait() {
@@ -1309,7 +1361,8 @@ mod tests {
     }
 
     /// When the listener's stream really ends (the bus closes the connection), it is judged by when it ended, not by when
-    /// anyone looked: one that ended soon after it was opened is throttled even when seen later, one that lived long is not.
+    /// anyone looked: one that ended soon after it was opened is throttled for `RETRY_AFTER` from its death (not from the
+    /// look, and not at all once that has passed), one that lived long is not.
     #[tokio::test]
     async fn a_listener_whose_stream_ended_is_judged_by_when_it_ended() {
         let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
@@ -1328,9 +1381,12 @@ mod tests {
         assert!(quick._watch.0.is_finished(), "the stream ended when the bus closed the connection");
         clock.advance(RETRY_AFTER * 3);
         drop(quick);
-        assert!(matches!(n.actions_status().await, ActionsStatus::Unavailable(w) if w.contains("the bus closed the connection")));
+        // The death was quick, but a minute (and more) has passed since it: the wait is over, the look reconnects at
+        // once, and a plain notification goes through.
         assert_eq!(connections(), 0);
-        clock.advance(RETRY_AFTER);
+        n.send("plain", "goes").await.expect("a plain notification is not held up by a death long past");
+        assert_eq!(connections(), 1);
+        assert_eq!(s.received.lock().expect("ok").len(), 1);
         let mut status = n.actions_status().await;
         while status == ActionsStatus::Checking {
             tokio::task::yield_now().await;
@@ -1360,25 +1416,119 @@ mod tests {
         s.task.abort();
     }
 
-    /// `current` drops and throttles only the session that is in the slot: an old copy whose listener ended while the slot
-    /// holds a newer, healthy session throttles nothing, and is answered with the newer one.
-    #[tokio::test]
-    async fn an_old_sessions_end_does_not_throttle_a_newer_healthy_one() {
-        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
-        let clock = Clock::manual();
-        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), clock.clone());
+    /// A copy of a session that has been replaced: the daemon changed hands (the slot was reopened for the new owner), and
+    /// then the old connection was closed by the bus, so the old listener's stream ended soon after it opened, while the slot
+    /// holds a newer healthy session. Nothing the old copy does may throw the newer one away or throttle the bus.
+    async fn stale_beside_newer(s: &Served) -> (LinuxNotifier, Session, Session) {
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), Clock::manual());
         let old = n.session().await.expect("session");
-        end_listener(&old).await;
-        clock.advance(RETRY_AFTER * 3);
-        let newer = n.session().await.expect("a newer session");
+        *s.owner.lock().expect("ok") = Some(":1.100".into());
+        assert_eq!(n.actions_status().await, ActionsStatus::Available { owner: ":1.100".into() }, "reopened for the new owner");
+        let newer = n.session().await.expect("the newer session");
         assert!(!Arc::ptr_eq(&old._watch, &newer._watch) && !newer._watch.0.is_finished());
+        s.conns.lock().expect("ok").remove(0);
+        for _ in 0..100_000 {
+            if old._watch.0.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(old._watch.0.is_finished(), "the old listener's stream ended when its connection closed");
+        assert_eq!(n.recent_failure(), None);
+        (n, old, newer)
+    }
+
+    /// `current` drops and throttles only the session that is in the slot: an old copy whose listener died quickly while the
+    /// slot holds a newer, healthy session throttles nothing, and is answered with the newer one.
+    #[tokio::test]
+    async fn an_old_sessions_quick_death_does_not_throttle_a_newer_healthy_one() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let (n, old, newer) = stale_beside_newer(&s).await;
         let (got, owner) = n.current(old.clone()).await.expect("answered with the newer session, not a throttled error");
         assert!(Arc::ptr_eq(&got._watch, &newer._watch), "the healthy one in the slot is used");
-        assert_eq!(owner.as_deref(), Some(OWNER));
+        assert_eq!(owner.as_deref(), Some(":1.100"));
         assert_eq!(n.recent_failure(), None, "nothing is throttled");
-        assert_eq!(s.conns.lock().expect("ok").len(), 2);
-        assert_eq!(n.actions_status().await, ActionsStatus::Available { owner: OWNER.into() });
+        assert_eq!(s.conns.lock().expect("ok").len(), 1, "only the newer connection is left, and none was opened");
+        assert_eq!(n.actions_status().await, ActionsStatus::Available { owner: ":1.100".into() });
         s.task.abort();
+    }
+
+    /// A send that fails on a stale copy's dead connection does not discard the newer session in the slot, nor throttle the bus.
+    #[tokio::test]
+    async fn a_stale_copys_failed_send_leaves_the_newer_session_and_throttles_nothing() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let (n, old, newer) = stale_beside_newer(&s).await;
+        let sent = n.deliver(&old, &DesktopCall::new("t", "b", false)).await;
+        assert!(sent.is_err(), "the old connection is dead");
+        assert_eq!(n.recent_failure(), None, "the bus is not throttled for a stale copy's failure");
+        let cached = n.session().await.expect("still the newer session");
+        assert!(Arc::ptr_eq(&cached._watch, &newer._watch), "the newer healthy session was not thrown away");
+        n.send("plain", "goes").await.expect("a plain notification goes on the newer session");
+        assert_eq!(s.conns.lock().expect("ok").len(), 1, "no new connection was needed");
+        // The session in the slot failing is another matter: it is dropped and the bus waited on, as before.
+        let failing = n.session().await.expect("session");
+        s.conns.lock().expect("ok").clear();
+        for _ in 0..100_000 {
+            if failing._watch.0.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(n.deliver(&failing, &DesktopCall::new("t", "b", false)).await.is_err());
+        assert!(n.recent_failure().is_some(), "a failed send on the session in the slot throttles");
+        s.task.abort();
+    }
+
+    /// The end of the listener task is recorded by a guard inside it, however it ends, so a quick death is never mistaken
+    /// for a long life: aborted, ended, or a panic.
+    #[tokio::test]
+    async fn the_listeners_end_is_recorded_by_a_guard_whether_it_returns_is_aborted_or_panics() {
+        let clock = Clock::manual();
+        let guard = |at: &Arc<Mutex<Option<Mono>>>| EndGuard { at: at.clone(), clock: clock.clone() };
+        // A panic in the task.
+        let panicked = Arc::new(Mutex::new(None));
+        let g = guard(&panicked);
+        clock.advance(Duration::from_secs(7));
+        let joined = tokio::spawn(async move {
+            let _end = g;
+            panic!("the listener task panicked");
+        })
+        .await;
+        assert!(joined.expect_err("it panicked").is_panic());
+        assert_eq!(*panicked.lock().expect("ok"), Some(clock.mono()), "the end of a task that panicked was recorded");
+        // An abort.
+        let aborted = Arc::new(Mutex::new(None));
+        let g = guard(&aborted);
+        let task = tokio::spawn(async move {
+            let _end = g;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        clock.advance(Duration::from_secs(3));
+        task.abort();
+        let _ = task.await;
+        assert_eq!(*aborted.lock().expect("ok"), Some(clock.mono()));
+        // The first record stands.
+        let g = guard(&aborted);
+        clock.advance(Duration::from_secs(60));
+        drop(g);
+        assert_ne!(*aborted.lock().expect("ok"), Some(clock.mono()), "a later drop does not move the recorded end");
+    }
+
+    /// A later failure that is already remembered is not moved earlier by an older one.
+    #[tokio::test]
+    async fn an_older_failure_does_not_shorten_a_newer_one() {
+        let n = LinuxNotifier::with(None, Duration::from_secs(1), Clock::manual());
+        let clock = n.inner.clock.clone();
+        let early = clock.mono();
+        clock.advance(Duration::from_secs(30));
+        n.note(Some(&SendError::TimedOut));
+        n.note_at(&bus_closed(), early);
+        assert_eq!(n.recent_failure(), Some(SendError::TimedOut.to_string()), "the newer failure stands");
+        clock.advance(RETRY_AFTER - Duration::from_secs(1));
+        assert!(n.recent_failure().is_some());
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(n.recent_failure(), None);
     }
 
     /// A session that is replaced stops its listener: signals do not come out twice.
