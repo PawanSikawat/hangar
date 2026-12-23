@@ -226,7 +226,8 @@ async fn a_pending_suggestion_goes_stale_when_its_ground_changes() {
     // A stop while it was being written: settled from the file at startup.
     let s = e.suggest_grants("ci").await.expect("judged").remove(0);
     assert!(e.store().transition_suggestion(&s.id, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await.expect("claim"));
-    e.recover().await.expect("recover");
+    // A start leaves a claim younger than the grace to the process that made it; this one is taken as old.
+    e.settle_applying_suggestions_older_than(std::time::Duration::ZERO).await;
     assert_eq!(e.store().get_suggestion(&s.id).await.expect("s").status, SuggestionStatus::Pending, "not written: waits again");
     // A later run used write: it no longer holds.
     let mut later = runs[0].clone();
