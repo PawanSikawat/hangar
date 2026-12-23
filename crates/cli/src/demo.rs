@@ -277,6 +277,8 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     // The digest's week notes you approved ten times without a change (#44):
     // Hangar offers to let them send on their own.
     earned_autopilot(engine).await?;
+    // The status line goes 30 minutes after you are told unless you stop it (#75): one is counting down now.
+    delayed_send(engine).await?;
     // Four short replies from the review waiting together (#45): one automation, one action, the list
     // it has answered before.
     batch_replies(engine).await?;
@@ -316,6 +318,80 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
         items: store.list_items(Default::default()).await?.len(),
         drafts: store.list_drafts(Default::default()).await?.len(),
     })
+}
+
+/// One status line already sent to the status file, and one waiting with its countdown running: Hangar told you
+/// (this computer), and unless you press Stop it goes 30 minutes later (#75).
+async fn delayed_send(engine: &Engine) -> Result<()> {
+    use hangar_core::enums::{Closure, DraftStatus, Policy, TriggerKind};
+    let now = chrono::Utc::now();
+    for (status, subject, body, ago) in [
+        (DraftStatus::Sent, "Status, last week", "Last week: 9 PRs merged, 2 reviews waiting.", 7_i64),
+        (
+            DraftStatus::Pending,
+            "Status, this week",
+            "This week: 12 PRs merged, 3 reviews waiting. Board: https://github.com/example/lumen/pulls",
+            0,
+        ),
+    ] {
+        let at = now - chrono::Duration::days(ago);
+        let run = hangar_core::model::Run {
+            id: hangar_core::model::new_id(),
+            automation_id: "pr-digest".into(),
+            case_id: None,
+            trigger: TriggerKind::Manual,
+            title: "Status line".into(),
+            status: RunStatus::Succeeded,
+            closure: Closure::Closed,
+            summary: None,
+            error: None,
+            inputs: json!({}),
+            event: None,
+            findings: vec![],
+            cost_usd: Some(0.04),
+            agent: Some(Agent::Claude),
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            created_at: at,
+            started_at: Some(at),
+            finished_at: Some(at + chrono::Duration::seconds(30)),
+            kind: hangar_core::model::RunKind::Real,
+            eval: None,
+            stop: None,
+        };
+        let draft = hangar_core::model::Draft {
+            id: hangar_core::model::new_id(),
+            run_id: run.id.clone(),
+            automation_id: "pr-digest".into(),
+            action: "status-post".into(),
+            target: Some("#status".into()),
+            subject: Some(subject.into()),
+            body: body.into(),
+            rationale: None,
+            policy: Policy::Approve,
+            status,
+            outcome: (status == DraftStatus::Sent).then(|| "posted".to_string()),
+            created_at: at,
+            decided_at: (status == DraftStatus::Sent).then_some(at + chrono::Duration::hours(1)),
+            send_at: None,
+            nothing_sent: false,
+            changed: vec![],
+            delivery: None,
+            shadow: false,
+        };
+        let waiting = draft.clone();
+        engine.store().save_run(run).await?;
+        let hash = engine.registry().actions.get("status-post").map(|a| a.fingerprint());
+        engine.store().save_draft_for(draft, hash).await?;
+        if status == DraftStatus::Pending {
+            engine.register_countdown(&waiting).await;
+            engine.note_delivered(&waiting.id, "macos").await;
+        }
+    }
+    Ok(())
 }
 
 /// Ten of the digest's past runs, each with a week note you approved as

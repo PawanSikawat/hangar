@@ -37,6 +37,15 @@ digest-note:
   description: The weekly digest, posted by you in the team channel.
   type: manual
 
+status-post:
+  name: Status post
+  description: The week's status line, posted to the team's status file by a command.
+  type: command
+  command: [sh, -c, "cat > /dev/null && echo posted", "{target}"]
+  stdin: body
+  contract:
+    targets: ["#status"]
+    max_chars: 600
 note-to-self:
   name: Note to self
   description: A note you keep; approving it marks it done.

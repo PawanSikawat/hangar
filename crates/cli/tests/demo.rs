@@ -13,7 +13,7 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     let dir = t.path().join("demo");
     let out = Command::new(env!("CARGO_BIN_EXE_hangar")).args(["test", "--no-serve", "--dir"]).arg(&dir).output().expect("runs");
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 46 runs"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Seeded 48 runs"), "{}", String::from_utf8_lossy(&out.stdout));
 
     let engine = Engine::builder(&dir).build().expect("opens the demo home");
     let store = engine.store();
@@ -112,8 +112,8 @@ async fn hangar_test_seeds_the_whole_story_offline() {
     assert!(refused.is_empty(), "drafts refused by their automation's permissions: {refused:?}");
     assert_eq!(
         drafts.iter().filter(|d| d.status == DraftStatus::Pending).count(),
-        9,
-        "with the injected thread's reply and the four replies waiting as a batch"
+        10,
+        "with the injected thread's reply, the four replies waiting as a batch and the status line counting down"
     );
     let refused = drafts
         .iter()

@@ -1042,6 +1042,41 @@ analyse: { skip: [action.contract] }          # or one rule: action.contract.lin
 - **Never at startup:** a check that a restart interrupted leaves the rule waiting.
 - Any other value (`auto: medium`) is a health warning and applies nothing.
 
+### Send unless you stop it: a delayed send between approving and autopilot (#75)
+
+For an action you trust but do not want to click on each time, a draft is shown to you and goes out after a delay unless you stop it. The action's policy stays `approve`; the automation's file says which actions have a countdown:
+
+```yaml
+permissions: { team-note: approve }
+send_after:
+  team-note:
+    delay: 30m                 # 1m to 24h: `30m`, `1h30m` or seconds; counted from when a notification reached you
+    contract:                  # what may go this way at all (the same keys as an autopilot's contract); a draft outside it waits for you
+      to: ["team@example.org"]
+      max_chars: 600
+    replies: true              # optional: it may reply in a thread (only when every draft the record was made from did)
+```
+
+An entry on an action whose policy is not `approve` does not load (a delayed send is a step before `auto`), and accepting an autopilot for the action removes the entry in the same edit.
+
+**Offered like autopilot.** After the last 5 drafts of one action from one automation, over at least 3 days, were approved by you with no edit, really sent, and made under what produces them now (the same record earned autopilot reads), the Inbox offers "Send `team-note` drafts from `pr-digest` after 30 minutes unless you stop them?" with the record, the contract built from what those drafts used, the delay and what Stop does. It is marked **Widens**, so it is never the recommendation while the automation is held. Accepting writes one `send_after:` entry (the exact change is shown first; nothing else in the file changes); **Keep as is** is remembered; Undo on the suggestion removes the entry. Each draft that goes after its countdown counts toward earned autopilot as an unchanged approval, and a stopped one does not.
+
+**A draft with a countdown** shows "Sends at 14:30 unless you stop it" with the time left, **Stop** (key `s`), **Send** (approves at once, as always) and Reject. The Inbox list, Today's Now card and the chat offer say the same. Stop turns it into an ordinary waiting draft; it never starts another countdown.
+
+**It never runs out unseen.**
+- It starts only when a notification reached you: a post that Telegram, Slack or a webhook accepted, a desktop notification that was shown (only where the desktop can show one), or a folded quiet-hours, digest or away message that was actually sent. A message that was only held, or a post that failed, starts nothing; with no notification set up that reaches you, nothing counts down and every draft waits as today.
+- It does not run during the quiet hours of the channel that told you, while you are away, or while everything is paused; the time left is kept and it counts again after, with at least 5 minutes (or its whole delay when that is shorter).
+- A draft whose time passed while Hangar was not running (or the computer slept) waits for you; time Hangar did not watch never counts.
+- A draft that is not what the countdown started on (its text, recipients or the action's definition changed) ends the countdown and waits for you. It never restarts by itself, since a restart would send a text no notification showed.
+
+**Never for:** a held automation, a flagged case, a draft over its action's contract or the entry's own, one to somebody the automation has not sent this action to before, shadow mode, `never_auto`, `review_alone` or a destructive send, an action carried out by hand or that only creates a draft, a draft whose destination Hangar has not checked, one that would search your mailbox for its thread, a snoozed one, and an action whose last countdown send you undid. Each waits in the Inbox as today and says which; the same checks are made again at the moment of sending.
+
+**The send is an approval's.** When the time is up the draft is sent through the one path an Inbox approval takes, against the fingerprint of what you could see when the countdown started, audited as Hangar's send (`channel: countdown`, never yours). A draft is sent once or not at all: Stop, Send, Reject and the countdown's own send are each one compare-and-set on its row, and a Stop after the send began is refused. The countdown is stored in Hangar's database (one row per draft, ever), so a restart loses none and no draft counts down twice.
+
+**Undo.** An agent action's undo window works after a countdown's send as after an approval. The first **Undo** of a send a countdown made puts the draft back in the Inbox and switches the step back to `approve` (the entry is removed, a note stays in the Inbox for 14 days, and nothing of that action counts down until you accept it again). When the file cannot be written, no new countdown starts until it is.
+
+The friction log (Settings → Friction) counts decisions per week (what you decided; a countdown's send is not one), drafts sent because nobody stopped them and drafts you stopped, so you can see whether Stop is used.
+
 ### Earned autopilot: send on their own what you always approve (#44)
 
 When you have approved one action's drafts from one automation, with no edit, enough times in a row, Hangar offers to let that kind of draft go on its own. It is never switched on silently, it is as narrow as what you actually approved, and it switches itself back at the first sign of doubt.

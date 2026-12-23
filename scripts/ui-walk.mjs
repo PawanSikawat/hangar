@@ -252,6 +252,35 @@ await step("inbox-autopilot-undone", async () => {
   const file = readFileSync(join(home, "automations/pr-digest/automation.yaml"), "utf8");
   if (file.includes("autopilot:") || file.includes("digest-note: auto")) throw new Error(`Undo puts it back: ${file}`);
 });
+// Send unless you stop it (#75): the demo's status line is counting down, Hangar told you on this computer. The row
+// says when it sends, Today has the same line with Stop, and Stop leaves an ordinary waiting draft.
+const countingDraft = async () => (await api("GET", "/drafts?status=pending")).find((x) => x.action === "status-post");
+await step("inbox-sendafter-running", async () => {
+  await go("#/inbox");
+  await expect(() => b.eval("document.querySelector('.rows')?.textContent.includes('unless stopped')"), "the row says when it sends");
+  await shoot("sendafter-list");
+  const d = await countingDraft();
+  if (d.countdown?.state !== "running") throw new Error(`the demo's countdown is not running: ${JSON.stringify(d.countdown)}`);
+  await go(`#/inbox/${d.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('unless you stop it.') && document.body.textContent.includes('Counting since') && !!document.querySelector('[data-stop]')"), "the banner, the card and Stop");
+  await shoot("sendafter-running");
+});
+await step("overview-sendafter", async () => {
+  await go("#/overview");
+  await expect(() => b.eval("[...document.querySelectorAll('.tl-line')].some((l) => l.textContent.includes('unless you stop it') && !!l.querySelector('[data-stop]'))"), "Today's line, with Stop");
+  await shoot("sendafter-today");
+});
+await step("inbox-sendafter-stopped", async () => {
+  const d = await countingDraft();
+  await go(`#/inbox/${d.id}`);
+  await b.click("[data-stop]");
+  await expect(() => b.eval("document.body.textContent.includes('You stopped the countdown.')"), "stopped: an ordinary waiting draft");
+  await shoot("sendafter-stopped");
+  const after = await countingDraft();
+  if (after.status !== "pending" || after.countdown.state !== "stopped") throw new Error(`stopped: ${JSON.stringify(after.countdown)}`);
+  const stop = await api("POST", `/drafts/${d.id}/stop-countdown`).then(() => "no refusal", (e) => String(e.message));
+  if (stop === "no refusal") throw new Error("a second Stop is refused");
+});
 // One Inbox (#28): a definition that does not load waits on you above the
 // drafts, with Fix…; the sidebar, the Overview and the list count the same.
 await step("inbox-needs", async () => {

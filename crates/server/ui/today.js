@@ -22,7 +22,11 @@ const RUN_TONE = { succeeded: "ok", failed: "bad", blocked: "bad", cancelled: ""
 /** One line: when, what and where from, and the one action. `question` draws a need's Inbox question. */
 export function line(l, { question = () => "" } = {}) {
   const tone = l.kind === "need" ? (l.need?.critical ? "bad" : "warn") : l.kind === "run" ? RUN_TONE[l.detail] ?? "" : TONE[l.kind] ?? "";
-  const sub = [KIND[l.kind] || l.kind, l.kind === "need" || l.kind === "schedule" ? "" : l.detail].filter(Boolean).join(" · ");
+  const c = l.countdown;
+  const hm = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  // A waiting draft with a countdown (#75) says when it sends unless stopped, or why it does not count now.
+  const cd = c && c.state === "running" ? `sends at ${hm(c.sends_at)} unless you stop it` : c && c.state === "paused" ? "countdown paused" : c && c.state === "awaiting" ? "countdown not started" : "";
+  const sub = [KIND[l.kind] || l.kind, l.kind === "need" || l.kind === "schedule" ? "" : l.detail, cd].filter(Boolean).join(" · ");
   // On the return list (#71) a draft with a deadline says when it is, which is what puts it first.
   const when = l.deadline_when ? `deadline ${l.deadline_when}` : l.when || "";
   const q = l.kind === "need" && l.need ? question(l.need) : "";
@@ -30,7 +34,7 @@ export function line(l, { question = () => "" } = {}) {
     <span class="tl-ring">${ring(tone)}</span>
     <span class="tl-what"><span class="tl-title">${l.title}</span><span class="tl-sub">${sub}${l.automation ? html` · ${lnk(l.automation, `#/automations/${l.automation}`)}` : ""}</span></span>
     <span class="tl-when${l.deadline_when ? " dl" : ""}">${when}</span>
-    ${q ? html`<span class="tl-go"></span>${q}` : html`<a class="tl-go" href="${l.href}">${ACTION[l.kind] || "Open"}</a>`}
+    ${q ? html`<span class="tl-go"></span>${q}` : c && c.stoppable ? html`<span class="tl-go">${btn("Stop", { cls: "sm", kind: c.state === "running" ? "primary" : undefined, icon: "pause", data: { stop: l.href.replace("#/inbox/", "") } })} <a href="${l.href}">${ACTION[l.kind]}</a></span>` : html`<a class="tl-go" href="${l.href}">${ACTION[l.kind] || "Open"}</a>`}
   </div>`;
 }
 

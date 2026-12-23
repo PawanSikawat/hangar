@@ -775,6 +775,13 @@ export async function renderAutomations(host, params) {
       el.textContent = `auto since ${n.since ? new Date(n.since).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "you wrote it"} · undo window ${n.window} · ${n.rules.join(" · ")} `;
       if (n.suggestion_id) { const link = document.createElement("a"); link.href = `#/inbox/${n.suggestion_id}`; link.textContent = "Undo…"; el.append(link); }
     })).catch(() => {});
+    // #75: "send unless you stop it" on an action that has it.
+    api("/send-afters").then((all) => all.filter((n) => n.automation === a.id).forEach((n) => {
+      const el = detail.querySelector(`.auto-since[data-action="${CSS.escape(n.action)}"]`);
+      if (!el) return;
+      el.textContent = `send unless you stop it · ${n.delay} · last 30 days: ${n.sent} sent, ${n.stopped} stopped · ${n.rules.join(" · ")} `;
+      if (n.suggestion_id) { const link = document.createElement("a"); link.href = `#/inbox/${n.suggestion_id}`; link.textContent = "Undo…"; el.append(link); }
+    })).catch(() => {});
     showScope(detail.querySelector("#scope-slot"), a, () => showDetail());
     showLimits(detail.querySelector("#limits-slot"), a, () => showDetail());
     showHistory(detail.querySelector("#history-slot"), `/automations/${a.id}/history`);

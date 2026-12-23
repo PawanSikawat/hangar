@@ -3,7 +3,7 @@
 
 import { api, post } from "../api.js";
 import { html, v, head, card, tbl, empty, skelCards, lnk, runPill, label, alert, btn } from "../components.js";
-import { layout, load, ago } from "../page.js";
+import { layout, load, ago, toast } from "../page.js";
 import { onChange } from "../live.js";
 import { todayBlock } from "../today.js";
 import { wireAway } from "../away-actions.js";
@@ -128,6 +128,12 @@ export async function renderOverview(host) {
       if (n) bindQuestion(row, n.question, needHandlers(n, draw), { id: n.key, primary: i === 0 && trusted });
     });
     detail.querySelectorAll("[data-retry]").forEach((b) => { b.onclick = () => draw(); });
+    // Stop (#75): a waiting draft's countdown, from Today. It only keeps the draft waiting, so it names nothing.
+    detail.querySelectorAll("[data-stop]").forEach((b) => {
+      b.onclick = async () => {
+        try { await post(`/drafts/${b.dataset.stop}/stop-countdown`); toast("Stopped: the draft waits for you in the Inbox", "ok"); draw(); } catch (e) { toast(e.message, "bad"); }
+      };
+    });
     // Counts as looked at only when the page is on screen, never because it refreshed in the background.
     // Never when a "since" source could not be read: what was shown may be missing news (the server refuses too).
     seen.drawn(today.news.unreadable.length ? null : today.generated_at);

@@ -22,7 +22,60 @@ import { bindQuestion } from "../question-bind.js";
 import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } from "../snooze.js";
 import { when } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
-import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, actionOf } from "../suggest.js";
+import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, actionOf } from "../suggest.js";
+
+// ---- send unless you stop it (#75) ----------------------------------------------------------
+const hm = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const cdLeft = (c) => Math.max(0, Math.round((new Date(c.sends_at) - Date.now()) / 1000));
+const cdWords = (s) => (s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min` : s >= 60 ? `${Math.ceil(s / 60)} min` : `${s} s`);
+const VIA = { macos: "this computer", telegram: "Telegram", slack: "Slack", teams: "Teams", discord: "Discord", webhook: "a webhook" };
+const cap = (t) => String(t || "").replace(/^./, (c) => c.toUpperCase());
+const PAUSE = { quiet: "quiet hours", away: "away time", paused: "everything being paused", gone: "its notification channel being gone", stopped: "Hangar not running" };
+
+/** The Inbox row's note of a countdown (#75). */
+function cdTag(d) {
+  const c = d.countdown;
+  if (!c || d.status !== "pending") return "";
+  if (c.state === "running") return html`<span class="info">sends ${hm(c.sends_at)} unless stopped</span>`;
+  if (c.state === "awaiting") return html`<span class="warn">countdown not started</span>`;
+  if (c.state === "paused") return html`<span class="warn">countdown paused</span>`;
+  if (c.state === "stopped") return html`<span class="muted">stopped by you</span>`;
+  if (c.state === "ended") return html`<span class="warn">countdown ended: waiting</span>`;
+  return "";
+}
+
+/** The banner for a draft's countdown: what is happening, and what each button does. "" when there is none to say. */
+function cdBanner(d, left) {
+  const c = d.countdown;
+  if (!c) return "";
+  const pending = d.status === "pending";
+  if (pending && c.state === "running") return alert(html`Sends at ${hm(c.sends_at)} unless you stop it.`, html`In <span id="cd-left">${cdWords(cdLeft(c))}</span>. Stop turns it into an ordinary waiting draft; Send approves it now. Nothing leaves before then, and it goes only as exactly this text.`, "info");
+  if (pending && c.state === "awaiting") return alert("The countdown has not started.", `It starts when a notification reaches you: a message posted in Telegram or Slack, or a notification shown on this computer. None has yet. Until then this draft waits as any draft does; Send or Reject it here at any time.`, "warn");
+  if (pending && c.state === "paused") return alert(`Paused for ${PAUSE[c.paused_for] || "a while"}${c.paused_until ? ` until ${hm(c.paused_until)}` : ""}. ${cdWords(c.left_secs || 0)} left.`, "The countdown does not run while you cannot be told. It resumes with the time it had left, and sends unless you stop it. Stop and Send work now.", "warn");
+  if (pending && c.state === "stopped") return alert("You stopped the countdown.", "This is an ordinary waiting draft now: Send, edit or Reject. It will not start another countdown.", "ok");
+  if (pending && c.state === "ended") return alert(`The countdown ended: ${c.why || "it waits for you"}.`, "It waits for you as any draft does. Read it, then Send or Reject.", "warn");
+  if (d.status === "sending" && ["sent", "undone"].includes(c.state)) return alert(html`Sent: nobody stopped it. Sending in <span id="send-left">${left()}</span> s.`, "The countdown ended and the draft went through the same check as Send, against exactly the text that was shown. Undo puts it back here, unchanged, and switches send unless you stop it off for this action.", "info");
+  if (["sent", "approved", "drafted"].includes(d.status) && ["sent", "undone_off"].includes(c.state)) return alert("Sent: nobody stopped it.", "It counts toward earned autopilot as an unchanged approval.", "ok");
+  return "";
+}
+
+/** The countdown card of a waiting draft: where it is, what it counts, through what. */
+function cdCard(d) {
+  const c = d.countdown;
+  if (!c || d.status !== "pending" || !["awaiting", "running", "paused"].includes(c.state)) return "";
+  const running = c.state === "running";
+  const left = running ? cdLeft(c) : c.left_secs || 0;
+  const pct = running ? Math.min(100, Math.round(100 * (1 - left / c.delay_secs))) : 0;
+  return card({ icon: "clock", title: "Countdown", aside: c.state === "paused" ? html`<span class="warn">paused</span>` : c.state === "awaiting" ? "not started" : `send unless you stop it · ${c.delay}`,
+    body: html`<div class="pad stack">
+      <div class="meter"><i id="cd-bar" style="width:${pct}%"></i></div>
+      ${grid(3, [
+        kv(c.state === "awaiting" ? "Will send after" : c.state === "paused" ? "Time left (kept)" : "Time left", c.state === "awaiting" ? c.delay : cdWords(left), running ? `sends at ${hm(c.sends_at)}` : c.state === "awaiting" ? "of a delivered notification" : ""),
+        kv("Counting since", c.delivered_at ? hm(c.delivered_at) : "nobody told yet", c.delivered_via ? `a notification reached you via ${VIA[c.delivered_via] || c.delivered_via}` : "no notification has reached you"),
+        kv("It goes", "as Send does", "the same check as Send, against exactly this text"),
+      ])}</div>`,
+    note: "The countdown runs only while you could have seen the draft: it starts when a notification was delivered, and does not run during quiet hours or away time. A change to the text, the recipients or the action ends it: the draft then waits for you." });
+}
 
 /** The action's contract, each rule ticked against the draft's text (Hangar checks it, not the agent). */
 /** The entry to open after deciding `after`: the waiting one that follows it
@@ -175,9 +228,9 @@ export async function renderInbox(host, params) {
       { on: x.id === p.id, id: x.id },
     )), ...suggestions.map((x) => row(
       runRing("queued"),
-      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isAutopilot(x) ? `Let ${x.autopilot.action_name} drafts from ${x.name} send on their own?` : isLimit(x) ? `Raise ${x.name}'s soft ${x.facet.split(".")[1]} limit` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
+      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isSendAfter(x) ? `Send ${x.send_after.action_name} drafts from ${x.name} after ${x.send_after.delay} unless you stop them?` : isAutopilot(x) ? `Let ${x.autopilot.action_name} drafts from ${x.name} send on their own?` : isLimit(x) ? `Raise ${x.name}'s soft ${x.facet.split(".")[1]} limit` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
       ago(x.created_at),
-      meta([html`<span class="info">${isAutopilot(x) ? "earned autopilot" : isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isAutopilot(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days · last on ${day(x.autopilot?.last)}` : isLimit(x) ? `${x.runs} measured runs over it` : isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
+      meta([html`<span class="info">${isSendAfter(x) ? "send unless you stop it" : isAutopilot(x) ? "earned autopilot" : isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isSendAfter(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days` : isAutopilot(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days · last on ${day(x.autopilot?.last)}` : isLimit(x) ? `${x.runs} measured runs over it` : isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
       { on: x.id === p.id, id: x.id },
     )), ...groups.map((g) => row(
       runRing("queued"),
@@ -189,7 +242,7 @@ export async function renderInbox(host, params) {
       runRing(RING[d.status] || "cancelled"),
       html`<a href="${hashFor(`#/inbox/${d.id}`, p.query)}">${d.subject || d.action_name || d.action}</a>`,
       ago(d.created_at),
-      meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
+      meta([cdTag(d), d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
       { on: d.id === p.id, id: d.id },
     )), away]);
     wireSnoozed(rowsEl, async () => { await refresh(); await showDetail(); });
@@ -450,6 +503,36 @@ export async function renderInbox(host, params) {
     bindSetting(x);
   }
 
+  /** Send unless you stop it (#75): let one action's drafts go after a delay, from the owner's unchanged approvals. */
+  function renderSendAfter(x) {
+    shown = x;
+    const a = x.send_after || { record: [], rules: [], count: x.runs, days: x.days, delay: "", action_name: x.facet.replace("send_after.", "") };
+    setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, `${a.action_name}: send unless you stop it`]);
+    const pending = x.status === "pending";
+    const reverted = !!a.reverted;
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(pending ? "suggested setting" : reverted ? "switched back" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : reverted ? "warn" : "")}<span class="muted">from your own decisions · you decide</span>`,
+        x.status === "applied" ? btn("Undo", { icon: "refresh", data: { undo: "1" } }) : "",
+        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(`Send ${a.action_name} drafts from ${x.name} after ${a.delay} unless you stop them?`, [lnk(x.automation_id, `#/automations/${x.automation_id}`), `you approved the last ${a.count} unchanged`, `over ${a.days} days`, html`suggested ${ago(x.created_at, " ago")}`])}
+      ${pending ? questionOf(x.question, settingHandlers(x)) : ""}
+      ${x.status === "applied" ? alert(`On since ${day(x.decided_at)}.`, a.since ? `${a.since[0]} sent after the countdown, ${a.since[1]} stopped by you since. Each waited ${a.delay} after a notification reached you.` : "No draft has gone this way yet.", "ok") : ""}
+      ${reverted ? alert("Switched back to approval.", x.reason.replace("Switched back to approve: ", "").replace(/^./, (c) => c.toUpperCase()) + " It is offered again after more drafts you approve unchanged.", "warn") : ""}
+      ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
+      ${x.status === "dismissed" ? alert("Kept as is.", `${x.name}'s ${a.action_name} drafts keep waiting for you.`) : ""}
+      ${card({ icon: "inbox", title: "The record", tag: 1, aside: `${a.count} drafts, no edit`,
+        body: html`<div class="pad stack">${grid(2, [kv("Approved with no edit", `${a.count} of ${a.count}`, "none flagged, none held"), kv("Over", `${a.days} days`, `first ${day(a.first)} · last ${day(a.last)}`)])}${a.record.length ? tbl(["Last drafts", "Approved"], a.record.map((d) => [lnk(d.subject, `#/inbox/${d.draft_id}`), day(d.at)])) : ""}</div>`,
+        note: `The same record earned autopilot uses: your own decisions on ${a.action_name} drafts from ${x.name}. A draft that goes after its countdown counts toward it as an unchanged approval; a stopped one does not.` })}
+      ${card({ icon: "shield", title: x.status === "applied" ? "Applies to" : "Proposed to apply to", tag: 2, aside: html`<span class="mono">${x.file}</span>`,
+        body: html`<div class="pad"><span class="chipset">${a.rules.map((r) => html`<span class="chip">${r}</span>`)}</span></div>`,
+        note: `Built from what those ${a.count} drafts used, and nothing wider. A draft outside it, or to somebody new, waits for you as today.` })}
+      ${card({ icon: "clock", title: "Delay", tag: 3, body: html`<div class="pad"><b>${a.delay}:</b> each draft waits this long after a notification reached you. It never runs in quiet hours or away time. Change it in the automation's file (<span class="mono">send_after: delay</span>) after accepting.</div>` })}
+      ${card({ icon: "pause", title: "What Stop does", tag: 4, body: html`<div class="pad"><ul class="ap-rails"><li>Stop turns the draft into an ordinary waiting draft. Later drafts still get a countdown.</li><li>Approve sends at once, as today. Reject drops it.</li><li>Undo after a send switches this off for the action and puts the draft back in the Inbox.</li><li>The countdown never runs unseen: not before a notification reached you, not in quiet hours or away time, and a draft whose time passed while Hangar was off waits for you.</li></ul></div>` })}`);
+    if (x.status === "applied") detail.querySelector("[data-undo]").onclick = async () => { if (await undoSetting(x)) { await refresh(); await showDetail(); } };
+    if (!pending) return;
+    bindSetting(x);
+  }
+
   /** A suggested setting (#14 slice 7): a cheaper model, from a check of the automation's evals. */
   function renderModel(x) {
     shown = x;
@@ -493,6 +576,7 @@ export async function renderInbox(host, params) {
 
   /** A suggested setting (#14 slice 5): a slower schedule, from the automation's own runs. */
   function renderSuggestion(x) {
+    if (isSendAfter(x)) return renderSendAfter(x);
     if (isAutopilot(x)) return renderAutopilot(x);
     if (isContract(x)) return renderContract(x);
     if (isGrant(x)) return renderGrant(x);
@@ -626,6 +710,18 @@ export async function renderInbox(host, params) {
     }
   }
 
+  /** Stop (#75): the draft is an ordinary waiting draft. Safe by construction, so it names nothing it was made on. */
+  async function stopCountdown(d) {
+    try {
+      await post(`/drafts/${d.id}/stop-countdown`);
+      toast("Stopped: the draft waits for you here", "ok");
+      await refresh();
+      await showDetail();
+    } catch (e) {
+      toast(e.message, "bad");
+    }
+  }
+
   async function undo(d) {
     try {
       await post(`/drafts/${d.id}/undo`);
@@ -713,7 +809,7 @@ export async function renderInbox(host, params) {
         ? btn("Copy & approve", { kind: "primary", icon: "check", data: { approve: "1" }, kbd: "a" })
         : agent && !d.can_send ? btn(`Create draft in ${d.via}`, { kind: "primary", icon: "edit", data: { mkdraft: "1" }, kbd: "d" })
           : checking ? btn("Checking where it goes…", { kind: "primary", icon: "send", disabled: true })
-        : html`${agent && d.can_draft ? btn(`Create draft in ${d.via}`, { icon: "edit", data: { mkdraft: "1" }, kbd: "d" }) : ""}${btn("Send", { kind: "primary", icon: "send", data: { approve: "1" }, kbd: "a" })}`}`
+        : html`${agent && d.can_draft ? btn(`Create draft in ${d.via}`, { icon: "edit", data: { mkdraft: "1" }, kbd: "d" }) : ""}${btn("Send", { kind: d.countdown?.stoppable ? undefined : "primary", icon: "send", data: { approve: "1" }, kbd: "a" })}${d.countdown?.stoppable ? btn("Stop", { kind: "primary", icon: "pause", data: { stop: "1" }, kbd: "s" }) : ""}`}`
       : d.status === "sending" ? html`${btn("Undo", { icon: "x", data: { undo: "1" }, kbd: "u" })}${btn("Send now", { kind: "primary", icon: "send", data: { sendnow: "1" }, kbd: "n" })}`
         : d.status === "approved" && agent ? btn("Sending…", { kind: "primary", icon: "send", disabled: true })
         : d.status === "failed" && d.nothing_sent ? html`${btn("I sent it myself", { icon: "check", data: { byhand: "1" }, kbd: "h" })}${btn("Back to Inbox", { icon: "inbox", data: { reopen: "1" }, kbd: "b" })}` : "";
@@ -724,7 +820,7 @@ export async function renderInbox(host, params) {
       : chat && d.status === "rejected" ? alert(`Rejected from ${chat}.`, `You pressed Reject in ${chat}; the message there says so.`, "ok")
       : chat && ["sent", "approved", "drafted"].includes(d.status) ? alert(`Approved from ${chat}.`, `You pressed Approve in ${chat}${d.status === "approved" ? "; it is being sent now" : ""}. The Decision card below says what came of it.`, "ok") : "";
     const inboxOnly = pending && d.remote?.inbox_only ? alert(`Inbox only: ${d.remote.inbox_only}`, "Telegram and Slack never offer this draft; decide it here. The decision is recorded as made in the Inbox.", "info") : "";
-    const status = chatNote ? chatNote : d.status === "sending" && d.outcome === "Autopilot: it sends once its undo window is over."
+    const status = chatNote ? chatNote : cdBanner(d, left) || (d.status === "sending" && d.outcome === "Autopilot: it sends once its undo window is over."
       ? alert(html`Autopilot: sends in <span id="send-left">${left()}</span> s.`, html`It goes on its own because ${d.action_name || d.action} is on autopilot for ${d.automation_id} and this draft is inside what it may send. <b>Undo</b> puts it back here unchanged and switches autopilot off for this action; so does rejecting it. Send now skips the wait.`, "info")
       : pending && /^Waiting for you: (outside what autopilot|autopilot was switched back)/.test(d.outcome || "") ? alert(String(d.outcome).replace(/^Waiting for you: /, "Waiting for you: ").replace(/^./, (c) => c.toUpperCase()), "Autopilot sends only what its contract allows, and only while the model, skills and guidelines are what the record was made under. Decide this one as you would any draft; it changes nothing about autopilot.", "warn")
       : d.status === "sending"
@@ -737,7 +833,7 @@ export async function renderInbox(host, params) {
           : d.refused && /^Refused by the action's contract/.test(d.outcome || "") ? alert("Refused by the action's contract.", html`${ticks(String(d.outcome || "").replace(/^Refused by the action's contract: /, "It broke: "))} It never waited for you. If the rule is wrong, change the contract in <span class="mono">actions.yaml</span>; the automation's next run proposes again.`, "bad")
           : d.refused ? alert("Refused by Hangar.", html`${ticks(String(d.outcome || "").replace(/^Refused: /, "").replace(/^./, (c) => c.toUpperCase()))} It never waited for you; the automation's next run proposes again.`, "bad")
           : d.status === "failed" ? alert("The action failed.", html`${ticks(String(d.outcome || "").replace(/([^.!?])$/, "$1."))} ${d.nothing_sent ? "Back to Inbox puts the draft back to try again; I sent it myself records a reply you sent by hand." : "A required action item was added to fix it."}`, "bad")
-            : d.status === "superseded" ? supersededNote(d) : d.rationale ? alert("Why:", d.rationale) : "";
+            : d.status === "superseded" ? supersededNote(d) : d.rationale ? alert("Why:", d.rationale) : "");
     detail.innerHTML = v(html`
       ${dhead(html`${pill(d.refused ? "refused" : label(d.status), d.refused ? "bad" : STATUS_TONE[d.status])}${d.shadow ? pill("shadow", "info") : ""}<span class="muted">${d.action_name || d.action} · ${how}</span>`, actions, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(d.subject || d.action_name || d.action, [lnk(d.run_title || "the run", `#/runs/${d.run_id}`), lnk(d.automation_id, `#/automations/${d.automation_id}`), html`proposed ${ago(d.created_at, " ago")}`, ...whereLine(d)])}
@@ -745,6 +841,7 @@ export async function renderInbox(host, params) {
       ${d.flagged ? alert("From a case flagged for possible prompt injection.", html`${/^Held for you/.test(d.outcome || "") ? "Its action's policy is auto, but Hangar held it: " : ""}the run that wrote it ${lnk("tripped a check", `#/runs/${d.run_id}`)} after reading outside text. Read every word and where it goes before sending; the run may have been steered.`, "bad") : ""}
       ${inboxOnly}
       ${status}
+      ${cdCard(d)}
       ${card({ title: pending ? "Text (edit before approving)" : "Text", right: html`${pending ? html`<span class="muted edited-tag" hidden>Edited · kept while this page updates</span>` : ""}${btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } })}`, body: pending
         ? html`<div class="pad"><div class="form one" style="padding:0">${d.target != null && !d.delivery?.message_id && !d.delivery?.to?.length ? html`<div class="field"><label>Target</label>${input(d.target || "", { name: "target" })}</div>` : ""}${d.subject != null ? html`<div class="field"><label>Subject</label>${input(d.subject || "", { name: "subject" })}</div>` : ""}<textarea class="draft-body" name="body">${d.body}</textarea></div></div>`
         : html`<div class="draft-text">${d.body}</div>` })}
@@ -755,6 +852,18 @@ export async function renderInbox(host, params) {
       detail.querySelector("[data-approve]")?.addEventListener("click", () => approve(d));
       detail.querySelector("[data-reject]").onclick = () => reject(d);
       detail.querySelector("[data-mkdraft]")?.addEventListener("click", () => approve(d, "draft"));
+      detail.querySelector("[data-stop]")?.addEventListener("click", () => stopCountdown(d));
+    }
+    if (pending && d.countdown?.state === "running") {
+      countdown = setInterval(() => {
+        const el = detail.querySelector("#cd-left");
+        if (!el) { clearInterval(countdown); return; }
+        const s = cdLeft(d.countdown);
+        el.textContent = cdWords(s);
+        const bar = detail.querySelector("#cd-bar");
+        if (bar) bar.style.width = `${Math.min(100, Math.round(100 * (1 - s / d.countdown.delay_secs)))}%`;
+        if (s <= 0) { clearInterval(countdown); refresh().then(showDetail); }
+      }, 1000);
     }
     detail.querySelector("[data-reopen]")?.addEventListener("click", () => reopen(d));
     detail.querySelector("[data-byhand]")?.addEventListener("click", () => byHand(d));
@@ -1057,6 +1166,7 @@ export async function renderInbox(host, params) {
     e: () => { const d = acting("e", "edit"); if (isProposal(d) && d.status === "pending") { renderProposal(d, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); } },
     d: () => { const d = acting("d", "draft"); if (d && d.status === "pending" && d.can_draft && !stillChecking(d)) approve(d, "draft"); },
     u: () => { const d = acting("u", "undo"); if (d && d.status === "sending") undo(d); },
+    s: () => { const d = acting("s", "stop the countdown"); if (d && d.status === "pending" && d.countdown?.stoppable) stopCountdown(d); },
     n: () => { const d = acting("n", "send"); if (d && d.status === "sending") sendNow(d); },
     b: () => { const d = acting("b", "reopen"); if (d && d.status === "failed" && d.nothing_sent) reopen(d); },
     // In an open batch j/k move between its drafts and x takes one out; elsewhere they are the list's (false passes the key on).

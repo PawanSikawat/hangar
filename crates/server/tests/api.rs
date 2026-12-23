@@ -1933,8 +1933,8 @@ async fn the_friction_log_is_written_in_batches_summarised_exported_and_deleted(
     // 16 fixed measures, wait.verify, three New… step times, (#43) notification-to-action in Telegram and in Slack,
     // (#45) seen-to-decided and inputs per draft, one at a time and in a batch, (#46) four question times,
     // (#47) setup to the first starter's shadow draft, (#49) the time to the first action in a sitting,
-    // (#73) failed-run alerts per week and (#71) the time to clear what waited after being away.
-    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(34));
+    // (#73) failed-run alerts per week, (#71) the time to clear what waited after being away and (#75) decisions per week.
+    assert_eq!(view["summary"]["measures"].as_array().map(Vec::len), Some(35));
     let dead = view["summary"]["tallies"].as_array().and_then(|t| t.iter().find(|x| x["key"] == "nav.dead_ends")).cloned();
     assert_eq!(dead.map(|d| (d["n"].as_u64(), d["of"].as_u64())), Some((Some(1), Some(0))), "a page left, none entered: a count, no rate");
 
