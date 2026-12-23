@@ -106,7 +106,13 @@ impl Engine {
             return Some(self.stop_offer(Some(&ch), &offer, "That draft no longer exists.").await.text);
         };
         if d.status != DraftStatus::Pending {
-            let text = format!("Already decided: it is {} now.", d.status);
+            // Decided a moment ago, its message not closed yet: answered as a closed message is, with the way to the draft.
+            let text = format!(
+                "Already decided: it is {} now.\n\nOpen in Hangar: {}/#/inbox/{}",
+                d.status,
+                self.alert_base().trim_end_matches('/'),
+                offer.draft_id
+            );
             return Some(self.stop_offer(Some(&ch), &offer, &text).await.text);
         }
         if self.draft_seen(&d).await != offer.text_hash {

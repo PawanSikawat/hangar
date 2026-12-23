@@ -3272,7 +3272,10 @@ async fn replies_to_odd_offers_are_refused_one_way_or_another_and_a_strangers_re
     h.e.reject_draft(&d.id, None).await.expect("rejected");
     crafted_offer(&h, ChannelKind::Telegram, "o-decided", &d.id, OWNER, "56", &good).await;
     let decided = h.e.remote_reply(said(ChannelKind::Telegram, OWNER, OWNER, "56", "snooze 1h")).await;
-    assert_eq!(decided.as_deref(), Some("Already decided: it is rejected now."));
+    // Decided while its message was still open (a reply racing the decision): the answer carries the way to the draft too.
+    let decided = decided.expect("an answer");
+    assert!(decided.starts_with("Already decided: it is rejected now.\n\nOpen in Hangar: http"), "{decided}");
+    assert!(decided.ends_with(&format!("#/inbox/{}", d.id)), "{decided}");
     // An offer made under another setup of the chat (another bot) is not one this chat can answer.
     crafted_offer(&h, ChannelKind::Telegram, "o-old", "ghost-2", OWNER, "57", "another bot").await;
     let old = h.e.remote_reply(said(ChannelKind::Telegram, OWNER, OWNER, "57", "reject")).await;
@@ -3463,9 +3466,10 @@ async fn a_slack_reply_is_stored_as_typed_not_as_slack_wrote_it() {
         json!({}),
     ));
     status_is(&h.e, &d.id, DraftStatus::Rejected).await;
+    // The answer is posted once the rejection is done, reason written: the status alone is claimed first.
+    until(|| h.fake.calls("chat.postMessage").iter().any(|c| c.body.get("thread_ts").is_some())).await;
     let stored = h.e.store().get_draft(&d.id).await.expect("draft");
     assert_eq!(stored.outcome.as_deref(), Some("Rejected: R&D <b>, see <the doc (https://x.example/a)>"));
-    until(|| h.fake.calls("chat.postMessage").iter().any(|c| c.body.get("thread_ts").is_some())).await;
     let said = text_of(&h.fake.calls("chat.postMessage").into_iter().find(|c| c.body.get("thread_ts").is_some()).expect("answer"));
     assert!(said.contains("┃ R&amp;D &lt;b&gt;, see &lt;the doc (https://x.example/a)&gt;"), "escaped once, for Slack: {said}");
     // The 500 characters are counted on what was typed: 400 `&` are 2000 characters on Slack's wire.
