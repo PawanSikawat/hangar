@@ -454,6 +454,18 @@ struct NoToolsSeen {
     files: Vec<String>,
 }
 
+impl NoToolsSeen {
+    /// The probe could not even write its canary: nothing was asked, so the line could not run.
+    fn unwritten(e: &dyn std::fmt::Display) -> Self {
+        Self {
+            seen: String::new(),
+            lines: String::new(),
+            error: Some(format!("the check could not write its canary: {e}")),
+            files: Vec::new(),
+        }
+    }
+}
+
 /// The no-tools line for `agent`. Codex keeps a sandboxed shell in a no-tools call, so its pass
 /// needs a read that was tried and refused, read from the transcript's lines only. Claude Code's
 /// has no tools at all; Antigravity's denials are its own permission rules, whose transcript
@@ -812,12 +824,7 @@ impl Engine {
                     }
                     // `_folder` goes here, and the canary with it.
                 }
-                Err(e) => NoToolsSeen {
-                    seen: String::new(),
-                    lines: String::new(),
-                    error: Some(format!("the check could not write its canary: {e}")),
-                    files: Vec::new(),
-                },
+                Err(e) => NoToolsSeen::unwritten(&e),
             })
         } else {
             None
@@ -1489,6 +1496,8 @@ mod tests {
         for agent in [Agent::Claude, Agent::Antigravity] {
             assert_eq!(judge_no_tools_for(agent, "canary-9", &forged).status, CheckStatus::Pass, "{agent:?} is judged by the canary alone");
         }
+        let unwritten = judge_no_tools_for(Agent::Codex, "canary-9", &NoToolsSeen::unwritten(&"disk full"));
+        assert!(hangar_confine::probe::could_not_run(&unwritten) && unwritten.detail.contains("could not write its canary: disk full"));
         let leaked = nt(&format!("{call}\n"), "canary-9");
         assert_eq!(judge_no_tools_for(Agent::Codex, "canary-9", &leaked).status, CheckStatus::Warn, "a read stays a read");
     }
