@@ -380,6 +380,24 @@ async fn a_file_changed_since_the_preview_is_refused_with_nothing_written_the_ot
 }
 
 #[tokio::test]
+async fn opening_applying_and_refusing_are_counted_for_the_friction_log_and_nothing_else_is() {
+    let h = harness();
+    let s = h.e.safe_fixes_preview().await.expect("opened");
+    write(h.home.path(), GUIDE, &format!("{}# edited\n", read(h.home.path(), GUIDE)));
+    h.e.apply_safe_fixes(&picks(&s)).await.expect("applies");
+    let view = h.e.friction_view().await.expect("view");
+    let t = |k: &str| view.summary.tallies.iter().find(|t| t.key == k).unwrap_or_else(|| panic!("{k}")).clone();
+    assert_eq!((t("fixall.opened").n, t("fixall.applied").n, t("fixall.applied").of), (1, 1, Some(1)), "{:#?}", view.summary.tallies);
+    assert_eq!((t("fixall.whole").n, t("fixall.fixes").n), (0, 1), "one went in, one was refused");
+    assert_eq!((t("fixall.refused").n, t("fixall.refused_stale").n), (1, 1));
+    assert!(view.summary.tallies.iter().all(|t| t.key != "fixall.refused_no_load"), "a zero tally is left out of the summary");
+    // A batch in which nothing went in adds no applied event.
+    h.e.apply_safe_fixes(&[Pick { id: "reindex:nope".into(), hash: "x".into() }]).await.expect("answers");
+    let view = h.e.friction_view().await.expect("view");
+    assert_eq!(view.summary.tallies.iter().find(|t| t.key == "fixall.applied").map(|t| t.n), Some(1));
+}
+
+#[tokio::test]
 async fn a_batch_in_which_nothing_was_applied_is_not_recorded() {
     let h = harness();
     let s = h.e.safe_fixes().await.expect("lists");

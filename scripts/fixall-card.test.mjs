@@ -44,6 +44,16 @@ test("it shows the openings, how many were confirmed and went in whole, the fixe
   assert.match(t, /never a file name or text/);
 });
 
+test("a tally that is zero is missing from the summary, and the card still draws", () => {
+  // Only what is not zero arrives: one opening, one batch applied with one fix, nothing refused.
+  const s = summary([tally("fixall.opened", 1), tally("fixall.applied", 1, 1), tally("fixall.fixes", 1)]);
+  const t = text(fixAllCard(s, 30));
+  assert.match(t, /Opened 1/);
+  assert.match(t, /Applied 100% 1 of 1 previews were confirmed/);
+  assert.match(t, /Applied whole – 0 of 0 batches/);
+  assert.match(t, /Refused 0 stale 0 · would not load 0 · other 0/);
+});
+
 test("a rate with nothing to divide by is a dash, never NaN", () => {
   const s = summary([tally("fixall.opened", 2), tally("fixall.applied", 0, 0), tally("fixall.whole", 0, 0), tally("fixall.fixes", 0), tally("fixall.refused", 0), tally("fixall.refused_stale", 0), tally("fixall.refused_no_load", 0)]);
   const t = text(fixAllCard(s, 7));

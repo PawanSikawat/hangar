@@ -57,12 +57,13 @@ export function changeCard(s, days) {
 /** The Fix all safe card (#74): how often the batch is opened, applied, and goes in whole, counts only. */
 export function fixAllCard(s, days) {
   const t = (k) => s.tallies.find((x) => x.key === k);
-  const [opened, applied, whole, fixes, refused, stale, noLoad] = ["fixall.opened", "fixall.applied", "fixall.whole", "fixall.fixes", "fixall.refused", "fixall.refused_stale", "fixall.refused_no_load"].map(t);
-  if (!opened || opened.n === 0) return "";
+  // A tally that is zero is left out of the summary, so every one may be missing.
+  const [opened, applied, whole, fixes, refused, stale, noLoad] = ["fixall.opened", "fixall.applied", "fixall.whole", "fixall.fixes", "fixall.refused", "fixall.refused_stale", "fixall.refused_no_load"].map((k) => t(k) || { n: 0, of: null });
+  if (opened.n === 0) return "";
   const rows = [
     ["Opened", html`<b>${opened.n}</b>`, "previews of Fix all safe"],
-    ["Applied", html`<b>${applied.of ? pct(applied.n, applied.of) : "–"}</b>`, `${applied.n} of ${applied.of} previews were confirmed`],
-    ["Applied whole", html`<b>${whole.of ? pct(whole.n, whole.of) : "–"}</b>`, `${whole.n} of ${whole.of} batches had every fix go in`],
+    ["Applied", html`<b>${applied.of ? pct(applied.n, applied.of) : "–"}</b>`, `${applied.n} of ${applied.of ?? 0} previews were confirmed`],
+    ["Applied whole", html`<b>${whole.of ? pct(whole.n, whole.of) : "–"}</b>`, `${whole.n} of ${whole.of ?? 0} batches had every fix go in`],
     ["Fixes applied together", html`<b>${fixes.n}</b>`, "each one a separate fix, edit and Undo"],
     ["Refused", html`<b>${refused.n}</b>`, `stale ${stale.n} · would not load ${noLoad.n} · other ${Math.max(0, refused.n - stale.n - noLoad.n)}`],
   ];
