@@ -1013,3 +1013,40 @@ impl Engine {
         made
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = "name: D\npermissions: { default: approve }\n";
+
+    fn spec() -> SendAfterSpec {
+        SendAfterSpec { delay_secs: 1800, contract: Default::default(), replies: false }
+    }
+
+    #[test]
+    fn switching_on_and_off_is_refused_unless_the_file_is_as_the_suggestion_saw_it() {
+        let on = rewrite("note", FILE, "approve", &spec().to_json(), "a.yaml").expect("on");
+        assert_eq!(value_in("note", &on), Some(spec().to_json()));
+        assert_eq!(value_in("note", FILE).as_deref(), Some("approve"));
+        // Already on, or the action is auto: refused, nothing changed.
+        assert!(
+            matches!(rewrite("note", &on, "approve", &spec().to_json(), "a.yaml"), Err(EngineError::Conflict(m)) if m.contains("and has a delayed send"))
+        );
+        let auto = FILE.replace("default: approve", "default: approve, note: auto");
+        assert!(
+            matches!(rewrite("note", &auto, "approve", &spec().to_json(), "a.yaml"), Err(EngineError::Conflict(m)) if m.contains("is auto now"))
+        );
+        // Off: needs the entry, and the one the suggestion wrote.
+        let off = rewrite("note", &on, &spec().to_json(), "approve", "a.yaml").expect("off");
+        assert_eq!(off, FILE);
+        assert!(
+            matches!(rewrite("note", FILE, "", "approve", "a.yaml"), Err(EngineError::Conflict(m)) if m.contains("not as it was written"))
+        );
+        let other = SendAfterSpec { delay_secs: 600, ..spec() };
+        assert!(matches!(rewrite("note", &on, &other.to_json(), "approve", "a.yaml"), Err(EngineError::Conflict(_))));
+        assert!(matches!(rewrite("note", "name: [", "approve", &spec().to_json(), "a.yaml"), Err(EngineError::Invalid(_))));
+        assert_eq!(words("nope"), "nope");
+        assert!(words(&spec().to_json()).contains("30 min after you are told unless you stop it"));
+    }
+}

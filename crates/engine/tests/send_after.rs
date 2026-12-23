@@ -60,6 +60,15 @@ locked:
   command: [sh, -c, 'cat >> FILE && echo logged']
   stdin: body
   never_auto: true
+outbox:
+  name: Outbox
+  type: agent
+  connector: gmail
+  draft: mcp__g__draft
+  instructions: Draft.
+hand:
+  name: By hand
+  type: manual
 private:
   name: Private
   type: command
@@ -80,8 +89,7 @@ search:
   send: mcp__g__reply
   instructions: Reply.
 ";
-const CONNECTORS: &str =
-    "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n    destructive: [mcp__g__delete]\n";
+const CONNECTORS: &str = "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n    draft: [mcp__g__draft]\n    destructive: [mcp__g__delete]\n";
 const TARGET: &str = "example/lumen#7";
 const FILE: &str = "\
 name: Digest
@@ -429,6 +437,8 @@ async fn every_exclusion_waits_in_the_inbox() {
     // An action that would search the mailbox for the message it replies to.
     let d = waiting(&h, "search", "Reply").await;
     waits(&h, &d, "search the mailbox").await;
+    // An action nobody could send this way is never offered it either: by hand, or only an outbox draft.
+    assert_eq!(h.e.check_send_afters().await, 0);
     // Over the entry's own contract (the action's allows 120 characters, the entry 100).
     let d = waiting(&h, "log", &"x".repeat(110)).await;
     waits(&h, &d, "outside what goes this way").await;
@@ -964,6 +974,21 @@ async fn an_offer_is_withdrawn_when_the_record_breaks_undone_and_never_made_wher
     assert_eq!(std::fs::read_to_string(h.home.path().join("automations/digest/automation.yaml")).expect("file"), PLAIN);
     // Gone from the file by hand, it is not undone twice.
     assert!(h.e.undo_suggestion(&offer.suggestion.id).await.is_err());
+
+    // Kept as is, it is not offered again; and an offer whose action got its entry by hand meanwhile is withdrawn.
+    let h = harness_with(PLAIN, RecordingNotifier::showing());
+    approvals(&h, 5, 1).await;
+    assert_eq!(h.e.check_send_afters().await, 1);
+    let offer = h.e.suggestions(Some("digest"), &[SuggestionStatus::Pending]).await.expect("list").remove(0);
+    h.e.dismiss_suggestion(&offer.suggestion.id).await.expect("kept as is");
+    assert_eq!(h.e.check_send_afters().await, 0, "kept as is is remembered");
+    let h = harness_with(PLAIN, RecordingNotifier::showing());
+    approvals(&h, 5, 1).await;
+    assert_eq!(h.e.check_send_afters().await, 1);
+    write(h.home.path(), "automations/digest/automation.yaml", FILE);
+    h.e.reload();
+    let stale = h.e.suggestions(Some("digest"), &[SuggestionStatus::Stale]).await.expect("list");
+    assert!(stale[0].suggestion.reason.as_deref().is_some_and(|r| r.contains("delayed send")), "{:?}", stale[0].suggestion.reason);
 }
 
 #[tokio::test]
