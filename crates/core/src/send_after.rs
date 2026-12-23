@@ -433,5 +433,9 @@ mod tests {
         // A `delay:` deeper than the entry's own keys is not the entry's.
         let nested = "name: D\nsend_after:\n  note:\n    contract:\n      max_chars: 9\n    replies: true\n";
         assert!(set_delay(nested, "note", 600).expect("added").contains("\n    delay: 10m\n"));
+        // Shapes that are not an entry written as lines or one inline map are refused rather than guessed at.
+        assert!(set_delay("name: D\nsend_after:\n  note:\n  other: {}\n", "note", 600).is_err(), "keys not under the entry");
+        assert!(set_delay("name: D\nsend_after:\n  note:\n", "note", 600).is_err(), "an entry with no keys");
+        assert!(set_delay("name: D\nsend_after:\n  note: 5\n", "note", 600).is_err(), "a scalar");
     }
 }

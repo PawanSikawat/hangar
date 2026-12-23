@@ -310,7 +310,9 @@ await step("inbox-sendafter-held", async () => {
   if ((await statusDraft("Status, next week")).countdown.state !== "awaiting") throw new Error("an open in quiet hours started it");
   await api("PUT", "/alerts/quiet/macos", { days: [], critical_through: true });
   await b.eval("document.dispatchEvent(new Event('visibilitychange'))");
-  await expect(() => b.eval("!!document.querySelector('.dhead [data-stop]')"), "the hold is over and the tab is shown again: it started", 15000);
+  // The page asks again and the countdown starts; the pane itself is not redrawn over what was typed (that waits for the edit).
+  await expect(async () => (await statusDraft("Status, next week")).countdown.state === "running", "the hold is over and the tab is shown again: it started", 15000);
+  if (!(await b.eval("document.querySelector('textarea.draft-body')?.value.endsWith('(typed)')"))) throw new Error("starting it redrew the pane over what was typed");
 });
 await step("inbox-sendafter-opened", async () => {
   const d = await statusDraft("Status, next week");

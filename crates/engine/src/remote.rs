@@ -1452,6 +1452,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_time_left_reads_in_whole_minutes_then_hours() {
+        assert_eq!([1, 61, 300, 3600, 3660, 86_000].map(left_words), ["1 min", "2 min", "5 min", "1 h", "1 h 1 min", "23 h 54 min"]);
+    }
+
+    #[test]
     fn the_wait_doubles_until_a_connection_has_stayed_up_and_never_passes_the_most() {
         let (first, max) = (Duration::from_secs(2), Duration::from_secs(300));
         let mut w = first;
