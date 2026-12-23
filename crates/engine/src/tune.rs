@@ -886,7 +886,15 @@ impl<S: crate::Scope> Engine<S> {
     /// At startup: a change a stop caught while being written is applied if
     /// the file holds the new schedule, otherwise it waits again.
     pub async fn settle_applying_suggestions(&self) -> usize {
-        let applying = self.inner.store.suggestions(None, &[SuggestionStatus::Applying]).await.unwrap_or_default();
+        self.settle_applying_suggestions_older_than(crate::fixall::SETTLE_GRACE).await
+    }
+
+    /// [`Engine::settle_applying_suggestions`] for claims older than `grace`: a younger one may be another process's
+    /// change in progress on the same home, which a start must not settle from under it.
+    pub async fn settle_applying_suggestions_older_than(&self, grace: std::time::Duration) -> usize {
+        let cutoff = self.now() - chrono::Duration::from_std(grace).unwrap_or_default();
+        let mut applying = self.inner.store.suggestions(None, &[SuggestionStatus::Applying]).await.unwrap_or_default();
+        applying.retain(|s| s.decided_at.is_none_or(|d| d <= cutoff));
         for s in &applying {
             let text = self.suggestion_file(s).ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
             let written = value_in(s, &hangar_core::endings::normalized(&text)).as_deref() == Some(s.to.as_str());

@@ -792,7 +792,7 @@ async fn a_change_a_stop_caught_while_being_written_is_settled_from_the_file_at_
     let id = v.suggestion.id.clone();
     // Claimed, but the file was not written: it waits again.
     h.e.store().transition_suggestion(&id, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await.expect("claimed");
-    h.e.settle_applying_suggestions().await;
+    h.e.settle_applying_suggestions_older_than(std::time::Duration::ZERO).await;
     assert_eq!(h.e.store().get_suggestion(&id).await.expect("s").status, SuggestionStatus::Pending);
     // Claimed and written: applied.
     h.e.store().transition_suggestion(&id, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await.expect("claimed");
@@ -805,7 +805,7 @@ async fn a_change_a_stop_caught_while_being_written_is_settled_from_the_file_at_
     .expect("entry");
     write(h.home.path(), "automations/digest/automation.yaml", &text);
     h.e.reload();
-    h.e.settle_applying_suggestions().await;
+    h.e.settle_applying_suggestions_older_than(std::time::Duration::ZERO).await;
     assert_eq!(h.e.store().get_suggestion(&id).await.expect("s").status, SuggestionStatus::Applied);
 }
 

@@ -39,6 +39,9 @@ use crate::{Engine, EngineError, Result};
 const MAX_BYTES: u64 = 128 * 1024;
 /// The most fixes one confirm may carry.
 pub const MAX_PICKS: usize = 200;
+/// How old a journal row or a claimed suggestion must be before a start settles it: younger ones may be another
+/// process's work in progress on the same home.
+pub const SETTLE_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 /// How many open batches the result card lists.
 const MAX_OPEN: usize = 10;
 /// What a dry run copies of the definitions: at most this many files, each this small, this deep.
@@ -338,9 +341,71 @@ impl Engine {
         std::fs::write(&target, text).map_err(io)?;
         Ok(hangar_core::Registry::load(tmp.path()))
     }
+}
 
-    /// Whether `fixed` in place of `rel` would load whole and start nothing running, judged in a dry run.
-    fn judge_definition(&self, kind: FileKind, rel: &str, key: &str, fixed: &str) -> std::result::Result<(), (Left, String)> {
+// What a whole file would bring live is judged by Fix… (one definition, the owner's choice) and by Fix all safe alike.
+impl<S: crate::Scope> Engine<S> {
+    /// The loaded automations whose runs a skill, guideline or pack reaches: an automation's own local one, or every
+    /// loaded automation that lists a global one. A file that does not load is not part of anyone's runs; once it loads,
+    /// every line of it is, so these are the runs a fix would change.
+    pub(crate) fn linkers(&self, kind: FileKind, rel: &str) -> Vec<String> {
+        let reg = self.registry();
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.first() == Some(&hangar_core::layout::AUTOMATIONS_DIR) {
+            return parts.get(1).filter(|a| reg.automations.contains_key(**a)).map(|a| vec![(*a).to_string()]).unwrap_or_default();
+        }
+        let Some(id) = parts.get(1).map(|p| p.trim_end_matches(".md")) else { return vec![] };
+        reg.automations
+            .values()
+            .filter(|a| match kind {
+                FileKind::Skill => a.spec.skills.iter().any(|s| s == id) && !a.local_skills.contains_key(id),
+                FileKind::Guideline => a.spec.guidelines.iter().any(|g| g == id) && !a.local_guidelines.contains_key(id),
+                FileKind::Knowledge => a.spec.knowledge.iter().any(|k| k == id),
+                _ => false,
+            })
+            .map(|a| a.id.clone())
+            .collect()
+    }
+
+    /// What the whole of `fixed` would bring into the runs that link it: `(what, where)` — a skill's or guideline's front
+    /// matter keys beyond name, description and tags (or front matter that cannot be read as the AI tools read it), a
+    /// pack's sources and access, in the first automation that links it. `None` when it brings nothing beyond words.
+    /// Judging only the changed lines misses all of it: the unchanged lines of a file that did not load become live with it.
+    pub(crate) fn brings_in(&self, kind: FileKind, rel: &str, fixed: &str) -> Option<(String, String)> {
+        let linkers = self.linkers(kind, rel);
+        let place = linkers.first().map_or_else(|| "the runs of any automation that links it".to_string(), |a| format!("{a}'s runs"));
+        match kind {
+            FileKind::Skill | FileKind::Guideline => match hangar_core::change::front_extras(fixed) {
+                Err(e) => Some((format!("front matter that cannot be read the way the AI tools read it ({e})"), place)),
+                Ok(extras) if extras.is_empty() => None,
+                Ok(extras) => Some((extras.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", "), place)),
+            },
+            FileKind::Knowledge => linkers.first().map(|a| ("the pack's sources and access".to_string(), format!("{a}'s runs"))),
+            _ => None,
+        }
+    }
+
+    /// The warning Fix… shows before the owner's own click: what the whole file would bring live.
+    pub(crate) fn bring_in_warning(&self, kind: FileKind, rel: &str, fixed: &str) -> Option<String> {
+        self.brings_in(kind, rel, fixed).map(|(what, place)| format!("This file will load with {what} in {place}."))
+    }
+}
+
+impl Engine {
+    /// The whole-file judgement of a batch fix: it may bring nothing beyond words into any run (`brings_in`).
+    fn whole_file(&self, kind: FileKind, rel: &str, fixed: &str) -> std::result::Result<(), (Left, String)> {
+        match self.brings_in(kind, rel, fixed) {
+            Some((what, place)) => {
+                Err((Left::Widens, format!("it would bring {what} into {place} once the file loads: use Fix… to review it")))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `fixed` in place of `rel` would load whole and start nothing running, judged in a dry run. `plain`: the
+    /// whole file was proved to hold words only (a skill or guideline with name, description and tags), so linking it
+    /// brings nothing; otherwise no automation loaded now may gain a link that did not resolve before.
+    fn judge_definition(&self, kind: FileKind, rel: &str, key: &str, fixed: &str, plain: bool) -> std::result::Result<(), (Left, String)> {
         let before = self.registry();
         let dry = self.dry_load(rel, fixed).map_err(|e| (Left::OwnClick, format!("it could not be checked first: {e}")))?;
         if let Some(why) = judge_after(kind, rel, key, &before, &dry) {
@@ -354,7 +419,45 @@ impl Engine {
                 ),
             ));
         }
+        if !plain {
+            let missing = |r: &hangar_core::Registry, id: &str| r.resolve(id).map(|x| x.missing).unwrap_or_default();
+            for id in before.automations.keys() {
+                let (was, now) = (missing(&before, id), missing(&dry, id));
+                if let Some(link) = was.iter().find(|l| !now.contains(l)) {
+                    return Err((
+                        Left::Widens,
+                        format!("it would bring {link} into {id}'s runs, which ran without it: use Fix… to review it"),
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Whether lowering levels (`after` in place of the automation's file) leaves the file loading as before, in a dry run.
+    fn judge_level(&self, rel: &str, after: &str) -> std::result::Result<(), String> {
+        let before = self.registry();
+        let dry = self.dry_load(rel, after).map_err(|e| format!("it could not be checked first: {e}"))?;
+        let problems =
+            |r: &hangar_core::Registry| r.problems.iter().filter(|p| p.file == rel).map(|p| p.message.clone()).collect::<Vec<_>>();
+        let old = problems(&before);
+        if let Some(p) = problems(&dry).into_iter().find(|p| !old.contains(p)) {
+            return Err(format!("the file would have a new problem: {p}"));
+        }
+        if before.automations.keys().any(|id| !dry.automations.contains_key(id)) {
+            return Err("an automation would stop loading".into());
+        }
+        Ok(())
+    }
+
+    /// Why any automation these runs belong to may not be changed now (held, or its hold state cannot be read).
+    async fn held_linker(&self, kind: FileKind, rel: &str) -> Option<String> {
+        for a in self.linkers(kind, rel) {
+            if let Some(why) = self.hold_reason(&a).await {
+                return Some(why);
+            }
+        }
+        None
     }
 
     /// Every fix Fix all safe would make now, and what stays out. Judging the pending grant suggestions again can mark
@@ -422,16 +525,20 @@ impl Engine {
                 continue;
             }
             let owner = Self::automation_of_file(&p.file);
-            if let Some(why) = match &owner {
-                Some(a) => self.hold_reason(a).await,
-                None => None,
-            } {
-                left.push(left_out(what, Left::Held, format!("{why}."), None));
+            let link = self.linkers(kind, &p.file).first().map(|a| format!("#/automations/{a}"));
+            // The whole file goes live with the fix, not only the lines it changed: judged first, held after.
+            if let Err((tag, why)) = self.whole_file(kind, &p.file, &fixed) {
+                left.push(left_out(what, tag, format!("{why}."), link));
                 continue;
             }
-            if let Err((kind, why)) = self.judge_definition(kind, &p.file, &key, &fixed) {
-                let link = owner.as_ref().map(|a| format!("#/automations/{a}"));
-                left.push(left_out(what, kind, format!("{why}."), link));
+            if let Some(why) = self.held_linker(kind, &p.file).await {
+                left.push(left_out(what, Left::Held, format!("{why}."), link));
+                continue;
+            }
+            if let Err((tag, why)) =
+                self.judge_definition(kind, &p.file, &key, &fixed, matches!(kind, FileKind::Skill | FileKind::Guideline))
+            {
+                left.push(left_out(what, tag, format!("{why}."), link));
                 continue;
             }
             let (old_l, new_l) = (deffix::lines(&text), deffix::lines(&fixed));
@@ -485,6 +592,10 @@ impl Engine {
                 continue;
             }
             let Ok(after) = in_shape(&rel, &edited, shape) else { continue };
+            if let Err(why) = self.judge_level(&rel, &after) {
+                left.push(left_out(what, Left::OwnClick, format!("{why}."), None));
+                continue;
+            }
             let ids: Vec<&str> = used.iter().map(|s| s.id.as_str()).collect();
             fixes.push(SafeFix {
                 id: format!("level:{}", ids.join(",")),
@@ -827,11 +938,6 @@ impl Engine {
         if kind == FileKind::Automation {
             return refuse("unsafe", "an automation's own file would start it running again: use Fix… on it");
         }
-        if let Some(a) = Self::automation_of_file(file) {
-            if let Some(why) = self.hold_reason(&a).await {
-                return refuse("unsafe", why);
-            }
-        }
         let (fixed, done, rest) = chain(kind, &text);
         if done.is_empty() {
             return refuse("gone", "Hangar has no fix of its own for this problem now");
@@ -842,8 +948,15 @@ impl Engine {
         if let Err((_, why)) = fixall::definition_safe(kind, &text, &fixed) {
             return refuse("unsafe", why);
         }
+        // The whole file goes live, not only its changed lines: it may bring nothing beyond words into any run.
+        if let Err((_, why)) = self.whole_file(kind, file, &fixed) {
+            return refuse("unsafe", why);
+        }
+        if let Some(why) = self.held_linker(kind, file).await {
+            return refuse("unsafe", why);
+        }
         // The dry run comes before anything live is touched: the registry is reloaded only for a fix that passed it.
-        if let Err((_, why)) = self.judge_definition(kind, file, &key, &fixed) {
+        if let Err((_, why)) = self.judge_definition(kind, file, &key, &fixed, matches!(kind, FileKind::Skill | FileKind::Guideline)) {
             return refuse("unsafe", why);
         }
         let words = fix_words(&done);
@@ -909,6 +1022,10 @@ impl Engine {
             return refuse("unsafe", why);
         }
         let after = in_shape(&rel, &edited, shape)?;
+        // The dry run before anything live is touched, as for a definition fix.
+        if let Err(why) = self.judge_level(&rel, &after) {
+            return refuse("unsafe", why);
+        }
         // Claim every suggestion first, as a single Change does: another decision cannot take one meanwhile.
         let mut claimed = Vec::new();
         for s in &group {
@@ -969,6 +1086,7 @@ impl Engine {
     }
 
     async fn apply_reindex(&self, pack: &str, hash: &str, note: &BatchNote) -> std::result::Result<Done, Refusal> {
+        let _one_at_a_time = self.inner.edits.lock().await;
         let reg = self.registry();
         let Some(k) = reg.knowledge.get(pack) else { return refuse("gone", "the pack is gone") };
         if k.spec.sources.iter().any(hangar_core::spec::knowledge::SourceSpec::remote) {
@@ -1037,30 +1155,49 @@ impl Engine {
         Ok(Undone { results, undone, kept, batch: self.batch_view(batch).await?, batches: self.open_batch_views().await? })
     }
 
-    /// Undo one fix: `Ok` with a note when there was nothing to put back, `Err` with why it was kept.
+    /// Undo one fix: `Ok` with a note when there was nothing to put back, `Err` with why it was kept. The rows were read
+    /// before the edits lock: what counts is the row as it is inside it, so two Undos of one fix (the batch and the row)
+    /// undo it once, and only the one that flipped the record audits.
     async fn undo_one(&self, f: &BatchFix) -> std::result::Result<Option<String>, String> {
-        match f.kind.as_str() {
+        let _one_at_a_time = self.inner.edits.lock().await;
+        let now = self.inner.store.batch_fix(&f.id).await.map_err(|e| e.to_string())?.ok_or("it is gone")?;
+        if now.state != "applied" {
+            return Err("it is already undone".into());
+        }
+        match now.kind.as_str() {
             "reindex" => {
-                self.inner.store.revert_batch_fix(&f.id, self.now()).await.map_err(|e| e.to_string())?;
+                self.flip_undone(&now).await?;
                 Ok(Some("nothing to undo: reindex again to go back".into()))
             }
-            _ => self.undo_file_fix(f).await,
+            _ => self.undo_file_fix(&now).await,
         }
     }
 
-    /// Put a file fix back. The file is written first and the record flipped after it, so a stop in between is settled
-    /// when Undo is tried again (the file is then already as before). A level fix also gives its suggestions back.
+    /// Mark a fix undone; a record someone else just flipped means it was already undone, so nothing is audited twice.
+    async fn flip_undone(&self, f: &BatchFix) -> std::result::Result<(), String> {
+        match self.inner.store.revert_batch_fix(&f.id, self.now()).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("it is already undone".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Put a file fix back (the edits lock is held). The file is written first and the record flipped after it, so a stop
+    /// in between is settled when Undo is tried again (the file is then already as before). A level fix also gives its
+    /// suggestions back. Only a plain file inside the home is ever written, as when the fix was made.
     async fn undo_file_fix(&self, f: &BatchFix) -> std::result::Result<Option<String>, String> {
-        let _one_at_a_time = self.inner.edits.lock().await;
         let (Some(file), Some(patch), Some(before_hash), Some(after_hash)) =
             (f.file.as_deref(), f.patch.as_ref(), f.before_hash.as_deref(), f.after_hash.as_deref())
         else {
             return Err("Hangar did not keep what this fix wrote, so it will not guess".into());
         };
-        let path = self.layout().root().join(file);
+        let root = self.layout().root();
+        let path = root.join(file);
+        if !hangar_core::paths::within(&path, root) {
+            return Err(format!("{file} is not a plain file inside the home, so Hangar does not change it"));
+        }
         let current = read_text(&path, file).map_err(|e| e.to_string())?;
         let hash = text_hash(&current);
-        let settle = |note: &str| note.to_string();
         if hash == after_hash {
             let text = restore(&current, patch, before_hash, after_hash).map_err(|e| format!("{file}: {e}, so it was kept as it is"))?;
             write_atomic(&path, &text, &current).map_err(|e| file_error(file, e).to_string())?;
@@ -1069,11 +1206,12 @@ impl Engine {
             // Put back already (by hand, or by an Undo a stop interrupted): only the record is settled.
         } else if f.kind == "level" && self.levels_undone_elsewhere(f).await {
             // Its suggestions were undone from their own cards and the file moved on since: nothing of this fix is left.
-            self.inner.store.revert_batch_fix(&f.id, self.now()).await.map_err(|e| e.to_string())?;
-            return Ok(Some(settle("already undone from its own card")));
+            self.flip_undone(f).await?;
+            return Ok(Some("already undone from its own card".into()));
         } else {
             return Err(format!("{file} changed since the fix, so it was kept as it is"));
         }
+        self.flip_undone(f).await?;
         if f.kind == "level" {
             self.mark_levels_undone(f).await;
         } else {
@@ -1085,7 +1223,6 @@ impl Engine {
             )
             .await;
         }
-        self.inner.store.revert_batch_fix(&f.id, self.now()).await.map_err(|e| e.to_string())?;
         Ok(None)
     }
 
@@ -1130,9 +1267,16 @@ impl Engine {
     /// the fix took effect, so it is finished and audited (marked as finished at startup). Any other file: nothing of the
     /// fix is in it, so the row goes (what the file holds is the owner's). Returns how many rows were settled.
     pub async fn settle_pending_batch_fixes(&self) -> usize {
+        self.settle_pending_batch_fixes_older_than(SETTLE_GRACE).await
+    }
+
+    /// [`Engine::settle_pending_batch_fixes`] for rows older than `grace`: a row a moment old may belong to a fix another
+    /// process on this home is writing right now, so a start does not settle it from under that process.
+    pub async fn settle_pending_batch_fixes_older_than(&self, grace: std::time::Duration) -> usize {
         let Ok(rows) = self.inner.store.pending_batch_fixes().await else { return 0 };
+        let cutoff = self.now() - chrono::Duration::from_std(grace).unwrap_or_default();
         let mut settled = 0;
-        for f in rows {
+        for f in rows.into_iter().filter(|f| f.applied_at <= cutoff) {
             let at =
                 f.file.as_deref().and_then(|file| std::fs::read_to_string(self.layout().root().join(file)).ok()).map(|t| text_hash(&t));
             if at.is_some() && at == f.after_hash {

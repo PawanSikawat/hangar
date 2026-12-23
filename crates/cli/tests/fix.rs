@@ -49,3 +49,29 @@ fn check_shows_fixes_and_check_fix_applies_the_plain_ones() {
     let (_, out) = hangar(&home, &["check", "--fix"]);
     assert!(out.contains("✓ automations/example-script/automation.yaml") && out.contains("still: timeout_secs"), "{out}");
 }
+
+/// A skill that does not load, linked by an automation that runs without it, brings its dormant front matter keys live
+/// with the fix (#74): `check --fix` shows them and applies only with `--yes`, as for a change outside wording.
+#[test]
+fn check_fix_does_not_bring_a_skills_dormant_keys_live_without_the_owner_saying_so() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let home = t.path().join("home");
+    let init = Command::new(BIN).args(["init", "--home"]).arg(&home).output().expect("init");
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let auto = home.join("automations/example-script/automation.yaml");
+    let text = std::fs::read_to_string(&auto).expect("read");
+    std::fs::write(&auto, format!("{text}skills: [triage]\n")).expect("link");
+    let skill = home.join("skills/triage/SKILL.md");
+    std::fs::create_dir_all(skill.parent().expect("dir")).expect("mkdir");
+    let broken = "---\nname: Triage\ndescription: Sort: PRs\nallowed-tools: Bash\n---\nBody\n";
+    std::fs::write(&skill, broken).expect("write");
+
+    let (_, out) = hangar(&home, &["check", "--fix"]);
+    assert!(
+        out.contains("! skills/triage/SKILL.md: not applied, This file will load with allowed-tools: Bash in example-script's runs"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read_to_string(&skill).expect("read"), broken, "not applied without --yes");
+    let (_, out) = hangar(&home, &["check", "--fix", "--yes"]);
+    assert!(out.contains("✓ skills/triage/SKILL.md: quote the value"), "{out}");
+}

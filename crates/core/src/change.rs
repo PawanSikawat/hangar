@@ -340,6 +340,18 @@ fn front_matter(text: &str) -> Result<Option<serde_json::Map<String, serde_json:
     Ok(Some(out))
 }
 
+/// The front matter keys of a whole skill or guideline beyond name, description and tags (`allowed-tools`, `hooks`…),
+/// each with its value in one line, or why the front matter cannot be read the way the AI tools read it. Fix all safe
+/// (#74) judges the whole file a fix would bring live with this, so it reads front matter exactly as Change… does.
+pub fn front_extras(text: &str) -> Result<Vec<(String, String)>, String> {
+    let Some(map) = front_matter(text)? else { return Ok(vec![]) };
+    Ok(map
+        .iter()
+        .filter(|(k, _)| !FRONT_KEYS.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_string).chars().take(60).collect()))
+        .collect())
+}
+
 /// Why a changed skill or guideline is refused for its front matter: unreadable by Hangar's own rules, or a key
 /// beyond [`FRONT_KEYS`] that the change adds or alters.
 fn front_matter_extra(old: Option<&str>, new: &str) -> Option<String> {

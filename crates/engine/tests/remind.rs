@@ -186,7 +186,7 @@ async fn a_change_a_stop_interrupted_is_settled_from_the_file() {
     let id = e.suggestions(Some("discuss"), &[SuggestionStatus::Pending]).await.expect("list")[0].suggestion.id.clone();
     assert!(e.store().transition_suggestion(&id, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await.expect("claimed"));
     write(h.home.path(), "automations/discuss/automation.yaml", &DISCUSS.replace("stale_after_days: 14", "stale_after_days: 21"));
-    assert_eq!(e.settle_applying_suggestions().await, 1);
+    assert_eq!(e.settle_applying_suggestions_older_than(std::time::Duration::ZERO).await, 1);
     assert_eq!(e.store().get_suggestion(&id).await.expect("s").status, SuggestionStatus::Applied);
     // A reminder set in flow style is changed in place too.
     let flow = "name: Discuss\ntrigger:\n  type: event\n  source: { type: command, command: [cat, ev.jsonl] }\nlifecycle: { case: one thread, done_when: decided, stale_after_days: 21 }\n";

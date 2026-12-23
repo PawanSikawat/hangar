@@ -11,6 +11,8 @@ const owner = (file) => (file.split("/")[0] === "automations" ? file.split("/")[
 const problemLine = (v) => html`<div><span class="mono">${v.file}</span> does not load:</div><div class="muted">${v.problem}</div>`;
 const live = (v) => (v.goes_live && v.file.endsWith("automation.yaml") ? html`<div class="muted">${owner(v.file)} has not been running while its file did not load. Applying makes it live again on its trigger.</div>` : "");
 const accessNote = (v) => (v.access ? alert(v.file.endsWith("automation.yaml") ? `This can change what ${owner(v.file)} does or may do.` : "This changes more than wording.", "A changed line is outside names, descriptions, tags and step text. Read it before you apply.", "warn") : "");
+// What the whole file would bring live (#74): front matter keys beyond name, description and tags, a linked pack's sources.
+const bringsNote = (v) => (v.warning ? alert(v.warning, "Nothing of it was loaded while the file did not load. It is your choice: read the file before you apply.", "warn") : "");
 const cancel = (label = "Cancel") => btn(label, { kind: "quiet", data: { act: "no" } });
 
 /** Open Fix… for one problem (`{file, key}`); `done()` runs after a change is kept. */
@@ -27,7 +29,7 @@ export async function fixProblem(p, done = () => {}) {
       <div>Hangar's fix${v.fixes.length > 1 ? `, ${v.fixes.length} changes` : ""}: ${v.fixes.join(", then ")}.</div>
       ${diff(v.diff)}
       ${v.loads ? html`<div class="sub2 ok">The file then loads.</div>` : alert("Then one problem is left, which Hangar cannot fix by itself:", html`<span class="mono">${v.left || ""}</span>`, "warn")}
-      ${accessNote(v)}${live(v)}
+      ${accessNote(v)}${bringsNote(v)}${live(v)}
       <div class="muted">Hangar checks it again when you apply. If the file changed since, nothing is written.</div></div>`,
     html`${cancel()}${btn(v.fixes.length > 1 ? `Apply ${v.fixes.length} changes` : "Apply", { kind: "primary", icon: "check", data: { act: "apply" } })}`, { icon: "check", wide: true });
   } else if (v.ask.possible) {
@@ -60,7 +62,7 @@ async function ask(v, done) {
     ${diff(a.diff)}
     <div class="muted">The tool's description, not checked: “${a.summary || ""}”</div>
     <div class="sub2 ok">Hangar checked it: the file then loads. Only lines ${a.ask.lines[0]}–${a.ask.lines[1]} can change.</div>
-    ${accessNote(a)}${live(a)}</div>`,
+    ${accessNote(a)}${bringsNote(a)}${live(a)}</div>`,
   html`${cancel()}${btn("Apply", { kind: "primary", icon: "check", data: { act: "apply" } })}`, { icon: "check", wide: true });
   if (d?.act === "apply") return apply(a, done);
 }

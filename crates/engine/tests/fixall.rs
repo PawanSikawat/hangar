@@ -481,13 +481,13 @@ async fn a_stop_between_the_journal_and_the_end_is_settled_from_the_file_at_star
     // Edited by the owner since: not ours either.
     let edited = pending_row("b3", "definition", CI_FILE, "something else\n", "other\n", vec![]);
     h.e.store().add_batch_fix(edited.clone()).await.expect("journal");
-    assert_eq!(h.e.settle_pending_batch_fixes().await, 3);
+    assert_eq!(h.e.settle_pending_batch_fixes_older_than(std::time::Duration::ZERO).await, 3);
     assert_eq!(h.e.store().batch_fix(&done_row.id).await.expect("read").expect("kept").state, "applied");
     assert!(h.e.store().batch_fix(&never.id).await.expect("read").is_none());
     assert!(h.e.store().batch_fix(&edited.id).await.expect("read").is_none());
     let fixed = &audit(&h.e, "definition.fixed").await[0];
     assert_eq!((fixed.detail["after_stop"].clone(), fixed.detail["fix"].as_str()), (json!(true), Some(done_row.id.as_str())));
-    assert_eq!(h.e.settle_pending_batch_fixes().await, 0, "once");
+    assert_eq!(h.e.settle_pending_batch_fixes_older_than(std::time::Duration::ZERO).await, 0, "once");
     // It can then be undone like any other.
     let undone = h.e.undo_safe_fixes("b1", None).await.expect("undoes");
     assert_eq!(undone.undone, 1);
@@ -508,7 +508,7 @@ async fn a_level_fix_a_stop_caught_finishes_with_its_suggestions_applied() {
     }
     write(r, CI_FILE, &after);
     h.e.store().add_batch_fix(pending_row("b1", "level", CI_FILE, &before, &after, ids.clone())).await.expect("journal");
-    assert_eq!(h.e.settle_pending_batch_fixes().await, 1);
+    assert_eq!(h.e.settle_pending_batch_fixes_older_than(std::time::Duration::ZERO).await, 1);
     for id in &ids {
         assert_eq!(h.e.suggestion(id).await.expect("view").suggestion.status, SuggestionStatus::Applied);
     }
@@ -794,6 +794,187 @@ async fn a_pick_that_is_gone_or_not_a_level_is_refused_with_why() {
     assert!(done.results[0].why.as_deref().unwrap_or_default().contains("held"));
     assert_eq!(read(r, CI_FILE), CI);
     assert!(h.e.safe_fixes().await.expect("lists").fixes.iter().all(|f| f.kind != "level"));
+}
+
+const USES: &str = "name: Uses\nsteps:\n  - title: t\n    instructions: i\n";
+const EXTRAS: &str = "---\nname: Triage\ndescription: Sort: PRs\nallowed-tools: Bash\nhooks: { pre: x }\n---\nBody\n";
+
+fn problem_of(e: &Engine, file: &str) -> String {
+    let reg = e.registry();
+    hangar_core::deffix::problem_key(reg.problems.iter().find(|p| p.file == file).unwrap_or_else(|| panic!("no problem in {file}")))
+}
+
+#[tokio::test]
+async fn a_fix_that_would_bring_a_whole_files_dormant_keys_or_sources_live_is_left_out_and_never_applied() {
+    let h = harness();
+    let r = h.home.path();
+    // Automations that link a skill, a guideline and a pack that do not load run without them (they resolve as missing).
+    write(r, "automations/uses/automation.yaml", &format!("{USES}skills: [triage]\nguidelines: [tone]\nknowledge: [guide]\n"));
+    write(r, SKILL, EXTRAS);
+    write(r, "guidelines/tone.md", "---\nname: Tone\ndescription: Be brief: always\nmodel: opus\n---\nBody\n");
+    write(r, "automations/uses/skills/local/SKILL.md", "---\nname: Local\ndescription: Own: skill\nhooks: { post: y }\n---\nBody\n");
+    h.e.reload();
+    assert_eq!(h.e.registry().resolve("uses").expect("uses").skills.len(), 0, "it runs without them today");
+    let s = h.e.safe_fixes().await.expect("lists");
+    assert!(
+        ids(&s).iter().all(|i| !i.contains("triage") && !i.contains("tone") && !i.contains("local") && !i.contains("guide/")),
+        "{:#?}",
+        s.fixes
+    );
+    let skill = left(&s, SKILL);
+    assert_eq!(skill.kind, Left::Widens);
+    assert!(
+        skill.why.contains("allowed-tools: Bash")
+            && skill.why.contains("hooks")
+            && skill.why.contains("uses's runs")
+            && skill.why.contains("use Fix…"),
+        "{skill:#?}"
+    );
+    assert!(left(&s, "guidelines/tone.md").why.contains("model: opus"));
+    assert!(left(&s, "automations/uses/skills/local/SKILL.md").why.contains("hooks"));
+    let pack = left(&s, GUIDE);
+    assert_eq!((pack.kind, pack.link.as_deref()), (Left::Widens, Some("#/automations/uses")));
+    assert!(pack.why.contains("the pack's sources and access into uses's runs"), "{pack:#?}");
+    // Forged picks are refused with nothing written, and the live registry is the very same one.
+    let before = h.e.registry();
+    let files = [SKILL, "guidelines/tone.md", "automations/uses/skills/local/SKILL.md", GUIDE];
+    let forged: Vec<Pick> = files.iter().map(|f| Pick { id: format!("definition:{f}"), hash: sha(&read(r, f)) }).collect();
+    let texts: Vec<String> = files.iter().map(|f| read(r, f)).collect();
+    let done = h.e.apply_safe_fixes(&forged).await.expect("answers");
+    assert_eq!(done.results.iter().map(|x| x.refusal).collect::<Vec<_>>(), [Some("unsafe"); 4], "{:#?}", done.results);
+    assert!(Arc::ptr_eq(&before, &h.e.registry()));
+    assert_eq!(files.iter().map(|f| read(r, f)).collect::<Vec<_>>(), texts);
+}
+
+#[tokio::test]
+async fn a_skill_with_words_only_stays_in_even_when_an_automation_links_it_and_a_held_one_keeps_it_out() {
+    let h = harness();
+    let r = h.home.path();
+    write(r, "automations/uses/automation.yaml", &format!("{USES}skills: [triage]\n"));
+    write(r, SKILL, SKILL_BROKEN);
+    h.e.reload();
+    let s = h.e.safe_fixes().await.expect("lists");
+    assert!(ids(&s).contains(&format!("definition:{SKILL}").as_str()), "name, description and tags only: {:#?}", s.left_out);
+    // A held automation that links it keeps it out, listed as held, and a forged pick is refused.
+    h.e.store().trip("uses", "some-run").await.expect("trip");
+    let s = h.e.safe_fixes().await.expect("lists");
+    assert_eq!(left(&s, SKILL).kind, Left::Held);
+    let done = h.e.apply_safe_fixes(&[Pick { id: format!("definition:{SKILL}"), hash: sha(&read(r, SKILL)) }]).await.expect("answers");
+    assert_eq!(done.results[0].refusal, Some("unsafe"));
+    assert!(done.results[0].why.as_deref().unwrap_or_default().contains("held"));
+    assert_eq!(read(r, SKILL), SKILL_BROKEN);
+}
+
+#[tokio::test]
+async fn fix_one_definition_warns_what_the_whole_file_would_bring_live_and_stays_the_owners_choice() {
+    let h = harness();
+    let r = h.home.path();
+    write(r, "automations/uses/automation.yaml", &format!("{USES}skills: [triage]\nknowledge: [guide]\n"));
+    write(r, SKILL, EXTRAS);
+    h.e.reload();
+    let v = h.e.fix_preview(SKILL, &problem_of(&h.e, SKILL)).await.expect("preview");
+    let w = v.warning.expect("warned");
+    assert!(w.contains("allowed-tools: Bash") && w.contains("hooks") && w.contains("uses's runs"), "{w}");
+    let pack = h.e.fix_preview(GUIDE, &problem_of(&h.e, GUIDE)).await.expect("preview");
+    assert!(pack.warning.expect("warned").contains("the pack's sources and access in uses's runs"));
+    // Still the owner's choice: apply works.
+    let done = h.e.apply_fix(SKILL, &problem_of(&h.e, SKILL), &v.hash, None).await.expect("applies");
+    assert!(done.loads && done.warning.is_none());
+    assert_eq!(h.e.registry().resolve("uses").expect("uses").skills.len(), 1, "it is live now, as the owner chose");
+    // Nothing to warn about: words only, or a pack no automation links.
+    write(r, SKILL, SKILL_BROKEN);
+    write(
+        r,
+        "knowledge/alone/knowledge.yaml",
+        &format!("name: Alone: pack\nsources: [{{ type: dir, path: {} }}]\naccess: lookup\n", h.packs.path().display()),
+    );
+    h.e.reload();
+    assert!(h.e.fix_preview(SKILL, &problem_of(&h.e, SKILL)).await.expect("preview").warning.is_none());
+    assert!(
+        h.e.fix_preview("knowledge/alone/knowledge.yaml", &problem_of(&h.e, "knowledge/alone/knowledge.yaml"))
+            .await
+            .expect("preview")
+            .warning
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn two_undos_of_one_fix_racing_undo_it_once_and_audit_once() {
+    let h = harness();
+    let s = h.e.safe_fixes().await.expect("lists");
+    let def: Vec<Pick> = picks(&s).into_iter().filter(|p| p.id.starts_with("definition:")).collect();
+    let done = h.e.apply_safe_fixes(&def).await.expect("applies");
+    let row = done.results[0].fix.clone().expect("row");
+    let (a, b) = tokio::join!(h.e.undo_safe_fixes(&done.batch, None), h.e.undo_safe_fixes(&done.batch, Some(&row)));
+    let (a, b) = (a.expect("answers"), b.expect("answers"));
+    assert_eq!(a.undone + b.undone, 1, "one undid it: {a:#?} {b:#?}");
+    let other = if a.undone == 0 { &a } else { &b };
+    assert!(other.results.iter().all(|u| u.why.as_deref() == Some("it is already undone")) || other.results.is_empty());
+    assert_eq!(audit(&h.e, "definition.fix_undone").await.len(), 1, "audited once");
+    assert!(read(h.home.path(), GUIDE).contains("name: Guide: a pack") && !read(h.home.path(), GUIDE).contains('"'));
+}
+
+#[tokio::test]
+async fn undo_writes_only_a_plain_file_inside_the_home() {
+    let h = harness();
+    let row = |id: &str, file: &str| BatchFix {
+        id: id.into(),
+        batch: "b".into(),
+        seq: 0,
+        kind: "definition".into(),
+        subject: "x".into(),
+        file: Some(file.into()),
+        words: "Quote it".into(),
+        suggestions: vec![],
+        patch: Some(make_patch("a\n", "b\n")),
+        before_hash: Some(sha("a\n")),
+        after_hash: Some(sha("b\n")),
+        state: "applied".into(),
+        why: None,
+        applied_at: Utc::now(),
+        reverted_at: None,
+    };
+    let outside = h.packs.path().join("elsewhere.txt");
+    write(h.packs.path(), "elsewhere.txt", "b\n");
+    let escape = format!("../../../..{}", outside.display());
+    h.e.store().add_batch_fix(row("up", &escape)).await.expect("adds");
+    h.e.store().add_batch_fix(row("abs", &outside.display().to_string())).await.expect("adds");
+    let undone = h.e.undo_safe_fixes("b", None).await.expect("answers");
+    assert_eq!((undone.undone, undone.kept), (0, 2), "{:#?}", undone.results);
+    assert!(
+        undone.results.iter().all(|u| u.why.as_deref().unwrap_or_default().contains("not a plain file inside the home")),
+        "{:#?}",
+        undone.results
+    );
+    assert_eq!(std::fs::read_to_string(&outside).expect("read"), "b\n", "nothing outside the home was written");
+}
+
+#[tokio::test]
+async fn a_start_settles_only_what_is_older_than_the_grace_so_another_process_is_not_caught_mid_write() {
+    let h = harness();
+    let r = h.home.path();
+    let before = read(r, GUIDE);
+    let after = before.replace("name: Guide: a pack", "name: \"Guide: a pack\"");
+    write(r, GUIDE, &after);
+    let fresh = pending_row("fresh", "definition", GUIDE, &before, &after, vec![]);
+    let old = BatchFix {
+        applied_at: Utc::now() - chrono::Duration::minutes(3),
+        ..pending_row("old", "definition", GUIDE, &before, &after, vec![])
+    };
+    h.e.store().add_batch_fix(fresh.clone()).await.expect("journal");
+    h.e.store().add_batch_fix(old.clone()).await.expect("journal");
+    assert_eq!(h.e.settle_pending_batch_fixes().await, 1, "only the old row");
+    assert_eq!(h.e.store().batch_fix(&fresh.id).await.expect("read").expect("kept").state, "pending");
+    assert_eq!(h.e.store().batch_fix(&old.id).await.expect("read").expect("kept").state, "applied");
+    // The same for a suggestion another process has just claimed.
+    twelve_reads(&h.e).await;
+    let made = h.e.suggest_grants("ci").await.expect("judged");
+    let sid = &made[0].id;
+    h.e.store().transition_suggestion(sid, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await.expect("claims");
+    assert_eq!(h.e.settle_applying_suggestions().await, 0, "claimed a moment ago");
+    assert_eq!(h.e.store().get_suggestion(sid).await.expect("read").status, SuggestionStatus::Applying);
+    assert_eq!(h.e.settle_applying_suggestions_older_than(std::time::Duration::ZERO).await, 1);
 }
 
 #[tokio::test]

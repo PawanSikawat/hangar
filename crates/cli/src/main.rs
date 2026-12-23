@@ -673,11 +673,11 @@ async fn fix_definitions(engine: &Engine, yes: bool) {
             }
         };
         let diff: String = v.diff.iter().map(|[op, t]| if op == "@" { format!("    {t}\n") } else { format!("    {op} {t}\n") }).collect();
-        if v.access && !yes {
-            println!(
-                "! {file}: not applied, it touches more than wording ({}):\n{diff}  Read it, then run hangar check --fix --yes.",
-                v.fixes.join(", then ")
-            );
+        if (v.access || v.warning.is_some()) && !yes {
+            // Either the changed lines are not wording, or the whole file goes live with the fix and brings more than words
+            // into the runs that link it (#74): both are the owner's to read first.
+            let why = v.warning.clone().unwrap_or_else(|| "it touches more than wording".to_string());
+            println!("! {file}: not applied, {why} ({}):\n{diff}  Read it, then run hangar check --fix --yes.", v.fixes.join(", then "));
             continue;
         }
         match engine.apply_fix(file, &p.key, &v.hash, None).await {

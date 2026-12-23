@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 #[test]
 fn a_fix_names_whom_it_is_about_from_its_file() {
@@ -81,6 +82,43 @@ async fn a_file_that_cannot_be_put_back_is_reported_as_changed_never_as_not_appl
     // A record that cannot be flipped says it will be finished at the next start.
     assert!(e.finish_row("no-such-row").await.expect("said so").contains("next start"));
     assert!(e.finish_row(&row.id).await.is_none());
+}
+
+#[tokio::test]
+async fn lowering_levels_is_dry_run_so_a_file_that_would_not_load_is_refused_before_anything_live_is_touched() {
+    let home = tempfile::tempdir().expect("home");
+    let rel = "automations/ci/automation.yaml";
+    std::fs::create_dir_all(home.path().join("automations/ci")).expect("dir");
+    std::fs::write(home.path().join(rel), "name: CI\ncapabilities:\n  connectors: { github: write }\n").expect("file");
+    let e = engine_at(home.path());
+    assert_eq!(e.judge_level(rel, "name: CI\ncapabilities:\n  connectors: { github: read }\n"), Ok(()));
+    let broken = e.judge_level(rel, "name: [\n").expect_err("a new problem");
+    assert!(broken.contains("new problem"), "{broken}");
+    let gone = e.judge_level("automations/other/automation.yaml", "name: [\n").expect_err("another file");
+    assert!(gone.contains("new problem"), "{gone}");
+    assert!(Arc::ptr_eq(&e.registry(), &e.registry()), "nothing was reloaded");
+}
+
+#[tokio::test]
+async fn an_automation_that_gains_a_link_that_did_not_resolve_is_refused_by_the_dry_run_unless_the_file_is_proved_words_only() {
+    let home = tempfile::tempdir().expect("home");
+    let root = home.path();
+    let pack = tempfile::tempdir().expect("pack");
+    std::fs::create_dir_all(root.join("automations/uses")).expect("dir");
+    std::fs::create_dir_all(root.join("knowledge/guide")).expect("dir");
+    std::fs::write(root.join("automations/uses/automation.yaml"), "name: Uses\nknowledge: [guide]\n").expect("auto");
+    let broken = format!("name: Guide: a pack\nsources: [{{ type: dir, path: {} }}]\naccess: lookup\n", pack.path().display());
+    std::fs::write(root.join("knowledge/guide/knowledge.yaml"), &broken).expect("pack");
+    let e = engine_at(root);
+    let file = "knowledge/guide/knowledge.yaml";
+    let key = deffix::problem_key(e.registry().problems.iter().find(|p| p.file == file).expect("problem"));
+    let fixed = broken.replace("name: Guide: a pack", "name: \"Guide: a pack\"");
+    let (left, why) =
+        e.judge_definition(FileKind::Knowledge, file, &key, &fixed, false).expect_err("a link that did not resolve now would");
+    assert_eq!(left, Left::Widens);
+    assert!(why.contains("knowledge:guide") && why.contains("uses's runs"), "{why}");
+    // Proved words only (a skill with name, description and tags): linking it brings nothing, so the check is skipped.
+    assert_eq!(e.judge_definition(FileKind::Knowledge, file, &key, &fixed, true), Ok(()));
 }
 
 #[test]

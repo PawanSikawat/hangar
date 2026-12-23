@@ -351,7 +351,7 @@ async fn a_change_a_stop_interrupted_is_settled_from_the_file() {
     // The stop came after "ci" was written, before "other" was.
     write(h.home.path(), "automations/ci/automation.yaml", &CI.replace("'*/30 * * * *'", "'0 * * * *'"));
     e.reload();
-    assert_eq!(e.settle_applying_suggestions().await, 2);
+    assert_eq!(e.settle_applying_suggestions_older_than(std::time::Duration::ZERO).await, 2);
     assert_eq!(e.store().suggestions(Some("ci"), &[]).await.expect("ci")[0].status, SuggestionStatus::Applied);
     assert_eq!(e.store().suggestions(Some("other"), &[]).await.expect("other")[0].status, SuggestionStatus::Pending);
 }

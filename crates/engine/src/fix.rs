@@ -78,6 +78,9 @@ pub struct FixView {
     pub access: bool,
     /// The file does not load now, so applying makes it live.
     pub goes_live: bool,
+    /// What the whole file would bring live in the runs that link it (front matter keys beyond name, description and
+    /// tags, a pack's sources): the owner's choice here, so it is a warning, never a refusal (#74).
+    pub warning: Option<String>,
     /// A model's fix: its id for Apply, and its own description (not checked).
     pub fix_id: Option<String>,
     pub summary: Option<String>,
@@ -337,6 +340,7 @@ impl<S: crate::Scope> Engine<S> {
             left: (!fixes.is_empty()).then_some(left).flatten(),
             access,
             goes_live: true,
+            warning: if fixes.is_empty() { None } else { self.bring_in_warning(kind, file, &fixed) },
             fix_id: None,
             summary: None,
             ask,
@@ -385,6 +389,7 @@ impl Engine {
         }
         let (diff, changed_old, changed_new) = window_diff(lo, &old, &with);
         let access = !deffix::plain_change(kind, &text, &new_text, &changed_old, &changed_new);
+        let warning = self.bring_in_warning(kind, file, &new_text);
         let id = hangar_core::model::new_id();
         let hash = sha(&text);
         {
@@ -408,6 +413,7 @@ impl Engine {
             left: None,
             access,
             goes_live: true,
+            warning,
             fix_id: Some(id),
             summary: Some(hangar_core::analyse::cut(summary.trim(), 300)),
             ask,
@@ -548,6 +554,7 @@ impl Engine {
             left,
             access,
             goes_live: false,
+            warning: None,
             fix_id: None,
             summary: None,
             ask: AskView { possible: false, why_not: None, tool: String::new(), lines: None, sent: vec![], max_usd: None },

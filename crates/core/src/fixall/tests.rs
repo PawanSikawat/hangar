@@ -101,6 +101,18 @@ fn every_reason_a_fix_stays_out_has_a_tag() {
 }
 
 #[test]
+fn a_whole_skill_is_read_for_the_keys_beyond_words_it_would_bring_live_failing_closed() {
+    use crate::change::front_extras;
+    assert_eq!(front_extras("---\nname: T\ndescription: d\ntags: [a]\n---\nBody\n"), Ok(vec![]));
+    assert_eq!(front_extras("no front matter\n"), Ok(vec![]));
+    let extras = front_extras("---\nname: T\nallowed-tools: Bash\nhooks: { pre: x }\n---\nBody\n").expect("read");
+    assert_eq!(extras, [("allowed-tools".to_string(), "Bash".to_string()), ("hooks".to_string(), "{\"pre\":\"x\"}".to_string())]);
+    // What the AI tools might read as front matter and Hangar cannot is an error, never "nothing".
+    assert!(front_extras("---\nname: T\n---x\n---\nBody\n").is_err());
+    assert!(front_extras("---\nname: T\nnever closes\n").is_err());
+}
+
+#[test]
 fn a_patch_is_only_the_changed_lines_and_puts_the_exact_text_back() {
     for (old, new) in [
         (BROKEN, FIXED),
