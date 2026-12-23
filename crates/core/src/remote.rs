@@ -150,10 +150,19 @@ pub const DRAFT_END: &str = "--- Draft text ends ---";
 /// written with. This, not looking for forgeries, is the guarantee.
 pub const QUOTE: &str = "┃ ";
 
+/// `text` with every way a line can end written as `\n` (`\r\n` is one break, not two).
+fn unified_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace(['\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}'], "\n")
+}
+
+/// How many lines `text` has once shown, counted the way [`quoted`] breaks them.
+fn line_count(text: &str) -> usize {
+    unified_breaks(text).split('\n').count()
+}
+
 /// `text` with [`QUOTE`] before every line, whichever way its lines end.
 fn quoted(text: &str) -> String {
-    let unified = text.replace("\r\n", "\n").replace(['\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}'], "\n");
-    unified.split('\n').map(|l| format!("{QUOTE}{l}").trim_end().to_string()).collect::<Vec<_>>().join("\n")
+    unified_breaks(text).split('\n').map(|l| format!("{QUOTE}{l}").trim_end().to_string()).collect::<Vec<_>>().join("\n")
 }
 
 /// What an action alone decides: never offered when it is unknown, marked
@@ -428,6 +437,12 @@ pub const DESKTOP_LIMIT: usize = 1000;
 pub const DESKTOP_TEXT_CHARS: usize = 400;
 pub const DESKTOP_TEXT_LINES: usize = 8;
 
+/// ...and the whole text Hangar sends (the head with its recipients, subject and target, the quoted body, the
+/// "why"; the footer link aside) must fit these too, or a daemon that clips would cut it before the body. Sized so a
+/// normal draft at the body limits above fits, and one with a long head (many recipients) does not.
+pub const DESKTOP_APPROVE_CHARS: usize = 900;
+pub const DESKTOP_APPROVE_LINES: usize = 20;
+
 /// A desktop notification for a draft (#72): the chat message's text, split into a summary line and a body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -446,11 +461,13 @@ pub fn notice(d: &Draft, action_name: &str, base: &str) -> Notice {
     let m = message(d, action_name, base, DESKTOP_LIMIT);
     let (summary, rest) = m.text.split_once('\n').unwrap_or((m.text.as_str(), ""));
     let mut body = crate::kindex::strip_hidden(rest);
-    let lines = d.body.chars().filter(|c| matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' | '\u{b}' | '\u{c}')).count() + 1;
-    let short = d.body.chars().count() <= DESKTOP_TEXT_CHARS && lines <= DESKTOP_TEXT_LINES;
-    let approvable = !m.truncated && body == rest && short;
+    let short = d.body.chars().count() <= DESKTOP_TEXT_CHARS && line_count(&d.body) <= DESKTOP_TEXT_LINES;
+    // Everything but the footer link: what a banner would have to show before the body is in view.
+    let sent = m.text.rfind("\n\nOpen in Hangar: ").map_or(m.text.as_str(), |i| &m.text[..i]);
+    let whole = sent.chars().count() <= DESKTOP_APPROVE_CHARS && line_count(sent) <= DESKTOP_APPROVE_LINES;
+    let approvable = !m.truncated && body == rest && short && whole;
     // As the chats say it: the notification carries the text, and the way to the rest is the Inbox.
-    if !short && !m.truncated {
+    if !(short && whole) && !m.truncated {
         body.push_str("\n\nToo long to approve here: open it in Hangar.");
     }
     Notice { summary: summary.to_string(), body, approvable }
@@ -520,8 +537,39 @@ mod tests {
         assert!(!n.approvable && n.body.ends_with("Too long to approve here: open it in Hangar."), "{}", n.body);
         edge.body = ["a"; DESKTOP_TEXT_LINES].join("\n");
         assert!(notice(&edge, "Reply", "http://h").approvable, "eight lines fit");
+        edge.body = ["a"; DESKTOP_TEXT_LINES + 1].join("\n");
+        assert!(!notice(&edge, "Reply", "http://h").approvable, "nine lines do not");
+        // \r\n is one break: eight CRLF lines are eight lines, nine are nine (the same count the quoting uses).
+        edge.body = ["a"; DESKTOP_TEXT_LINES].join("\r\n");
+        assert!(notice(&edge, "Reply", "http://h").approvable, "eight CRLF lines fit");
         edge.body = ["a"; DESKTOP_TEXT_LINES + 1].join("\r\n");
-        assert!(!notice(&edge, "Reply", "http://h").approvable, "nine lines do not, whichever way they end");
+        assert!(!notice(&edge, "Reply", "http://h").approvable, "nine CRLF lines do not");
+        edge.body = "a\u{2028}b\rc".into();
+        assert!(notice(&edge, "Reply", "http://h").approvable && line_count(&edge.body) == 3);
+        // A normal draft with its body at the body limits is approvable: the whole text fits the banner too.
+        let mut full = draft();
+        full.body = "x".repeat(DESKTOP_TEXT_CHARS);
+        assert!(notice(&full, "Reply on the list", "http://127.0.0.1:7878").approvable, "400 characters, normal head");
+        full.body = ["a line of the draft, fairly long, say fifty."; DESKTOP_TEXT_LINES].join("\n");
+        let n = notice(&full, "Reply on the list", "http://127.0.0.1:7878");
+        assert!(n.approvable, "8 lines, normal head: {}", n.body);
+        // The head is not clipped (50 recipients, a long subject), so a banner would cut it before the body: no Approve,
+        // even for a short body, and the hint says where to go.
+        let mut crowded = draft();
+        crowded.delivery = Some(DeliveryTarget { to: (0..50).map(|i| format!("person{i}@example.org")).collect(), ..Default::default() });
+        crowded.subject = Some("s".repeat(300));
+        let n = notice(&crowded, "Reply", "http://h");
+        assert!(!n.approvable && n.body.ends_with("Too long to approve here: open it in Hangar."), "{}", n.body);
+        assert!(n.body.contains("Looks good to me."), "the text is still sent in full");
+        // A long Cc list is one line, so it is the characters (not the lines) that a crowded head runs into.
+        let mut tall = draft();
+        tall.rationale = Some("why".into());
+        tall.delivery = Some(DeliveryTarget {
+            to: vec!["a@example.org".into()],
+            cc: (0..30).map(|i| format!("c{i}@x.org")).collect(),
+            ..Default::default()
+        });
+        assert!(notice(&tall, "Reply", "http://h").approvable, "one line of Cc is one line");
         // A hidden character would have to be dropped to show it: not the text decided on.
         let mut hidden = draft();
         hidden.body = "pay\u{202e}now\u{0}!".into();
