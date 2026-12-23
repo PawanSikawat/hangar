@@ -568,9 +568,13 @@ async fn undo_puts_every_file_back_exactly_keeps_one_changed_since_and_lists_the
     assert_eq!(audit(&h.e, "definition.untuned").await.len(), 2);
     let history = h.e.history("automation:ci", None).await.expect("history");
     assert!(history.rows.iter().all(|r| r.undo.is_none()), "an undone fix offers no Undo");
+    // Undo all of what is already undone has nothing to do (it keeps nothing, so the page opens no dialog); one fix
+    // named on its own is answered: it is already undone.
     let twice = h.e.undo_safe_fixes(&done.batch, None).await.expect("answers");
-    assert_eq!((twice.undone, twice.kept), (0, 3));
-    assert!(twice.results.iter().all(|u| u.why.as_deref() == Some("it is already undone")));
+    assert_eq!((twice.undone, twice.kept, twice.results.len()), (0, 0, 0));
+    let named = h.e.undo_safe_fixes(&done.batch, Some(&undone.results[0].id)).await.expect("answers");
+    assert_eq!((named.undone, named.kept), (0, 1));
+    assert_eq!(named.results[0].why.as_deref(), Some("it is already undone"));
 
     // A file changed since the fix is kept, named, and the rest is still put back.
     write(

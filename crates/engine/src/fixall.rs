@@ -1019,7 +1019,8 @@ impl Engine {
             }
         }
         let mut results = Vec::new();
-        for f in rows.iter().rev().filter(|r| r.state != "refused" && only.is_none_or(|id| r.id == id)) {
+        // Undo all leaves alone what is already undone or was refused; one fix named on its own is answered, whatever its state.
+        for f in rows.iter().rev().filter(|r| r.state != "refused" && only.map_or(r.state == "applied", |id| r.id == id)) {
             let out = match f.state.as_str() {
                 "applied" => self.undo_one(f).await,
                 _ => Err("it is already undone".to_string()),
