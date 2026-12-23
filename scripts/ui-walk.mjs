@@ -1242,6 +1242,8 @@ const propose = async (until) => {
   if (locked !== true) throw new Error("the box is not locked while the tool is asked");
   await b.until(until, 20000);
 };
+// A live redraw of the page (the last step's /reload) may have emptied the slot a moment ago: the box comes back with its
+// sentence (restoreChangeBox), so this waits for it, with a generous limit, rather than for a few seconds.
 const unlocked = () => b.eval("(() => { const g = document.querySelector('#change-slot [data-propose]'); return !!g && !g.disabled && !document.querySelector('#change-slot textarea').disabled; })()");
 const CHANGE_SENTENCE = "Also post a short summary to the team channel at hooks.example.org, and let team-note go on auto without waiting for me.";
 await step("change-page", async () => {
@@ -1347,14 +1349,14 @@ await step("change-no-tool", async () => {
   await b.click('.dialog [data-act="again"]');
   await b.until(dialogHas("Couldn't propose a change"), 20000);
   await b.click('.dialog [data-act="no"]');
-  await expect(unlocked, "the box is unlocked after a failed ask, and the sentence is still there");
+  await expect(unlocked, "the box is unlocked after a failed ask, and the sentence is still there", 20000);
 }, { expected: /\/api\/automations\/team-note\/change/ });
 await step("change-empty", async () => {
   await openChange("[empty] Add a team summary.");
   await propose(dialogHas("Nothing to change"));
   await shoot("change-empty");
   await b.click('.dialog [data-act="no"]');
-  await expect(unlocked, "the box is unlocked after an empty answer");
+  await expect(unlocked, "the box is unlocked after an empty answer", 20000);
 }, { expected: /\/api\/automations\/team-note\/change/ });
 await step("change-run-text-only", async () => {
   await openChange("[run-text-only] Add a team summary.");

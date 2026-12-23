@@ -68,9 +68,12 @@ export async function restoreChangeBox(slot, a, done) {
 /** The Change… box inside the Definition card: one sentence, what the tool is given, and what it costs. */
 export async function openChangeBox(slot, a, done) {
   if (!slot) return;
+  // One opening at a time: a click that comes while a redraw's restore is already opening the box must not close it.
+  if (slot.dataset.opening) return;
   if (slot.innerHTML.trim()) { slot.innerHTML = ""; return; }
   let b;
-  try { b = await api(`/automations/${a.id}/change`); } catch (e) { toast(e.message, "bad"); return; }
+  slot.dataset.opening = "1";
+  try { b = await api(`/automations/${a.id}/change`); } catch (e) { toast(e.message, "bad"); return; } finally { delete slot.dataset.opening; }
   const flow = flowId();
   record("change.opened", { entity: flow });
   slot.innerHTML = v(html`<div class="changebox stack">
