@@ -34,6 +34,9 @@ pub struct Offer {
     pub state: String,
     /// Where the draft was decided, once it was.
     pub decided_via: Option<Via>,
+    /// Still open and answerable, but being replaced by a fresh offer (its Stop is about to run out): it no longer
+    /// holds the claim, and is closed once the fresh one is posted.
+    pub retiring: bool,
 }
 
 impl Offer {
@@ -61,7 +64,7 @@ pub enum TokenUse {
 /// How long an offer may stay claimed without a message before it is taken to be abandoned.
 pub const CLAIM_GRACE_MINUTES: i64 = 5;
 
-const COLUMNS: &str = "id, draft_id, channel, text_hash, chat, message_ref, created_at, expires_at, state, decided_via, config";
+const COLUMNS: &str = "id, draft_id, channel, text_hash, chat, message_ref, created_at, expires_at, state, decided_via, config, retiring";
 
 fn offer(r: &Row<'_>) -> rusqlite::Result<Offer> {
     let channel: String = r.get("channel")?;
@@ -77,6 +80,7 @@ fn offer(r: &Row<'_>) -> rusqlite::Result<Offer> {
         state: r.get("state")?,
         config: r.get("config")?,
         decided_via: r.get::<_, Option<String>>("decided_via")?.and_then(|s| s.parse().ok()),
+        retiring: r.get::<_, i64>("retiring")? != 0,
     })
 }
 
@@ -91,7 +95,7 @@ impl Store {
             let tx = c.transaction()?;
             let inserted = tx.execute(
                 &format!(
-                    "INSERT INTO remote_offers ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT DO NOTHING"
+                    "INSERT INTO remote_offers ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT DO NOTHING"
                 ),
                 params![
                     o.id,
@@ -104,7 +108,8 @@ impl Store {
                     o.expires_at,
                     o.state,
                     o.decided_via.map(Via::as_str),
-                    o.config
+                    o.config,
+                    i64::from(o.retiring)
                 ],
             )?;
             if inserted == 0 {
@@ -315,14 +320,37 @@ impl Store {
         .await
     }
 
-    /// Open offers whose buttons run out by `before`.
+    /// Open offers that carry a Stop and whose buttons run out by `before`. An offer without a Stop (a message that cut the
+    /// text off) is not one: it is not what a countdown stands on.
     pub async fn open_offers_expiring(&self, before: DateTime<Utc>) -> Result<Vec<Offer>> {
         self.call(move |c| {
-            let mut q =
-                c.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE state = 'open' AND message_ref != '' AND expires_at <= ?1"))?;
+            let mut q = c.prepare(&format!(
+                "SELECT {COLUMNS} FROM remote_offers WHERE state = 'open' AND message_ref != '' AND expires_at <= ?1
+                   AND EXISTS (SELECT 1 FROM remote_tokens t WHERE t.offer_id = remote_offers.id AND t.verb = 'stop' AND t.used_at IS NULL)"
+            ))?;
             Ok(q.query_map(params![before], offer)?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
+    }
+
+    /// The ids of a draft's open offers whose Stop can still be pressed (its token is unused).
+    pub async fn offers_with_stop(&self, draft_id: &str) -> Result<Vec<String>> {
+        let id = draft_id.to_string();
+        self.call(move |c| {
+            let mut q = c.prepare(
+                "SELECT o.id FROM remote_offers o WHERE o.draft_id = ?1 AND o.state = 'open'
+                    AND EXISTS (SELECT 1 FROM remote_tokens t WHERE t.offer_id = o.id AND t.verb = 'stop' AND t.used_at IS NULL)",
+            )?;
+            Ok(q.query_map([&id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Free the claim of an open offer so a fresh one can be posted beside it while it still answers. Whether this
+    /// call (or an earlier one) has it retiring: false when it is not open any more.
+    pub async fn retire_offer_for_replacement(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| Ok(c.execute("UPDATE remote_offers SET retiring = 1 WHERE id = ?1 AND state = 'open'", [&id])? == 1)).await
     }
 
     /// The offers of a draft, newest first.

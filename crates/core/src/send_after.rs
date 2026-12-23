@@ -162,9 +162,57 @@ pub fn add_entry(src: &str, action: &str, spec: &SendAfterSpec) -> Result<String
     crate::autopilot::add_lines(src, "send_after", action, entry_lines(action, spec), &["autopilot", "permissions"])
 }
 
+/// The `delay` key of the flow map on `line` (`  action: { delay: 30m, ... }`): where its value starts and ends. Only a
+/// key counts: after `{` or `,`, outside quotes and comments. A `delay:` in a comment, a quoted string or inside
+/// another key's name (`x_delay:`) is not it. `None` when there is none, or the map does not close on this line.
+fn flow_delay_value(line: &str) -> Option<(usize, usize)> {
+    let b = line.as_bytes();
+    let (mut quote, mut last, mut depth, mut i) = (None::<u8>, 0u8, 0i32, 0usize);
+    let mut found = None;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+                last = c;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'#' if i == 0 || b[i - 1] == b' ' => break,
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b'd' if found.is_none() && matches!(last, b'{' | b',') && line[i..].starts_with("delay") => {
+                let after = i + "delay".len();
+                let rest = line[after..].trim_start();
+                if rest.starts_with(':') {
+                    let colon = after + (line[after..].len() - rest.len());
+                    let vs = colon + 1 + (line[colon + 1..].len() - line[colon + 1..].trim_start().len());
+                    let value = &line[vs..];
+                    let end = match value.as_bytes().first() {
+                        Some(&q) if q == b'"' || q == b'\'' => value[1..].find(q as char).map_or(value.len(), |e| e + 2),
+                        _ => value.find([',', '}']).unwrap_or(value.len()),
+                    };
+                    let token = value[..end].trim_end();
+                    found = Some((vs, vs + token.len()));
+                }
+            }
+            _ => {}
+        }
+        if c != b' ' {
+            last = c;
+        }
+        i += 1;
+    }
+    if depth == 0 { found } else { None }
+}
+
 /// `src` with the `delay:` of `action`'s entry set to `secs`, and nothing else touched: the entry keeps its place, its
 /// comments and every other key (a regenerated entry could drop what Hangar does not write). Works on an entry written
-/// as lines or as one inline map.
+/// as lines or as one inline map on one line; any other shape, or one with no `delay` key, is refused (the caller edits it
+/// by hand). The caller checks the result by parsing it again.
 pub fn set_delay(src: &str, action: &str, secs: u64) -> Result<String, String> {
     let value = crate::limits::duration_text(secs);
     let mut lines: Vec<String> = src.lines().map(String::from).collect();
@@ -178,27 +226,32 @@ pub fn set_delay(src: &str, action: &str, secs: u64) -> Result<String, String> {
     }
     let head = format!("  {action}:");
     let at = (start + 1..end).find(|&i| lines[i].starts_with(&head)).ok_or_else(|| format!("`send_after:` has no entry for `{action}`"))?;
-    // Inline: `  action: { delay: 30m, ... }`.
-    if let Some(p) = lines[at].find("delay:") {
-        let rest = &lines[at][p + "delay:".len()..];
-        let stop = rest.find([',', '}']).unwrap_or(rest.len());
-        let trail = &rest[..stop][rest[..stop].trim_end().len()..];
-        let new = format!("{} {value}{trail}{}", &lines[at][..p + "delay:".len()], &rest[stop..]);
-        lines[at] = new;
-    } else {
-        let mut stop = at + 1;
-        while stop < end && (lines[stop].starts_with("    ") || lines[stop].trim().is_empty()) {
+    let rest = lines[at][head.len()..].trim_start();
+    if rest.starts_with('{') {
+        let (vs, ve) = flow_delay_value(&lines[at]).ok_or("the entry is a map that is not on one line, or has no `delay:` key")?;
+        lines[at] = format!("{}{value}{}", &lines[at][..vs], &lines[at][ve..]);
+    } else if rest.is_empty() || rest.starts_with('#') {
+        // Written as lines: the children share one indentation, which is where `delay:` is looked for and added.
+        let child = (at + 1..end).find(|&i| !lines[i].trim().is_empty() && !lines[i].trim_start().starts_with('#'));
+        let Some(first) = child else { return Err("the entry has no keys".into()) };
+        let indent = lines[first].len() - lines[first].trim_start().len();
+        if indent <= 2 {
+            return Err("the entry's keys are not indented under it".into());
+        }
+        let pad = " ".repeat(indent);
+        let mut stop = first;
+        while stop < end && (lines[stop].trim().is_empty() || lines[stop].len() - lines[stop].trim_start().len() >= indent) {
             stop += 1;
         }
-        match (at + 1..stop)
-            .find(|&i| lines[i].trim_start().starts_with("delay:") && lines[i].starts_with("    ") && !lines[i].starts_with("     "))
-        {
+        match (first..stop).find(|&i| lines[i].starts_with(&format!("{pad}delay:"))) {
             Some(i) => {
                 let comment = lines[i].find(" #").map(|c| lines[i][c..].to_string()).unwrap_or_default();
-                lines[i] = format!("    delay: {value}{comment}");
+                lines[i] = format!("{pad}delay: {value}{comment}");
             }
-            None => lines.insert(at + 1, format!("    delay: {value}")),
+            None => lines.insert(first, format!("{pad}delay: {value}")),
         }
+    } else {
+        return Err("the entry is written in a form Hangar does not edit".into());
     }
     let mut out = lines.join("\n");
     if src.ends_with('\n') {
@@ -353,5 +406,32 @@ mod tests {
         assert!(action_barred(&command, None).is_some_and(|w| w.contains("no undo window")), "a command cannot be taken back");
         let manual: crate::spec::action::ActionSpec = crate::yaml::from_str("name: M\ntype: manual\n").expect("action");
         assert!(action_barred(&manual, None).is_some());
+    }
+
+    #[test]
+    fn only_the_delay_key_is_edited_whatever_else_says_delay() {
+        let head = |entry: &str| format!("name: D\nsend_after:\n  note: {entry}\n");
+        // A comment, a quoted string and another key's name that contain `delay:` are not the key.
+        let commented = head("{ replies: true, delay: 30m } # was delay: 10m");
+        assert_eq!(set_delay(&commented, "note", 3600).expect("edited"), commented.replace("delay: 30m }", "delay: 1h }"));
+        let quoted = head(r#"{ contract: { to: ["delay: x"] }, delay: 30m }"#);
+        let out = set_delay(&quoted, "note", 3600).expect("edited");
+        assert_eq!(out, quoted.replace("delay: 30m }", "delay: 1h }"));
+        assert_eq!(entry_in(&out, "note").map(|e| e.delay_secs), Some(3600));
+        let other_key = head("{ replies: true, x_delay: 5, delay: 30m }");
+        assert_eq!(set_delay(&other_key, "note", 600).expect("edited"), other_key.replace("delay: 30m }", "delay: 10m }"));
+        // No `delay` key at all (only in a comment, or none): refused, not edited somewhere else.
+        assert!(set_delay(&head("{ replies: true } # delay: 30m"), "note", 600).is_err());
+        assert!(set_delay(&head("{ replies: true }"), "note", 600).is_err());
+        // A map over several lines is not edited.
+        assert!(set_delay("name: D\nsend_after:\n  note: {\n    delay: 30m }\n", "note", 600).is_err());
+        // A block entry whose keys are not at four spaces is edited where they are, or the new key goes there.
+        let deep = "name: D\nsend_after:\n  note:\n      delay: 30m\n      replies: true\n";
+        assert_eq!(set_delay(deep, "note", 600).expect("edited"), deep.replace("delay: 30m", "delay: 10m"));
+        let none = "name: D\nsend_after:\n  note:\n      replies: true\n";
+        assert_eq!(set_delay(none, "note", 600).expect("added"), "name: D\nsend_after:\n  note:\n      delay: 10m\n      replies: true\n");
+        // A `delay:` deeper than the entry's own keys is not the entry's.
+        let nested = "name: D\nsend_after:\n  note:\n    contract:\n      max_chars: 9\n    replies: true\n";
+        assert!(set_delay(nested, "note", 600).expect("added").contains("\n    delay: 10m\n"));
     }
 }

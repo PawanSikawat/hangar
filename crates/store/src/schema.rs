@@ -701,6 +701,11 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX send_countdowns_state ON send_countdowns (state);
     CREATE INDEX send_countdowns_action ON send_countdowns (automation_id, action, ended_at);
+    -- An offer whose Stop is about to run out is replaced by a fresh one posted while the old one still answers: the old
+    -- one is `retiring`, which frees the one-open-offer claim for the fresh one and nothing else.
+    ALTER TABLE remote_offers ADD COLUMN retiring INTEGER NOT NULL DEFAULT 0;
+    DROP INDEX remote_offers_open;
+    CREATE UNIQUE INDEX remote_offers_open ON remote_offers (draft_id, channel) WHERE state = 'open' AND retiring = 0;
     "#,
 ];
 

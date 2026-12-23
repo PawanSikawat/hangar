@@ -835,6 +835,7 @@ fn offer(id: &str, draft: &str, channel: hangar_core::alerts::ChannelKind, hours
         state: "open".into(),
         decided_via: None,
         config: "c".into(),
+        retiring: false,
     }
 }
 

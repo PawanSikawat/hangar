@@ -1874,6 +1874,7 @@ fn dead_holders_claim(draft_id: &str) -> hangar_store::Offer {
         state: "open".into(),
         decided_via: None,
         config: "c".into(),
+        retiring: false,
     }
 }
 
@@ -2229,19 +2230,23 @@ async fn the_inbox_lists_only_live_offers_as_offered() {
 
 /// A home whose `log` action is carried out by a command and has a countdown, on a clock the test moves.
 async fn countdown_home() -> H {
+    countdown_home_with("30m").await
+}
+
+/// [`countdown_home`] with the entry's delay as given.
+async fn countdown_home_with(delay: &str) -> H {
+    let entry = format!(
+        "name: Vote\ninputs: [{{ name: rc, required: true }}]\npermissions: {{ default: approve }}\nsend_after:\n  log: {{ delay: {delay}, contract: {{ targets: [\"example/lumen#7\"] }} }}\n"
+    );
     harness_clock(
-        |r| {
+        move |r| {
             write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n");
             write(
                 r,
                 "actions.yaml",
                 "log:\n  name: Log\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  destination: [thread_id]\n  undo_secs: 3600\n  instructions: Reply.\n",
             );
-            write(
-                r,
-                "automations/vote/automation.yaml",
-                "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\nsend_after:\n  log: { delay: 30m, contract: { targets: [\"example/lumen#7\"] } }\n",
-            );
+            write(r, "automations/vote/automation.yaml", &entry);
         },
         hangar_engine::Clock::manual(),
     )
@@ -2414,8 +2419,8 @@ async fn an_offer_with_a_live_countdown_is_replaced_when_its_buttons_would_expir
     until(|| h.fake.calls("sendMessage").len() == 1).await;
     until_state(&h, &d.id, "running").await;
     offers_posted(&h.e, &d.id, 1).await;
-    // A day passes in the chat: the buttons run out. The message says so and a fresh one, with a new Stop, follows.
-    h.e.store().age_offers(25).await.expect("aged");
+    // The buttons are about to run out. The message says so and a fresh one, with a new Stop, follows.
+    h.clock.advance(Duration::from_secs(23 * 3600 + 55 * 60));
     h.e.remote_upkeep().await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
     let fresh = h.fake.calls("sendMessage").remove(1);
@@ -2479,4 +2484,95 @@ async fn a_stop_pressed_on_a_countdown_that_was_told_but_could_not_count_yet_end
         h.e.pass_countdowns().await;
     }
     assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+}
+
+/// Steps the manual clock `secs` forward the way the scheduler does, a minute at a time, so Hangar is always watching.
+async fn watch(h: &H, secs: u64) {
+    for _ in 0..secs / 60 {
+        h.clock.advance(Duration::from_secs(60));
+        h.e.pass_countdowns().await;
+    }
+}
+
+#[tokio::test]
+async fn an_offer_about_to_expire_stays_open_until_its_replacement_is_posted_and_the_post_is_retried() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    until_state(&h, &d.id, "running").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    let old = h.e.store().offers_for(&d.id).await.expect("offers").remove(0);
+    // Its buttons run out in five minutes, and the chat is down: the fresh message cannot be posted.
+    h.clock.advance(Duration::from_secs(23 * 3600 + 55 * 60));
+    h.fake.set_down(true);
+    h.e.remote_upkeep().await;
+    let now = h.e.store().offers_for(&d.id).await.expect("offers");
+    assert_eq!(now.len(), 1, "the failed claim was released: {now:?}");
+    assert!(now[0].id == old.id && now[0].state == "open", "the working Stop is not closed before there is another: {now:?}");
+    assert_eq!(h.e.store().offers_with_stop(&d.id).await.expect("stops"), vec![old.id.clone()]);
+    assert_eq!(h.fake.calls("editMessageText").len(), 0, "the old message is not edited either");
+    // The chat is back: the next upkeep posts the fresh one, and only then is the old one finished.
+    h.fake.set_down(false);
+    h.e.remote_upkeep().await;
+    offers_posted(&h.e, &d.id, 2).await;
+    until(|| {
+        h.fake.calls("editMessageText").iter().any(|c| c.body["text"].as_str().unwrap_or_default().contains("a fresh message follows"))
+    })
+    .await;
+    let offers = h.e.store().offers_for(&d.id).await.expect("offers");
+    assert_eq!(offers.iter().filter(|o| o.state == "open").count(), 1);
+    assert_eq!(offers.iter().find(|o| o.id == old.id).map(|o| o.state.as_str()), Some("closed"));
+}
+
+#[tokio::test]
+async fn a_replacement_says_how_long_is_left_not_the_whole_delay() {
+    let h = countdown_home_with("24h").await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    until_state(&h, &d.id, "running").await;
+    let first = h.fake.calls("sendMessage").remove(0).body["text"].as_str().unwrap_or_default().to_string();
+    assert!(first.contains("this goes 24 h after this message reaches you"), "{first}");
+    // Hangar watches the day go by; five minutes before the buttons run out they are replaced.
+    watch(&h, 23 * 3600 + 55 * 60).await;
+    assert_eq!(state_of(&h, &d).await, "running");
+    h.e.remote_upkeep().await;
+    until(|| h.fake.calls("sendMessage").len() == 2).await;
+    let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
+    assert!(fresh.contains("goes in about 5 min unless you stop it"), "{fresh}");
+    assert!(!fresh.contains("24 h"), "{fresh}");
+}
+
+async fn state_of(h: &H, d: &Draft) -> String {
+    h.e.store().countdown(&d.id).await.expect("read").map(|c| c.state).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn only_an_offer_with_a_stop_is_a_stop_the_countdown_can_stand_on() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    slack_on(&h).await;
+    // Whole in Telegram (it starts the countdown), cut off in Slack (no Stop there).
+    let d = propose_log(&h, &"word ".repeat(520)).await;
+    until(|| h.fake.calls("sendMessage").len() == 1 && h.fake.calls("chat.postMessage").len() == 1).await;
+    until_state(&h, &d.id, "running").await;
+    offers_posted(&h.e, &d.id, 2).await;
+    let slack = h.fake.calls("chat.postMessage").remove(0);
+    let text = slack.body.to_string();
+    assert!(!text.contains("\"Stop\"") && text.contains("Too long to approve here"), "Slack's message carries no Stop: {text}");
+    let offers = h.e.store().offers_for(&d.id).await.expect("offers");
+    let tg = offers.iter().find(|o| o.channel == ChannelKind::Telegram).expect("telegram offer").id.clone();
+    assert_eq!(h.e.store().offers_with_stop(&d.id).await.expect("stops"), vec![tg.clone()], "only Telegram's offer has a Stop");
+    // Telegram's message goes away (closed): what is left is an open offer with no Stop, which is not one.
+    assert!(h.e.store().finish_offer(&tg).await.expect("closed"));
+    h.clock.advance(Duration::from_secs(30));
+    h.e.pass_countdowns().await;
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("row");
+    assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")));
+    // And a Stop-less offer is not replaced again and again as it nears its end.
+    h.clock.advance(Duration::from_secs(23 * 3600 + 55 * 60));
+    h.e.remote_upkeep().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.fake.calls("chat.postMessage").len(), 1, "no fresh Slack message");
 }

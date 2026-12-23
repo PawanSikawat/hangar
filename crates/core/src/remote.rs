@@ -348,9 +348,18 @@ pub fn message(d: &Draft, action_name: &str, base: &str, limit: usize) -> Messag
     message_with(d, action_name, base, limit, None)
 }
 
-/// [`message`] for a draft with a countdown (#75): `countdown` is its delay in words. The message says it sends that
-/// long after it reaches the owner unless they press Stop, so the one who reads it knows what silence does.
-pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, countdown: Option<&str>) -> Message {
+/// What a chat message says about a countdown (#75).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountdownNote<'a> {
+    /// Not started: it goes this long (the delay, in words) after the message reaches the owner.
+    After(&'a str),
+    /// Counting (or paused): it goes in about this long (what is left, in words) unless stopped. For a message that
+    /// replaces one whose Stop was about to run out, where the full delay would promise more time than there is.
+    In(&'a str),
+}
+
+/// [`message`] for a draft with a countdown (#75): the message says what silence does, so the one who reads it knows.
+pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, countdown: Option<CountdownNote<'_>>) -> Message {
     let mut head = format!("Hangar: approval needed\n{} proposes: {}\n", d.automation_id, action_name);
     if let Some(r) = d.delivery.as_ref().and_then(|x| x.resolved.as_ref()) {
         head.push_str(&format!("Replies to: {} from {}\n", clip(&one_line(&r.subject), 100).0, clip(&one_line(&r.sender), 100).0));
@@ -377,8 +386,13 @@ pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, coun
     }
     let link = format!("{}/#/inbox/{}", base.trim_end_matches('/'), d.id);
     // The header, the "why" and the link always show; the body gets the rest.
-    let note = countdown.map_or_else(String::new, |delay| {
-        format!("\n\nSend unless you stop it: if nobody stops it, this goes {delay} after this message reaches you. Press Stop to keep it waiting.")
+    let note = countdown.map_or_else(String::new, |n| match n {
+        CountdownNote::After(delay) => format!(
+            "\n\nSend unless you stop it: if nobody stops it, this goes {delay} after this message reaches you. Press Stop to keep it waiting."
+        ),
+        CountdownNote::In(left) => {
+            format!("\n\nSend unless you stop it: it is counting, and goes in about {left} unless you stop it. Press Stop to keep it waiting.")
+        }
     });
     let room = limit.saturating_sub(head.chars().count() + tail.chars().count() + note.chars().count() + link.len() + 120);
     let (body, truncated) = clip(&quoted(&d.body), room.max(200));

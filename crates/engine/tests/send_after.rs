@@ -317,6 +317,27 @@ async fn open(h: &H, d: &Draft) -> hangar_engine::send_after::SeenAnswer {
     h.e.note_seen_in_inbox(&d.id, &seen).await.expect("opened")
 }
 
+/// A transcript in which the send tool was called once and answered.
+fn delivered_once() -> Vec<String> {
+    vec![
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "mcp__g__reply", "input": {}}]}}).to_string(),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": false, "content": "msg-1"}]}}).to_string(),
+    ]
+}
+
+/// What was asked of the AI tool to send (a delivery carries the approver), as the tool got it: the proposing runs are not.
+fn sends(h: &H) -> Vec<hangar_engine::executor::ExecRequest> {
+    h.exec.requests().into_iter().filter(|r| r.approver.is_some()).collect()
+}
+
+/// The undo window of a draft in it ends and its delivery runs, if it goes: the AI tool is asked once per send.
+async fn let_deliveries_run(h: &H) {
+    for _ in 0..3 {
+        advance(h, 3601);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
 async fn audits(h: &H, prefix: &str) -> Vec<AuditEntry> {
     h.e.store().list_audit(AuditFilter { action_prefix: Some(prefix.into()), limit: Some(500), ..Default::default() }).await.expect("audit")
 }
@@ -380,6 +401,14 @@ async fn a_trusted_actions_draft_is_sent_after_the_delay_through_the_approval_ga
     let mine = approved.iter().find(|a| a.subject == format!("draft:{}", d.id)).expect("approved");
     assert_eq!((mine.actor.as_str(), mine.detail["channel"].as_str()), ("hangar", Some("countdown")));
     assert_eq!(audits(&h, "countdown.sent").await.len(), 1);
+    // Nothing has reached the AI tool yet (the undo window is open); once it ends, exactly one send goes, with the text shown.
+    assert!(sends(&h).is_empty());
+    h.exec.push_transcript(delivered_once());
+    let_deliveries_run(&h).await;
+    run_for(&h, 7200).await;
+    let made = sends(&h);
+    assert_eq!(made.len(), 1, "one send request");
+    assert!(made[0].prompt.contains("Digest ready"), "it carries the text that was shown: {}", made[0].prompt);
     let f = friction(&h).await;
     assert_eq!(f.iter().filter(|e| e.kind == Kind::CountdownSent).count(), 1);
     assert!(!f.iter().any(|e| e.kind == Kind::DraftDecided), "a send nobody stopped is not a decision of the owner's");
@@ -403,6 +432,10 @@ async fn stop_turns_it_into_an_ordinary_waiting_draft_and_only_once() {
     assert_eq!(run_for(&h, 3600).await, 0);
     assert_eq!(draft(&h, &d).await.status, DraftStatus::Pending);
     assert_eq!(logged(&h).await, "");
+    // Stopped, it is never sent to the tool either: not after its time, and not by anything later.
+    h.exec.push_transcript(delivered_once());
+    let_deliveries_run(&h).await;
+    assert!(sends(&h).is_empty(), "a stopped countdown reached the tool: {}", sends(&h).len());
     let f = friction(&h).await;
     let stop = f.iter().find(|e| e.kind == Kind::CountdownStopped).expect("a stop is counted");
     assert_eq!(stop.duration_ms, Some(600_000), "how long it had counted");
@@ -454,6 +487,12 @@ async fn a_stop_cannot_take_a_send_already_made_and_the_draft_is_sent_once_whoev
     approve(&h, &e).await;
     assert_eq!(run_for(&h, 120).await, 0);
     assert_eq!(logged(&h).await, "Second", "once");
+    // Once at the tool, too: the owner's send is the only one, and nothing was made of the countdown's claim that was cut off.
+    h.exec.push_transcript(delivered_once());
+    let_deliveries_run(&h).await;
+    let made = sends(&h);
+    assert_eq!(made.len(), 1, "the owner's approval reached the tool once, and no countdown sent it again");
+    assert!(made[0].prompt.contains("Second") && !made.iter().any(|r| r.prompt.contains("Digest ready")));
 }
 
 // ---- every exclusion waits -------------------------------------------------------------------
@@ -1315,4 +1354,40 @@ async fn a_delay_is_changed_on_its_line_and_only_when_the_file_is_as_previewed()
     let p = h.e.edit_send_after("digest", "log", change, None, true).await.expect("preview");
     h.e.edit_send_after("digest", "log", change, Some(&p.hash), false).await.expect("written");
     assert_eq!(std::fs::read_to_string(&path).expect("file"), edited.replace("delay: 30m # half", "delay: 1h # half"));
+}
+
+#[tokio::test]
+async fn a_delay_that_cannot_be_changed_in_place_is_refused_by_the_preview_too_and_the_real_key_is_the_one_edited() {
+    let change = hangar_engine::send_after::SendAfterChange::Delay(3600);
+    let file = |entry: &str| format!("name: Digest\npermissions: {{ default: approve }}\nsend_after:\n  log: {entry}\n");
+    // `delay:` only in a comment, none at all, or a map over several lines: the owner is told to edit it by hand, at once.
+    for entry in ["{ replies: true } # delay: 30m", "{ replies: true }", "{\n    replies: true,\n    delay: 30m }"] {
+        let h = harness_with(&file(entry), RecordingNotifier::showing());
+        let refused = h.e.edit_send_after("digest", "log", change, None, true).await;
+        assert!(matches!(&refused, Err(EngineError::Invalid(m)) if m.contains("by hand")), "{entry}: {refused:?}");
+    }
+    // A `delay:` inside a quoted string earlier on the line is not the key: the real one changes.
+    let entry = r#"{ contract: { must_not_contain: ["delay: x"] }, delay: 30m }"#;
+    let h = harness_with(&file(entry), RecordingNotifier::showing());
+    let p = h.e.edit_send_after("digest", "log", change, None, true).await.expect("preview");
+    assert!(p.diff.contains("delay: 1h") && p.diff.contains("delay: x"), "{}", p.diff);
+    h.e.edit_send_after("digest", "log", change, Some(&p.hash), false).await.expect("written");
+    let text = std::fs::read_to_string(h.home.path().join("automations/digest/automation.yaml")).expect("file");
+    assert_eq!(text, file(entry).replace("delay: 30m }", "delay: 1h }"));
+}
+
+#[tokio::test]
+async fn opening_a_chat_started_countdown_here_makes_the_inbox_its_stop_so_it_never_pauses_for_a_dead_chat_stop() {
+    let h = harness();
+    let d = waiting(&h, "log", "Digest ready").await;
+    let seen = h.e.draft_seen(&draft(&h, &d).await).await;
+    h.e.note_delivered(&d.id, "telegram", Some(&seen)).await;
+    assert_eq!(state(&h, &d).await, "running");
+    // Opened here before the chat's Stop is missed: the Inbox is its Stop now, so no pass pauses it for want of one.
+    let a = open(&h, &d).await;
+    assert!(a.started, "{a:?}");
+    assert_eq!(row(&h, &d).await.delivered_via.as_deref(), Some("inbox"));
+    run_for(&h, 30).await;
+    assert_eq!(state(&h, &d).await, "running");
+    assert_eq!(run_for(&h, 1800).await, 1);
 }

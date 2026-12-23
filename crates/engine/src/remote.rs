@@ -470,7 +470,12 @@ impl<S: crate::Scope> Engine<S> {
         let chat = self.chat_target(&ch);
         let config = self.chat_config(&ch);
         let now = self.now();
-        if store.offers_for(draft_id).await?.iter().any(|o| o.is_live(channel, &chat, &config, now) && !o.message_ref.is_empty()) {
+        if store
+            .offers_for(draft_id)
+            .await?
+            .iter()
+            .any(|o| o.is_live(channel, &chat, &config, now) && !o.retiring && !o.message_ref.is_empty())
+        {
             return Ok(Offered::Handled);
         }
         if let Some(why) = self.remote_refusal(&d).await {
@@ -487,8 +492,25 @@ impl<S: crate::Scope> Engine<S> {
         let limit = if channel == ChannelKind::Slack { remote::SLACK_LIMIT } else { remote::TELEGRAM_LIMIT };
         // A draft with a live countdown says what silence does and carries a Stop (#75).
         let mut countdown = store.countdown(draft_id).await?.filter(|c| matches!(c.state.as_str(), "awaiting" | "running" | "paused"));
-        let delay = countdown.as_ref().map(|c| hangar_core::limits::duration_words(c.delay_secs));
-        let mut m = remote::message_with(&d, &name, &base, limit, delay.as_deref());
+        // Not started: the delay. Counting or paused (a replacement of a message whose Stop ran low): what is left.
+        let (delay, left);
+        let note = match countdown.as_ref() {
+            None => None,
+            Some(c) if matches!(c.state.as_str(), "running" | "paused") => {
+                let secs = if c.state == "running" {
+                    c.due_at.map_or(0, |due| (due - self.now()).num_seconds().max(1))
+                } else {
+                    crate::send_after::resume_left(c)
+                };
+                left = left_words(secs);
+                Some(remote::CountdownNote::In(left.as_str()))
+            }
+            Some(c) => {
+                delay = hangar_core::limits::duration_words(c.delay_secs);
+                Some(remote::CountdownNote::After(delay.as_str()))
+            }
+        };
+        let mut m = remote::message_with(&d, &name, &base, limit, note);
         // A message that cuts the text off was only partly read: it carries no Stop and no countdown note, and starts
         // nothing; opening the draft in the Inbox (which shows all of it) does.
         if countdown.is_some() && m.truncated {
@@ -583,10 +605,16 @@ impl<S: crate::Scope> Engine<S> {
     /// Whether an offer of this draft that its buttons can still answer is open in a chat set up as it is now.
     pub(crate) async fn has_live_offer(&self, draft_id: &str) -> bool {
         let Ok(offers) = self.inner.store.offers_for(draft_id).await else { return false };
+        // Only an offer that carries a Stop counts: a message that cut the text off has none.
+        let Ok(with_stop) = self.inner.store.offers_with_stop(draft_id).await else { return false };
         let Ok(settings) = self.alert_settings() else { return false };
         let now = self.now();
         offers.iter().any(|o| {
-            settings.channels.get(&o.channel).is_some_and(|ch| o.is_live(o.channel, &self.chat_target(ch), &self.chat_config(ch), now))
+            with_stop.contains(&o.id)
+                && settings
+                    .channels
+                    .get(&o.channel)
+                    .is_some_and(|ch| o.is_live(o.channel, &self.chat_target(ch), &self.chat_config(ch), now))
                 && !o.message_ref.is_empty()
         })
     }
@@ -673,6 +701,7 @@ impl<S: crate::Scope> Engine<S> {
             state: "open".into(),
             decided_via: None,
             config,
+            retiring: false,
         };
         let mut tokens = vec![(remote::token_key(&approve), Verb::Approve), (remote::token_key(&reject), Verb::Reject)];
         if stoppable {
@@ -758,6 +787,17 @@ impl<S: crate::Scope> Engine<S> {
             self.audit("hangar", "remote.refused", format!("alerts:{}", p.channel), detail).await;
         }
         refused(text)
+    }
+}
+
+/// A time left in words for a chat message: whole minutes up to an hour, then hours and the minutes beyond them.
+fn left_words(secs: i64) -> String {
+    let minutes = (secs.max(1) + 59) / 60;
+    let (h, m) = (minutes / 60, minutes % 60);
+    match (h, m) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
     }
 }
 
@@ -973,13 +1013,21 @@ impl<S: crate::Scope> Engine<S> {
                 self.inner.store.countdown(&o.draft_id).await,
                 Ok(Some(c)) if matches!(c.state.as_str(), "awaiting" | "running" | "paused")
             );
-            if !live || !self.inner.store.finish_offer(&o.id).await.unwrap_or(false) {
+            if !live {
                 continue;
             }
-            if let Some(ch) = self.alert_settings().ok().and_then(|s| s.channels.get(&o.channel).cloned()) {
-                let _ = self.chat_edit(&ch, &o, "Hangar: these buttons are about to expire; a fresh message follows.").await;
+            // The old message keeps answering while the fresh one is posted beside it (it only gives up the claim), and
+            // is finished only once the fresh one is there. A post that failed (a failing chat, quiet hours) leaves the
+            // old one as it is, so its Stop works until it really expires; the next upkeep tries again.
+            if !self.inner.store.retire_offer_for_replacement(&o.id).await.unwrap_or(false) {
+                continue;
             }
-            let _ = self.offer_remote(&o.draft_id, o.channel, now, Fallback::Held).await;
+            let posted = matches!(self.offer_remote(&o.draft_id, o.channel, now, Fallback::Held).await, Ok(Offered::Handled));
+            if posted && self.inner.store.finish_offer(&o.id).await.unwrap_or(false) {
+                if let Some(ch) = self.alert_settings().ok().and_then(|s| s.channels.get(&o.channel).cloned()) {
+                    let _ = self.chat_edit(&ch, &o, "Hangar: these buttons are about to expire; a fresh message follows.").await;
+                }
+            }
         }
     }
 
@@ -1505,6 +1553,7 @@ mod tests {
             state: "open".into(),
             decided_via: None,
             config: "c".into(),
+            retiring: false,
         };
         e.store().add_offer(offer, vec![]).await.expect("offer");
         e.store().close_offers(&d.id, Via::Telegram).await.expect("decided in Telegram");
@@ -1551,6 +1600,7 @@ mod tests {
             state: "open".into(),
             decided_via: None,
             config: "c".into(),
+            retiring: false,
         };
         e.store().add_offer(late, vec![]).await.expect("offer");
         e.close_if_decided_meanwhile(&d.id).await;

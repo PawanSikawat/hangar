@@ -258,6 +258,8 @@ impl<S: crate::Scope> Engine<S> {
         if matches!(row.state.as_str(), "running" | "paused") {
             // Opened where it counts: the Inbox is a Stop that cannot go dead.
             let _ = self.inner.store.rehome_countdown_to_inbox(draft_id, seen).await;
+            // One that was paused for want of a Stop counts again at once.
+            self.countdown_pass_one(draft_id).await;
             self.inner.bus.publish("draft", Some(draft_id));
             return Ok(SeenAnswer { started: true, why: None, until: None });
         }
@@ -560,6 +562,11 @@ impl<S: crate::Scope> Engine<S> {
             return false;
         }
         match self.decide_draft_in(&id, DraftEdit::default(), Deliver::Send, Origin::countdown(seen), None).await {
+            // The send itself failed (the draft says so): it is not a send, so it is neither audited nor counted as one.
+            Ok(sent) if sent.status == DraftStatus::Failed => {
+                self.countdown_end_firing(&id, "ended", "its send failed").await;
+                false
+            }
             Ok(sent) => {
                 self.countdown_end_firing(&id, "sent", "nobody stopped it").await;
                 self.audit(
@@ -719,12 +726,22 @@ fn changed_entry(text: &str, action: &str, change: SendAfterChange, rel: &str) -
     match change {
         SendAfterChange::Off => core::remove_entry(text, action).map_err(|e| bad(format!("{e}; remove the entry in the file by hand"))),
         SendAfterChange::Delay(secs) => {
+            let entry_old = entry.clone();
             let spec = SendAfterSpec { delay_secs: secs, ..entry };
             if let Some(p) = spec.validate().into_iter().next() {
                 return Err(bad(p));
             }
             // Only the `delay:` line changes: the entry keeps its place, its comments and every other key.
-            core::set_delay(text, action, secs).map_err(|e| bad(format!("{e}; change `delay:` in the file by hand")))
+            let out = core::set_delay(text, action, secs).map_err(|e| bad(format!("{e}; change `delay:` in the file by hand")))?;
+            // Whatever the edit did, the entry as it now reads must be the old one with the new delay and nothing else
+            // different; otherwise it is refused (here, so the preview refuses too), and the owner edits the file.
+            let want = SendAfterSpec { delay_secs: secs, ..entry_old };
+            if core::entry_in(&out, action).as_ref() != Some(&want) {
+                return Err(bad(
+                    "the delay could not be changed in place without changing something else; change `delay:` in the file by hand".into(),
+                ));
+            }
+            Ok(out)
         }
     }
 }
