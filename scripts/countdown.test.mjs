@@ -1,7 +1,7 @@
 // Self-test for the countdown's pure page parts (ui/countdown.js, #75): `node --test scripts/`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cdWords, cdLeft, nextPoll, tallyCells, cdPausedLine, cdResumeSends, HOLD } from "../crates/server/ui/countdown.js";
+import { cdWords, cdLeft, nextPoll, tallyCells, cdPausedLine, cdResumeSends, HOLD, HOLD_END, wantsPing, holdOn } from "../crates/server/ui/countdown.js";
 
 test("a time left reads in whole units and is never 60 minutes or an hour and 60 minutes", () => {
   assert.equal(cdWords(0), "any moment now");
@@ -48,4 +48,27 @@ test("a paused countdown says when it resumes, what it has left, and when it the
 
 test("every reason a draft's open can be held has its words", () => {
   for (const why of ["quiet", "away", "paused", "unreadable"]) assert.ok(HOLD[why], why);
+});
+
+test("the page asks the server it is open only for a countdown that waits, or whose Stop is a chat's", () => {
+  const d = (state, extra = {}) => ({ status: "pending", countdown: { state, ...extra } });
+  assert.equal(wantsPing(d("awaiting")), true);
+  assert.equal(wantsPing(d("running", { delivered_via: "inbox" })), false, "the Inbox is already its Stop");
+  assert.equal(wantsPing(d("running", { delivered_via: "macos" })), false);
+  assert.equal(wantsPing(d("running", { delivered_via: "telegram" })), true, "opening it here makes the Inbox its Stop");
+  assert.equal(wantsPing(d("paused", { delivered_via: "slack", paused_for: "stop_gone" })), true);
+  assert.equal(wantsPing(d("paused", { delivered_via: "slack", paused_for: "quiet" })), false);
+  assert.equal(wantsPing({ status: "sent", countdown: { state: "awaiting" } }), false);
+  assert.equal(wantsPing({ status: "pending" }), false);
+  for (const why of Object.keys(HOLD)) assert.ok(HOLD_END[why], why);
+});
+
+test("a hold the server reported keeps the page quiet until it ends, and never expires when it has no end", () => {
+  const now = Date.parse("2026-12-23T06:00:00Z");
+  const held = { id: "d1", why: "quiet", until: "2026-12-23T07:00:00Z" };
+  assert.equal(holdOn(held, "d1", now), true);
+  assert.equal(holdOn(held, "d2", now), false, "another draft");
+  assert.equal(holdOn(held, "d1", Date.parse("2026-12-23T07:00:01Z")), false, "the hold is over");
+  assert.equal(holdOn({ id: "d1", why: "paused", until: null }, "d1", now), true);
+  assert.equal(holdOn(null, "d1", now), false);
 });

@@ -22,6 +22,22 @@ export function cdWords(s) {
 /** What holds a countdown that was not started by an open, in the words of the page (`why` of `POST /drafts/:id/seen`). */
 export const HOLD = { quiet: "quiet hours", away: "away time", paused: "everything being paused", unreadable: "settings Hangar could not read" };
 
+/** When the hold ends, in the words of the page: "quiet hours end", "away time ends". */
+export const HOLD_END = { quiet: "quiet hours end", away: "away time ends", paused: "the pause ends", unreadable: "Hangar can read its settings again" };
+
+/** Whether the open page should tell Hangar it is open on this draft: a countdown that has not started, and one a chat
+ *  started whose Stop is that chat's (running, or paused because that Stop is gone), so the Inbox becomes its Stop. */
+export function wantsPing(d) {
+  const c = d?.countdown;
+  if (!c || d.status !== "pending") return false;
+  if (c.state === "awaiting") return true;
+  const chat = c.delivered_via === "telegram" || c.delivered_via === "slack";
+  return chat && (c.state === "running" || (c.state === "paused" && c.paused_for === "stop_gone"));
+}
+
+/** Whether a hold the last ping was told about is still on: the page does not ask again while it is. */
+export const holdOn = (held, id, now = Date.now()) => !!held && held.id === id && (!held.until || now < new Date(held.until).getTime());
+
 /** The time a paused countdown sends once it counts again, when it is known: when it resumes plus what it had left. */
 export const cdResumeSends = (c) => (c.paused_until && c.resume_left_secs != null ? new Date(new Date(c.paused_until).getTime() + c.resume_left_secs * 1000) : null);
 

@@ -297,9 +297,16 @@ await step("inbox-sendafter-held", async () => {
   const at = (h) => `${String((h + 24) % 24).padStart(2, "0")}:00`;
   await api("PUT", "/alerts/quiet/macos", { days: [0, 1, 2, 3, 4, 5, 6], start: at(hour - 1), end: at(hour + 2), critical_through: true });
   await go("#/inbox");
+  // Count the page's pings: a held open asks once, not again every moment while the hold lasts (and never redraws the pane).
+  await b.eval("window.__seen = 0; if (!window.__seenWrapped) { const f = window.fetch; window.fetch = (u, o) => { if (String(u).includes('/seen')) window.__seen++; return f.call(window, u, o); }; window.__seenWrapped = true; }");
   await go(`#/inbox/${d.id}`);
-  await expect(() => b.eval("document.body.textContent.includes('Opened here, but quiet hours hold it until') && !document.querySelector('[data-stop]')"), "says it is held, and has nothing to stop yet");
+  await expect(() => b.eval("document.body.textContent.includes('Opened here, but quiet hours hold it until') && document.body.textContent.includes('if this draft is still open here') && !document.querySelector('[data-stop]')"), "says it is held, and has nothing to stop yet");
   await shoot("sendafter-held");
+  await b.eval("const t = document.querySelector('textarea.draft-body'); t.value += ' (typed)'; t.dispatchEvent(new Event('input', { bubbles: true }))");
+  await sleep(4600);
+  const pings = await b.eval("window.__seen");
+  if (pings !== 1) throw new Error(`a held open asks the server once: ${pings} requests in 4.6 s`);
+  if (!(await b.eval("document.querySelector('textarea.draft-body')?.value.endsWith('(typed)')"))) throw new Error("the held open redrew the pane and wiped what was typed");
   if ((await statusDraft("Status, next week")).countdown.state !== "awaiting") throw new Error("an open in quiet hours started it");
   await api("PUT", "/alerts/quiet/macos", { days: [], critical_through: true });
   await b.eval("document.dispatchEvent(new Event('visibilitychange'))");

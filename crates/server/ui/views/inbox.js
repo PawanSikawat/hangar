@@ -22,7 +22,7 @@ import { bindQuestion } from "../question-bind.js";
 import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } from "../snooze.js";
 import { when } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
-import { hm, cdLeft, cdWords, nextPoll, HOLD, cdResumeSends, cdPausedLine } from "../countdown.js";
+import { hm, cdLeft, cdWords, nextPoll, HOLD, HOLD_END, wantsPing, holdOn, cdResumeSends, cdPausedLine } from "../countdown.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, actionOf } from "../suggest.js";
 
 // ---- send unless you stop it (#75) ----------------------------------------------------------
@@ -49,7 +49,7 @@ function cdBanner(d, left, held) {
   const pending = d.status === "pending";
   if (pending && c.state === "running") return alert(html`Sends at ${hm(c.sends_at)} unless you stop it.`, html`In <span id="cd-left">${cdWords(cdLeft(c))}</span>. Stop turns it into an ordinary waiting draft; Send approves it now. Nothing leaves before then, and it goes only as exactly this text.`, "info");
   // Opened here while quiet hours or away time hold it: shown, but nothing started and the open is not kept for later.
-  if (pending && c.state === "awaiting" && held) return alert(`Opened here, but ${HOLD[held.why] || "a hold"} hold${held.why === "paused" ? "s" : ""} it${held.until ? ` until ${hm(held.until)}` : ""}.`, `The countdown did not start, and this open is not kept. It starts when you open this draft again${held.until ? ` after ${hm(held.until)}` : " when it can count"}, or when Slack or Telegram shows it with a Stop button. Until then it waits as any draft does: Send or Reject it here at any time. Nothing sends meanwhile.`, "warn");
+  if (pending && c.state === "awaiting" && held) return alert(`Opened here, but ${HOLD[held.why] || "a hold"} hold${held.why === "paused" ? "s" : ""} it${held.until ? ` until ${hm(held.until)}` : ""}.`, `The countdown did not start, and this open is not kept. It starts when ${HOLD_END[held.why] || "the hold ends"} if this draft is still open here, or when you open it again, or when Slack or Telegram shows it with a Stop button. Until then it waits as any draft does: Send or Reject it here at any time. Nothing sends meanwhile.`, "warn");
   // A chat showed it with Stop, but something holds the count (quiet hours, away time, a check): it can be stopped now.
   if (pending && c.state === "awaiting" && c.delivered_at) return alert(`${VIA[c.delivered_via] || "A chat"} showed it with Stop, but it is not counting yet.`, "Quiet hours, away time or a check still running hold the countdown. It starts by itself once it can count, and sends unless you stop it. Stop works now: the draft then waits for you as any draft does. Nothing sends meanwhile.", "warn");
   if (pending && c.state === "awaiting") return alert("The countdown has not started.", "It starts when you open this draft here, or when Slack or Telegram shows it with a Stop button. A desktop notification starts nothing: Hangar cannot know it was seen. Until then this draft waits as any draft does; Send or Reject it here at any time.", "warn");
@@ -809,25 +809,35 @@ export async function renderInbox(host, params) {
   let held = null; // an open the countdown could not start on: { id, why, until }
   let heldTimer = null;
   /** Ping the server that this draft is open here, after a moment: the countdown starts from being read, not from a flash. */
-  function armSeen(d) {
+  function armSeen(d, again = false) {
     clearTimeout(seenTimer);
-    if (!mounted || !d || d.status !== "pending" || d.countdown?.state !== "awaiting") return;
+    if (!mounted || !wantsPing(d)) return;
+    // Opened again (the tab was shown, or the hold ended while it was open): a new open, so an old answer no longer holds.
+    if (again) { held = null; clearTimeout(heldTimer); }
+    // The server answered that a hold is on: nothing changes until it ends, so the page is not drawn again and does not ask again.
+    if (holdOn(held, d.id)) return;
     seenTimer = setTimeout(async () => {
       if (!mounted || shown?.id !== d.id || document.visibilityState !== "visible") return;
       try {
         const a = await post(`/drafts/${d.id}/seen`, { seen: d.seen });
         if (!mounted) return;
+        const before = JSON.stringify(held);
         held = a && !a.started && HOLD[a.why] ? { id: d.id, why: a.why, until: a.until || null } : null;
         clearTimeout(heldTimer);
-        // The hold ends by itself: ask again once it has, while this page is still open on the draft.
-        if (held?.until) heldTimer = setTimeout(() => { if (mounted && shown?.id === d.id) armSeen(shown); }, Math.max(1000, new Date(held.until) - Date.now() + 1000));
+        // The hold ends by itself: ask again once it has, if this draft is still the one open here and the tab is shown.
+        if (held?.until) {
+          heldTimer = setTimeout(() => {
+            if (mounted && shown?.id === d.id && document.visibilityState === "visible") armSeen(shown, true);
+          }, Math.max(1000, new Date(held.until) - Date.now() + 1000));
+        }
         await refresh();
-        if (mounted && shown?.id === d.id) await showDetail();
+        // Drawn again only when the answer changed what the page says, and through the path that keeps what is being typed.
+        if (mounted && shown?.id === d.id && (a?.started || JSON.stringify(held) !== before)) await refreshDetail(showDetail);
       } catch { /* it stays waiting */ }
     }, 1500);
   }
-  // The page ping is armed once per draw; a tab that was hidden at that moment pings when it is shown again.
-  const onVisible = () => { if (document.visibilityState === "visible" && mounted) armSeen(shown); };
+  // A tab that was hidden pings when it is shown again.
+  const onVisible = () => { if (document.visibilityState === "visible" && mounted) armSeen(shown, true); };
   document.addEventListener("visibilitychange", onVisible);
   function renderDetail(d) {
     shown = d;
