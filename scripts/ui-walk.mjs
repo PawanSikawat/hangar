@@ -2216,7 +2216,7 @@ await step("alerts-desktop-decide", async () => {
     "alerts-desktop-decide-macos": [{ on: false, state: "macos", detail: "macOS notifications cannot carry buttons", last_press: null }, "not on this Mac. A notification from a script cannot carry buttons"],
   };
   // Each state asks for a different filter, so the router draws the page again for each.
-  const filters = ["held", "budget", "limits", "learning", "run_failed", "delivery", "system", "evals", "knowledge", "source", "budget2", "limits2"];
+  const filters = ["held", "budget", "limits", "learning", "run_failed", "delivery", "system", "evals", "knowledge", "source", "disk", "deadline", "approval", "run_blocked"];
   for (const [n, [name, [d, text]]] of Object.entries(states).entries()) {
     const view = JSON.stringify({ ...off, desktop_decide: d });
     await b.eval(`(() => { window.__real ??= window.fetch; window.fetch = (u, o) => (/\\/api\\/alerts\\/settings$/.test(String(u)) ? Promise.resolve(new Response(${JSON.stringify(view)}, { headers: { "content-type": "application/json" } })) : window.__real(u, o)); location.hash = "#/alerts?kind=${filters[n]}"; return true; })()`);
