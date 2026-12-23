@@ -561,7 +561,8 @@ mod tests {
         let n = notice(&crowded, "Reply", "http://h");
         assert!(!n.approvable && n.body.ends_with("Too long to approve here: open it in Hangar."), "{}", n.body);
         assert!(n.body.contains("Looks good to me."), "the text is still sent in full");
-        // A long Cc list is one line, so it is the characters (not the lines) that a crowded head runs into.
+        // A long Cc list is one line: a crowded head runs into the characters, not the lines. (The lines cannot pass the
+        // limit today, the most a message can have is exactly 20, so the line count is a backstop this does not exercise.)
         let mut tall = draft();
         tall.rationale = Some("why".into());
         tall.delivery = Some(DeliveryTarget {
