@@ -119,3 +119,7 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .chg.widening { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
 .chg .widen-tick { padding: 8px 12px; border-radius: var(--r-sm); background: var(--panel); border: 1px dashed var(--warn); }
 .sugg { display: grid; gap: 2px; padding: 4px 0; }
+.apply-sum { display: flex; gap: 8px; align-items: flex-start; padding: 8px 12px; border-radius: var(--r-sm); background: var(--panel); }
+.chg.out { opacity: .6; }
+.chg.out .diff { text-decoration: line-through; text-decoration-color: var(--line-strong); }
+.apply-link { margin-right: auto; align-self: center; }

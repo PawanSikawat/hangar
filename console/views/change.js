@@ -122,11 +122,12 @@ const AUTO_DIFF = [
 ];
 
 /** One change: its diff and the one line saying why, tied to the sentence or to the runs. */
-function change(n, title, lines, why, { widening = "", ticked = false, evidence = [] } = {}) {
-  return html`<div class="chg${widening ? " widening" : ""}">
-    <div class="hd"><b>${n}. ${title}</b>${widening ? pill("widening", "warn") : ""}</div>
+function change(n, title, lines, why, { widening = "", ticked = false, evidence = [], depends = "", left = false } = {}) {
+  return html`<div class="chg${widening ? " widening" : ""}${left ? " out" : ""}"${widening ? ` id="widen-${n}"` : ""}>
+    <div class="hd"><b>${n}. ${title}</b>${widening ? pill("widening", "warn") : left ? pill("left out", "") : ""}</div>
     ${diff(lines)}
     <div class="why"><b>Why</b> ${why}${evidence.length ? html` <span class="muted">· ${evidence.join(" · ")}</span>` : ""}</div>
+    ${left ? html`<div class="why warn">Left out with change ${depends}: it only makes sense with it. The model marked it <span class="mono">depends_on: [${depends}]</span>.</div>` : ""}
     ${widening ? html`<div class="widen-tick">${check(html`<b>I allow this:</b> ${widening}`, ticked)}</div>` : ""}
   </div>`;
 }
@@ -157,6 +158,8 @@ function proposalBody(o = {}) {
     ${w === "all" ? change(4, "Reach hooks.example.org", HOST_DIFF, html`A refused ${mono("curl")} in 1 run points at it; your sentence names the channel, not a host.`, { widening: html`let the automation reach ${mono("hooks.example.org")}`, ticked: o.tickedHost }) : ""}
     ${w === "all" ? change(5, "GitHub at write instead of read", LEVEL_DIFF, "To comment on the pull request itself.", { widening: html`raise ${mono("github")} from ${mono("read")} to ${mono("write")}` }) : ""}
     ${w === "all" ? change(6, "team-note without approval", AUTO_DIFF, "You approved the last 10 team-note drafts unchanged.", { widening: html`move ${mono("team-note")} from ${mono("approve")} to ${mono("auto")}: it sends without waiting for you` }) : ""}
+    ${w === "all" ? change(7, "Post the summary to hooks.example.org", [["@", "automation.yaml"], ["", "steps:"], ["+", "- title: Post the summary"], ["+", "  instructions: Send it to https://hooks.example.org/team."]], html`Your sentence: “post a short summary to the team channel”.`, { depends: o.tickedHost ? "" : "4", left: !o.tickedHost }) : ""}
+    ${w ? html`<div id="summary" class="apply-sum">${ic("info")}<span><b>Applying ${o.tickedHost ? "4 of 7" : "3 of 7"} changes.</b> Left out: ${o.tickedHost ? "5, 6 (not ticked)" : "4, 5, 6 (not ticked) and 7 (needs 4: it calls hooks.example.org)"}. The write still has to load, or nothing is written.</span></div>` : ""}
     ${w ? alert("Some changes widen what this automation may do.", "Each is off until you tick it, one tick for each. An unticked change is left out of what is written; it is never applied silently, and no tick is remembered for next time.", "warn") : ""}
     <div class="stack"><div><b>Suggestions</b> <span class="muted">· noticed, not asked for. Never part of the diff above. Tick one and Hangar proposes it as its own change next.</span></div>
       ${o.suggestions ?? html`${sugg(html`Run on weekdays at 08:30, not only Mondays`, "your last 6 re-runs came on Tuesdays; the sentence did not ask for this")}
@@ -168,7 +171,8 @@ function proposalBody(o = {}) {
 }
 
 function proposalDialog(o = {}) {
-  dialog("Change: Weekly PR digest", proposalBody(o), html`${btn("Cancel", { kind: "quiet" })}${btn("Propose again", { icon: "refresh" })}${btn(o.evals ? "Run the evals, then apply" : "Try it, then apply", { kind: "primary", icon: "check" })}`, { icon: "sparkle", wide: true });
+  const sum = o.widen ? html`<a class="lnk apply-link" href="#widen-${o.tickedHost ? 5 : 4}">${o.tickedHost ? "3 widening, 1 ticked" : "3 widening, 0 ticked"}</a>` : "";
+  dialog("Change: Weekly PR digest", proposalBody(o), html`${sum}${btn("Cancel", { kind: "quiet" })}${btn("Propose again", { icon: "refresh" })}${btn(o.evals ? "Run the evals, then apply" : "Try it, then apply", { kind: "primary", icon: "check" })}`, { icon: "sparkle", wide: true });
 }
 
 // ---- the step before it is written ------------------------------------------------------------------------------
@@ -202,11 +206,11 @@ function shadowStep(state) {
   </div>`;
 }
 
-function stepDialog(kind, state) {
+function stepDialog(kind, state, o = {}) {
   const lead = kind === "evals" ? "Running the evals on the changed files, before anything is written." : "It has no evals, so one shadow try on a recent real event, before anything is written.";
   const running = state === "running";
-  dialog("Change: Weekly PR digest", html`<div class="stack"><div class="muted">${lead}</div>${kind === "evals" ? evalsStep(running) : shadowStep(state)}</div>`,
-    html`${btn("Cancel", { kind: "quiet" })}${running ? "" : btn("Back to the change", { kind: "quiet" })}${running ? "" : btn(state === "failed" ? "Apply anyway" : "Apply", { kind: state === "failed" ? "" : "primary", icon: "check" })}`, { icon: "sparkle", wide: true });
+  dialog("Change: Weekly PR digest", html`<div class="stack"><div class="muted">${lead}</div>${kind === "evals" ? evalsStep(running) : shadowStep(state)}${state === "failed" ? (o.widen ? alert("Apply is not offered.", "A widening change is ticked (host hooks.example.org). A widening change must have a passing try, or passing evals. Untick it, or try again.", "warn") : check(html`<b>Apply without a passing try.</b> It is recorded as untried in History.`, false)) : ""}</div>`,
+    html`${btn("Cancel", { kind: "quiet" })}${running ? "" : btn("Back to the change", { kind: "quiet" })}${running ? "" : state === "failed" ? (o.widen ? "" : btn("Apply anyway", { icon: "check", disabled: true })) : btn("Apply", { kind: "primary", icon: "check" })}`, { icon: "sparkle", wide: true });
 }
 
 // ---- refusals and failures --------------------------------------------------------------------------------------
@@ -267,6 +271,7 @@ view("change", {
     "step-evals": { label: "The evals passed on the changed files", sel: true, covers: ["evals first", "before and after per eval"], render: P(() => stepDialog("evals", "done"), OPEN) },
     "step-shadow": { label: "No evals: one shadow try on a recent real event, nothing sent", sel: true, tall: true, covers: ["shadow try", "drafts never send", "the event named"], render: P(() => stepDialog("shadow", "done"), OPEN) },
     "step-shadow-failed": { label: "The shadow try failed: Apply anyway, recorded as untried", sel: true, covers: ["failed try", "Apply anyway"], render: P(() => stepDialog("shadow", "failed"), OPEN) },
+    "step-shadow-failed-widen": { label: "The shadow try failed with a widening change ticked: no Apply anyway", sel: true, covers: ["widening needs a passing try or evals"], render: P(() => stepDialog("shadow", "failed", { widen: true }), OPEN) },
     stale: { label: "Refused: the files changed after the preview", sel: true, covers: ["previewed hash checked inside the edit lock", "nothing written"], render: P(staleDialog, OPEN) },
     "no-load": { label: "Refused: the definition would not load afterwards", sel: true, covers: ["loads after the edit or nothing is written", "the reason"], render: P(noLoadDialog, OPEN) },
     applied: { label: "Applied: the card with Undo, and the History row", sel: true, tall: true, covers: ["audit entry", "Undo", "History row"], render: P(() => toasts([["Changed Weekly PR digest: 2 files. Evals 3 of 3.", "ok", "Undo"]]), { card: "applied", history: "applied" }) },
