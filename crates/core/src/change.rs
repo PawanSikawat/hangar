@@ -313,12 +313,13 @@ fn front_matter(text: &str) -> Result<Option<serde_json::Map<String, serde_json:
     }
     // Where does the block close? The loose reader the AI tools use closes at the earliest `---` after the opening one,
     // mid-line or not, while Hangar's splitter closes at the first line that starts with `---`. They agree only when
-    // that first `---` is a line of its own (dashes, then spaces or tabs, then the end of the line): refuse the rest.
+    // that first `---` is a line of its own: refuse the rest.
     let body = &text[3..];
     let body = body.strip_prefix("\r\n").or_else(|| body.strip_prefix('\n')).unwrap_or(body);
     let at = body.find("---").ok_or("its front matter never closes")?;
-    let own_line = (at == 0 || body.as_bytes()[at - 1] == b'\n')
-        && body[at + 3..].split('\n').next().is_some_and(|rest| rest.trim_end_matches('\r').chars().all(|c| c == ' ' || c == '\t'));
+    // Exactly `---` and nothing after it: a strict reader (one that wants the fence alone on its line) and the loose
+    // one then close at the same place.
+    let own_line = (at == 0 || body.as_bytes()[at - 1] == b'\n') && body[at + 3..].split('\n').next() == Some("");
     if !own_line {
         return Err(
             "a `---` inside it, or a closing fence that is not a line of its own, would end it somewhere else for the AI tools".into()

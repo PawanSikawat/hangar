@@ -792,9 +792,10 @@ fn the_front_matter_closes_where_every_reader_closes_it() {
     assert!(refused("---\nname: x\ndescription: a --- b\nhooks: y\n---\n").contains("front matter"));
     assert!(refused("---\nname: x\n---k\n---\n").contains("front matter"));
     assert!(refused("---\nname: x\n").contains("front matter"));
-    // A closing fence with spaces or tabs after it is a line of its own for everyone.
-    for ok in ["---\nname: x\n---  \n", "---\nname: x\n---\t\n"] {
-        let p = build(&answer(skill_with(ok)), &files(), &[], "x").expect("builds");
-        assert_eq!(p.changes.len(), 1, "{ok:?}: {:?}", p.notes);
-    }
+    // A closing fence with anything after it, spaces or tabs included, is refused: a strict reader may not close there.
+    assert!(refused("---\nname: x\n---  \nallowed-tools: Bash\n---\n").contains("front matter"));
+    assert!(refused("---\nname: x\n---\t\n").contains("front matter"));
+    // Exactly `---` followed by a newline is where every reader closes.
+    let p = build(&answer(skill_with("---\nname: x\n---\n")), &files(), &[], "x").expect("builds");
+    assert_eq!(p.changes.len(), 1, "{:?}", p.notes);
 }
