@@ -296,6 +296,11 @@ Slice 12, steps you keep re-running (`hangar_engine::steps`):
 - `step_hints` reads the owner's re-runs with a step in focus and a note.
 - `propose_step` (the owner's click) asks the default AI tool through `ask_rule`, the call shared with slice 1. It saves a slice 1 proposal (facet `automation.steps`) whose rule Hangar prefixes with the step's title (`analyse::step_rule`).
 
+Slice 12b, findings you keep dropping (#78, `hangar_engine::drops`):
+- `record_drop` (from `patch_item_seen`, the owner's edit only) stores an `item_dropped` signal (item id in `draft_id`, no migration); `counted_drops` reads the unused ones through `trusted` (tripped runs, flagged cases) and skips reopened items.
+- `propose_drops` (the owner's click) asks through `ask_rule` and saves a slice 1 proposal (facet `automation.findings`), so accept, evals, revert and the proposal pause are the shared code. `after_proposed` never starts `auto: low` for this facet.
+- `measured` judges it with `by_hand` (owner-created items of the kind, `core::kind_words`/`is_kind`) and `judge_drops`; `create_item` without a run calls `check_drop_measures`, which reuses the one-time `rule.worse` notice.
+
 Slice 14, a rule applied after its evals pass (`hangar_engine::auto`):
 - `after_proposed` (from `analyse_locked` and `propose_step_locked`) starts `check_proposal` as actor `hangar` when the automation has `analyse: { auto: low }` and the facet is Low risk, and only when the cost is capped and fits `month_left`. When it does not start, the reason is audited (`proposal.auto_skipped`).
 - At the end of `run_check_set`, `auto_finish` judges the set with `hangar_core::eval::auto_apply_refusal`, then compares the fingerprint, `learned.md`, the hold, the opt-in and `auto_paused`.

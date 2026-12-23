@@ -149,6 +149,7 @@ function wireTriage(slot, t) {
 const FAMILY = {
   "guideline.text": "Rules from your edits",
   "automation.steps": "Rules for a step",
+  "automation.findings": "A rule for findings you drop",
   "trigger.schedule": "A slower schedule",
   "lifecycle.stale_after_days": "A later reminder",
   "executor.model": "A cheaper model",

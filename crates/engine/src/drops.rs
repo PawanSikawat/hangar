@@ -163,6 +163,9 @@ impl Engine {
     }
 
     async fn propose_drops_locked(&self, automation_id: &str) -> Result<Option<Proposal>> {
+        if !self.registry().automations.contains_key(automation_id) {
+            return Err(EngineError::NotFound(format!("automation {automation_id}")));
+        }
         if self.skipped(automation_id, AUTOMATION_FINDINGS.id) {
             return Err(EngineError::Conflict(crate::analyse::SKIPPED.into()));
         }
@@ -301,7 +304,8 @@ mod tests {
         let home = tempfile::tempdir().expect("tempdir");
         std::fs::write(home.path().join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
         std::fs::create_dir_all(home.path().join("automations/review")).expect("dir");
-        std::fs::write(home.path().join("automations/review/automation.yaml"), "name: Review\nsteps:\n  - { title: Review }\n").expect("file");
+        std::fs::write(home.path().join("automations/review/automation.yaml"), "name: Review\nsteps:\n  - { title: Review }\n")
+            .expect("file");
         let e = Engine::builder(home.path()).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
         let run: hangar_core::model::Run = serde_json::from_value(serde_json::json!({
             "id": "r1", "automation_id": "review", "trigger": "manual", "title": "t", "status": "succeeded", "closure": "open",

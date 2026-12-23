@@ -307,6 +307,17 @@ fn triage(prompt: &str) -> Answer {
             1,
         );
     }
+    if prompt.starts_with("# Learn from the findings the owner keeps dropping") {
+        // #78: one rule for the findings the owner keeps dropping.
+        return answer(
+            vec![],
+            json!({ "rule": "Do not raise missing changelog entries on documentation-only changes.",
+                "rationale": "You dropped four changelog findings from three runs, each time because only docs changed.",
+                "expected": "No changelog findings on documentation-only changes." }),
+            0.003,
+            1,
+        );
+    }
     if prompt.contains("# Learn from the owner's decisions") {
         // Analyse (#4): one rule from the owner's edits and rejections.
         return answer(
@@ -1407,6 +1418,12 @@ mod tests {
         let a = triage("# Learn from the owner's re-runs of a step\n\nThe step is titled ...");
         let rule = a.output["rule"].as_str().expect("rule");
         assert!(hangar_core::analyse::check_rule(&hangar_core::analyse::step_rule("Write the note", rule), "").is_ok());
+    }
+
+    #[test]
+    fn a_dropped_findings_rule_is_one_plain_line() {
+        let a = triage("# Learn from the findings the owner keeps dropping\n\nThe automation is named ...");
+        assert!(hangar_core::analyse::check_rule(a.output["rule"].as_str().expect("rule"), "").is_ok());
     }
 
     #[test]

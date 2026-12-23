@@ -2337,6 +2337,44 @@ await step("automations-analyse-skip", async () => {
   await shoot("automations-analyse-skip");
 });
 
+// Findings you keep dropping (#78): four of your drops from three runs, one rule on your click, flagged when you make that kind by hand.
+await step("automations-drops", async () => {
+  const runs = (await api("GET", "/runs?limit=200")).filter((r) => r.automation_id !== "team-note" && !["running", "queued"].includes(r.status));
+  const by = {};
+  for (const r of runs) (by[r.automation_id] ||= []).push(r);
+  const auto = Object.keys(by).find((k) => by[k].length >= 3);
+  if (!auto) throw new Error("no automation with 3 runs to drop findings from");
+  const rs = by[auto].slice(0, 3);
+  const drops = [[0, "Missing changelog entry for docs change", "docs only, no entry needed"], [0, "Changelog entry missing in docs fix", "docs only"], [1, "Add a changelog entry to the docs", "not for docs"], [2, "No changelog entry for docs page", "docs only again"]];
+  for (const [i, title, why] of drops.slice(0, 2)) {
+    const it = await api("POST", "/items", { title, run_id: rs[i].id });
+    await api("PATCH", `/items/${it.id}`, { status: "dropped", drop_reason: why });
+  }
+  await go(`#/automations/${auto}`);
+  await expect(() => b.eval("document.getElementById('drops-card')?.textContent.includes('2 of 4') && document.querySelector('[data-proposedrops]').disabled"), "two drops of four: no rule yet");
+  await b.eval("document.getElementById('drops-card').scrollIntoView()");
+  await shoot("automations-drops-short");
+  for (const [i, title, why] of drops.slice(2)) {
+    const it = await api("POST", "/items", { title, run_id: rs[i].id });
+    await api("PATCH", `/items/${it.id}`, { status: "dropped", drop_reason: why });
+  }
+  await go(`#/automations/${auto}`);
+  await expect(() => b.eval("document.getElementById('drops-card')?.textContent.includes('4 dropped items from 3 runs') && !document.querySelector('[data-proposedrops]').disabled"), "four drops from three runs");
+  await b.eval("document.getElementById('drops-card').scrollIntoView()");
+  await shoot("automations-drops");
+  await b.click("[data-proposedrops]");
+  await expect(() => b.eval("document.getElementById('drops-card')?.textContent.includes('Proposed: Do not raise missing changelog entries')"), "the rule, waiting in the Inbox");
+  await shoot("automations-drops-proposed");
+  const p = (await api("GET", "/proposals?status=pending")).find((x) => x.facet === "automation.findings");
+  await api("POST", `/proposals/${p.id}/accept`, {});
+  for (const t of ["Changelog entry for my docs page", "Docs changelog entry missing again"]) await api("POST", "/items", { title: t });
+  await go(`#/automations/${auto}`);
+  await expect(() => b.eval("document.body.textContent.includes('You are creating items by hand that a learned rule should have stopped')"), "flagged, Revert suggested");
+  await b.eval("document.getElementById('drops-card').scrollIntoView()");
+  await shoot("automations-drops-worse");
+  await api("POST", `/proposals/${p.id}/revert`, {});
+});
+
 // Steps you keep re-running (#14 slice 12): three re-runs of "Write the note", with your notes.
 await step("automations-steps", async () => {
   await go("#/automations/team-note");

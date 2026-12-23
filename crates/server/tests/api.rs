@@ -1620,6 +1620,20 @@ async fn step_hints_and_propose_through_the_api() {
     assert_eq!(a.send("GET", "/api/automations/nope/steps", None).await.0, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn dropped_findings_hint_and_propose_through_the_api() {
+    let a = app();
+    let h = a.get("/api/automations/vote/drops").await;
+    assert_eq!(
+        (h["drops"].clone(), h["runs"].clone(), h["ready"].clone(), h["needed"].clone()),
+        (json!(0), json!(0), json!(false), json!([4, 3]))
+    );
+    let (s, body) = a.send("POST", "/api/automations/vote/drops/propose", None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "no drops yet: {body}");
+    assert_eq!(a.send("GET", "/api/automations/nope/drops", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.send("POST", "/api/automations/nope/drops/propose", None).await.0, StatusCode::NOT_FOUND);
+}
+
 fn enc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }

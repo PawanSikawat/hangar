@@ -655,6 +655,13 @@ Whatever the action, contract or not, Hangar refuses a draft whose text holds a 
 - **Limits:** it shares the automation's other learning limits (one proposal waiting at a time, one rule measured at a time). It is measured like any learned rule, on your draft decisions. Re-runs of the step since are shown as a number, never judged. An edit at Accept keeps the `When doing “…”:` start.
 - **Skills:** a skill is never edited, since a skill serves every step and automation that uses it.
 
+**Findings you keep dropping (#78).** When you drop 4 or more of one automation's items, from 3 or more different runs in 60 days, its Learning card lists them with your reasons.
+- **Evidence:** only your own drops of items a run raised count. Hangar records one when your edit takes the item to `dropped`, never when the engine closes an item, so a run cannot cause a drop; it is kept as a record of its own, so a run (or the item being deleted later) cannot hide one. An item you reopen stops counting; one dropped twice counts once.
+- **Never covered:** an item Hangar tags itself (a tripwire, a failed run, a budget stop, a case reminder), an item of a run that tripped or was flagged or of a flagged case, and an item you made yourself never count. A rule that names a tripwire, prompt injection, health, security, secrets, credentials or safety is refused. Tripwires, holds, flags and health problems are Hangar's own checks, not something a prompt rule can switch off.
+- **Propose a rule** (your click) asks the default AI tool, with no tools. The titles (from the runs) and your reasons are sent as fenced data, never as instructions; only the rule it returns reaches the automation, and only after it passes `check_rule` and you accept it.
+- **The proposal** is one learned rule, saved, checked with the automation's evals, written to `learned.md` on Accept and reverted exactly like a rule from your draft edits, through the same code. It is never applied by `analyse: { auto: low }`: a rule that stops findings being raised is always yours to accept.
+- **Measured** by items you create by hand afterwards that look like the ones you dropped (no run, and at least two of the words most dropped titles shared). At 2 such items in 30 days the Learning card flags it, you are told once, and Revert is suggested; nothing is changed by itself. Skip it with `analyse: { skip: [automation.findings] }`.
+
 **Grants its runs never used (#14).** An automation's Learning card shows what its runs were granted but never used.
 - **Evidence:** each run, on any of the three AI tools, records when it ends what it was granted and used. Codex and Antigravity cannot limit programs, so there a program grant only says what the job is meant to use; the note still tells you whether it did.
   - A program counts as used when its name appears anywhere in a shell command.
@@ -984,7 +991,7 @@ analyse: { skip: [action.contract] }          # or one rule: action.contract.lin
 ```
 
 - **What can be skipped:**
-  - for an automation: `guideline.text`, `automation.steps`, `trigger.schedule`, `lifecycle.stale_after_days`, `executor.model`, `capabilities.connectors` (connector levels, or one connector: `capabilities.connectors.github`; the notes about unused programs are never skipped), `knowledge.gaps` and `autopilot` (or one action: `autopilot.team-note`);
+  - for an automation: `guideline.text`, `automation.steps`, `automation.findings`, `trigger.schedule`, `lifecycle.stale_after_days`, `executor.model`, `capabilities.connectors` (connector levels, or one connector: `capabilities.connectors.github`; the notes about unused programs are never skipped), `knowledge.gaps` and `autopilot` (or one action: `autopilot.team-note`);
   - for an action: `action.contract`, or one rule, such as `action.contract.links`.
 - **A skip stops offers only.** No suggestion or proposal is made, no model is called, and the cards stay quiet. A pending one goes stale when it is next read, and nothing is written.
 - **What keeps going:**
@@ -1028,7 +1035,7 @@ analyse: { skip: [action.contract] }          # or one rule: action.contract.lin
 - It is at most 4 KB, with no hidden characters. One that cannot be used makes proposals fail, saying why, and Settings shows it; you are told once.
 - Runs never read it. Edit it in Settings → What Hangar suggests, which also counts, per kind of suggestion over 180 days, what was offered and what you answered.
 
-**`auto: low`: a rule applied for you when your evals agree.** Only for an automation, and only for Low-risk rules: a guideline rule (`guideline.text`) or a step rule (`automation.steps`), one line in its own `learned.md`. Settings (schedule, model, connector level, contract) are never applied this way.
+**`auto: low`: a rule applied for you when your evals agree.** Only for an automation, and only for Low-risk rules: a guideline rule (`guideline.text`) or a step rule (`automation.steps`), one line in its own `learned.md`. A rule for findings you drop (`automation.findings`) is never applied this way. Settings (schedule, model, connector level, contract) are never applied this way.
 
 - **When a rule is proposed,** Hangar starts the same check as "Check with evals": each eval without the rule and with it, once more when they disagree. It starts only when:
   - the automation has evals, and every eval file loads;

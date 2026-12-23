@@ -19,7 +19,7 @@ pub const TALLY_DAYS: i64 = 180;
 /// The families a streak can stop, besides proposals (which use their pause).
 pub const STREAK_FAMILIES: &[&str] = &["action.contract", "capabilities.connectors"];
 /// The two proposal facets, stopped together at the pause.
-pub const PROPOSAL_FACETS: &[&str] = &["guideline.text", "automation.steps", "automation.findings"];
+pub const PROPOSAL_FACETS: &[&str] = &["guideline.text", "automation.steps"];
 /// Families in the order the tally lists them.
 const ORDER: &[&str] = &[
     "guideline.text",

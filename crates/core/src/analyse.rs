@@ -561,9 +561,9 @@ mod tests {
             "Unused import",
         ];
         let words = kind_words(&titles);
-        assert_eq!(words.iter().map(String::as_str).collect::<Vec<_>>(), ["changelog", "docs", "entry"]);
+        assert_eq!(words.iter().map(String::as_str).collect::<Vec<_>>(), ["changelog", "docs", "entry", "missing"]);
         assert!(is_kind(&words, "No changelog entry for my docs page"));
-        assert!(!is_kind(&words, "Changelog for the release"), "one word of three is not the kind");
+        assert!(!is_kind(&words, "Changelog for the release"), "one word of four is not the kind");
         assert!(!is_kind(&Default::default(), "anything"), "no shared words: nothing is of the kind");
         assert!(is_kind(&kind_words(&["flaky retry", "flaky retry again"]), "a flaky Retry"));
         assert!(kind_words(&["lonely", "other"]).is_empty(), "two titles with nothing in common");

@@ -131,6 +131,15 @@ const MEASURE = {
   edited: ["edited by you", "", () => "the line is no longer in the file as Hangar wrote it"],
 };
 
+/** A rule for findings you drop (#78) is measured by items of that kind you make by hand. */
+const BY_HAND = {
+  measuring: (n) => `${n} item${n === 1 ? "" : "s"} made by hand since, of the kind you dropped; one rule is measured at a time`,
+  kept: (n) => `${n} item${n === 1 ? "" : "s"} made by hand since, of the kind you dropped`,
+  worse: (n) => `${n} items made by hand since, of the kind you dropped: Revert suggested`,
+  unknown: (n) => `${n} made by hand since`,
+  edited: () => "the line is no longer in the file as Hangar wrote it",
+};
+
 /** What the automation learned from your decisions on its drafts (#4), each accepted rule measured (#14). */
 function learningCard(l, offers = []) {
   const decisions = l.as_written + l.edited + l.rejected;
@@ -139,14 +148,14 @@ function learningCard(l, offers = []) {
   const worse = l.proposals.find((p) => p.measure?.outcome === "worse");
   const rows = l.proposals.map((p) => [
     pill(p.status === "accepted" && p.applied_by === "hangar" ? "applied by Hangar" : label(p.status), p.status === "pending" ? "info" : p.status === "accepted" ? "ok" : ""),
-    html`${p.status === "pending" ? lnk(p.rule, `#/inbox/${p.id}`) : p.rule}${p.reason ? html`<div class="sub2">${p.status === "rejected" ? `“${p.reason}”` : p.reason}</div>` : ""}${p.measure && MEASURE[p.measure.outcome] ? html`<div class="sub2">${p.applied_by === "hangar" ? "after its evals all passed · " : ""}${pill(MEASURE[p.measure.outcome][0], MEASURE[p.measure.outcome][1])} ${MEASURE[p.measure.outcome][2](p.measure)}</div>` : ""}`,
+    html`${p.status === "pending" ? lnk(p.rule, `#/inbox/${p.id}`) : p.rule}${p.reason ? html`<div class="sub2">${p.status === "rejected" ? `“${p.reason}”` : p.reason}</div>` : ""}${p.measure && MEASURE[p.measure.outcome] ? html`<div class="sub2">${p.applied_by === "hangar" ? "after its evals all passed · " : ""}${pill(MEASURE[p.measure.outcome][0], MEASURE[p.measure.outcome][1])} ${p.by_hand != null ? BY_HAND[p.measure.outcome](p.by_hand) : MEASURE[p.measure.outcome][2](p.measure)}</div>` : ""}`,
     ago(p.created_at),
     p.status === "accepted" ? btn("Revert", { cls: "sm", icon: "refresh", data: { revert: p.id }, kind: p.measure?.outcome === "worse" ? "primary" : "" }) : "",
   ]);
   return card({
     icon: "sparkle", title: "Learning", aside: "from your decisions on its drafts",
     right: l.paused && !off ? btn("Propose again", { cls: "sm", icon: "refresh", data: { learn: "1" } }) : "",
-    body: html`${offers.length ? html`<div id="skip-offers">${offersBlock(offers)}</div>` : ""}${l.blocked ? html`<div class="pad">${alert("Hangar cannot propose rules for it.", l.blocked, "warn")}</div>` : ""}${worse ? html`<div class="pad">${alert("A learned rule made drafts worse.", `Since you accepted “${worse.rule}”, you approved ${worse.measure.after.as_written} of ${worse.measure.after.of} drafts as written, down from ${worse.measure.before.as_written} of ${worse.measure.before.of}. Nothing was changed: Revert removes that line.`, "warn")}</div>` : ""}${grid(2, [
+    body: html`${offers.length ? html`<div id="skip-offers">${offersBlock(offers)}</div>` : ""}${l.blocked ? html`<div class="pad">${alert("Hangar cannot propose rules for it.", l.blocked, "warn")}</div>` : ""}${worse && worse.by_hand != null ? html`<div class="pad">${alert("You are creating items by hand that a learned rule should have stopped.", `Since you accepted “${worse.rule}”, you made ${worse.by_hand} items like the ones you dropped. Nothing was changed: Revert removes that line.`, "warn")}</div>` : worse ? html`<div class="pad">${alert("A learned rule made drafts worse.", `Since you accepted “${worse.rule}”, you approved ${worse.measure.after.as_written} of ${worse.measure.after.of} drafts as written, down from ${worse.measure.before.as_written} of ${worse.measure.before.of}. Nothing was changed: Revert removes that line.`, "warn")}</div>` : ""}${grid(2, [
       kv("Approved as written", l.rate == null ? html`<span class="muted">needs 10 decisions</span>` : `${l.as_written} of ${decisions}`, l.rate == null ? `${decisions} so far, in 30 days` : `${Math.round(l.rate * 100)}% in 30 days`),
       kv("Unused evidence", l.unused < l.needed ? `${l.unused} of ${l.needed}` : String(l.unused), l.unused < l.needed ? `a proposal after ${l.needed} edits or rejections` : "edits and rejections not yet learned from"),
     ])}
@@ -277,7 +286,7 @@ function settingsCard(l) {
 
 /** #14 slice 13: what the owner told Hangar not to suggest (`analyse: skip`). */
 const SKIP_WORDS = {
-  "guideline.text": "guideline rules", "automation.steps": "rules for steps", "trigger.schedule": "a slower schedule", "lifecycle.stale_after_days": "a later case reminder",
+  "guideline.text": "guideline rules", "automation.steps": "rules for steps", "automation.findings": "a rule for findings you drop", "trigger.schedule": "a slower schedule", "lifecycle.stale_after_days": "a later case reminder",
   "executor.model": "a cheaper model", "capabilities.connectors": "lower connector levels", "knowledge.gaps": "knowledge gaps",
 };
 const skipWord = (s) => SKIP_WORDS[s] || (s.startsWith("capabilities.connectors.") ? `a lower ${s.split(".")[2]} level` : s);
@@ -299,6 +308,20 @@ function stepsCard(hints) {
   });
   return card({ icon: "sparkle", title: "Learning", aside: "steps you keep re-running", id: "steps-card", body: html`${body}`,
     note: "From your own Re-run… with the step in focus and a note: 2 or more different runs in 60 days. The proposal is a learned rule for that step, written to learned.md only when you accept it; your notes and the step as written are sent to the default AI tool, nothing else." });
+}
+
+/** #78: findings you keep dropping, with your reasons, and one rule for them on your click. */
+function dropsCard(h) {
+  const p = h.proposal;
+  const [need, runs] = h.needed;
+  const head = h.ready ? html`<b>${h.drops}</b> dropped items from <b>${h.runs}</b> runs in 60 days` : html`<b>${h.drops} of ${need}</b> dropped items, from <b>${h.runs} of ${runs}</b> runs`;
+  const action = p?.status === "pending" || p?.status === "snoozed" ? alert(`Proposed: ${p.rule}`, html`Waiting in ${lnk("the Inbox", `#/inbox/${p.id}`)}: Accept writes it to learned.md, checked with this automation's evals like any learned rule.`, "info")
+    : p?.status === "accepted" ? html`<div class="muted">Its rule is in learned.md: ${p.rule}</div>`
+      : html`<div class="tune-btns">${btn("Propose a rule", { cls: "sm", icon: "sparkle", kind: h.ready ? "primary" : "", disabled: !h.ready, data: { proposedrops: "1" } })}</div>`;
+  const body = html`<div class="pad stack"><div>${head} <span class="muted">· needs ${need} from ${runs} different runs</span></div>
+    ${h.items.length ? tbl(["Dropped item", "Your reason", ""], h.items.map((d) => [d.title, html`<span class="muted">“${d.reason}”</span>`, ago(d.at, " ago")])) : ""}${action}</div>`;
+  return card({ icon: "sparkle", title: "Learning", aside: "findings you keep dropping", id: "drops-card", body,
+    note: "Only your own drops count (a tripwire, a hold, a flag or a health problem never does, nor an item Hangar closed). The proposal is one learned rule, written to learned.md only when you accept it and measured by items of that kind you then make by hand; the titles and your reasons are sent to the default AI tool as fenced data, nothing else. Hangar never applies it on its own." });
 }
 
 /** #14 slice 11: grants its runs never used. A connector level is suggested
@@ -810,12 +833,13 @@ export async function renderAutomations(host, params) {
         const gv = await api(`/automations/${a.id}/gaps`).catch(() => null);
         const notes = await api(`/automations/${a.id}/grants`).catch(() => []);
         const hints = await api(`/automations/${a.id}/steps`).catch(() => []);
+        const drops = await api(`/automations/${a.id}/drops`).catch(() => null);
         const offers = await loadOffers(`automation:${a.id}`);
         const grants = l.suggestions.filter(isGrant);
         // Soft limits (#25) are on the Limits card.
         const settings = { ...l, suggestions: l.suggestions.filter((x) => !isGrant(x) && !isLimit(x) && !isAutopilot(x)) };
         const inCard = !scheduled || decided;
-        learnSlot.innerHTML = v(html`${offers.length && !inCard ? html`<div id="skip-offers">${offersBlock(offers)}</div>` : ""}${inCard ? learningCard(l, offers) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${l.skip?.length ? skipCard(a, l.skip) : ""}${hints.length ? stepsCard(hints) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
+        learnSlot.innerHTML = v(html`${offers.length && !inCard ? html`<div id="skip-offers">${offersBlock(offers)}</div>` : ""}${inCard ? learningCard(l, offers) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${l.skip?.length ? skipCard(a, l.skip) : ""}${hints.length ? stepsCard(hints) : ""}${drops && (drops.drops || drops.proposal) ? dropsCard(drops) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
         wireOffers(learnSlot, offers, () => showDetail());
         learnSlot.querySelectorAll("[data-proposestep]").forEach((b) => (b.onclick = async () => {
           b.disabled = true;
@@ -826,6 +850,15 @@ export async function renderAutomations(host, params) {
             showDetail();
           } catch (e) { toast(e.message, "bad"); b.disabled = false; }
         }));
+        learnSlot.querySelector("[data-proposedrops]")?.addEventListener("click", async (ev) => {
+          ev.currentTarget.disabled = true;
+          try {
+            const p = await post(`/automations/${a.id}/drops/propose`);
+            if (p) toast("A rule for the findings you drop is proposed", "ok", { href: `#/inbox/${p.id}`, label: "Open" });
+            else toast("Your drops show no single kind of finding", "info");
+            showDetail();
+          } catch (e) { toast(e.message, "bad"); showDetail(); }
+        });
         const check = learnSlot.querySelector("[data-checkgaps]");
         if (check) check.onclick = async () => {
           check.disabled = true;
