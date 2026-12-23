@@ -778,10 +778,10 @@ await step("automations-learning-stop", async () => {
   await b.eval("document.getElementById('skip-offers').scrollIntoView({ block: 'center' })");
   await shoot("automations-learning-stop");
   await b.click("[data-skipstop]");
-  await b.until("document.querySelector('.dialog')?.textContent.includes('analyse: { skip: [guideline.text, automation.steps] }')");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('analyse: { skip: [guideline.text, automation.steps, automation.findings] }')");
   await shoot("automations-learning-stop-confirm");
   await b.click('.dialog [data-act="yes"]');
-  await expect(async () => readFileSync(join(home, "automations/team-note/automation.yaml"), "utf8").includes("analyse: { skip: [guideline.text, automation.steps] }"), "the skip is written");
+  await expect(async () => readFileSync(join(home, "automations/team-note/automation.yaml"), "utf8").includes("analyse: { skip: [guideline.text, automation.steps, automation.findings] }"), "the skip is written");
   await expect(() => b.eval("!!document.querySelector('[data-skipundo]')"), "Undo is offered");
   await shoot("automations-analyse-skip-undo");
   await b.click("[data-skipundo]");
