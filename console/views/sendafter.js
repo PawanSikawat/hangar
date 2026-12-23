@@ -123,7 +123,7 @@ const notStarted = () => detail({
 // Opened here while quiet hours hold it: it was shown, but nothing started and nothing is kept, so there is no Stop yet.
 const notStartedHeld = () => detail({
   buttons: waitingButtons({ stop: false }), proposed: "3m",
-  banner: alert("Opened here, but quiet hours hold it until 07:00.", html`This computer is in quiet hours, so the countdown did not start, and this open is not kept. It starts when you open this draft again after 07:00, or when Slack or Telegram shows it with Stop. Until then it waits as any draft does: Send or Reject it here at any time. Nothing sends meanwhile.`, "warn"),
+  banner: alert("Opened here, but quiet hours hold it until 07:00.", html`This computer is in quiet hours, so the countdown did not start, and this open is not kept. It starts when quiet hours end if this draft is still open here, or when you open it again, or when Slack or Telegram shows it with Stop. Until then it waits as any draft does: Send or Reject it here at any time. Nothing sends meanwhile.`, "warn"),
   cards: card({ icon: "clock", title: "Countdown", aside: "not started", body: html`<div class="pad stack">${grid(3, [
     kv("Will send after", "30 minutes", "from when you open it again, or a chat shows it with Stop"),
     kv("Shown with Stop", html`<span class="warn">held</span>`, "quiet hours until 07:00"),
@@ -303,9 +303,11 @@ function chatPage() {
   top(["Govern", "Alerts", "Send unless you stop it in chat"]);
   const col = (name) => card({ icon: "bell", title: name, aside: "what the message says", body: html`<div class="pad stack">
     ${bubble("Hangar", html`<b>Team note: 7 open PRs, 3 waiting on review</b>`, html`<span>To team@example.org · a new message · 7 open PRs on example/lumen, 3 waiting on review.</span>`, html`<span>Sends at 14:30 unless you stop it.</span>`, chatBtns("Stop", "Approve", "Reject"))}
+    ${bubble("Hangar", html`<b>Team note: 7 open PRs, 3 waiting on review</b>`, html`<span>Hangar: these buttons are about to expire; a fresh message follows.</span>`)}
+    ${bubble("Hangar", html`<b>Team note: 7 open PRs, 3 waiting on review</b>`, html`<span>To team@example.org · a new message · 7 open PRs on example/lumen, 3 waiting on review.</span>`, html`<span>Send unless you stop it: it is counting, and goes in about 4 min unless you stop it. Press Stop to keep it waiting.</span>`, chatBtns("Stop", "Approve", "Reject"))}
     ${bubble("Hangar", html`<b>Team note: 7 open PRs, 3 waiting on review</b>`, html`<span>Stopped at 14:12. It waits for you in Hangar.</span>`)}
     ${bubble("Hangar", html`<b>Team note: 7 open PRs, 3 waiting on review</b>`, html`<span>Sent at 14:30: nobody stopped it. Undo in Hangar for the next 60 s.</span>`)}
-  </div>`, note: "Each button works once and only for the text shown; one that no longer matches says so. The countdown starts when this message was posted, not before; a message that expires is replaced by a fresh one with a new Stop." });
+  </div>`, note: "Each button works once and only for the text shown; one that no longer matches says so. The countdown starts when this message was posted, not before; a message whose Stop is about to expire is replaced by a fresh one, posted before the old one is closed, that says how long is left." });
   layout("canvas").detail(html`${head("Send unless you stop it in chat", ["Telegram and Slack"], "The offer message names the delay and carries Stop: the countdown starts once it was posted. A stopped or sent draft edits the message to say so, and its buttons stop working.")}
     ${grid(2, [col("Telegram"), col("Slack")])}
     ${card({ icon: "bell", title: "This Mac", aside: "desktop notification", body: html`<div class="pad stack">
