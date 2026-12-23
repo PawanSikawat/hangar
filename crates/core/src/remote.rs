@@ -356,9 +356,13 @@ pub enum CountdownNote<'a> {
     /// Counting (or paused): it goes in about this long (what is left, in words) unless stopped. For a message that
     /// replaces one whose Stop was about to run out, where the full delay would promise more time than there is.
     In(&'a str),
-    /// Paused (quiet hours, away time, no Stop): it does not count now. `left` is what it goes after it counts again, and
-    /// `resumes` when it counts again, when that is known (`14:30`).
-    Paused { left: &'a str, resumes: Option<&'a str> },
+    /// Paused (quiet hours, away time, everything paused): it does not count now. `left` is how long it goes after it
+    /// counts again, and `resumes_in` how far off that is, in words (`9 h`, `3 days`), when known. Relative, because the
+    /// message is read on a phone, in another zone and perhaps days from now: a clock time without a date would mislead.
+    Paused { left: &'a str, resumes_in: Option<&'a str> },
+    /// It was paused for want of a Stop, and this message is its Stop: it counts again from now, and goes about `left`
+    /// after this message unless stopped.
+    NoStop(&'a str),
 }
 
 /// [`message`] for a draft with a countdown (#75): the message says what silence does, so the one who reads it knows.
@@ -393,8 +397,11 @@ pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, coun
         CountdownNote::After(delay) => format!(
             "\n\nSend unless you stop it: if nobody stops it, this goes {delay} after this message reaches you. Press Stop to keep it waiting."
         ),
-        CountdownNote::Paused { left, resumes } => {
-            let when = resumes.map_or_else(String::new, |at| format!(" (it resumes at {at})"));
+        CountdownNote::NoStop(left) => format!(
+            "\n\nSend unless you stop it: it was paused because its Stop had run out. This message is its Stop, so it counts again from now and goes about {left} after this message unless you stop it. Press Stop to keep it waiting."
+        ),
+        CountdownNote::Paused { left, resumes_in } => {
+            let when = resumes_in.map_or_else(String::new, |t| format!(" (it resumes in about {t})"));
             format!(
                 "\n\nSend unless you stop it: it is paused{when}; once it counts again it goes about {left} later unless you stop it. Press Stop to keep it waiting."
             )
@@ -704,5 +711,36 @@ mod tests {
         assert_eq!(Via::of(ChannelKind::Slack), Some(Via::Slack));
         assert_eq!(Via::of(ChannelKind::Teams), None);
         assert_eq!((Via::Inbox.label(), Via::Telegram.label(), Via::Slack.label()), ("the Inbox", "Telegram", "Slack"));
+    }
+
+    #[test]
+    fn what_a_message_says_of_a_countdown_depends_on_whether_it_counts() {
+        let say = |n: CountdownNote<'_>| message_with(&draft(), "Reply", "http://h/", 3600, Some(n)).text;
+        let after = say(CountdownNote::After("30 min"));
+        assert!(after.contains("this goes 30 min after this message reaches you"), "{after}");
+        let counting = say(CountdownNote::In("4 min"));
+        assert!(counting.contains("it is counting, and goes in about 4 min unless you stop it"), "{counting}");
+        // Paused with a known end: said relatively (a clock time with no date is wrong on a phone days from now).
+        let paused = say(CountdownNote::Paused { left: "12 min", resumes_in: Some("9 h") });
+        assert!(
+            paused.contains("it is paused (it resumes in about 9 h); once it counts again it goes about 12 min later unless you stop it"),
+            "{paused}"
+        );
+        assert!(!paused.contains("it is counting") && !paused.contains("resumes at"), "{paused}");
+        let days = say(CountdownNote::Paused { left: "30 min", resumes_in: Some("3 days") });
+        assert!(days.contains("(it resumes in about 3 days)"), "{days}");
+        // Paused with no known end: no time is named.
+        let unknown = say(CountdownNote::Paused { left: "12 min", resumes_in: None });
+        assert!(unknown.contains("it is paused; once it counts again it goes about 12 min later"), "{unknown}");
+        assert!(!unknown.contains("resumes"), "{unknown}");
+        // Paused for want of a Stop: this message is the Stop, so it counts again from now, and no resume time is named.
+        let no_stop = say(CountdownNote::NoStop("30 min"));
+        assert!(
+            no_stop.contains(
+                "This message is its Stop, so it counts again from now and goes about 30 min after this message unless you stop it"
+            ),
+            "{no_stop}"
+        );
+        assert!(!no_stop.contains("resumes") && !no_stop.contains("it is counting"), "{no_stop}");
     }
 }

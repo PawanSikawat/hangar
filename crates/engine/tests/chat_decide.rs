@@ -2597,6 +2597,29 @@ async fn a_replacement_for_a_paused_countdown_says_it_is_paused_and_when_it_resu
     h.e.remote_upkeep().await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
     let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
-    assert!(fresh.contains("it is paused (it resumes at ") && fresh.contains("once it counts again it goes about"), "{fresh}");
-    assert!(!fresh.contains("it is counting"), "{fresh}");
+    assert!(fresh.contains("it is paused (it resumes in about 3 min)") && fresh.contains("once it counts again it goes about"), "{fresh}");
+    assert!(!fresh.contains("it is counting") && !fresh.contains("resumes at"), "{fresh}");
+}
+
+#[tokio::test]
+async fn a_message_for_a_countdown_paused_for_want_of_a_stop_says_it_is_the_stop_and_names_no_resume_time() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    until_state(&h, &d.id, "running").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    // Its Stop is gone (the offer is closed): the countdown pauses for want of one.
+    let offer = h.e.store().offers_for(&d.id).await.expect("offers").remove(0);
+    assert!(h.e.store().finish_offer(&offer.id).await.expect("closed"));
+    h.clock.advance(Duration::from_secs(30));
+    h.e.pass_countdowns().await;
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("row");
+    assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")));
+    // A fresh message is posted: it is the Stop, and says so, instead of a time it will resume.
+    h.e.offer_checked(&d.id).await;
+    until(|| h.fake.calls("sendMessage").len() == 2).await;
+    let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
+    assert!(fresh.contains("This message is its Stop, so it counts again from now"), "{fresh}");
+    assert!(!fresh.contains("resumes") && !fresh.contains("it is counting"), "{fresh}");
 }

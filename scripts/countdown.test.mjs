@@ -1,7 +1,7 @@
 // Self-test for the countdown's pure page parts (ui/countdown.js, #75): `node --test scripts/`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cdWords, cdLeft, nextPoll, tallyCells, cdPausedLine, cdResumeSends, HOLD, HOLD_END, wantsPing, holdOn, heldDelay, HELD_SLOW_MS, HELD_MAX_MS } from "../crates/server/ui/countdown.js";
+import { cdWords, cdLeft, nextPoll, tallyCells, cdPausedLine, cdResumeSends, HOLD, HOLD_END, wantsPing, holdOn, heldDelay, HELD_SLOW_MS, HELD_MAX_MS, seenState, seenStep, SEEN_MS } from "../crates/server/ui/countdown.js";
 
 test("a time left reads in whole units and is never 60 minutes or an hour and 60 minutes", () => {
   assert.equal(cdWords(0), "any moment now");
@@ -85,4 +85,118 @@ test("a hold with no known end is asked about every minute, and no timer is long
   assert.equal(heldDelay("2027-03-23T06:00:00Z", now), HELD_MAX_MS);
   assert.ok(heldDelay("2099-01-01T00:00:00Z", now) <= 2 ** 31 - 1);
   assert.ok(Object.keys(HOLD).every((why) => HOLD_END[why]), "every hold has words for its end");
+});
+
+// ---- the page's asking, as a pure state machine -------------------------------------------------------
+
+/** Run events through `seenStep`, keeping the state and collecting every result. */
+function run(events, now = Date.parse("2026-12-23T06:00:00Z")) {
+  let state = seenState();
+  const results = [];
+  for (const ev of events) {
+    const r = seenStep(state, ev, now);
+    state = r.state;
+    results.push(r);
+  }
+  return { state, results, last: results.at(-1) };
+}
+const render = (id = "d1", wants = true) => ({ type: "render", id, wants });
+const answered = (hold, extra = {}) => ({ type: "answered", id: "d1", started: false, hold, ...extra });
+
+test("opening an awaiting draft arms one ask, and a redraw before it fires does not arm another", () => {
+  const { state, results } = run([render(), render()]);
+  assert.deepEqual(results[0].arm, [{ timer: "seen", ms: SEEN_MS }]);
+  assert.deepEqual(results[1].clear, ["seen"], "a plain ask is replaced by the next draw's");
+  assert.deepEqual(results[1].arm, [{ timer: "seen", ms: SEEN_MS }]);
+  assert.equal(state.seen.again, false);
+});
+
+test("a hold with no known end re-asks every minute; one with an end asks a second after it, and a long one at most 6 h apart", () => {
+  const none = run([render(), { type: "seen-fired" }, answered({ why: "paused", until: null })]).last;
+  assert.deepEqual(none.arm, [{ timer: "held", ms: 60000 }], "the timer is armed for a hold with a null end too");
+  const soon = run([render(), { type: "seen-fired" }, answered({ why: "quiet", until: "2026-12-23T07:00:00Z" })]).last;
+  assert.deepEqual(soon.arm, [{ timer: "held", ms: 3601000 }]);
+  const away = run([render(), { type: "seen-fired" }, answered({ why: "away", until: "2027-03-23T06:00:00Z" })]).last;
+  assert.deepEqual(away.arm, [{ timer: "held", ms: HELD_MAX_MS }]);
+});
+
+test("a redraw while a re-ask is on its way does not cancel it, whatever the hold's end", () => {
+  for (const until of [null, "2027-03-23T06:00:00Z", "2026-12-23T07:00:00Z"]) {
+    const { state, last } = run([
+      render(), { type: "seen-fired" }, answered({ why: "quiet", until }),
+      { type: "held-fired", id: "d1", wants: true, visible: true }, // the re-ask is armed (1.5 s)
+      render(), // a redraw lands inside that window
+    ]);
+    assert.deepEqual(last.clear, [], `until ${until}: nothing is cancelled`);
+    assert.deepEqual(last.arm, [], `until ${until}: and nothing is armed twice`);
+    assert.equal(state.seen?.again, true, `until ${until}: the re-ask is still armed`);
+  }
+});
+
+test("a redraw while a hold is on neither asks nor cancels what is armed", () => {
+  const { state, last } = run([render(), { type: "seen-fired" }, answered({ why: "paused", until: null }), render(), render()]);
+  assert.deepEqual([last.clear, last.arm], [[], []]);
+  assert.equal(state.heldArmed, true, "the timer after the hold is still there");
+});
+
+test("a failed ask is tried again: after the hold's end, or in a minute when there is none", () => {
+  const first = run([render(), { type: "seen-fired" }, { type: "failed", id: "d1" }]).last;
+  assert.deepEqual(first.arm, [{ timer: "held", ms: 60000 }], "no hold known: a minute");
+  const held = run([render(), { type: "seen-fired" }, answered({ why: "quiet", until: "2026-12-23T07:00:00Z" }),
+    { type: "held-fired", id: "d1", wants: true, visible: true }, { type: "seen-fired" }, { type: "failed", id: "d1" }]).last;
+  assert.deepEqual(held.arm, [{ timer: "held", ms: 3601000 }], "the hold is still on: asked about again when it ends");
+  // And the chain goes on: that timer fires, the ask is armed again.
+  const again = run([render(), { type: "seen-fired" }, { type: "failed", id: "d1" }, { type: "held-fired", id: "d1", wants: true, visible: true }]).last;
+  assert.deepEqual(again.arm, [{ timer: "seen", ms: SEEN_MS }]);
+  assert.equal(again.state.seen.again, true);
+});
+
+test("the timer after a hold asks only for the draft still open, with the tab shown and the draft still waiting", () => {
+  const base = [render(), { type: "seen-fired" }, answered({ why: "paused", until: null })];
+  assert.deepEqual(run([...base, { type: "held-fired", id: "d1", wants: true, visible: false }]).last.arm, [], "a hidden tab asks when it is shown");
+  assert.deepEqual(run([...base, { type: "held-fired", id: "d2", wants: true, visible: true }]).last.arm, [], "another draft is open");
+  assert.deepEqual(run([...base, { type: "held-fired", id: "d1", wants: false, visible: true }]).last.arm, [], "it no longer waits");
+  const shown = run([...base, { type: "held-fired", id: "d1", wants: true, visible: false }, { type: "visible", id: "d1", wants: true }]).last;
+  assert.deepEqual(shown.arm, [{ timer: "seen", ms: SEEN_MS }]);
+});
+
+test("an answer redraws the pane only when it changed what the page says", () => {
+  const hold = { why: "quiet", until: "2026-12-23T07:00:00Z" };
+  const first = run([render(), { type: "seen-fired" }, answered(hold)]).last;
+  assert.equal(first.redraw, true, "a hold the page did not show yet");
+  const same = run([render(), { type: "seen-fired" }, answered(hold), { type: "held-fired", id: "d1", wants: true, visible: true }, { type: "seen-fired" }, answered(hold)]).last;
+  assert.equal(same.redraw, false, "the same hold again draws nothing");
+  const changed = run([render(), { type: "seen-fired" }, answered(hold), { type: "seen-fired" }, answered({ why: "away", until: hold.until })]).last;
+  assert.equal(changed.redraw, true);
+  const started = run([render(), { type: "seen-fired" }, answered(hold), { type: "seen-fired" }, answered(null, { started: true })]);
+  assert.equal(started.last.redraw, true);
+  assert.deepEqual(started.last.clear, ["held"], "once it started there is no hold to wait out");
+  assert.equal(started.state.held, null);
+});
+
+test("switching draft drops what was armed for the last one, and the old hold is not kept", () => {
+  const { state, last } = run([render("d1"), { type: "seen-fired" }, answered({ why: "quiet", until: "2026-12-23T07:00:00Z" }), render("d2")]);
+  assert.deepEqual(last.clear, ["held"]);
+  assert.deepEqual(last.arm, [{ timer: "seen", ms: SEEN_MS }], "the new draft is asked about");
+  assert.equal(state.held, null);
+  assert.equal(state.id, "d2");
+  // An answer that arrives for the draft the page has left changes nothing.
+  const late = seenStep(state, { type: "answered", id: "d1", started: true, hold: { why: "quiet", until: null } });
+  assert.deepEqual([late.arm, late.clear, late.redraw, late.state.held], [[], [], false, null]);
+  // Leaving for no draft (an empty pane) clears the same.
+  const empty = run([render("d1"), render(null, false)]).last;
+  assert.deepEqual(empty.clear, ["seen"]);
+});
+
+test("a draft that no longer waits is not asked about, and leaving the page clears every timer", () => {
+  const gone = run([render(), { type: "seen-fired" }, answered({ why: "paused", until: null }), render("d1", false)]);
+  assert.deepEqual(gone.last.clear, ["held"]);
+  assert.equal(gone.state.held, null);
+  const left = run([render(), { type: "seen-fired" }, answered({ why: "paused", until: null }), { type: "held-fired", id: "d1", wants: true, visible: true }, { type: "teardown" }]);
+  assert.deepEqual(left.last.clear, ["seen"]);
+  assert.deepEqual(left.state, { ...seenState() });
+  const both = run([render(), { type: "teardown" }]).last;
+  assert.deepEqual(both.clear, ["seen"]);
+  const heldToo = run([render(), { type: "seen-fired" }, answered({ why: "paused", until: null }), { type: "teardown" }]).last;
+  assert.deepEqual(heldToo.clear, ["held"]);
 });

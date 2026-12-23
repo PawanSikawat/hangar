@@ -46,6 +46,92 @@ export function heldDelay(until, now = Date.now()) {
   return Math.min(HELD_MAX_MS, Math.max(1000, new Date(until).getTime() - now + 1000));
 }
 
+/** How long the page is open on a draft before it tells Hangar so. */
+export const SEEN_MS = 1500;
+
+/** The state of the page's "I am open on this draft" asking. */
+export const seenState = () => ({
+  id: null, // the draft the page is on
+  held: null, // the hold the server last reported for it: { id, why, until }
+  seen: null, // the ask that is armed (1.5 s from firing): { again } (true for a re-ask), or null
+  heldArmed: false, // the timer that asks again after a hold is armed
+});
+
+/**
+ * The page's timers as a pure decision: given an event and the state, what to clear and what to arm, and whether to draw
+ * the pane again. The page applies the result and does nothing else with timers (so a rule here is a rule on the page).
+ *
+ * Events (all carry `id`, the draft the page is on now, or null):
+ *   render       the pane was drawn            { wants }  wants: the draft is one to tell Hangar about (`wantsPing`)
+ *   visible      the tab was shown             { wants }
+ *   held-fired   the timer after a hold fired  { wants, visible }
+ *   seen-fired   the armed ask's time came (the page then asks, if it still may)
+ *   answered     the server answered           { started, hold }  hold: { why, until } or null
+ *   failed       the ask could not be made
+ *   teardown     the page was left
+ *
+ * Result: `{ state, clear: ["seen" | "held"], arm: [{ timer, ms }], redraw }`.
+ */
+export function seenStep(s, ev, now = Date.now()) {
+  const state = { ...s };
+  const out = { state, clear: [], arm: [], redraw: false };
+  const clearSeen = () => { if (state.seen) out.clear.push("seen"); state.seen = null; };
+  const clearHeld = () => { if (state.heldArmed) out.clear.push("held"); state.heldArmed = false; };
+  const armSeen = (again) => { clearSeen(); state.seen = { again }; out.arm.push({ timer: "seen", ms: SEEN_MS }); };
+  const armHeld = (ms) => { clearHeld(); state.heldArmed = true; out.arm.push({ timer: "held", ms }); };
+  switch (ev.type) {
+    case "render":
+      if (state.id !== ev.id) {
+        // Another draft (or none): what was armed for the last one is not this one's.
+        if (state.held && state.held.id !== ev.id) state.held = null;
+        clearHeld();
+        clearSeen();
+        state.id = ev.id;
+      }
+      if (!ev.wants) { clearSeen(); clearHeld(); state.held = null; break; }
+      // A re-ask that is on its way is never cancelled by a redraw, and a hold the server reported keeps the page quiet
+      // (both are checked before anything is cleared).
+      if (state.seen?.again || holdOn(state.held, ev.id, now)) break;
+      armSeen(false);
+      break;
+    case "visible":
+      if (!ev.wants || state.id !== ev.id) break;
+      clearHeld();
+      armSeen(true);
+      break;
+    case "held-fired":
+      state.heldArmed = false;
+      if (ev.wants && ev.visible && state.id === ev.id) armSeen(true);
+      break;
+    case "seen-fired":
+      state.seen = null;
+      break;
+    case "answered": {
+      if (state.id !== ev.id) break;
+      const before = JSON.stringify(state.held);
+      state.held = ev.hold ? { id: ev.id, why: ev.hold.why, until: ev.hold.until || null } : null;
+      // The hold ends by itself: ask again once it has (every minute when its end is not known, at most 6 hours apart).
+      if (state.held) armHeld(heldDelay(state.held.until, now)); else clearHeld();
+      out.redraw = !!ev.started || JSON.stringify(state.held) !== before;
+      break;
+    }
+    case "failed":
+      if (state.id !== ev.id) break;
+      // A network blip or a restart does not end the asking: try again after the hold's end, or a minute from now.
+      armHeld(heldDelay(state.held?.until, now));
+      break;
+    case "teardown":
+      clearSeen();
+      clearHeld();
+      state.id = null;
+      state.held = null;
+      break;
+    default:
+      break;
+  }
+  return out;
+}
+
 /** Whether a hold the last ping was told about is still on: the page does not ask again while it is. */
 export const holdOn = (held, id, now = Date.now()) => !!held && held.id === id && (!held.until || now < new Date(held.until).getTime());
 

@@ -22,7 +22,7 @@ import { bindQuestion } from "../question-bind.js";
 import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } from "../snooze.js";
 import { when } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
-import { hm, cdLeft, cdWords, nextPoll, HOLD, HOLD_END, wantsPing, holdOn, heldDelay, cdResumeSends, cdPausedLine } from "../countdown.js";
+import { hm, cdLeft, cdWords, nextPoll, HOLD, HOLD_END, wantsPing, seenState, seenStep, cdResumeSends, cdPausedLine } from "../countdown.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, actionOf } from "../suggest.js";
 
 // ---- send unless you stop it (#75) ----------------------------------------------------------
@@ -156,7 +156,6 @@ const CHATS = { telegram: "Telegram", slack: "Slack" };
 const STATUS_TONE = { pending: "warn", sent: "ok", approved: "info", rejected: "", failed: "bad", sending: "info", drafted: "ok", superseded: "" };
 const RING = { pending: "queued", sending: "running", approved: "running", sent: "succeeded", drafted: "succeeded", failed: "failed" };
 let countdown = null;
-let seenTimer = null;
 
 /** A draft replaced by a newer one: link to the newer draft named in its outcome. */
 function supersededNote(d) {
@@ -806,44 +805,52 @@ export async function renderInbox(host, params) {
 
   let shown = null; // the draft in the detail pane, even when the list does not hold it
   let mounted = true; // false once the owner left: nothing queued may touch the page after that
-  let held = null; // an open the countdown could not start on: { id, why, until }
-  let heldTimer = null;
-  /** Ping the server that this draft is open here, after a moment: the countdown starts from being read, not from a flash. */
-  function armSeen(d, again = false) {
-    clearTimeout(seenTimer);
-    if (!mounted || !wantsPing(d)) return;
-    // Opened again (the tab was shown, or the timer found the hold may be over): ask again. The answer is compared with the
-    // hold the page already shows, so an unchanged hold draws nothing.
-    if (again) clearTimeout(heldTimer);
-    // The server answered that a hold is on: nothing changes until it ends, so the page is not drawn again and does not ask again.
-    else if (holdOn(held, d.id)) return;
-    seenTimer = setTimeout(async () => {
-      if (!mounted || shown?.id !== d.id || document.visibilityState !== "visible") return;
-      try {
-        const a = await post(`/drafts/${d.id}/seen`, { seen: d.seen });
-        if (!mounted) return;
-        const before = JSON.stringify(held);
-        held = a && !a.started && HOLD[a.why] ? { id: d.id, why: a.why, until: a.until || null } : null;
-        clearTimeout(heldTimer);
-        // The hold ends by itself: ask again once it has (every minute when its end is not known, and at least every 6 hours
-        // for a long one), if this draft is still the one open here and the tab is shown.
-        if (held) {
-          heldTimer = setTimeout(() => {
-            if (mounted && shown?.id === d.id && document.visibilityState === "visible") armSeen(shown, true);
-          }, heldDelay(held.until));
-        }
-        await refresh();
-        // Drawn again only when the answer changed what the page says, and through the path that keeps what is being typed.
-        if (mounted && shown?.id === d.id && (a?.started || JSON.stringify(held) !== before)) await refreshDetail(showDetail);
-      } catch { /* it stays waiting */ }
-    }, 1500);
+  // Telling Hangar the draft is open here (the countdown starts from being read) and asking again after a hold: every
+  // decision about the timers is `seenStep` (countdown.js, tested by scripts/countdown.test.mjs); this only applies it.
+  let seenSt = seenState();
+  const seenTimers = { seen: null, held: null };
+  function seenDo(ev) {
+    if (!mounted && ev.type !== "teardown") return null;
+    const r = seenStep(seenSt, ev);
+    seenSt = r.state;
+    for (const t of r.clear) { clearTimeout(seenTimers[t]); seenTimers[t] = null; }
+    for (const a of r.arm) {
+      clearTimeout(seenTimers[a.timer]);
+      seenTimers[a.timer] = setTimeout(a.timer === "seen" ? askNow : heldFired, a.ms);
+    }
+    return r;
   }
-  // A tab that was hidden pings when it is shown again.
-  const onVisible = () => { if (document.visibilityState === "visible" && mounted) armSeen(shown, true); };
+  async function askNow() {
+    seenTimers.seen = null;
+    const d = shown;
+    seenDo({ type: "seen-fired" });
+    // A hidden tab, another draft or a draft that no longer waits is not asked about; a tab shown again asks.
+    if (!mounted || !d || document.visibilityState !== "visible" || !wantsPing(d)) return;
+    try {
+      const a = await post(`/drafts/${d.id}/seen`, { seen: d.seen });
+      const hold = a && !a.started && HOLD[a.why] ? { why: a.why, until: a.until || null } : null;
+      const r = seenDo({ type: "answered", id: d.id, started: !!a?.started, hold });
+      await refresh();
+      // Drawn again only when the answer changed what the page says, and through the path that keeps what is being typed.
+      if (r?.redraw && mounted && shown?.id === d.id) await refreshDetail(showDetail);
+    } catch {
+      // Stays waiting, and is asked about again later (a network blip or a restart does not end the asking).
+      seenDo({ type: "failed", id: d.id });
+    }
+  }
+  function heldFired() {
+    seenTimers.held = null;
+    seenDo({ type: "held-fired", id: shown?.id ?? null, wants: wantsPing(shown), visible: document.visibilityState === "visible" });
+  }
+  // A tab that was hidden asks when it is shown again.
+  const onVisible = () => {
+    if (document.visibilityState === "visible") seenDo({ type: "visible", id: shown?.id ?? null, wants: wantsPing(shown) });
+  };
   document.addEventListener("visibilitychange", onVisible);
   function renderDetail(d) {
     shown = d;
     if (!d) {
+      seenDo({ type: "render", id: null, wants: false });
       detail.innerHTML = v(drafts.length
         ? empty("Select a draft", "Its full text, where it goes and why the automation proposed it are shown here.", { icon: "inbox" })
         : empty(showing() === "pending" ? "Nothing to decide." : "Nothing decided yet.", "When an automation proposes an email or a comment, it waits here until you approve or reject it.", { icon: "inbox" }));
@@ -872,7 +879,7 @@ export async function renderInbox(host, params) {
       : chat && d.status === "rejected" ? alert(`Rejected from ${chat}.`, `You pressed Reject in ${chat}; the message there says so.`, "ok")
       : chat && ["sent", "approved", "drafted"].includes(d.status) ? alert(`Approved from ${chat}.`, `You pressed Approve in ${chat}${d.status === "approved" ? "; it is being sent now" : ""}. The Decision card below says what came of it.`, "ok") : "";
     const inboxOnly = pending && d.remote?.inbox_only ? alert(`Inbox only: ${d.remote.inbox_only}`, "Telegram and Slack never offer this draft; decide it here. The decision is recorded as made in the Inbox.", "info") : "";
-    const status = chatNote ? chatNote : cdBanner(d, left, held?.id === d.id ? held : null) || (d.status === "sending" && d.outcome === "Autopilot: it sends once its undo window is over."
+    const status = chatNote ? chatNote : cdBanner(d, left, seenSt.held?.id === d.id ? seenSt.held : null) || (d.status === "sending" && d.outcome === "Autopilot: it sends once its undo window is over."
       ? alert(html`Autopilot: sends in <span id="send-left">${left()}</span> s.`, html`It goes on its own because ${d.action_name || d.action} is on autopilot for ${d.automation_id} and this draft is inside what it may send. <b>Undo</b> puts it back here unchanged and switches autopilot off for this action; so does rejecting it. Send now skips the wait.`, "info")
       : pending && /^Waiting for you: (outside what autopilot|autopilot was switched back)/.test(d.outcome || "") ? alert(String(d.outcome).replace(/^Waiting for you: /, "Waiting for you: ").replace(/^./, (c) => c.toUpperCase()), "Autopilot sends only what its contract allows, and only while the model, skills and guidelines are what the record was made under. Decide this one as you would any draft; it changes nothing about autopilot.", "warn")
       : d.status === "sending"
@@ -907,8 +914,7 @@ export async function renderInbox(host, params) {
       detail.querySelector("[data-stop]")?.addEventListener("click", () => stopCountdown(d));
     }
     // Send unless you stop it (#75): opening the draft where its countdown and Stop are on the page is what starts it.
-    if (held && held.id !== d.id) { held = null; clearTimeout(heldTimer); }
-    armSeen(d);
+    seenDo({ type: "render", id: d.id, wants: wantsPing(d) });
     if (pending && d.countdown?.state === "running") {
       let gap = 0;
       let lastPoll = 0;
@@ -1342,8 +1348,7 @@ export async function renderInbox(host, params) {
       mounted = false;
       cancelDeferred();
       clearTimeout(deferredTimer);
-      clearTimeout(seenTimer);
-      clearTimeout(heldTimer);
+      seenDo({ type: "teardown" });
       document.removeEventListener("visibilitychange", onVisible);
       shown = null;
       stop(); stopChanged(); stopKeys(); clearInterval(countdown);

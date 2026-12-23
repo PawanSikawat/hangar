@@ -494,18 +494,26 @@ impl<S: crate::Scope> Engine<S> {
         let mut countdown = store.countdown(draft_id).await?.filter(|c| matches!(c.state.as_str(), "awaiting" | "running" | "paused"));
         // Not started: the delay. Counting or paused (a replacement of a message whose Stop ran low): what is left.
         let (delay, left, resumes);
+        let stop_gone = countdown.as_ref().is_some_and(|c| c.state == "paused" && c.paused_for.as_deref() == Some("stop_gone"));
         let note = match countdown.as_ref() {
             None => None,
             Some(c) if c.state == "running" => {
                 left = left_words(c.due_at.map_or(0, |due| (due - self.now()).num_seconds().max(1)));
                 Some(remote::CountdownNote::In(left.as_str()))
             }
-            // It is not counting now: a message that says it is would promise a send that is not coming.
+            // Paused for want of a Stop: this very message is the Stop, so it counts again from now. No resume time is named.
+            Some(c) if stop_gone => {
+                left = left_words(crate::send_after::resume_left(c));
+                Some(remote::CountdownNote::NoStop(left.as_str()))
+            }
+            // It is not counting now: a message that says it is would promise a send that is not coming. The resume is said
+            // relatively (it is read on a phone, in another zone, maybe days from now).
             Some(c) if c.state == "paused" => {
                 left = left_words(crate::send_after::resume_left(c));
-                let at = self.countdown_unwatched(self.now()).await.and_then(|u| u.until);
-                resumes = at.map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string());
-                Some(remote::CountdownNote::Paused { left: left.as_str(), resumes: resumes.as_deref() })
+                let now = self.now();
+                let at = self.countdown_unwatched(now).await.and_then(|u| u.until);
+                resumes = at.map(|t| away_words((t - now).num_seconds()));
+                Some(remote::CountdownNote::Paused { left: left.as_str(), resumes_in: resumes.as_deref() })
             }
             Some(c) => {
                 delay = hangar_core::limits::duration_words(c.delay_secs);
@@ -789,6 +797,19 @@ impl<S: crate::Scope> Engine<S> {
             self.audit("hangar", "remote.refused", format!("alerts:{}", p.channel), detail).await;
         }
         refused(text)
+    }
+}
+
+/// How far off something is, roughly: minutes under an hour, hours under a day, then days (`3 min`, `9 h`, `3 days`).
+fn away_words(secs: i64) -> String {
+    let secs = secs.max(60);
+    if secs >= 82_800 {
+        let days = (secs + 43_200) / 86_400;
+        format!("{days} day{}", if days == 1 { "" } else { "s" })
+    } else if secs >= 3300 {
+        format!("{} h", (secs + 1800) / 3600)
+    } else {
+        format!("{} min", (secs + 59) / 60)
     }
 }
 
@@ -1452,6 +1473,14 @@ pub(crate) fn decided_sentence(verb: Verb, via: Via, d: &Draft, now: chrono::Dat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn how_far_off_a_resume_is_reads_in_minutes_hours_or_days() {
+        assert_eq!(
+            [10, 90, 3599, 3600, 32_400, 86_399, 86_400, 3 * 86_400 + 40_000, 90 * 86_400].map(away_words),
+            ["1 min", "2 min", "1 h", "1 h", "9 h", "1 day", "1 day", "3 days", "90 days"]
+        );
+    }
 
     #[test]
     fn a_time_left_reads_in_whole_minutes_then_hours() {
