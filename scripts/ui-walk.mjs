@@ -2554,6 +2554,10 @@ await step("inbox-snooze", async () => {
   await shoot("inbox-snoozed-list");
   // It still waits, undecided: snoozing decided nothing.
   if ((await api("GET", `/drafts?status=pending&include_snoozed=true&limit=50`)).find((x) => x.id === d.id)?.status !== "pending") throw new Error("a snoozed draft must still be pending");
+  await go(`#/inbox/${d2.id}`);
+  await expect(() => b.eval("document.querySelector('#view .empty')?.textContent.includes('Snoozed from Telegram by a reply')"), "the open pane says it was snoozed from Telegram by a reply");
+  await go("#/inbox");
+  await b.until("document.querySelector('[data-unsnooze]')", 8000);
   await b.click("[data-unsnooze]");
   await expect(async () => (await api("GET", "/snoozes")).length === 0, "brought back");
   await expect(async () => (await api("GET", "/drafts?status=pending&limit=50")).some((x) => x.id === d.id), "back in the list");
@@ -2608,6 +2612,7 @@ await step("alerts-chat-bad-owner", async () => {
   await b.click('[data-chat="telegram"]');
   await b.until("document.querySelector('.dialog input[name=owner]')");
   await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Never offered in chat') && document.querySelector('.dialog').textContent.includes('never_remote: true')"), "what is never offered, in the dialog");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('need no extra step')"), "the dialog says replies need no extra step");
   await b.type("@pawan", ".dialog input[name=owner]");
   await shoot("alerts-chat-setup-telegram");
   await b.click('.dialog [data-act="yes"]');
@@ -2683,7 +2688,7 @@ await step("inbox-replies-telegram", async () => {
   await waitFor(async () => (await draftNow(d.id)).status === "rejected", "the reply rejects it");
   await waitFor(() => answers().some((c) => /Your reason is kept:\n┃ wrong list/.test(c.body.text)), "Hangar answers with the reason, quoted");
   await go(`#/inbox/${d.id}?show=decided`);
-  await expect(() => b.eval("document.body.textContent.includes('Rejected from Telegram') && document.body.textContent.includes('Rejected: wrong list')"), "the Inbox names Telegram and keeps the reason");
+  await expect(() => b.eval("document.body.textContent.includes('Rejected from Telegram') && document.body.textContent.includes('Rejected: wrong list') && document.body.textContent.includes('by a reply')"), "the Inbox names Telegram and keeps the reason");
   await shoot("inbox-replies-rejected");
   // Snoozed by a reply: it leaves the list, says where it was asked, and comes back by itself or by Bring back.
   seen = proposals().length;
@@ -2715,6 +2720,12 @@ await step("alerts-chat-paused", async () => {
   await b.until("document.getElementById('channel-slack')?.textContent.includes('Approve from Slack: paused')", 15000);
   await expect(() => b.eval("document.getElementById('channel-slack').textContent.includes('The Inbox still works and nothing is decided on a timeout') && !document.body.textContent.includes('xoxb-')"), "paused, with why, and no token");
   await shoot("alerts-chat-paused");
+  // Replies (#80, #85): nothing from Slack has been heard, so the card says so with the steps for this conversation's kind of id.
+  await expect(() => b.eval("(() => { const t = document.getElementById('channel-slack').textContent; return t.includes('no message heard since Hangar started') && t.includes('message.im') && t.includes('im:history'); })()"), "a direct message needs message.im and im:history");
+  await api("PUT", "/alerts/channels/slack/interactive", { owner: "U02ABCD8Q", bot_token: ["xoxb", "1234567890-abcdefghijkl"].join("-"), app_token: ["xapp", "1-A0123-4567890-abcdef"].join("-"), channel: "C02ABCD8Q" });
+  await go("#/alerts");
+  await expect(() => b.eval("(() => { const t = document.getElementById('channel-slack')?.textContent || ''; return t.includes('message.channels') && t.includes('message.groups') && t.includes('groups:history'); })()"), "a C id may be public or private: both ways are listed");
+  await shoot("alerts-chat-replies-slack");
   await api("DELETE", "/alerts/channels/slack/interactive");
   await api("DELETE", "/alerts/channels/slack");
   await api("DELETE", "/alerts/channels/telegram/interactive");

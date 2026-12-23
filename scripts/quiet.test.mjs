@@ -1,7 +1,7 @@
 // Self-test for snooze and quiet hours' pure side (ui/quiet.js): `node --test scripts/`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DAYS, PRESETS, daysText, heldText, isTime, keyOf, limitNote, quietBody, quietText, snoozeBody, snoozedToast } from "../crates/server/ui/quiet.js";
+import { DAYS, PRESETS, daysText, heldText, isTime, keyOf, limitNote, quietBody, quietText, snoozeBody, snoozedToast, chatName, snoozedWord } from "../crates/server/ui/quiet.js";
 
 test("a snooze asks for a preset, or a picked time in the future, and silences critical alerts only when told to", () => {
   const now = new Date("2026-12-22T10:00:00Z");
@@ -50,4 +50,13 @@ test("quiet hours are checked before they are sent, and critical alerts break th
   assert.deepEqual(quietBody({ start: "bad", end: "bad" }).days, [], "no days: off, whatever the times");
   assert.match(quietBody({ start: "9", end: "07:00", ...day(0) }).error, /22:00 to 07:00/);
   assert.match(quietBody({ start: "07:00", end: "07:00", ...day(0) }).error, /differ/);
+});
+
+test("a snooze asked for in a chat is named from one table, and anything else is the Inbox's (#85)", () => {
+  assert.equal(chatName("telegram"), "Telegram");
+  assert.equal(chatName("slack"), "Slack");
+  assert.equal(chatName("desktop"), null, "an unknown via is never called Telegram");
+  assert.equal(chatName(null), null);
+  assert.equal(snoozedWord({ via: "slack" }), "snoozed from Slack");
+  assert.equal(snoozedWord({ via: null }), "snoozed");
 });
