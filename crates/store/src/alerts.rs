@@ -550,6 +550,23 @@ impl Store {
         .await
     }
 
+    /// How many distinct alerts are held by quiet hours or away mode, for any target: one alert held for a channel, another
+    /// and this Mac counts once (the rows of a delivery are per target, the alert is one).
+    pub async fn held_alert_count(&self) -> Result<usize> {
+        self.call(move |c| {
+            let n: i64 = c.query_row(
+                "SELECT count(*) FROM (
+                    SELECT alert_id AS id FROM alert_deliveries WHERE state = 'quiet'
+                    UNION
+                    SELECT id FROM alerts WHERE (',' || sent_to || ',') LIKE '%,macos (quiet),%' AND released_at IS NULL)",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(usize::try_from(n).unwrap_or(0))
+        })
+        .await
+    }
+
     /// How many alerts held under `tag` are waiting to be shown.
     pub async fn mac_waiting_tag(&self, tag: &str) -> Result<usize> {
         let like = format!("%,{tag},%");

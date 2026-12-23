@@ -21,6 +21,12 @@ fn advance(h: &H, d: Dur) {
     h.clock.advance(d.to_std().expect("a positive span"));
 }
 
+/// Back now, naming the period the page showed (an ending that names none is refused).
+async fn end(h: &H) -> Away {
+    let episode = h.e.away_state().expect("state").expect("a period").episode;
+    h.e.end_away(Some(&episode)).await.expect("back")
+}
+
 fn titles(h: &H) -> Vec<String> {
     h.notes.sent.lock().expect("lock").iter().map(|(t, _)| t.clone()).collect()
 }
@@ -64,7 +70,7 @@ async fn the_owner_can_turn_critical_breakthrough_off_for_the_period() {
     assert!(h.notes.sent.lock().expect("lock").is_empty());
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("held"), 1);
     // Back: the critical alert goes out as critical, on its own, and the channel is told the owner is back.
-    h.e.end_away(None).await.expect("back");
+    end(&h).await;
     assert_eq!(h.e.send_digests_at(h.clock.local()).await, 2, "the channel's and this Mac's messages");
     let reqs = h.sender.requests();
     assert!(text(&reqs[0].body).contains("signs of prompt injection"), "{reqs:?}");
@@ -140,7 +146,7 @@ async fn a_channel_with_nothing_held_still_hears_that_the_owner_is_back_and_what
         h.e.store().save_draft(crate::quiet_tests::draft(id, hangar_core::enums::DraftStatus::Pending)).await.expect("draft");
     }
     h.e.set_away(h.clock.now() + Dur::hours(5), true, None).await.expect("away");
-    h.e.end_away(None).await.expect("back");
+    end(&h).await;
     assert_eq!(h.e.send_digests_at(h.clock.local()).await, 2, "the channel and this Mac");
     assert_eq!(h.sender.requests().len(), 1);
     assert_eq!(
@@ -156,7 +162,7 @@ async fn a_failed_post_gives_the_claim_back_and_the_next_pass_says_it() {
     slack(&h, vec![Kind::RunFailed]).await;
     h.e.set_away(h.clock.now() + Dur::hours(5), true, None).await.expect("away");
     raise(&h, Kind::RunFailed).await;
-    h.e.end_away(None).await.expect("back");
+    end(&h).await;
     // The sender retries with waits on the engine's clock; the test moves it on whenever one is waiting.
     let now = h.clock.local();
     let ticker = async {
@@ -184,7 +190,7 @@ async fn away_and_quiet_hours_are_one_rule_so_an_alert_is_held_once_and_released
     raise(&h, Kind::RunFailed).await;
     assert_eq!(h.e.store().quiet_waiting(ChannelKind::Slack).await.expect("held"), 1, "one delivery row, whichever holds");
     // Away ends first: quiet hours still hold it, so it is not released and the channel is not told yet.
-    h.e.end_away(None).await.expect("back");
+    end(&h).await;
     assert_eq!(h.e.send_digests_at(h.clock.local()).await, 1, "only this Mac, which has no quiet hours of its own");
     assert!(h.sender.requests().is_empty(), "the channel is inside its quiet hours: nothing is sent, held or said");
     // Quiet hours end: released once, as the one message that also says the owner is back.
@@ -225,6 +231,11 @@ async fn the_state_is_kept_across_a_restart_audited_and_ends_by_the_clock() {
     assert!(conflict(h.e.set_away(until, true, None).await), "drawn off while one runs");
     assert!(conflict(h.e.set_away(until, true, Some("someone-elses")).await), "drawn from another period");
     assert!(matches!(h.e.end_away(Some("someone-elses")).await, Err(crate::EngineError::Conflict(_))), "ending another period");
+    assert!(
+        matches!(h.e.end_away(None).await, Err(crate::EngineError::Conflict(m)) if m.contains("changed elsewhere")),
+        "ending without naming one"
+    );
+    assert!(h.e.away_state().expect("state").expect("period").is_on(h.clock.now()), "still running after both refusals");
     assert_eq!(h.e.away_state().expect("state").expect("period").until, until + Dur::days(1), "nothing changed");
     drop(h);
     let h = engine(dir.path(), &db);
@@ -246,7 +257,7 @@ async fn the_state_is_kept_across_a_restart_audited_and_ends_by_the_clock() {
     std::fs::remove_file(dir.path().join("state/away.json")).expect("remove");
     h.e.set_away(h.clock.now() + Dur::days(1), true, None).await.expect("away");
     assert!(conflict(h.e.set_away(h.clock.now() + Dur::days(1), true, Some("a-period-that-never-ran")).await), "nothing runs");
-    let ended = h.e.end_away(None).await.expect("back");
+    let ended = end(&h).await;
     assert_eq!(ended.ended_at, Some(h.clock.now()));
     assert!(h.e.away_view().await.away.is_some_and(|a: Away| a.ended_at.is_some()));
 }
@@ -282,7 +293,7 @@ async fn the_return_is_recorded_once_and_cleared_when_the_inbox_is_empty() {
 /// A period that ended and a pass that recorded its return: the channels set up then are to be greeted.
 async fn returned(h: &H) {
     h.e.set_away(h.clock.now() + Dur::hours(5), true, None).await.expect("away");
-    h.e.end_away(None).await.expect("back");
+    end(h).await;
     h.e.away_upkeep(h.clock.now()).await;
 }
 
@@ -315,7 +326,7 @@ async fn ending_early_and_going_away_again_records_the_first_return_and_greets_n
     let h = engine(dir.path(), &dir.path().join("t.db"));
     slack(&h, vec![Kind::RunFailed]).await;
     let first = h.e.set_away(h.clock.now() + Dur::hours(5), true, None).await.expect("away");
-    h.e.end_away(None).await.expect("back now");
+    end(&h).await;
     // No pass has run since: the return is not recorded yet.
     assert!(!h.e.store().has_return(&first.episode).await.expect("read"));
     let second = h.e.set_away(h.clock.now() + Dur::hours(8), true, None).await.expect("away again");
@@ -356,7 +367,7 @@ async fn what_this_mac_holds_is_counted_after_back_now_until_it_is_released() {
     h.e.set_away(h.clock.now() + Dur::hours(5), true, None).await.expect("away");
     raise(&h, Kind::RunFailed).await;
     assert_eq!(h.e.away_view().await.held, 1);
-    h.e.end_away(None).await.expect("back now");
+    end(&h).await;
     // Quiet hours are not on and away is over, but the alert is still held until the next pass releases it.
     assert_eq!(h.e.alerts_view().await.macos_quiet_waiting, 1);
     assert_eq!(h.e.away_view().await.held, 1, "the toast after Back now says how many go out");
@@ -382,4 +393,39 @@ async fn an_unreadable_state_file_is_said_once_per_problem_and_forgotten_when_it
     std::fs::remove_file(dir.path().join("state/away.json")).expect("fixed");
     assert!(h.e.away_on(h.clock.now()).is_none());
     assert!(h.e.inner.away_warned.lock().expect("lock").is_none(), "forgotten once it reads");
+}
+
+#[tokio::test]
+async fn one_alert_held_for_several_targets_is_counted_once() {
+    let dir = home(true);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![Kind::RunFailed, Kind::Budget]).await;
+    telegram(&h, vec![Kind::RunFailed]).await;
+    h.e.set_away(h.clock.now() + Dur::hours(5), true, None).await.expect("away");
+    raise(&h, Kind::RunFailed).await; // Slack, Telegram and this Mac
+    assert_eq!(h.e.away_view().await.held, 1, "one alert, three deliveries");
+    raise(&h, Kind::Budget).await; // Slack and this Mac
+    assert_eq!(h.e.away_view().await.held, 2);
+    // After Back now, until a pass releases them, they are still held and still two.
+    end(&h).await;
+    assert_eq!(h.e.away_view().await.held, 2);
+    h.e.send_digests_at(h.clock.local()).await;
+    assert_eq!(h.e.away_view().await.held, 0);
+}
+
+#[tokio::test]
+async fn the_start_puts_claims_back_in_prepare_and_a_later_send_never_flips_one_a_pass_holds() {
+    let dir = home(true);
+    let db = dir.path().join("t.db");
+    let h = engine(dir.path(), &db);
+    slack(&h, vec![Kind::RunFailed]).await;
+    returned(&h).await;
+    let episode = h.e.away_state().expect("state").expect("period").episode;
+    assert!(h.e.claim_back("slack", h.clock.now()).await.is_some(), "a pass holds the greeting");
+    // Sending what waits (the background half of a start) touches no claim: a pass that is mid-send keeps its row.
+    h.e.send_pending_alerts().await;
+    assert_eq!(h.e.store().away_back_state(&episode, "slack").await.expect("read").as_deref(), Some("sending"));
+    // Preparing (before the scheduler starts) is what puts a stopped process's claims back.
+    h.e.prepare_alerts().await;
+    assert_eq!(h.e.store().away_back_state(&episode, "slack").await.expect("read").as_deref(), Some("due"));
 }

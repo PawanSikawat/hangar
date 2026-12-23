@@ -111,8 +111,11 @@ export async function openAway({ change = false } = {}) {
 
 /** Back now: ends the period the page showed. */
 export async function endAway(episode = "") {
+  // A button that does not know which period it ends was drawn from nothing: it has not looked, so it asks nothing of
+  // the server and the page shows what is there.
+  if (!episode) return failed({ status: 409 }, "Not ended");
   try {
-    const out = await del(`/away${episode ? `?episode=${encodeURIComponent(episode)}` : ""}`);
+    const out = await del(`/away?episode=${encodeURIComponent(episode)}`);
     const held = out.held || 0;
     toast(held ? `Welcome back. ${held} held alert${held === 1 ? "" : "s"} go out as one message on each channel.` : "Welcome back.", "ok", { href: "#/overview", label: "Open Today" });
     return true;

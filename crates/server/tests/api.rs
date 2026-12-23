@@ -2918,6 +2918,7 @@ async fn away_mode_is_switched_on_changed_and_ended_through_the_api() {
         StatusCode::CONFLICT
     );
     assert_eq!(a.send("DELETE", "/api/away?episode=someone-elses", None).await.0, StatusCode::CONFLICT);
+    assert_eq!(a.send("DELETE", "/api/away", None).await.0, StatusCode::CONFLICT, "an ending that names no period has not looked");
     assert_eq!(a.send("GET", "/api/away", None).await.1["away"]["critical_through"].as_bool(), Some(true), "nothing changed");
     let (s, v) = a.send("PUT", "/api/away", Some(json!({ "until": soon, "critical_through": false, "episode": episode }))).await;
     assert_eq!(

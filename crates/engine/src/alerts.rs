@@ -1059,14 +1059,27 @@ impl<S: crate::Scope> Engine<S> {
         n
     }
 
-    /// At startup (`serve`): send what a stopped Hangar left waiting.
-    pub async fn resume_alerts(&self) -> usize {
+    /// At startup (`serve`), before the scheduler starts: put back what a stopped Hangar had claimed. Awaited before any
+    /// pass can run, so a pass never holds a row this flips back (the resets would otherwise race the scheduler's first
+    /// digest pass).
+    pub async fn prepare_alerts(&self) {
         self.sweep_alert_scratch();
         self.load_snoozing().await;
         // A summary claimed but not settled when it stopped is sent again.
         let _ = self.inner.store.reset_digesting().await;
         // A "you are back" message a stopped process was sending may or may not have gone: it is sent again (#71).
         let _ = self.inner.store.reset_away_back().await;
+    }
+
+    /// [`Self::prepare_alerts`], then send what is waiting: the whole of a start, for a caller that has no scheduler
+    /// to order it against.
+    pub async fn resume_alerts(&self) -> usize {
+        self.prepare_alerts().await;
+        self.send_pending_alerts().await
+    }
+
+    /// Send what a stopped Hangar left waiting for a channel. Touches no claim: [`Self::prepare_alerts`] has run first.
+    pub async fn send_pending_alerts(&self) -> usize {
         // A settings file that cannot be read says nothing about the channels:
         // what waits stays waiting for the next start, instead of being
         // dropped as if its channel were gone (#40 Y3-F10).

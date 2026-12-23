@@ -169,12 +169,13 @@ impl<S: crate::Scope> Engine<S> {
 
     /// The owner is back: end the running period now. What was held is released by the next pass, with one message
     /// per channel.
-    /// `expected` is the period the owner's page showed: another one (or none) is a conflict, not an ending of it.
+    /// `expected` is the period the owner's page showed: another one, or none named at all, is a conflict, not an ending
+    /// of whatever runs (a caller that does not say which period it means has not looked).
     pub async fn end_away(&self, expected: Option<&str>) -> Result<Away> {
         let now = self.now();
         let _one = self.inner.edits.lock().await;
         let running = self.away_state()?.filter(|a| a.is_on(now)).ok_or_else(|| EngineError::Conflict("you are not away".into()))?;
-        if expected.is_some_and(|e| e != running.episode) {
+        if expected != Some(running.episode.as_str()) {
             return Err(EngineError::Conflict("away changed elsewhere: look at it again".into()));
         }
         let away = Away { ended_at: Some(now), ..running };
@@ -207,8 +208,8 @@ impl<S: crate::Scope> Engine<S> {
         }
         deadlines.sort_by_key(|d| d.at);
         deadlines.truncate(20);
-        let alerts = self.alerts_view().await;
-        let held = alerts.channels.iter().map(|c| c.quiet_waiting).sum::<usize>() + alerts.macos_quiet_waiting;
+        // Distinct alerts, not deliveries: one alert held for two channels and this Mac is one alert.
+        let held = self.inner.store.held_alert_count().await.unwrap_or(0);
         AwayView { on, away, over_at, deadlines, held, error }
     }
 
@@ -263,18 +264,19 @@ impl<S: crate::Scope> Engine<S> {
         }
         let waiting = self.back_waiting().await;
         let away_ms = u64::try_from((away.over_at() - away.started_at).num_milliseconds()).unwrap_or(0);
-        let recorded = store
-            .record_return(AwayReturn { episode: away.episode.clone(), returned_at: at, waiting, away_ms, cleared_at: None })
-            .await
-            .unwrap_or(false);
-        if !recorded {
-            return;
-        }
-        if greet {
-            let mut targets: Vec<String> =
+        // The return and its greetings are one write: a stop or an error between them cannot leave a return that nobody is
+        // told about.
+        let targets: Vec<String> = if greet {
+            let mut t: Vec<String> =
                 self.alert_settings().map(|s| s.channels.keys().map(|k| k.as_str().to_string()).collect()).unwrap_or_default();
-            targets.push(MAC.to_string());
-            let _ = store.add_away_back(&away.episode, targets, at).await;
+            t.push(MAC.to_string());
+            t
+        } else {
+            Vec::new()
+        };
+        let ret = AwayReturn { episode: away.episode.clone(), returned_at: at, waiting, away_ms, cleared_at: None };
+        if !store.record_return(ret, targets).await.unwrap_or(false) {
+            return;
         }
         self.friction(FrictionKind::AwayReturned, |e| {
             e.count = Some(u32::try_from(waiting).unwrap_or(u32::MAX));

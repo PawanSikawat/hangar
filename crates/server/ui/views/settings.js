@@ -193,9 +193,19 @@ function wireAnalyse(slot, a) {
 
 export async function renderSettings(host) {
   const { detail } = layout(host, "canvas");
+  let os = "macos";
+  // Only the Away card is drawn again when it changes (another browser, the clock, this page's own send): the rest of
+  // the page may hold a form someone is typing in (a profile value, the triage or analyse rules).
+  const drawAway = async () => {
+    const slot = detail.querySelector("#away-slot");
+    if (!slot) return;
+    const away = await api("/away");
+    slot.innerHTML = v(awayCard(awayModel(away, os)));
+  };
   const draw = async () => {
     const [meta, overview, sessions, profile, triage, answers, away] = await Promise.all([api("/meta"), api("/overview"), api("/sessions"), api("/profile"), api("/triage"), api("/analyse/answers"), api("/away")]);
     const s = meta.settings;
+    os = meta.os;
     detail.innerHTML = v(html`
       ${head("Settings", [html`<span class="mono">${meta.home}</span>`, `v${meta.version}`], "Hangar is local-first: definitions are files in this folder (keep it in a local git repository if you like), and everything it records stays on this machine.")}
       <div id="away-slot">${awayCard(awayModel(away, meta.os))}</div>
@@ -236,9 +246,9 @@ export async function renderSettings(host) {
     };
   };
   await load(detail, draw, { skel: skelDetail(3), what: "settings" });
-  wireAway(detail, draw);
+  wireAway(detail, drawAway);
   // Another browser (or the clock) changed it: the card shows what is true now.
   // Never under the owner's hands: a form they are typing in is left alone (a stale send is refused by the server).
-  const off = onChange(["away"], () => { if (!document.activeElement?.closest?.("#away-card")) draw(); }, 300);
+  const off = onChange(["away"], () => { if (!document.activeElement?.closest?.("#away-card")) drawAway().catch(() => {}); }, 300);
   return () => off();
 }

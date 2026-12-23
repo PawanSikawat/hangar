@@ -93,11 +93,14 @@ impl Store {
         .await
     }
 
-    /// Record a return, once. True when this call recorded it. A return that waited on nothing is cleared at once.
-    pub async fn record_return(&self, r: Return) -> Result<bool> {
+    /// Record a return, once, and make its greeting due for `targets`, in one transaction: either both are written or
+    /// neither, so a stop or an error between them never leaves a return with nobody to greet (the next pass tries
+    /// both again). True when this call recorded the return. A return that waited on nothing is cleared at once.
+    pub async fn record_return(&self, r: Return, targets: Vec<String>) -> Result<bool> {
         self.call(move |c| {
+            let tx = c.transaction()?;
             let cleared = if r.waiting == 0 { Some(r.returned_at) } else { None };
-            Ok(c.execute(
+            let recorded = tx.execute(
                 "INSERT INTO away_returns (episode, returned_at, waiting, away_ms, cleared_at) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT DO NOTHING",
                 params![
@@ -107,7 +110,17 @@ impl Store {
                     i64::try_from(r.away_ms).unwrap_or(i64::MAX),
                     cleared
                 ],
-            )? > 0)
+            )? > 0;
+            if recorded {
+                for t in &targets {
+                    tx.execute(
+                        "INSERT INTO away_back (episode, target, state, at) VALUES (?1, ?2, 'due', ?3) ON CONFLICT DO NOTHING",
+                        params![r.episode, t, r.returned_at],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(recorded)
         })
         .await
     }
@@ -210,9 +223,9 @@ mod tests {
         let now = Utc::now();
         let r = |waiting| Return { episode: "e1".into(), returned_at: now, waiting, away_ms: 5_000, cleared_at: None };
         assert!(!s.has_return("e1").await.expect("read"));
-        assert!(s.record_return(r(3)).await.expect("record"));
+        assert!(s.record_return(r(3), vec![]).await.expect("record"));
         assert!(s.has_return("e1").await.expect("read"));
-        assert!(!s.record_return(r(9)).await.expect("again"), "once per period");
+        assert!(!s.record_return(r(9), vec![]).await.expect("again"), "once per period");
         let open = s.open_returns().await.expect("open");
         assert_eq!((open.len(), open[0].waiting, open[0].away_ms), (1, 3, 5_000));
         assert!(s.clear_return("e1", now + Duration::minutes(4)).await.expect("clear"));
@@ -221,8 +234,31 @@ mod tests {
         // Nothing waited: it is cleared at once and never open.
         let mut empty = r(0);
         empty.episode = "e2".into();
-        assert!(s.record_return(empty).await.expect("record"));
+        assert!(s.record_return(empty, vec![]).await.expect("record"));
         assert!(s.open_returns().await.expect("open").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_return_and_its_greetings_are_written_together_or_not_at_all() {
+        let s = Store::in_memory().expect("store");
+        let now = Utc::now();
+        let r = Return { episode: "e1".into(), returned_at: now, waiting: 2, away_ms: 1, cleared_at: None };
+        // A second write that fails halfway: the return must not be left behind without its greeting.
+        s.call(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER poison BEFORE INSERT ON away_back WHEN NEW.target = 'poison' BEGIN SELECT RAISE(ABORT, 'no'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("trigger");
+        assert!(s.record_return(r.clone(), vec!["slack".into(), "poison".into()]).await.is_err());
+        assert!(!s.has_return("e1").await.expect("read"), "not recorded: the next pass tries both again");
+        assert_eq!(s.away_back_state("e1", "slack").await.expect("read"), None, "and no greeting is left half-made");
+        assert!(s.record_return(r.clone(), vec!["slack".into(), "macos".into()]).await.expect("both"));
+        assert_eq!(s.due_away_back("e1").await.expect("due"), ["macos", "slack"]);
+        assert!(!s.record_return(r, vec!["telegram".into()]).await.expect("again"), "once: a second asker adds nothing");
+        assert_eq!(s.away_back_state("e1", "telegram").await.expect("read"), None);
     }
 
     #[tokio::test]
@@ -231,9 +267,12 @@ mod tests {
         let now = Utc::now();
         s.add_away_back("old", vec!["slack".into()], now - Duration::days(10)).await.expect("add");
         s.add_away_back("new", vec!["slack".into()], now).await.expect("add");
-        s.record_return(Return { episode: "old".into(), returned_at: now - Duration::days(10), waiting: 2, away_ms: 1, cleared_at: None })
-            .await
-            .expect("record");
+        s.record_return(
+            Return { episode: "old".into(), returned_at: now - Duration::days(10), waiting: 2, away_ms: 1, cleared_at: None },
+            vec![],
+        )
+        .await
+        .expect("record");
         s.prune_away(now - Duration::days(7)).await.expect("prune");
         assert_eq!(s.away_back_state("old", "slack").await.expect("read"), None);
         assert_eq!(s.away_back_state("new", "slack").await.expect("read").as_deref(), Some("due"));

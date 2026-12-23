@@ -15,6 +15,12 @@ use hangar_engine::{Clock, Engine, EngineError};
 use hangar_store::{DraftFilter, ItemFilter, Store};
 use serde_json::{Map, json};
 
+/// Back now, naming the period running (an ending that names none is refused).
+async fn end(h: &H) {
+    let episode = h.e.away_state().expect("state").expect("a period").episode;
+    h.e.end_away(Some(&episode)).await.expect("back");
+}
+
 fn write(root: &Path, rel: &str, text: &str) {
     let p = root.join(rel);
     std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
@@ -103,7 +109,7 @@ async fn a_held_automation_stays_held_while_away_and_after() {
     h.e.set_away(h.clock.now() + Dur::days(1), true, None).await.expect("away");
     let blocked = h.e.start_run("vote", StartRun::manual(Map::new())).await;
     assert!(matches!(&blocked, Err(EngineError::Conflict(m)) if m.contains("held after possible prompt injection")), "{blocked:?}");
-    h.e.end_away(None).await.expect("back");
+    end(&h).await;
     h.e.send_digests_at(chrono::Local::now()).await;
     assert_eq!(h.e.store().held_automations().await.expect("holds").len(), 1, "being away never released it");
     assert!(h.e.start_run("vote", StartRun::manual(Map::new())).await.is_err());
@@ -132,7 +138,7 @@ async fn stale_case_reminders_are_not_raised_while_away_and_come_back_on_return(
     let items =
         || async { h.e.store().list_items(ItemFilter { case_id: Some(case.id.clone()), ..Default::default() }).await.expect("items") };
     assert!(items().await.is_empty());
-    h.e.end_away(None).await.expect("back");
+    end(&h).await;
     assert_eq!(h.e.check_stale_cases().await, 1, "it comes back on return");
     assert_eq!(items().await.len(), 1);
 }
@@ -160,7 +166,7 @@ async fn today_tells_the_return_as_one_list_until_the_owner_has_looked() {
     let mut done = h.e.store().get_run(&run.id).await.expect("run");
     done.deadline = Some(hangar_core::model::Deadline { at: Utc::now() + Dur::days(2), what: "the vote closes".into() });
     h.e.store().save_run(done).await.expect("deadline");
-    h.e.end_away(None).await.expect("back");
+    end(&h).await;
     // The owner last looked before the period began: the list counts from when they left, in the return's order.
     let t = h.e.today_since(Some(before), true).await;
     let away = t.away.expect("back");

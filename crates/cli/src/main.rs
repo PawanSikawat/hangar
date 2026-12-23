@@ -433,10 +433,12 @@ async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<
     // Before anything runs: runs left "running" by the last shutdown are over.
     let recovered = engine.recover().await?;
     drop(recovering);
-    // Alerts a stopped Hangar left waiting for a channel (#26).
+    // What a stopped Hangar had claimed is put back before the scheduler can run a pass that holds it (#71 review); the
+    // alerts it left waiting for a channel (#26) are then sent in the background.
+    engine.prepare_alerts().await;
     let resumer = engine.clone();
     tokio::spawn(async move {
-        let n = resumer.resume_alerts().await;
+        let n = resumer.send_pending_alerts().await;
         if n > 0 {
             tracing::info!("sent {n} alert(s) left waiting by the last shutdown");
         }
@@ -925,5 +927,22 @@ mod terminal_tests {
     fn escape_sequences_never_reach_the_terminal() {
         let s = hangar_core::outside::Outside::new("ok\u{1b}]0;pwned\u{7}\n\tdone\u{1b}[2J".to_string());
         assert_eq!(super::terminal_safe(&s), "ok]0;pwned\n\tdone[2J");
+    }
+}
+
+#[cfg(test)]
+mod start_order_tests {
+    /// The resets of claimed alerts and greetings must be awaited before the scheduler is spawned, or its first pass can
+    /// hold a row they flip back: the order in `serve` is what keeps them apart.
+    #[test]
+    fn claims_are_put_back_before_the_scheduler_starts() {
+        let src = include_str!("main.rs");
+        let prepare = src.find("engine.prepare_alerts().await;").expect("serve prepares the alerts");
+        let spawn = src.find("engine.spawn_scheduler();").expect("serve starts the scheduler");
+        assert!(prepare < spawn, "prepare_alerts is awaited before spawn_scheduler");
+        assert!(
+            !src.contains(&format!("{}.{}", "resumer", "resume_alerts()")),
+            "the spawned task must not reset claims after the scheduler started"
+        );
     }
 }
