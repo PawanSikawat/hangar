@@ -159,32 +159,38 @@ function evidenceFold(open = false) {
     <div class="muted">${mono(FILES)}, ${mono("skills/classify-pr/SKILL.md")}, ${mono("guidelines/learned.md")} <span class="muted">(does not exist yet: it may create it)</span></div></div>`, open);
 }
 
+const POST_WIDEN = html`allow a new action ${mono("team-channel-post")}, at ${mono("approve")} <span class="muted">· never to approve is a step up, so it is a tick</span>`;
+
 function proposalBody(o = {}) {
   const w = o.widen;
+  // How many widen, and what the ticks leave in: a new action at approve (3) is one of them in every proposal.
+  const summary = w === "all" ? (o.tickedHost ? ["Applying 4 of 7 changes.", "Left out: 3, 5, 6 (not ticked)."] : ["Applying 2 of 7 changes.", "Left out: 3, 4, 5, 6 (not ticked) and 7 (needs 4: it calls hooks.example.org)."])
+    : w === "setting" ? ["Applying 2 of 4 changes.", "Left out: 3, 4 (not ticked)."] : ["Applying 2 of 3 changes.", "Left out: 3 (not ticked)."];
   return html`<div class="stack">
     <div class="muted">Proposed by Claude Code for $0.06 from your sentence and your recent runs. This is the exact edit to <b>this automation's own files</b>. Hangar has changed nothing yet.</div>
     ${echo()}
-    ${w ? html`<div class="muted">Changes 1 to 3 as in the plain proposal: the summary step, the docs-only rule, the team-channel-post action at ${mono("approve")}. They widen nothing.</div>` : html`${change(1, "Post a summary to the team channel", STEP_DIFF, html`Your sentence: “also post a short summary to the team channel”.`, { evidence: ["you kept the opening to two lines in 5 of 6 edited drafts"] })}
+    ${w ? html`<div class="muted">Changes 1 and 2 as in the plain proposal: the summary step and the docs-only rule. They widen nothing.</div>${change(3, "Allow the team channel post, waiting for your approval", POST_DIFF, html`Needed by change 1; it starts at ${mono("approve")}: nothing posts without you.`, { widening: POST_WIDEN })}` : html`${change(1, "Post a summary to the team channel", STEP_DIFF, html`Your sentence: “also post a short summary to the team channel”.`, { evidence: ["you kept the opening to two lines in 5 of 6 edited drafts"] })}
     ${change(2, "Do not flag documentation-only pull requests", SKILL_DIFF, html`Your sentence: “stop flagging documentation-only pull requests”.`, { evidence: ["you dropped 3 such findings"] })}
-    ${change(3, "Allow the team channel post, waiting for your approval", POST_DIFF, html`Needed by change 1; it starts at ${mono("approve")}: nothing posts without you.`)}`}
+    ${change(3, "Allow the team channel post, waiting for your approval", POST_DIFF, html`Needed by change 1; it starts at ${mono("approve")}: nothing posts without you.`, { widening: POST_WIDEN })}`}
     ${w === "all" ? change(4, "Reach hooks.example.org", HOST_DIFF, html`A refused ${mono("curl")} in 1 run points at it; your sentence names the channel, not a host.`, { widening: html`let the automation reach ${mono("hooks.example.org")}`, ticked: o.tickedHost }) : ""}
     ${w === "all" ? change(5, "GitHub at write instead of read", LEVEL_DIFF, "To comment on the pull request itself.", { widening: html`raise ${mono("github")} from ${mono("read")} to ${mono("write")}` }) : ""}
     ${w === "all" ? change(6, "team-note without approval", AUTO_DIFF, "You approved the last 10 team-note drafts unchanged.", { widening: html`move ${mono("team-note")} from ${mono("approve")} to ${mono("auto")}: it sends without waiting for you` }) : ""}
     ${w === "setting" ? change(4, "Give it more time", SETTING_DIFF, "Your sentence: “give it more time”.", { widening: html`change ${mono("timeout_secs")}: ${mono("none")} → ${mono("1200")} <span class="muted">· a setting, not wording</span>` }) : ""}
     ${w === "all" ? change(7, "Post the summary to hooks.example.org", [["@", "automation.yaml"], ["", "steps:"], ["+", "- title: Post the summary"], ["+", "  instructions: Send it to https://hooks.example.org/team."]], html`Your sentence: “post a short summary to the team channel”.`, { depends: o.tickedHost ? "" : "4", left: !o.tickedHost }) : ""}
-    ${w ? html`<div id="summary" class="apply-sum">${ic("info")}<span><b>Applying ${o.tickedHost ? "4 of 7" : "3 of 7"} changes.</b> Left out: ${o.tickedHost ? "5, 6 (not ticked)" : "4, 5, 6 (not ticked) and 7 (needs 4: it calls hooks.example.org)"}. The write still has to load, or nothing is written.</span></div>` : ""}
-    ${w ? alert("Some changes widen what this automation may do.", "Each is off until you tick it, one tick for each. An unticked change is left out of what is written; it is never applied silently, and no tick is remembered for next time.", "warn") : ""}
-    <div class="stack"><div><b>Suggestions</b> <span class="muted">· noticed, not asked for. Never part of the diff above. Tick one and Hangar proposes it as its own change next.</span></div>
+    <div id="summary" class="apply-sum">${ic("info")}<span><b>${summary[0]}</b> ${summary[1]} The write still has to load, or nothing is written.</span></div>
+    ${alert("Some changes widen what this automation may do.", "Each is off until you tick it, one tick for each. An unticked change is left out of what is written; it is never applied silently, and no tick is remembered for next time.", "warn")}
+    <div class="stack"><div><b>Suggestions</b> <span class="muted">· noticed, not asked for. Never part of the diff above. Tick one and Hangar asks again with it added.</span></div>
       ${o.suggestions ?? html`${sugg(html`Run on weekdays at 08:30, not only Mondays`, "your last 6 re-runs came on Tuesdays; the sentence did not ask for this")}
       ${sugg(html`Add “leave out drafts older than a week” to ${mono("learned.md")}`, "your re-run note, 3 Dec")}`}
     </div>
     ${evidenceFold(o.openEvidence)}
-    <div class="muted">${o.evals ? html`Before it is applied, its <b>3 evals</b> run on the changed files (about $0.40 on Claude Code).` : html`It has <b>no evals</b>. Before it is applied, Hangar tries the change once on a recent real event: <b>[PR #377] A typed client for the REST API</b>, 2d ago. It only drafts; nothing is sent.`} Preview ${mono("a3f9…c21e")} of the files as they are now.</div>
+    <div class="muted">${o.evals ? html`Before it is applied, its <b>3 evals</b> run on the changed files (at most $0.40 on Claude Code).` : html`It has <b>no evals</b>. Before it is applied, Hangar tries the change once on a recent real event: <b>[PR #377] A typed client for the REST API</b>, 2d ago. It only drafts; nothing is sent.`} Preview ${mono("a3f9…c21e")} of the files as they are now.</div>
   </div>`;
 }
 
 function proposalDialog(o = {}) {
-  const sum = o.widen ? html`<a class="lnk apply-link" href="#widen-${o.tickedHost ? 5 : 4}">${o.tickedHost ? "3 widening, 1 ticked" : "3 widening, 0 ticked"}</a>` : "";
+  const n = o.widen === "all" ? 4 : o.widen === "setting" ? 2 : 1;
+  const sum = html`<a class="lnk apply-link" href="#widen-3">${n} widening, ${o.tickedHost ? 1 : 0} ticked</a>`;
   dialog("Change: Weekly PR digest", proposalBody(o), html`${sum}${btn("Cancel", { kind: "quiet" })}${btn("Propose again", { icon: "refresh" })}${btn(o.evals ? "Run the evals, then apply" : "Try it, then apply", { kind: "primary", icon: "check" })}`, { icon: "sparkle", wide: true });
 }
 
