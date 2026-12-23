@@ -257,6 +257,23 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .q.compact { padding: 8px 12px; margin: 6px 0 0; gap: 6px; }
 .q.compact .q-btns { justify-content: flex-start; }
 
+/* #47 First run */
+.setup { display: grid; gap: 12px; max-width: 860px; }
+/* What was found, one row each: a ring, what and why, and the state at the right. */
+.setup-row { display: grid; grid-template-columns: 20px 1fr auto; gap: 4px 12px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--line-soft); }
+.setup-row:first-child, .setup-try:first-child .setup-row { border-top: 0; }
+.setup-row .what { display: grid; gap: 2px; min-width: 0; }
+.setup-row .why, .setup-pick .why { color: var(--muted); font-size: var(--fs-sm); }
+.setup-row.off { opacity: .65; }
+/* A starter to tick, with what it does under its name. */
+.setup-pick { display: grid; gap: 2px; }
+.setup-pick .why { padding-left: 26px; }
+/* The one confirmation, and what it does, in one line. */
+.setup-go { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 4px 0 24px; }
+.setup-try { border-top: 1px solid var(--line-soft); }
+.setup-try:first-child { border-top: 0; }
+.setup-on { display: flex; gap: 8px; align-items: center; }
+
 /* #49 Today: now, since you were last here, next */
 .today { display: grid; gap: var(--gap); }
 .tl { display: grid; }
@@ -276,3 +293,35 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
   .tl-line { grid-template-columns: 20px minmax(0, 1fr); }
   .tl-when, .tl-go { grid-column: 2; text-align: left; }
 }
+/* #50 Interrupt only when it is worth it */
+.snz { display: grid; gap: 12px; }
+.snz-note { color: var(--muted); font-size: var(--fs-sm); }
+.snz-back { color: var(--info); }
+.quiet-days { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.quiet-times { display: grid; grid-template-columns: repeat(2, minmax(0, 12rem)); gap: 12px; }
+.quiet-line { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; color: var(--muted); font-size: var(--fs-sm); }
+.quiet-line b { color: var(--text-2); font-weight: 600; }
+.quiet-opt { padding: 8px 12px; border: 1px solid var(--warn); border-radius: var(--r-sm); }
+.snz-back-note { padding: 0 0 12px; }
+
+/* #71 Away mode */
+.away-banner { display: flex; align-items: center; gap: 10px; }
+.away-banner .away-btns { margin-left: auto; display: inline-flex; gap: 8px; }
+.away-form { display: grid; gap: 14px; }
+.away-lede { margin: 0; color: var(--text-2); }
+.away-opt { padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); display: grid; gap: 4px; }
+.away-deadlines { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); }
+.away-deadlines ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+.away-deadlines li { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
+.away-deadlines .when { min-width: 4.5rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.away-deadlines li.inside .when { color: var(--warn); }
+.away-flag { color: var(--warn); font-size: var(--fs-sm); }
+.away-on { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
+.away-return { border-top: 1px solid var(--line-soft); display: grid; gap: 8px; }
+.away-msgs { display: grid; gap: 8px; }
+.away-msg { display: grid; gap: 2px; padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); overflow-wrap: anywhere; }
+.away-to { color: var(--muted); font-size: var(--fs-sm); }
+.tl-when.dl { color: var(--warn); }
+.away-back { margin-bottom: 4px; }
+.away-error { color: var(--bad); }
+.away-error:empty { display: none; }
