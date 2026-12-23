@@ -757,6 +757,18 @@ impl Engine {
     /// the owner saw), and the edit is atomic, reloaded and undone if the
     /// file would not load.
     pub async fn apply_suggestion(&self, id: &str, hash: Option<&str>, dry_run: bool) -> Result<TunePreview> {
+        self.apply_suggestion_in(id, hash, dry_run, None).await
+    }
+
+    /// [`Engine::apply_suggestion`], optionally as one fix of a Fix all safe batch (#74): the caller then holds the edits
+    /// lock (it checked the previewed hash inside it), and the audit entry says which batch it was one of.
+    pub(crate) async fn apply_suggestion_in(
+        &self,
+        id: &str,
+        hash: Option<&str>,
+        dry_run: bool,
+        batch: Option<&crate::fixall::BatchNote>,
+    ) -> Result<TunePreview> {
         let s = self.suggestion(id).await?.suggestion;
         if s.status != SuggestionStatus::Pending {
             return Err(EngineError::Conflict(format!("this suggestion is {}", s.status)));
@@ -797,7 +809,11 @@ impl Engine {
         } else {
             "this schedule"
         };
-        let written = self.edit_definition(&path, |t| rewrite_facet(&s, t, &from, &to, &rel), what).await;
+        let written = if batch.is_some() {
+            self.edit_definition_held(&path, |t| rewrite_facet(&s, t, &from, &to, &rel), what)
+        } else {
+            self.edit_definition(&path, |t| rewrite_facet(&s, t, &from, &to, &rel), what).await
+        };
         if let Err(e) = written {
             self.inner.store.transition_suggestion(id, SuggestionStatus::Applying, SuggestionStatus::Pending, Some(e.to_string())).await?;
             self.inner.bus.publish("suggestion", Some(id));
@@ -808,7 +824,10 @@ impl Engine {
             "me",
             "definition.tuned",
             format!("suggestion:{id}"),
-            json!({ "automation": s.automation_id, "facet": s.facet, "file": rel, "from": s.from, "to": s.to, "evidence": s.evidence }),
+            crate::fixall::with_batch(
+                json!({ "automation": s.automation_id, "facet": s.facet, "file": rel, "from": s.from, "to": s.to, "evidence": s.evidence }),
+                batch,
+            ),
         )
         .await;
         if let Some(action) = crate::autopilot::action_of(&s) {
@@ -839,6 +858,11 @@ impl<S: crate::Scope> Engine<S> {
 impl Engine {
     /// Put the old schedule back, if the file still holds the one Hangar wrote.
     pub async fn undo_suggestion(&self, id: &str) -> Result<Suggestion> {
+        self.undo_suggestion_in(id, false).await
+    }
+
+    /// [`Engine::undo_suggestion`]; `held`: the caller holds the edits lock (Fix all safe's Undo, #74).
+    pub(crate) async fn undo_suggestion_in(&self, id: &str, held: bool) -> Result<Suggestion> {
         let s = self.inner.store.get_suggestion(id).await?;
         if s.status != SuggestionStatus::Applied {
             return Err(EngineError::Conflict(format!("only an applied change can be undone; this one is {}", s.status)));
@@ -860,7 +884,11 @@ impl Engine {
         } else {
             "the old schedule"
         };
-        self.edit_definition(&path, |t| rewrite_facet(&s, t, &s.to, &s.from, &rel), what).await?;
+        if held {
+            self.edit_definition_held(&path, |t| rewrite_facet(&s, t, &s.to, &s.from, &rel), what)?;
+        } else {
+            self.edit_definition(&path, |t| rewrite_facet(&s, t, &s.to, &s.from, &rel), what).await?;
+        }
         if !self
             .inner
             .store

@@ -49,6 +49,7 @@ pub mod error;
 pub mod evals;
 pub mod example;
 pub mod fix;
+pub mod fixall;
 pub mod friction;
 pub mod gaps;
 pub mod health;

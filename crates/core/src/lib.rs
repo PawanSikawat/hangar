@@ -32,6 +32,7 @@ pub mod enums;
 pub mod eval;
 pub mod example;
 pub mod exposed;
+pub mod fixall;
 pub mod friction;
 pub mod hangar_tool;
 pub mod history;

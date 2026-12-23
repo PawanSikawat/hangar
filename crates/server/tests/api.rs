@@ -1625,6 +1625,44 @@ fn enc(s: &str) -> String {
 }
 
 #[tokio::test]
+async fn fix_all_safe_is_previewed_applied_and_undone_through_the_api() {
+    let a = app();
+    let colon = "automations/colon/automation.yaml";
+    write(a._home.path(), colon, "name: Colon: here\n");
+    a.engine.reload();
+    // The list is a read: it writes nothing. What Hangar cannot fix alone stays out, with why.
+    let list = a.get("/api/health/fix-all").await;
+    assert_eq!(
+        list["fixes"].as_array().expect("fixes").iter().map(|f| f["id"].clone()).collect::<Vec<_>>(),
+        [json!(format!("definition:{colon}"))]
+    );
+    let broken = list["left_out"]
+        .as_array()
+        .expect("left out")
+        .iter()
+        .find(|l| l["what"].as_str().is_some_and(|w| w.contains("broken")))
+        .expect("broken");
+    assert_eq!((broken["tag"].clone(), broken["kind"].clone()), (json!("Needs an AI tool"), json!("needs_tool")));
+    assert_eq!(std::fs::read_to_string(a._home.path().join(colon)).expect("read"), "name: Colon: here\n");
+    let (s, preview) = a.send("POST", "/api/health/fix-all/preview", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(preview["fixes"][0]["diff"][1], json!(["-", "name: Colon: here"]));
+    // A confirm that names nothing, or twice, applies nothing.
+    assert_eq!(a.send("POST", "/api/health/fix-all/apply", Some(json!({ "fixes": [] }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let fix = &preview["fixes"][0];
+    let (s, done) = a.send("POST", "/api/health/fix-all/apply", Some(json!({ "fixes": [{ "id": fix["id"], "hash": fix["hash"] }] }))).await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    assert_eq!((done["applied"].clone(), done["refused"].clone()), (json!(1), json!(0)));
+    assert_eq!(std::fs::read_to_string(a._home.path().join(colon)).expect("read"), "name: \"Colon: here\"\n");
+    assert_eq!(a.get("/api/health/fix-all").await["last"]["batch"], done["batch"]);
+    let (s, undone) = a.send("POST", "/api/health/fix-all/undo", Some(json!({ "batch": done["batch"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{undone}");
+    assert_eq!((undone["undone"].clone(), undone["kept"].clone()), (json!(1), json!(0)));
+    assert_eq!(std::fs::read_to_string(a._home.path().join(colon)).expect("read"), "name: Colon: here\n", "exact");
+    assert_eq!(a.send("POST", "/api/health/fix-all/undo", Some(json!({ "batch": "nope" }))).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_broken_definition_is_fixed_through_the_api() {
     let a = app();
     write(a._home.path(), "automations/colon/automation.yaml", "name: Colon: here\n");

@@ -103,7 +103,7 @@ fn fix_flow(file: &str, key: &str) -> String {
     format!("fix-{}", &sha(&format!("{file}\0{key}"))[..16])
 }
 
-fn sha(text: &str) -> String {
+pub(crate) fn sha(text: &str) -> String {
     sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -187,7 +187,7 @@ impl Drop for Asking<'_> {
 /// it: the clicked problem is still there, something of the file that loaded
 /// before no longer does, or `hangar.yaml` has a problem left (a broken
 /// settings file falls back to defaults). `None` keeps it.
-fn put_back_reason(kind: FileKind, file: &str, key: &str, before: &Registry, after: &Registry) -> Option<String> {
+pub(crate) fn put_back_reason(kind: FileKind, file: &str, key: &str, before: &Registry, after: &Registry) -> Option<String> {
     if after.problems.iter().any(|q| deffix::problem_key(q) == key) {
         return Some("the problem would still be there".into());
     }
@@ -232,7 +232,7 @@ impl<S: crate::Scope> Engine<S> {
     /// The problem `key` of `file`, and the file's path and kind. Refused for
     /// a problem that is gone or changed, for a folder, a symlink, or a file
     /// outside the home.
-    fn fix_target(&self, file: &str, key: &str) -> Result<(PathBuf, FileKind, Problem)> {
+    pub(crate) fn fix_target(&self, file: &str, key: &str) -> Result<(PathBuf, FileKind, Problem)> {
         let reg = self.registry();
         let p = reg
             .problems

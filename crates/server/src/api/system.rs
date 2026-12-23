@@ -289,6 +289,39 @@ pub struct FixApply {
     fix_id: Option<String>,
 }
 
+/// Fix all safe (#74): what it would apply now, and what stays out. Reads only.
+pub async fn fix_all(State(e): State<Engine>) -> ApiResult<hangar_engine::fixall::SafeFixes> {
+    Ok(Json(e.safe_fixes().await?))
+}
+
+/// The same list, as the preview the owner confirms (the opening is counted for the friction log).
+pub async fn fix_all_preview(State(e): State<Engine>) -> ApiResult<hangar_engine::fixall::SafeFixes> {
+    Ok(Json(e.safe_fixes_preview().await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FixAllApply {
+    fixes: Vec<hangar_engine::fixall::Pick>,
+}
+
+/// Apply the fixes the owner confirmed, each on its own: one that is stale or would not load writes nothing.
+pub async fn fix_all_apply(State(e): State<Engine>, Json(b): Json<FixAllApply>) -> ApiResult<hangar_engine::fixall::Applied> {
+    Ok(Json(e.apply_safe_fixes(&b.fixes).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FixAllUndo {
+    batch: String,
+    /// One fix of the batch, or all of it.
+    #[serde(default)]
+    fix: Option<String>,
+}
+
+/// Undo a Fix all safe batch (or one fix of it): each file goes back exactly, only while it is as the fix left it.
+pub async fn fix_all_undo(State(e): State<Engine>, Json(b): Json<FixAllUndo>) -> ApiResult<hangar_engine::fixall::Undone> {
+    Ok(Json(e.undo_safe_fixes(&b.batch, b.fix.as_deref()).await?))
+}
+
 /// Apply the previewed fix; kept only if the problem goes and nothing else breaks.
 pub async fn fix_apply(State(e): State<Engine>, Json(b): Json<FixApply>) -> ApiResult<hangar_engine::fix::FixView> {
     Ok(Json(e.apply_fix(&b.file, &b.key, &b.hash, b.fix_id.as_deref()).await?))

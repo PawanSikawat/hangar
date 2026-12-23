@@ -108,6 +108,22 @@ fn each_change_in_words_with_text_cut() {
     assert_eq!(w("definition.agent_changed", json!({ "agent": "codex" })), "AI tool: codex");
     assert_eq!(w("definition.fixed", json!({ "fixes": ["quote the value on line 9"] })), "Fixed: quote the value on line 9");
     assert_eq!(w("definition.fixed", json!({ "fixes": [], "source": "Claude Code" })), "Fixed with Claude Code's suggestion");
+    assert_eq!(
+        w("definition.fixed", json!({ "fixes": ["quote the value on line 9"], "batch": "b", "batch_n": 2, "batch_of": 4 })),
+        "Fixed: quote the value on line 9 · 2 of 4 in one Fix all safe"
+    );
+    assert_eq!(
+        w(
+            "definition.tuned",
+            json!({ "facet": "capabilities.connectors.github", "from": "write", "to": "read", "batch_n": 1, "batch_of": 3 })
+        ),
+        "Connector level: github: write → read · 1 of 3 in one Fix all safe"
+    );
+    assert_eq!(
+        w("definition.fix_undone", json!({ "fixes": ["quote the value on line 9"] })),
+        "Fix undone: quote the value on line 9; the file is as before"
+    );
+    assert!(SHOWN.contains(&"definition.fix_undone"));
     assert_eq!(w("definition.tagged", json!({ "tags": ["lumen", "team"] })), "Tags set: lumen, team");
     assert_eq!(w("definition.described", json!({})), "Description written by Hangar");
     assert_eq!(w("definition.other", json!({})), "other");

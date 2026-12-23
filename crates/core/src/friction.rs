@@ -127,6 +127,11 @@ str_enum! {
         FixApplied => "fix.applied",
         FixCancelled => "fix.cancelled",
         FixHandEdit => "fix.hand_edit",
+        /// The Fix all safe preview was opened on Health (#74).
+        FixAllOpened => "fixall.opened",
+        /// A Fix all safe batch was applied (#74): `count` how many fixes went in, `flag` whether every one the preview
+        /// showed did.
+        FixAllApplied => "fixall.applied",
         /// The Change… box was opened on an automation (#83): `entity` is the flow's id, which the other steps share.
         ChangeOpened => "change.opened",
         /// A change was proposed (#83): `entity` the flow, `count` how many of its changes widen what the automation may do.
@@ -503,6 +508,7 @@ fn is_action(k: Kind) -> bool {
             | Kind::DraftDecided
             | Kind::QuestionResolved
             | Kind::FixApplied
+            | Kind::FixAllApplied
             | Kind::ChangeApplied
             | Kind::HoldReleased
             | Kind::SuggestionAccepted
@@ -1116,6 +1122,16 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         abandoned,
         tally("setup.fix_opened", "Setup and creation", "Fix… opened", count_of(Kind::FixOpened), None),
         tally("setup.fix_applied", "Setup and creation", "Fix… applied", count_of(Kind::FixApplied), Some(count_of(Kind::FixOpened))),
+        tally("fixall.opened", "Fix all safe", "Fix all safe opened", count_of(Kind::FixAllOpened), None),
+        tally("fixall.applied", "Fix all safe", "Fix all safe applied", count_of(Kind::FixAllApplied), Some(count_of(Kind::FixAllOpened))),
+        tally(
+            "fixall.whole",
+            "Fix all safe",
+            "Fix all safe applied whole",
+            of_kind(Kind::FixAllApplied).filter(|e| e.flag == Some(true)).count(),
+            Some(count_of(Kind::FixAllApplied)),
+        ),
+        tally("fixall.fixes", "Fix all safe", "Fixes applied together", change_sum(Kind::FixAllApplied), None),
         tally("change.opened", "Change…", "Change… opened", count_of(Kind::ChangeOpened), None),
         tally("change.applied", "Change…", "Change… applied", count_of(Kind::ChangeApplied), Some(count_of(Kind::ChangeOpened))),
         tally(
@@ -1890,6 +1906,25 @@ mod tests {
         assert_eq!(t("change.refused").n, 1);
         assert!(!Kind::ChangeApplied.from_page() && !Kind::ChangeProposed.from_page() && !Kind::ChangeRefused.from_page());
         assert!(Kind::ChangeOpened.from_page(), "only the opening is the page's to say");
+    }
+
+    #[test]
+    fn fix_all_safe_is_counted_by_openings_batches_whole_ones_and_fixes() {
+        let applied = |h: i64, count: u32, whole: bool| {
+            let mut e = ev(Kind::FixAllApplied, h);
+            e.count = Some(count);
+            e.flag = Some(whole);
+            e
+        };
+        let evs =
+            [ev(Kind::FixAllOpened, 0), ev(Kind::FixAllOpened, 1), ev(Kind::FixAllOpened, 2), applied(3, 4, true), applied(4, 2, false)];
+        let s = summarise(&evs, at(5));
+        let t = |k: &str| tally_of(&s, k);
+        assert_eq!((t("fixall.opened").n, t("fixall.applied").n, t("fixall.applied").of), (3, 2, Some(3)));
+        assert_eq!((t("fixall.whole").n, t("fixall.whole").of), (1, Some(2)));
+        assert_eq!(t("fixall.fixes").n, 6);
+        assert!(!Kind::FixAllOpened.from_page() && !Kind::FixAllApplied.from_page(), "only Hangar says it, never the page");
+        assert_eq!(Kind::FixAllOpened.as_str(), "fixall.opened");
     }
 
     #[test]

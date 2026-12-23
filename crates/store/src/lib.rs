@@ -13,6 +13,7 @@ mod audit;
 mod autopilot;
 mod autoretry;
 mod away;
+mod batch_fixes;
 mod cases;
 mod changes;
 mod codec;
@@ -45,6 +46,7 @@ pub use alerts::{AlertRow, ChannelStatus, Delivery, DigestOutcome, DigestState, 
 pub use audit::{AuditFilter, ChainCheck};
 pub use autoretry::{AutoRetryRow, DROPPED as RETRY_DROPPED, PENDING as RETRY_PENDING, STARTED as RETRY_STARTED};
 pub use away::Return as AwayReturn;
+pub use batch_fixes::BatchFix;
 pub use cases::CaseFilter;
 pub use changes::{ChangeFile, ChangeRecord};
 pub use derived::{Derived, DerivedStore};

@@ -37,7 +37,7 @@ pub const SENTENCE_ID: &str = "S";
 const PROSE_RUN: usize = 30;
 
 mod widen;
-pub use widen::widening;
+pub use widen::{by_hand_only, widening};
 
 /// Where a piece of evidence comes from, in the order the model is given it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

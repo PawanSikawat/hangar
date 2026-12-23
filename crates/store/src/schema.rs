@@ -742,6 +742,28 @@ const MIGRATIONS: &[&str] = &[
     -- How a draft was decided in a chat when it was not a button: `reply` (#80, #85). NULL for a button.
     ALTER TABLE remote_offers ADD COLUMN decided_by TEXT;
     "#,
+    // 48: Fix all safe (#74). One row per fix a batch applied: a definition fix keeps the exact text before and after (Undo
+    // puts exactly that back, only while the file is as the fix left it), a connector level the suggestion it applied.
+    r#"
+    CREATE TABLE batch_fixes (
+        id            TEXT PRIMARY KEY,
+        batch         TEXT NOT NULL,
+        seq           INTEGER NOT NULL,
+        kind          TEXT NOT NULL CHECK (kind IN ('definition', 'level', 'reindex')),
+        subject       TEXT NOT NULL,
+        file          TEXT,
+        words         TEXT NOT NULL,
+        suggestion_id TEXT,
+        before_text   TEXT,
+        after_text    TEXT,
+        after_hash    TEXT,
+        state         TEXT NOT NULL CHECK (state IN ('applied', 'reverted')),
+        applied_at    TEXT NOT NULL,
+        reverted_at   TEXT
+    );
+    CREATE INDEX batch_fixes_batch ON batch_fixes (batch, seq);
+    CREATE INDEX batch_fixes_open ON batch_fixes (state, applied_at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

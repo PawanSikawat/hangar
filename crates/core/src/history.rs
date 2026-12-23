@@ -23,6 +23,7 @@ pub const SHOWN: &[&str] = &[
     "definition.limit_raised",
     "definition.agent_changed",
     "definition.fixed",
+    "definition.fix_undone",
     "definition.tagged",
     "definition.described",
     "change.applied",
@@ -186,7 +187,7 @@ pub fn words(e: &AuditEntry) -> String {
         "change.reverted" => return format!("Change undone: “{}”; the files are as before", s("sentence")),
         _ => {}
     }
-    match e.action.trim_start_matches(ACTION_PREFIX) {
+    let base = match e.action.trim_start_matches(ACTION_PREFIX) {
         "evolved" => format!("Rule added: {}", s("rule")),
         "reverted" => format!("Rule reverted: {}", s("rule")),
         "tuned" if text(d, "facet") == Some("analyse.skip") => format!("Hangar stops suggesting: {}", words_list(d)),
@@ -213,9 +214,15 @@ pub fn words(e: &AuditEntry) -> String {
                 d.get("fixes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(cut).collect();
             if fixes.is_empty() { format!("Fixed with {}'s suggestion", s("source")) } else { format!("Fixed: {}", fixes.join(", then ")) }
         }
+        "fix_undone" => format!("Fix undone: {}; the file is as before", words_list_of(d, "fixes")),
         "tagged" => format!("Tags set: {}", words_list_of(d, "tags")),
         "described" => "Description written by Hangar".into(),
         other => cut(other),
+    };
+    // One of a Fix all safe batch (#74): each fix keeps its own row, and says which batch it was one of.
+    match (d.get("batch_n").and_then(Value::as_u64), d.get("batch_of").and_then(Value::as_u64)) {
+        (Some(n), Some(of)) => format!("{base} · {n} of {of} in one Fix all safe"),
+        _ => base,
     }
 }
 
