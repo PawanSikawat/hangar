@@ -2538,10 +2538,10 @@ await step("inbox-suggestion-routine", async () => {
     await expect(() => toastHas("Scheduled weekdays at 09:00"), "scheduled");
     if (!readFileSync(file, "utf8").includes('trigger: { type: schedule, cron: "0 9 * * 1-5", catch_up: skip }')) throw new Error("the schedule line is in automation.yaml");
     await go("#/automations/docs-links");
-    await b.until("document.querySelector('[data-undo]')", 8000);
+    await b.until(`document.querySelector('[data-undo="${x.id}"]')`, 8000);
     await expect(() => b.eval("document.getElementById('settings-card').textContent.includes('replaces “started by hand”') && document.getElementById('settings-card').textContent.includes('next run')"), "the applied row, with when it runs next");
     await shoot("automations-routine-applied");
-    await b.click("[data-undo]");
+    await b.click(`[data-undo="${x.id}"]`);
     await expect(() => toastHas("is started by hand again"), "undone");
     if (readFileSync(file, "utf8") !== before) throw new Error("undo puts the file back exactly");
     await go(`#/inbox/${x.id}`);
