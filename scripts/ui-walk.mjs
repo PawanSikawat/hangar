@@ -2198,7 +2198,7 @@ await step("alerts-desktop-decide", async () => {
   await go("#/alerts");
   await b.until("document.getElementById('channel-macos')", 8000);
   const off = await api("GET", "/alerts/settings");
-  await expect(() => b.eval("!document.getElementById('channel-macos').textContent.includes('Approve from notifications')"), "notifications are off in this home: no switch is drawn");
+  await expect(() => b.eval("(() => { const c = document.getElementById('channel-macos'); return !c.querySelector('[data-decide]') && c.textContent.includes('Approve from notifications: not available.') && c.textContent.includes('notifications: false'); })()"), "notifications are off in this home: no switch, and the card says why");
   await api("PUT", "/alerts/macos/decide", { on: true }).then(() => { throw new Error("turned on with notifications off"); }, (e) => { if (!/notifications: false/.test(String(e.message))) throw e; });
   const states = {
     "alerts-desktop-decide-off": [{ on: false, state: "available", detail: "your notification server offers buttons", last_press: null }, "off. Decide a draft with buttons on the notification itself"],
