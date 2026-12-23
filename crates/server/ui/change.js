@@ -10,7 +10,7 @@ import { api, post } from "./api.js";
 import { record } from "./friction.js";
 import { html, v, btn, alert, pill, tbl, check, field, diff, ic, raw, grid, kv } from "./components.js";
 import { dialog, toast, ago } from "./page.js";
-import { select, summaryLine, wideningLink, firstUnticked, costLine, againLabel, anywayOffered } from "./change-select.js";
+import { select, summaryLine, wideningLink, firstUnticked, costLine, againLabel, anywayOffered, refusalPlan } from "./change-select.js";
 
 const mono = (t) => html`<span class="mono">${t}</span>`;
 const flowId = () => `chg-${[...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
@@ -257,21 +257,22 @@ async function undo(id, stillHere, done) {
   if (stillHere()) done?.();
 }
 
-/** A refusal, with its reason from the server's kind: the files changed (which, and the hashes), the result would not load, or anything else. */
+/** A refusal, with its reason from the server's kind (see `refusalPlan`): the files changed (which, and the hashes), the
+ *  result would not load, some files could not be put back, or anything else. */
 async function refused(a, p, ticked, flow, done, stillHere, e) {
-  const stale = e.kind === "stale";
-  const noLoad = e.kind === "no_load";
+  const plan = refusalPlan(e.kind);
   const sel = select(p.changes, ticked);
   const named = e.message.split(" changed after")[0];
-  const [title, text] = stale ? ["The files changed after this preview, so nothing was applied.", html`${named}: the proposal was made against the first, and the file is now the second. Nothing was written.`]
-    : noLoad ? [e.message.replace(/\.? ?Nothing was written\.?$/, "").replace(/, so nothing was written$/, "") + ", so nothing was written.", "The files on disk are exactly as before. No audit entry, no History row."]
+  const [title, text] = e.kind === "stale" ? ["The files changed after this preview, so nothing was applied.", html`${named}: the proposal was made against the first, and the file is now the second. Nothing was written.`]
+    : e.kind === "no_load" ? [e.message.replace(/\.? ?Nothing was written\.?$/, "").replace(/, so nothing was written$/, "") + ", so nothing was written.", "The files on disk are exactly as before. No audit entry, no History row."]
+    : e.kind === "stuck" ? ["The change was not completed, and some files could not be put back.", e.message]
     : ["Not applied.", e.message];
   const d = await dialog(`Change: ${p.name}`, html`<div class="stack">
-    ${alert(title, text, noLoad ? "bad" : "warn")}
-    ${stale ? html`<div class="muted">Propose again to base the change on the files as they are now. Your sentence is kept.</div>` : ""}
-    ${noLoad ? html`${p.changes.filter((c) => sel.included.includes(c.id)).map((c) => changeCard(c, ticked, null, true))}<div class="muted">Propose again with a sentence that names something that exists, or add it first (an action under Actions).</div>` : ""}
+    ${alert(title, text, plan.tone)}
+    ${plan.again && e.kind === "stale" ? html`<div class="muted">Propose again to base the change on the files as they are now. Your sentence is kept.</div>` : ""}
+    ${plan.cards ? html`${p.changes.filter((c) => sel.included.includes(c.id)).map((c) => changeCard(c, ticked, null, true))}<div class="muted">Propose again with a sentence that names something that exists, or add it first (an action under Actions).</div>` : ""}
     ${echo(p.sentence)}</div>`,
-    html`${cancel()}${noLoad ? btn("Actions", { icon: "send", href: "#/actions", data: { act: "no" } }) : ""}${stale || noLoad ? btn("Propose again", { kind: "primary", icon: "refresh", data: { act: "again" } }) : btn("Back to the change", { kind: "quiet", data: { act: "back" } })}`, { icon: "sparkle", wide: true });
+    html`${cancel()}${plan.cards ? btn("Actions", { icon: "send", href: "#/actions", data: { act: "no" } }) : ""}${plan.again ? btn("Propose again", { kind: "primary", icon: "refresh", data: { act: "again" } }) : plan.back ? btn("Back to the change", { kind: "quiet", data: { act: "back" } }) : ""}`, { icon: "sparkle", wide: true });
   if (!stillHere()) return;
   if (d?.act === "again") {
     const w = working(`Change: ${p.name}`, html`<div class="stack">${alert(`Asking ${p.tool} again…`, "Up to 3 minutes. Nothing is written.", "info")}${echo(p.sentence)}</div>`);

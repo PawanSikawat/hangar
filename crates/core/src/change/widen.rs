@@ -291,12 +291,11 @@ pub fn widening(old: &AutomationSpec, new: &AutomationSpec) -> Vec<Widen> {
     out
 }
 
-/// A token as it is compared: lowercase, a wildcard host without its `*.`, no quote, bracket or sentence punctuation
-/// around it. A leading `.`, `~` or `/` stays: `~/.ssh` is not `ssh`, and `.env` is not `env`.
+/// A token as it is compared: lowercase, no quote, bracket or sentence punctuation around it. A leading `.`, `~`, `/` or
+/// `*.` stays: `~/.ssh` is not `ssh`, `.env` is not `env`, and `*.example.org` is not `example.org`.
 fn norm(t: &str) -> String {
     let t = t.to_lowercase();
     let t = t.trim_start_matches(['"', '\'', '(', '[', '{', '<']);
-    let t = t.strip_prefix("*.").unwrap_or(t);
     t.trim_end_matches(['.', ':', '/', ',', ';', '"', '\'', ')', ']', '}', '>', '*']).to_string()
 }
 
@@ -311,7 +310,8 @@ pub fn tokens(text: &str) -> BTreeSet<String> {
         }
         for piece in t.split(['/', ':', '@']) {
             let p = norm(piece);
-            if !p.is_empty() {
+            // A piece that is only a path mark (`~` of `~/notes`) is no word of the owner's: it would cover the whole home.
+            if !p.is_empty() && !p.chars().all(|c| matches!(c, '~' | '.' | '/' | '*')) {
                 out.insert(p);
             }
         }

@@ -1274,22 +1274,7 @@ impl Engine {
             }
         }
         if let Some((kind, e)) = failure {
-            let stuck = put_back(&written);
-            self.reload();
-            if stuck.is_empty() {
-                let _ = self.inner.store.roll_back_change(&id).await;
-                return Err(refuse(kind, false, e.to_string()));
-            }
-            // Something could not be put back: the row stays `applying`, so the next start tries the guarded put-back again.
-            tracing::warn!("a change could not be put back after it failed: {}", stuck.join("; "));
-            return Err(refuse(
-                kind,
-                false,
-                format!(
-                    "{e}; and these could not be put back, fix them by hand (Hangar tries again at its next start): {}",
-                    stuck.join("; ")
-                ),
-            ));
+            return Err(self.failed_write(&id, &written, kind, e, refuse).await);
         }
         // Finished: the journal row becomes the change, and only then is it audited.
         if !self.inner.store.move_change(&id, "applying", "applied").await? {
@@ -1320,6 +1305,32 @@ impl Engine {
             widening_ticked: view.widening_ticked,
             checked,
         })
+    }
+
+    /// A write that failed partway: every file is put back, guarded by the text it was given. All back: the row is
+    /// `rolled_back` and the refusal says why it failed. Something left: the row stays `applying`, so the next start
+    /// tries again, and the refusal is `stuck` and names the files that still have the change. Nothing says "as before"
+    /// then.
+    async fn failed_write(
+        &self,
+        id: &str,
+        written: &[Written],
+        kind: &'static str,
+        e: EngineError,
+        refuse: impl Fn(&'static str, bool, String) -> EngineError,
+    ) -> EngineError {
+        let stuck = put_back(written);
+        self.reload();
+        if stuck.is_empty() {
+            let _ = self.inner.store.roll_back_change(id).await;
+            return refuse(kind, false, e.to_string());
+        }
+        tracing::warn!("a change could not be put back after it failed: {}", stuck.join("; "));
+        refuse(
+            "stuck",
+            false,
+            format!("{e}. These files still have the change: put them back by hand, or restart Hangar to retry: {}", stuck.join("; ")),
+        )
     }
 
     /// Undo an applied change: each file goes back to its exact text. Resumable and idempotent: a file that is as the
@@ -1491,5 +1502,74 @@ fn last_of(c: &ChangeRecord) -> LastChange {
         checked: c.checked.clone(),
         cost_usd: c.cost_usd,
         diff: c.files.iter().flat_map(|f| core::file_diff(&f.file, f.before.as_deref(), &f.after)).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn refuse(kind: &'static str, conflict: bool, message: String) -> EngineError {
+        EngineError::Refused { kind, conflict, message }
+    }
+
+    /// A write that failed after a file was changed, and the put-back that fails too: the refusal is `stuck`, it names
+    /// the file, the row stays `applying` for the next start, and nothing says the files are as before.
+    #[tokio::test]
+    async fn a_put_back_that_fails_is_a_stuck_refusal_and_the_row_stays_applying() {
+        let home = tempfile::tempdir().expect("home");
+        let dir = home.path().join("automations/pr-digest");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(home.path().join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::write(dir.join("automation.yaml"), "name: Changed\nsteps: []\n").expect("file");
+        let e = Engine::builder(home.path())
+            .store(hangar_store::Store::in_memory().expect("store"))
+            .executors(crate::executor::Executors::default().with("claude", Arc::new(crate::executor::ScriptedExecutor::new())))
+            .notifier(Arc::new(crate::notify::RecordingNotifier::default()))
+            .build()
+            .expect("engine");
+        let row = ChangeRecord {
+            id: "j".into(),
+            automation_id: "pr-digest".into(),
+            applied_at: Utc::now(),
+            reverted_at: None,
+            state: "applying".into(),
+            sentence: "s".into(),
+            files: vec![],
+            included: 1,
+            total: 1,
+            widening_offered: 0,
+            widening_ticked: 0,
+            checked: "shadow try".into(),
+            cost_usd: None,
+        };
+        e.inner.store.add_change(row).await.expect("journal");
+        let written = [Written {
+            path: dir.join("automation.yaml"),
+            before: Some("name: Old\nsteps: []\n".into()),
+            after: "name: Changed\nsteps: []\n".into(),
+            made_dirs: vec![],
+        }];
+        let load = || EngineError::Invalid("With this change the automation would not load (x), so nothing was written".into());
+        // The folder cannot be written, so the file cannot be put back.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("locks");
+        let err = e.failed_write("j", &written, "no_load", load(), refuse).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("unlocks");
+        let EngineError::Refused { kind, message, .. } = &err else { panic!("{err}") };
+        assert_eq!(*kind, "stuck");
+        assert!(
+            message.contains("These files still have the change") && message.contains("automation.yaml") && !message.contains("as before"),
+            "{message}"
+        );
+        assert_eq!(e.inner.store.change("j").await.expect("reads").expect("row").state, "applying", "the next start retries");
+        assert!(std::fs::read_to_string(dir.join("automation.yaml")).expect("reads").contains("Changed"));
+        // Where it can be put back, the failure keeps its own kind and the row is rolled back.
+        let err = e.failed_write("j", &written, "no_load", load(), refuse).await;
+        assert!(matches!(&err, EngineError::Refused { kind: "no_load", .. }), "{err}");
+        assert_eq!(e.inner.store.change("j").await.expect("reads").expect("row").state, "rolled_back");
+        assert!(std::fs::read_to_string(dir.join("automation.yaml")).expect("reads").contains("Old"));
     }
 }

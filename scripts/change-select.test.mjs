@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { select, summaryLine, wideningLink, firstUnticked, costLine, againLabel, anywayOffered } from "../crates/server/ui/change-select.js";
+import { select, summaryLine, wideningLink, firstUnticked, costLine, againLabel, anywayOffered, refusalPlan } from "../crates/server/ui/change-select.js";
 
 const c = (id, widening = [], depends_on = []) => ({ id, widening: widening.map((w) => ({ words: w })), depends_on });
 const changes = [c("1"), c("2"), c("3", ["a host"]), c("4", ["a level"]), c("5", ["auto"]), c("6", [], ["3"]), c("7", [], ["9"])];
@@ -44,4 +44,13 @@ test("Apply anyway is offered only for a failed try with no widening change in",
   assert.equal(anywayOffered({ anyway: true, passed: false }, { widening_ticked: 1 }), false);
   assert.equal(anywayOffered({ anyway: true, passed: true }, { widening_ticked: 0 }), false);
   assert.equal(anywayOffered({ anyway: false, passed: false }, { widening_ticked: 0 }), false);
+});
+
+test("a refusal that left files changed never says they are as before and never offers to propose again", () => {
+  const stuck = refusalPlan("stuck");
+  assert.deepEqual([stuck.tone, stuck.asBefore, stuck.again, stuck.back, stuck.files], ["bad", false, false, false, true]);
+  const noLoad = refusalPlan("no_load");
+  assert.deepEqual([noLoad.tone, noLoad.asBefore, noLoad.again, noLoad.cards], ["bad", true, true, true]);
+  assert.deepEqual([refusalPlan("stale").again, refusalPlan("stale").asBefore], [true, false]);
+  for (const other of ["verify", "untried", "widening", "io", null, undefined]) assert.deepEqual([refusalPlan(other).back, refusalPlan(other).again], [true, false], String(other));
 });

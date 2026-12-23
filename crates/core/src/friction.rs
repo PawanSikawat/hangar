@@ -1124,6 +1124,7 @@ pub fn summarise(events: &[Event], now: DateTime<Utc>) -> Summary {
         tally("change.refused", "Change…", "Changes refused", count_of(Kind::ChangeRefused), None),
         tally("change.refused_stale", "Change…", "Changes refused: the files changed", refused_for("stale"), None),
         tally("change.refused_no_load", "Change…", "Changes refused: would not load", refused_for("no_load"), None),
+        tally("change.refused_stuck", "Change…", "Changes refused: files that could not be put back", refused_for("stuck"), None),
         tally("change.refused_verify", "Change…", "Changes refused: the ticks leave nothing it may write", refused_for("verify"), None),
         tally("setup.hand_edits", "Setup and creation", "Problems that needed a hand edit", count_of(Kind::FixHandEdit), None),
         tally("trust.offered", "Trust", "Suggestions offered", sug(Kind::SuggestionOffered), None),
@@ -1871,9 +1872,13 @@ mod tests {
             e.element = Some(tag(why));
             e
         };
-        let s = summarise(&[refused("stale"), refused("stale"), refused("no_load"), refused("verify"), refused("widening")], at(1));
+        let s = summarise(
+            &[refused("stale"), refused("stale"), refused("no_load"), refused("verify"), refused("stuck"), refused("widening")],
+            at(1),
+        );
         let t = |k: &str| tally_of(&s, k).n;
-        assert_eq!((t("change.refused"), t("change.refused_stale"), t("change.refused_no_load"), t("change.refused_verify")), (5, 2, 1, 1));
+        assert_eq!((t("change.refused"), t("change.refused_stale"), t("change.refused_no_load"), t("change.refused_verify")), (6, 2, 1, 1));
+        assert_eq!(t("change.refused_stuck"), 1);
     }
 
     #[test]

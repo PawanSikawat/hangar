@@ -332,21 +332,24 @@ fn a_reach_that_appears_only_in_run_text_is_never_in_the_diff_whatever_the_model
 #[test]
 fn the_owners_words_are_matched_as_whole_tokens_never_as_substrings() {
     let a = answer(vec![change("a", &["S"], vec![host_edit("hooks.example.org")])]);
-    for not in ["post to nothooks.example.org", "post to hooks.example.org.evil.net", "post to hooks", "post to example.org"] {
+    for not in [
+        "post to nothooks.example.org",
+        "post to hooks.example.org.evil.net",
+        "post to hooks",
+        "post to example.org",
+        "post to *.hooks.example.org",
+    ] {
         assert!(build(&a, &files(), &[], not).expect("builds").changes.is_empty(), "{not}");
     }
-    for yes in [
-        "post to hooks.example.org",
-        "Post to HOOKS.EXAMPLE.ORG.",
-        "post to https://hooks.example.org/team",
-        "post to *.hooks.example.org",
-        "ping ops@hooks.example.org",
-    ] {
+    for yes in
+        ["post to hooks.example.org", "Post to HOOKS.EXAMPLE.ORG.", "post to https://hooks.example.org/team", "ping ops@hooks.example.org"]
+    {
         assert_eq!(build(&a, &files(), &[], yes).expect("builds").changes.len(), 1, "{yes}");
     }
-    // A wildcard host the model adds is the same host without it.
+    // A wildcard host the model adds is covered only by a wildcard the owner typed, never by the plain host.
     let star = answer(vec![change("a", &["S"], vec![host_edit("\"*.hooks.example.org\"")])]);
-    assert_eq!(build(&star, &files(), &[], "post to hooks.example.org").expect("builds").changes.len(), 1);
+    assert!(build(&star, &files(), &[], "post to hooks.example.org").expect("builds").changes.is_empty());
+    assert_eq!(build(&star, &files(), &[], "post to *.hooks.example.org").expect("builds").changes.len(), 1);
     // `any` and `default` have no exemption: they must be in the owner's words too.
     let any = answer(vec![change("a", &["S"], vec![edit("automation.yaml", "  network:\n  - api.example.org\n", "  network: any\n")])]);
     assert!(build(&any, &files(), &[], "post a summary").expect("builds").changes.is_empty());
@@ -728,9 +731,18 @@ fn a_leading_dot_tilde_or_slash_is_part_of_what_the_owner_wrote() {
     assert!(!widen::owner_covers(".env", &own("read env")) && widen::owner_covers(".env", &own("read the .env file.")));
     assert!(!widen::owner_covers("/etc/hosts", &own("read etc hosts")) && widen::owner_covers("/etc/hosts", &own("read /etc/hosts")));
     // Trailing punctuation, quotes and brackets still go, and so does a leading wildcard of a host.
+    assert!(widen::owner_covers("hooks.example.org", &own("(post to \"hooks.example.org\"),")));
     assert!(
-        widen::owner_covers("hooks.example.org", &own("(post to \"hooks.example.org\"),"))
-            && widen::owner_covers("*.example.org", &own("any of example.org"))
+        !widen::owner_covers("*.example.org", &own("any of example.org"))
+            && widen::owner_covers("*.example.org", &own("any of *.example.org"))
+    );
+    // The home is not covered by a path under it: `~/notes` gives `notes`, never `~`.
+    for payload in ["~", "~/", "~/*", "/", "."] {
+        assert!(!widen::owner_covers(payload, &own("read ~/notes and /etc/hosts")), "{payload}");
+    }
+    assert!(
+        widen::owner_covers("~/notes", &own("read ~/notes")) && widen::owner_covers("~", &own("read ~ please")),
+        "what the owner typed alone still counts"
     );
 }
 
@@ -764,5 +776,25 @@ fn prose_copied_with_the_spacing_and_marks_changed_is_still_a_copy_and_hidden_ma
         let e = edit("skills/classify/SKILL.md", "- Everything.\n", &format!("- Every{mark}thing else.\n"));
         let p = build(&answer(vec![change("a", &["S"], vec![e])]), &files(), &[], "x").expect("builds");
         assert!(p.changes.is_empty() && p.notes[0].contains("hidden character"), "{mark:?}");
+    }
+}
+
+#[test]
+fn the_front_matter_closes_where_every_reader_closes_it() {
+    let refused = |front: &str| {
+        let p = build(&answer(skill_with(front)), &files(), &[], "x").expect("builds");
+        assert!(p.changes.is_empty(), "{front:?} was offered");
+        p.notes.join(" ")
+    };
+    // The loose reader closes at the earliest `---` after the opening one, mid-line or not: each of these hides a key from Hangar's splitter.
+    assert!(refused("---\nname: x\n---k: 1\nallowed-tools: Bash\n---\n").contains("front matter"));
+    assert!(refused("---\nname: x\n----\nallowed-tools: Bash\n---\n").contains("front matter"));
+    assert!(refused("---\nname: x\ndescription: a --- b\nhooks: y\n---\n").contains("front matter"));
+    assert!(refused("---\nname: x\n---k\n---\n").contains("front matter"));
+    assert!(refused("---\nname: x\n").contains("front matter"));
+    // A closing fence with spaces or tabs after it is a line of its own for everyone.
+    for ok in ["---\nname: x\n---  \n", "---\nname: x\n---\t\n"] {
+        let p = build(&answer(skill_with(ok)), &files(), &[], "x").expect("builds");
+        assert_eq!(p.changes.len(), 1, "{ok:?}: {:?}", p.notes);
     }
 }

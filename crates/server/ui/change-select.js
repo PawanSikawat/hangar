@@ -52,3 +52,14 @@ export const againLabel = (v, n) => (n ? `Propose again with ${n} suggestion${n 
 
 /** Whether the owner may be offered "Apply anyway": the server said so, and no widening change is in. */
 export const anywayOffered = (t, sel) => !!t.anyway && !t.passed && sel.widening_ticked === 0;
+
+/** What a refusal shows and offers, from the server's kind (never from its words). `stuck` is the one that left files
+ *  changed: it never says the files are as before and never offers to propose again. */
+export function refusalPlan(kind) {
+  const plans = {
+    stale: { tone: "warn", again: true, back: false, cards: false, asBefore: false, files: false },
+    no_load: { tone: "bad", again: true, back: false, cards: true, asBefore: true, files: false },
+    stuck: { tone: "bad", again: false, back: false, cards: false, asBefore: false, files: true },
+  };
+  return plans[kind] || { tone: "warn", again: false, back: true, cards: false, asBefore: false, files: false };
+}
