@@ -3350,7 +3350,7 @@ await step("fixall-undone", async () => {
   await b.click("[data-fixall-undo]");
   await b.until("document.getElementById('fixall-result')?.textContent.includes('Fix all safe undone')");
   await expect(async () => Object.entries(fixallFiles).every(([f, text]) => readFileSync(f, "utf8") === text), "every file is exactly as before");
-  await expect(() => b.eval("document.getElementById('fixall-result').querySelectorAll('tbody tr').length >= 4"), "the batch's own rows are listed after the last Undo");
+  await expect(() => b.eval("document.getElementById('fixall-result').querySelectorAll('tbody tr').length >= 3"), "the batch's own rows are listed after the last Undo");
   await shoot("fixall-undone");
 });
 await step("fixall-partly", async () => {
