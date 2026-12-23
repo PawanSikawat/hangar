@@ -1749,14 +1749,14 @@ const agyState = (await api("GET", "/agents?fresh=true")).find((a) => a.id === "
 if (agyState?.status === "ready") {
   await step("agents-unchecked", async () => {
     await go("#/agents");
-    await expect(() => b.eval("document.body.textContent.includes('Verify safety has 7 checks this version has not run.')"), "the card names what it has not run");
+    await expect(() => b.eval("document.body.textContent.includes('Verify safety has 8 checks this version has not run.')"), "the card names what it has not run");
     await b.eval("[...document.querySelectorAll('#view .card')].find((c) => c.textContent.includes('this version has not run')).scrollIntoView({ block: 'center' })");
     await shoot("agents-unchecked");
   });
   await step("inbox-need-verify", async () => {
     await expect(async () => (await api("GET", "/needs")).some((n) => n.key === "verify:antigravity"), "the Inbox lists it");
     await go("#/inbox/verify:antigravity");
-    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check') && document.body.textContent.includes('Antigravity: 7 safety checks not run yet')"), "what it has not run, and where to verify");
+    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check') && document.body.textContent.includes('Antigravity: 8 safety checks not run yet')"), "what it has not run, and where to verify");
     await shoot("inbox-need-verify");
   });
 }
@@ -2190,6 +2190,45 @@ await step("alerts-desktop-words", async () => {
   const words = JSON.stringify({ lower, upper: lower[0].toUpperCase() + lower.slice(1), card, other });
   await expect(() => b.eval(`(() => { const w = ${words}; const t = document.body.textContent; const c = document.getElementById('channel-macos').textContent; return c.includes(w.card) && t.includes('What leaves ' + w.lower) && !t.toLowerCase().includes(w.other); })()`), "the desktop target is named for this platform");
   await shoot(onMac ? "alerts-default-desktop" : "alerts-linux-desktop");
+});
+// #72: Approve from notifications, in every state this machine can be in. The server of the walk has no notification service
+// with buttons (its home turns notifications off), so each state is served to the page by patching the settings answer;
+// what the server does with the switch is tested through the API (`approving_from_notifications_is_a_switch_...`).
+await step("alerts-desktop-decide", async () => {
+  await go("#/alerts");
+  await b.until("document.getElementById('channel-macos')", 8000);
+  const off = await api("GET", "/alerts/settings");
+  await expect(() => b.eval("!document.getElementById('channel-macos').textContent.includes('Approve from notifications')"), "notifications are off in this home: no switch is drawn");
+  await api("PUT", "/alerts/macos/decide", { on: true }).then(() => { throw new Error("turned on with notifications off"); }, (e) => { if (!/notifications: false/.test(String(e.message))) throw e; });
+  const states = {
+    "alerts-desktop-decide-off": [{ on: false, state: "available", detail: "your notification server offers buttons", last_press: null }, "off. Decide a draft with buttons on the notification itself"],
+    "alerts-desktop-decide-on": [{ on: true, state: "available", detail: "your notification server offers buttons", last_press: new Date(Date.now() - 180000).toISOString() }, "each button works once, for 24 hours, for exactly the text shown"],
+    "alerts-desktop-decide-no-actions": [{ on: false, state: "no_actions", detail: "the notification server has no buttons (it does not list `actions`)", last_press: null }, "Not available: the notification server has no buttons"],
+    "alerts-desktop-decide-no-bus": [{ on: false, state: "unavailable", detail: "no session bus (no desktop session): alerts reach your chats only", last_press: null }, "Not available: no session bus"],
+    "alerts-desktop-decide-macos": [{ on: false, state: "macos", detail: "macOS notifications cannot carry buttons", last_press: null }, "not on this Mac. A notification from a script cannot carry buttons"],
+  };
+  // Each state asks for a different filter, so the router draws the page again for each.
+  const filters = ["held", "budget", "limits", "learning", "run_failed"];
+  for (const [n, [name, [d, text]]] of Object.entries(states).entries()) {
+    const view = JSON.stringify({ ...off, desktop_decide: d });
+    await b.eval(`(() => { window.__real ??= window.fetch; window.fetch = (u, o) => (/\\/api\\/alerts\\/settings$/.test(String(u)) ? Promise.resolve(new Response(${JSON.stringify(view)}, { headers: { "content-type": "application/json" } })) : window.__real(u, o)); location.hash = "#/alerts?kind=${filters[n]}"; return true; })()`);
+    await b.until(`document.getElementById('channel-macos')?.textContent.includes(${JSON.stringify(text)})`, 8000);
+    const disabled = d.state === "no_actions" || d.state === "unavailable";
+    await expect(() => b.eval(`(() => { const sw = document.querySelector('#channel-macos [data-decide]'); return ${d.state === "macos" ? "!sw" : `!!sw && sw.disabled === ${disabled} && sw.checked === ${d.on}`}; })()`), `${name}: the switch is drawn as this state says`);
+    if (d.on) {
+      await b.click("#channel-macos [data-preview]");
+      await b.until("document.querySelector('.dialog')?.textContent.includes('Only the notification server')");
+      await expect(() => b.eval("['Approve', 'Reject', 'Open'].every((l) => [...document.querySelectorAll('.dialog button')].some((x) => x.textContent === l)) && document.querySelector('.dialog').textContent.includes('Too long to read in a notification')"), "the notification's buttons, and what a long draft gets");
+      await shoot("alerts-desktop-decide-preview");
+      await b.click('.dialog [data-act="no"]');
+    }
+    await b.eval("document.getElementById('channel-macos').scrollIntoView({ block: 'center' }); true");
+    await shoot(name);
+  }
+  // A change of the switch goes to the server; where it cannot be on, the page says why and nothing is stored.
+  await b.eval("location.reload(); true");
+  await b.until("document.getElementById('channel-macos')", 8000);
+  await expect(async () => !(await api("GET", "/alerts/settings")).desktop_decide.on, "nothing was stored");
 });
 await step("alerts-setup-webhook", async () => {
   await b.click('[data-setup="webhook"]');
