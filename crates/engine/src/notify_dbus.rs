@@ -77,6 +77,9 @@ struct Session {
     /// The server shows the body (the text of a draft), and takes actions (buttons).
     body: bool,
     actions: bool,
+    /// The unique name that owned the service when this session read its capabilities (none: nobody did). What
+    /// it said about itself is that owner's; when the name changes hands the session is opened again.
+    owner: Option<String>,
     /// The task that reads the service's signals, ended when the last copy of this session is dropped.
     _watch: Arc<Watch>,
 }
@@ -205,16 +208,19 @@ impl LinuxNotifier {
         let reply = self.inner.clock.timeout(self.inner.timeout, caps).await.map_err(|_| SendError::TimedOut)?.map_err(step)?;
         let capabilities: Vec<String> = reply.body().deserialize().map_err(|e| SendError::Failed(e.to_string()))?;
         let has = |c: &str| capabilities.iter().any(|x| x == c);
+        let owner = name_owner(&conn, self.inner.timeout, &self.inner.clock).await;
         // Listen before anything is shown, so no press can come before the listener is there.
         let watch = self.watch(&conn).await?;
-        Ok(Session { conn, markup: has("body-markup"), body: has("body"), actions: has("actions"), _watch: watch })
+        Ok(Session { conn, markup: has("body-markup"), body: has("body"), actions: has("actions"), owner, _watch: watch })
     }
 
     /// Start reading the notification service's signals: a task that passes on only what [`signal`] accepts.
     async fn watch(&self, conn: &Connection) -> Result<Arc<Watch>, SendError> {
         let step = |e: zbus::Error| SendError::Failed(e.to_string());
         let rule = MatchRule::builder().msg_type(zbus::message::Type::Signal).interface(SERVICE).path(PATH).build().map_err(step)?;
-        let mut stream = MessageStream::for_match_rule(rule, conn, None).await.map_err(step)?;
+        // `AddMatch` is a call to the bus like the others: it too gives up when its time is up.
+        let subscribing = MessageStream::for_match_rule(rule, conn, None);
+        let mut stream = self.inner.clock.timeout(self.inner.timeout, subscribing).await.map_err(|_| SendError::TimedOut)?.map_err(step)?;
         let (conn, events, timeout, clock) = (conn.clone(), self.inner.events.clone(), self.inner.timeout, self.inner.clock.clone());
         let task = tokio::spawn(async move {
             while let Some(Ok(msg)) = stream.next().await {
@@ -300,13 +306,25 @@ impl Notifier for LinuxNotifier {
 
     async fn show_offer(&self, offer: &DesktopOffer) -> Result<Shown, String> {
         let session = self.session().await.map_err(|e| e.to_string())?;
-        if let ActionsStatus::NoActions(why) | ActionsStatus::Unavailable(why) = self.actions_of(&session).await {
-            return Err(why);
-        }
-        let owner =
-            name_owner(&session.conn, self.inner.timeout, &self.inner.clock).await.ok_or("the notification service has no owner")?;
+        let (session, owner) = self.ready(session).await.map_err(|s| match s {
+            ActionsStatus::NoActions(why) | ActionsStatus::Unavailable(why) => why,
+            _ => "this notification service cannot carry buttons".to_string(),
+        })?;
         let id = self.deliver(&session, &DesktopCall::offer(offer, session.markup)).await.map_err(|e| e.to_string())?;
         Ok(Shown { id, owner })
+    }
+
+    /// The program that answers as the notification service: the executable of the process that owns the name
+    /// (`GetConnectionUnixProcessID`, then `/proc/<pid>/exe`), cleaned for showing. A same-user process can claim
+    /// the name when no daemon holds it, so the owner is shown which program it is talking to.
+    async fn service_program(&self) -> Option<String> {
+        let Peek::Open(session) = self.peek() else { return None };
+        let owner = name_owner(&session.conn, self.inner.timeout, &self.inner.clock).await?;
+        let args = (owner.as_str(),);
+        let asking = session.conn.call_method(Some(BUS), BUS_PATH, Some(BUS), "GetConnectionUnixProcessID", &args);
+        let pid = self.inner.clock.timeout(self.inner.timeout, asking).await.ok()?.ok()?.body().deserialize::<u32>().ok()?;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        Some(crate::notify::plain_text(&exe.display().to_string()))
     }
 
     async fn close_notification(&self, id: u32) {
@@ -352,18 +370,43 @@ impl LinuxNotifier {
     }
 
     async fn actions_of(&self, session: &Session) -> ActionsStatus {
+        match self.ready(session.clone()).await {
+            Ok((_, owner)) => ActionsStatus::Available { owner },
+            Err(status) => status,
+        }
+    }
+
+    /// The session, as the service that owns the name now: when the name has changed hands since the session read its
+    /// capabilities (the notification daemon was replaced), what it said is the old service's, so the session is dropped
+    /// and opened again (capabilities, markup and all) before anything is offered. With the owner's name.
+    async fn current(&self, session: Session) -> Result<(Session, Option<String>), SendError> {
+        let owner = name_owner(&session.conn, self.inner.timeout, &self.inner.clock).await;
+        if owner == session.owner {
+            return Ok((session, owner));
+        }
+        {
+            let mut slot = self.inner.session.lock().await;
+            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(&s._watch, &session._watch)) {
+                *slot = None;
+            }
+        }
+        let fresh = self.session().await?;
+        let owner = name_owner(&fresh.conn, self.inner.timeout, &self.inner.clock).await;
+        Ok((fresh, owner))
+    }
+
+    /// A session whose service can carry buttons, and the name that owns it: or why not.
+    async fn ready(&self, session: Session) -> Result<(Session, String), ActionsStatus> {
+        let (session, owner) = self.current(session).await.map_err(|e| ActionsStatus::Unavailable(e.to_string()))?;
         if !session.actions {
-            return ActionsStatus::NoActions("the notification server has no buttons (it does not list `actions`)".into());
+            return Err(ActionsStatus::NoActions("the notification server has no buttons (it does not list `actions`)".into()));
         }
         if !session.body {
-            return ActionsStatus::NoActions(
+            return Err(ActionsStatus::NoActions(
                 "the notification server does not show a notification's text (it does not list `body`)".into(),
-            );
+            ));
         }
-        match name_owner(&session.conn, self.inner.timeout, &self.inner.clock).await {
-            Some(owner) => ActionsStatus::Available { owner },
-            None => ActionsStatus::Unavailable("the notification service did not name its owner".into()),
-        }
+        owner.map(|o| (session, o)).ok_or_else(|| ActionsStatus::Unavailable("the notification service did not name its owner".into()))
     }
 }
 
@@ -413,8 +456,14 @@ mod tests {
 
     /// A bus daemon's `Hello`, which a client sends first.
     struct Daemon {
-        /// The unique name that owns the notification service; none: nobody does.
-        owner: Option<String>,
+        /// The unique name that owns the notification service; none: nobody does. A test changes it while the
+        /// service runs (the daemon was replaced).
+        owner: Arc<Mutex<Option<String>>>,
+        /// `AddMatch` never answers; `match_seen` says it was asked.
+        hang_match: bool,
+        match_seen: Arc<std::sync::atomic::AtomicBool>,
+        /// The process id the bus reports for a name's connection.
+        pid: u32,
     }
 
     /// The service's unique name in these tests.
@@ -427,13 +476,26 @@ mod tests {
         }
 
         fn get_name_owner(&self, name: String) -> zbus::fdo::Result<String> {
-            match (&self.owner, name.as_str()) {
-                (Some(o), SERVICE) => Ok(o.clone()),
+            match (self.owner.lock().expect("ok").clone(), name.as_str()) {
+                (Some(o), SERVICE) => Ok(o),
                 _ => Err(zbus::fdo::Error::NameHasNoOwner(format!("{name} has no owner"))),
             }
         }
 
-        fn add_match(&self, _rule: String) {}
+        #[zbus(name = "GetConnectionUnixProcessID")]
+        fn get_connection_unix_process_id(&self, name: String) -> zbus::fdo::Result<u32> {
+            match self.owner.lock().expect("ok").as_deref() {
+                Some(o) if o == name => Ok(self.pid),
+                _ => Err(zbus::fdo::Error::NameHasNoOwner(format!("{name} has no owner"))),
+            }
+        }
+
+        async fn add_match(&self, _rule: String) {
+            self.match_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.hang_match {
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     /// A notification service that records each call, with the capabilities it was told to have.
@@ -489,6 +551,12 @@ mod tests {
         closed: Arc<Mutex<Vec<u32>>>,
         /// The service's end of every client connection, to send signals from.
         conns: Arc<Mutex<Vec<zbus::Connection>>>,
+        /// The unique name that owns the service now, and what a client that connects now is told it can do: a test
+        /// replaces both, as a replaced daemon would.
+        owner: Arc<Mutex<Option<String>>>,
+        caps: Arc<Mutex<Vec<String>>>,
+        /// The bus was asked to add a match.
+        match_seen: Arc<std::sync::atomic::AtomicBool>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -530,21 +598,22 @@ mod tests {
 
     /// The whole stand-in: `owner` is the unique name the bus says owns the service (none: nobody).
     async fn serve_full(capabilities: &[&str], hang: bool, hang_caps: bool, owner: Option<&str>) -> Served {
+        serve_full_with(capabilities, hang, hang_caps, owner, false).await
+    }
+
+    /// [`serve_full`], with a bus whose `AddMatch` never answers when `hang_match`.
+    async fn serve_full_with(capabilities: &[&str], hang: bool, hang_caps: bool, owner: Option<&str>, hang_match: bool) -> Served {
         let dir = tempfile::tempdir().expect("ok");
         let path = dir.path().join("bus");
         let listener = tokio::net::UnixListener::bind(&path).expect("ok");
         let received = Received::default();
         let closed = Arc::new(Mutex::new(Vec::new()));
         let conns = Arc::new(Mutex::new(Vec::new()));
-        let owner = owner.map(str::to_string);
-        let service = Service {
-            received: received.clone(),
-            capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
-            hang,
-            hang_caps,
-            closed: closed.clone(),
-        };
-        let kept = conns.clone();
+        let owner = Arc::new(Mutex::new(owner.map(str::to_string)));
+        let caps = Arc::new(Mutex::new(capabilities.iter().map(|c| c.to_string()).collect::<Vec<_>>()));
+        let service = Service { received: received.clone(), capabilities: Vec::new(), hang, hang_caps, closed: closed.clone() };
+        let match_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (kept, owned, said, seen) = (conns.clone(), owner.clone(), caps.clone(), match_seen.clone());
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let stream = stream.into_std().expect("ok");
@@ -552,7 +621,7 @@ mod tests {
                 // A fresh service per client, sharing the record.
                 let service = Service {
                     received: service.received.clone(),
-                    capabilities: service.capabilities.clone(),
+                    capabilities: said.lock().expect("ok").clone(),
                     hang: service.hang,
                     hang_caps: service.hang_caps,
                     closed: service.closed.clone(),
@@ -560,7 +629,10 @@ mod tests {
                 let conn = zbus::connection::Builder::unix_stream(stream)
                     .server(zbus::Guid::generate())
                     .p2p()
-                    .serve_at("/org/freedesktop/DBus", Daemon { owner: owner.clone() })
+                    .serve_at(
+                        "/org/freedesktop/DBus",
+                        Daemon { owner: owned.clone(), hang_match, match_seen: seen.clone(), pid: std::process::id() },
+                    )
                     .serve_at(PATH, service)
                     .build()
                     .await
@@ -569,7 +641,7 @@ mod tests {
                 kept.lock().expect("ok").push(conn);
             }
         });
-        Served { address: format!("unix:path={}", path.display()), _dir: dir, received, closed, conns, task }
+        Served { address: format!("unix:path={}", path.display()), _dir: dir, received, closed, conns, owner, caps, match_seen, task }
     }
 
     /// `f`, which must not wait on the (manual) clock: a regression fails here in seconds
@@ -689,7 +761,10 @@ mod tests {
                 let conn = zbus::connection::Builder::unix_stream(stream)
                     .server(zbus::Guid::generate())
                     .p2p()
-                    .serve_at("/org/freedesktop/DBus", Daemon { owner: None })
+                    .serve_at(
+                        "/org/freedesktop/DBus",
+                        Daemon { owner: Arc::new(Mutex::new(None)), hang_match: false, match_seen: Default::default(), pid: 0 },
+                    )
                     .build()
                     .await
                     .expect("ok");
@@ -998,6 +1073,74 @@ mod tests {
         n.open_link("http://127.0.0.1:7878/#/inbox/d1");
         Arc::get_mut(&mut n.inner).expect("sole").opener = "/nonexistent/xdg-open".into();
         n.open_link("http://127.0.0.1:7878/#/inbox/d1");
+    }
+
+    /// What the service said about itself is its owner's: when the name changes hands (the daemon was replaced), the
+    /// session is opened again before anything is offered, so the new daemon's capabilities (and markup) are what count.
+    #[tokio::test]
+    async fn a_service_replaced_under_the_session_is_asked_again_before_anything_is_offered() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), Clock::system());
+        assert_eq!(n.show_offer(&offer()).await.expect("shown").owner, OWNER);
+        assert_eq!(s.received.lock().expect("ok")[0].4, "vote proposes: Reply\n┃ +1 <b>ok</b> & more", "no markup here");
+        let session = n.session().await.expect("session");
+        assert_eq!(session.owner.as_deref(), Some(OWNER));
+
+        // A daemon that renders markup takes the name: the next offer is escaped for it, and says who owns it.
+        *s.owner.lock().expect("ok") = Some(":1.100".into());
+        *s.caps.lock().expect("ok") = vec!["body".into(), "actions".into(), "body-markup".into()];
+        assert_eq!(n.actions_status().await, ActionsStatus::Available { owner: ":1.100".into() });
+        let shown = n.show_offer(&offer()).await.expect("shown");
+        assert_eq!(shown.owner, ":1.100");
+        assert_eq!(s.received.lock().expect("ok")[1].4, "vote proposes: Reply\n┃ +1 &lt;b&gt;ok&lt;/b&gt; &amp; more");
+
+        // One without buttons takes it over: Available is not served from the old session's memory.
+        *s.owner.lock().expect("ok") = Some(":1.101".into());
+        *s.caps.lock().expect("ok") = vec!["body".into()];
+        let status = n.actions_status().await;
+        assert!(matches!(&status, ActionsStatus::NoActions(w) if w.contains("no buttons")), "{status:?}");
+        assert!(n.show_offer(&offer()).await.is_err());
+        assert_eq!(s.received.lock().expect("ok").len(), 2, "nothing was offered to it");
+        // And one that names nobody.
+        *s.caps.lock().expect("ok") = vec!["body".into(), "actions".into()];
+        *s.owner.lock().expect("ok") = None;
+        assert!(matches!(n.actions_status().await, ActionsStatus::Unavailable(_)));
+        s.task.abort();
+    }
+
+    /// `AddMatch` is a call to the bus like the others: a bus that never answers it makes the session fail in time.
+    #[tokio::test]
+    async fn a_bus_that_never_answers_the_subscription_times_out_like_every_other_step() {
+        let s = serve_full_with(&["body", "actions"], false, false, Some(OWNER), true).await;
+        let clock = Clock::manual();
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(5), clock.clone());
+        let opening = {
+            let n = n.clone();
+            tokio::spawn(async move { n.session().await.map(|_| ()) })
+        };
+        // The connection and the capabilities answered; the subscription is the one call left waiting, with its timer.
+        while !s.match_seen.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        at_once(clock.until_timers(1)).await;
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(at_once(opening).await.expect("joined"), Err(SendError::TimedOut));
+        s.task.abort();
+    }
+
+    /// The Alerts card says which program answers as the notification service.
+    #[tokio::test]
+    async fn the_program_answering_as_the_service_is_told_from_the_bus_and_proc() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), Clock::system());
+        assert_eq!(LinuxNotifier::with(None, Duration::from_secs(1), Clock::system()).service_program().await, None, "no bus");
+        n.session().await.expect("session");
+        let me = std::fs::read_link("/proc/self/exe").expect("exe").display().to_string();
+        assert_eq!(n.service_program().await.as_deref(), Some(crate::notify::plain_text(&me).as_str()));
+        // Nobody owns the name: nothing to say. A pid with no process: nothing either.
+        *s.owner.lock().expect("ok") = None;
+        assert_eq!(n.service_program().await, None);
+        s.task.abort();
     }
 
     /// A session that is replaced stops its listener: signals do not come out twice.
