@@ -54,6 +54,20 @@ export function changeCard(s, days) {
   return card({ icon: "clock", title: "Change…", aside: `last ${days} days`, body: tbl(["Measure", ["Value", "num"], "Detail"], rows), note: "Counts only: kinds, ids and numbers, never your sentence or any text." });
 }
 
+/** The Fix all safe card (#74): how often the batch is opened, applied, and goes in whole, counts only. */
+export function fixAllCard(s, days) {
+  const t = (k) => s.tallies.find((x) => x.key === k);
+  const [opened, applied, whole, fixes] = ["fixall.opened", "fixall.applied", "fixall.whole", "fixall.fixes"].map(t);
+  if (!opened || opened.n === 0) return "";
+  const rows = [
+    ["Opened", html`<b>${opened.n}</b>`, "previews of Fix all safe"],
+    ["Applied", html`<b>${applied.of ? pct(applied.n, applied.of) : "–"}</b>`, `${applied.n} of ${applied.of} previews were confirmed`],
+    ["Applied whole", html`<b>${whole.of ? pct(whole.n, whole.of) : "–"}</b>`, `${whole.n} of ${whole.of} batches had every fix go in`],
+    ["Fixes applied together", html`<b>${fixes.n}</b>`, "each one a separate fix, edit and Undo"],
+  ];
+  return card({ icon: "clock", title: "Fix all safe", aside: `last ${days} days`, body: tbl(["Measure", ["Value", "num"], "Detail"], rows), note: "Counts only: kinds, ids and numbers, never a file name or text." });
+}
+
 function numbers(f) {
   const s = f.summary;
   const by = Object.fromEntries(s.measures.map((m) => [m.key, m]));
@@ -75,6 +89,7 @@ function numbers(f) {
       note: "Durations are measured with a monotonic clock in your browser or in Hangar; the wall clock only groups them by week. A draft's age from ready to seen spans restarts, so it uses the saved times." })}
     ${card({ icon: "layers", title: "Rates and counts", body: tbl(["What", ["Value", "num"], "Detail"], tallyRows(s.tallies)) })}
     ${changeCard(s, f.retention_days)}
+    ${fixAllCard(s, f.retention_days)}
     ${card({ icon: "clock", title: "The five slowest decision kinds", aside: "by p50 time from seen to decided", body: slow })}
     ${card({ icon: "bot", title: "By automation", aside: "and the action its drafts use", body: per })}`;
 }

@@ -163,7 +163,7 @@ async fn the_preview_lists_every_safe_fix_and_writes_nothing() {
     // Showing it wrote and recorded nothing.
     assert_eq!((read(h.home.path(), NOTE), read(h.home.path(), CI_FILE)), before);
     assert!(audit(&h.e, "definition.").await.is_empty() && audit(&h.e, "health.").await.is_empty());
-    assert!(h.e.registry().automations.get("note").is_none(), "still not loaded");
+    assert!(!h.e.registry().automations.contains_key("note"), "still not loaded");
     assert!(h.e.knowledge_index("notes").expect("view").index.is_none(), "not indexed");
 }
 
@@ -175,7 +175,7 @@ async fn one_confirm_applies_each_fix_with_its_own_audit_row_and_one_health_row_
     let s = h.e.safe_fixes().await.expect("lists");
     let done = h.e.apply_safe_fixes(&picks(&s)).await.expect("applies");
     assert_eq!((done.applied, done.refused), (3, 0), "{:#?}", done.results);
-    assert!(done.results.iter().all(|r| r.applied && r.why.is_none() && r.refusal.is_none()));
+    assert!(done.results.iter().all(|r| r.applied && r.why.is_none() && r.refusal.is_none() && r.fix.is_some()));
     assert!(read(h.home.path(), NOTE).contains("description: \"Note: writes a note\""));
     assert!(read(h.home.path(), CI_FILE).contains("github: read"));
     assert!(h.e.registry().automations.contains_key("note"), "it loads and runs again");
@@ -306,7 +306,10 @@ async fn a_file_changed_since_the_preview_is_refused_with_nothing_written_and_th
     let done = h.e.apply_safe_fixes(&picks(&s)).await.expect("answers");
     assert_eq!((done.applied, done.refused), (1, 2), "{:#?}", done.results);
     let def = outcome(&done, "definition:automations/note/automation.yaml");
-    assert_eq!((def.refusal, def.applied), (Some("stale"), false));
+    assert_eq!((def.refusal, def.applied, def.fix.clone()), (Some("stale"), false, None));
+    assert_eq!((def.words.as_str(), def.who.as_str()), ("Fix automations/note/automation.yaml", "note"));
+    assert_eq!(outcome(&done, &s.fixes[1].id).words, "Lower a connector level");
+    assert_eq!(outcome(&done, &s.fixes[1].id).who, "ci");
     assert!(def.why.as_deref().unwrap_or_default().contains("changed since the preview"));
     assert_eq!(outcome(&done, &s.fixes[1].id).refusal, Some("stale"));
     assert!(outcome(&done, "reindex:notes").applied, "the pack did not change");
@@ -467,4 +470,95 @@ async fn fixes_in_a_skill_and_a_pack_definition_are_wording_and_the_profile_and_
     assert!(read(r, "skills/triage/SKILL.md").contains("description: \"Sort: PRs\""));
     let value: Value = serde_json::to_value(&done).expect("json");
     assert!(!value.to_string().contains("Sort: PRs"), "the result carries no file text");
+}
+
+#[tokio::test]
+async fn a_pick_of_something_that_is_not_there_or_not_a_level_or_held_is_refused_with_why() {
+    let h = harness();
+    let r = h.home.path();
+    twelve_reads(&h.e).await;
+    let made = h.e.suggest_grants("ci").await.expect("judged");
+    let level = format!("level:{}", made[0].id);
+    let hash = sha(&read(r, CI_FILE));
+    // A file with no problem, a suggestion that does not exist, and a schedule suggestion (not a connector level).
+    h.e.store()
+        .add_suggestion(Suggestion {
+            id: "sched".into(),
+            automation_id: "ci".into(),
+            facet: "trigger.schedule".into(),
+            from: "0 9 * * *".into(),
+            to: "0 9 * * 1".into(),
+            runs: 5,
+            evidence: vec![],
+            days: 5,
+            cost_usd: None,
+            status: SuggestionStatus::Pending,
+            reason: None,
+            created_at: Utc::now(),
+            decided_at: None,
+        })
+        .await
+        .expect("added");
+    let picks = [
+        Pick { id: "definition:automations/ci/automation.yaml".into(), hash: hash.clone() },
+        Pick { id: "level:missing".into(), hash: hash.clone() },
+        Pick { id: "level:sched".into(), hash: hash.clone() },
+    ];
+    let done = h.e.apply_safe_fixes(&picks).await.expect("answers");
+    let why = |i: usize| (done.results[i].refusal, done.results[i].why.clone().unwrap_or_default());
+    assert_eq!(why(0).0, Some("gone"));
+    assert_eq!(why(1).0, Some("gone"));
+    assert_eq!((why(2).0, why(2).1.contains("not a connector level")), (Some("unsafe"), true), "{:?}", why(2));
+    // A held automation's level is refused when forged, and is never listed (its suggestion goes stale).
+    h.e.store().trip("ci", "some-run").await.expect("trip");
+    let done = h.e.apply_safe_fixes(&[Pick { id: level.clone(), hash }]).await.expect("answers");
+    assert_eq!(done.results[0].refusal, Some("unsafe"));
+    assert!(done.results[0].why.as_deref().unwrap_or_default().contains("held"));
+    assert_eq!(read(r, CI_FILE), CI);
+    let s = h.e.safe_fixes().await.expect("lists");
+    assert!(s.fixes.iter().all(|f| f.kind != "level"));
+    assert_eq!(h.e.suggestion(level.trim_start_matches("level:")).await.expect("view").suggestion.status, SuggestionStatus::Stale);
+}
+
+#[tokio::test]
+async fn a_fix_whose_record_lacks_what_undo_needs_is_kept_not_guessed() {
+    let h = harness();
+    let now = Utc::now();
+    let row = |id: &str, kind: &str| hangar_store::BatchFix {
+        id: id.into(),
+        batch: "b".into(),
+        seq: 0,
+        kind: kind.into(),
+        subject: "x".into(),
+        file: None,
+        words: "a fix".into(),
+        suggestion_id: None,
+        before: None,
+        after: None,
+        after_hash: None,
+        state: "applied".into(),
+        applied_at: now,
+        reverted_at: None,
+    };
+    h.e.store().add_batch_fix(row("d", "definition")).await.expect("adds");
+    h.e.store().add_batch_fix(row("l", "level")).await.expect("adds");
+    let undone = h.e.undo_safe_fixes("b", None).await.expect("answers");
+    assert_eq!((undone.undone, undone.kept), (0, 2));
+    assert!(undone.results.iter().all(|u| u.why.as_deref().unwrap_or_default().contains("will not guess")), "{:#?}", undone.results);
+    assert_eq!(undone.last.expect("still open").fixes.len(), 2);
+}
+
+#[tokio::test]
+async fn a_file_too_large_or_with_an_unset_profile_value_is_left_out_with_why() {
+    let h = harness();
+    let r = h.home.path();
+    write(r, "automations/huge/automation.yaml", &format!("name: Huge\ndescription: Big: {}\n", "x".repeat(200 * 1024)));
+    write(r, "automations/profiled/automation.yaml", "name: Profiled\ndescription: \"Mail {{profile.nobody}}\"\nsteps:\n  - title: t\n    instructions: i\n");
+    h.e.reload();
+    let s = h.e.safe_fixes().await.expect("lists");
+    let left = |what: &str| s.left_out.iter().find(|l| l.what.contains(what)).unwrap_or_else(|| panic!("{what} in {:#?}", s.left_out));
+    assert_eq!(left("huge/automation.yaml").kind, Left::OwnClick);
+    assert!(left("huge/automation.yaml").why.contains("too large"));
+    assert_eq!(left("profiled/automation.yaml").kind, Left::NeedsTool);
+    assert!(left("profiled/automation.yaml").why.contains("Settings"));
 }

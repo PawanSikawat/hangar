@@ -130,6 +130,8 @@ pub struct Pick {
 #[derive(Debug, Clone, Serialize)]
 pub struct Outcome {
     pub id: String,
+    /// The recorded fix, when applied: what Undo names.
+    pub fix: Option<String>,
     pub words: String,
     pub who: String,
     pub applied: bool,
@@ -326,15 +328,7 @@ impl Engine {
             let path = a.dir.join(hangar_core::layout::AUTOMATION_FILE);
             let rel = self.layout().relative(&path);
             let what = format!("Lower {connector} on {} from {} to {}", a.spec.name, s.from, s.to);
-            if self.is_held(&s.automation_id).await {
-                left.push(left_out(
-                    what,
-                    Left::Held,
-                    format!("{} is held after a possible prompt injection: nothing is changed on it.", a.spec.name),
-                    None,
-                ));
-                continue;
-            }
+            // A held automation's suggestions are judged stale before they get here (`suggestions`), so none is listed.
             let Ok(original) = read_lf(&path, &rel) else { continue };
             let Ok(edited) = crate::cap_tune::rewrite(&connector, &original, &s.from, &s.to, &rel) else { continue };
             if let Err((kind, why)) = fixall::level_safe(&original, &edited) {
@@ -478,13 +472,30 @@ impl Engine {
             match done {
                 Ok(f) => {
                     applied += 1;
-                    results.push(Outcome { id: p.id.clone(), words: f.words, who: f.subject, applied: true, refusal: None, why: None });
-                }
-                Err(r) => {
-                    let who = if kind == "definition" { who_of(rest) } else { rest.to_string() };
                     results.push(Outcome {
                         id: p.id.clone(),
-                        words: p.id.clone(),
+                        fix: Some(f.id),
+                        words: f.words,
+                        who: f.subject,
+                        applied: true,
+                        refusal: None,
+                        why: None,
+                    });
+                }
+                Err(r) => {
+                    let (words, who) = match kind {
+                        "definition" => (format!("Fix {rest}"), who_of(rest)),
+                        "level" => {
+                            let who = self.inner.store.get_suggestion(rest).await.map(|s| s.automation_id).unwrap_or_default();
+                            ("Lower a connector level".to_string(), who)
+                        }
+                        "reindex" => (format!("Reindex {rest}"), rest.to_string()),
+                        _ => (p.id.clone(), String::new()),
+                    };
+                    results.push(Outcome {
+                        id: p.id.clone(),
+                        fix: None,
+                        words,
                         who,
                         applied: false,
                         refusal: Some(r.kind),
