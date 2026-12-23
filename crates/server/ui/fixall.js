@@ -15,7 +15,6 @@ const fold = (title, aside, body, open = false) => html`<details class="card fol
 /** What the last apply or undo said, kept for this page's session: the refused ones and what an undo kept (the server keeps only what is applied). */
 export const memo = { batch: null, refused: [], notes: {}, undone: null };
 
-const REFUSAL = { stale: "the file changed since the preview", no_load: "it would not load", unsafe: "it is not safe", gone: "it is not there any more", failed: "it failed" };
 
 function leftOutTable(rows) {
   return tbl(["Left out", "Why it is not in", ""], rows.map((o) => [
@@ -70,7 +69,7 @@ export function resultCard(s) {
   const rows = [
     ...last.fixes.map((f) => [f.words, mono(f.who), f.state === "applied" ? pill("applied", "ok", "check") : pill("undone"),
       f.state === "applied" ? html`${memo.notes[f.id] ? html`<span class="warn">${memo.notes[f.id]}</span> ` : ""}${f.kind === "reindex" ? html`<span class="muted">nothing to undo: reindex again to go back</span>` : btn("Undo", { cls: "sm", icon: "refresh", data: { "fixall-undo-one": f.id, "fixall-batch": last.batch } })}` : "file as before"]),
-    ...refused.map((r) => [r.words, mono(r.who), pill("not applied", "bad"), html`${REFUSAL[r.refusal] || "it was refused"}: ${r.why}. Nothing was written.`]),
+    ...refused.map((r) => [r.words, mono(r.who), pill("not applied", "bad"), html`${r.why}`]),
   ];
   const total = last.fixes.length + refused.length;
   const title = refused.length ? `Fix all safe: ${last.fixes.length} of ${total} applied` : `Fix all safe: ${plural(last.fixes.length, "fix", "fixes")} applied`;

@@ -14,7 +14,7 @@ function checksHtml(report) {
 }
 
 export async function renderHealth(host, params) {
-  const { detail } = layout("canvas");
+  const { detail } = layout(host, "canvas");
   // Fix all safe (#74): what it would apply, drawn with the page and worked out again on every draw.
   let safe = null;
   const refresh = async () => {

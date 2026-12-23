@@ -200,6 +200,19 @@ fn who_of(file: &str) -> String {
     }
 }
 
+/// Hangar's own fixes in words, as one sentence start: "Quote the value on line 9, then rename …".
+fn fix_words(done: &[hangar_core::yaml_fix::Fix]) -> String {
+    let w = done.iter().map(|f| f.what.clone()).collect::<Vec<_>>().join(", then ");
+    let mut c = w.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or(w)
+}
+
+/// `words` read in the middle of a sentence ("Fix undone: quote the value …").
+fn lower_first(words: &str) -> String {
+    let mut c = words.chars();
+    c.next().map(|f| f.to_lowercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
 fn read_text(path: &std::path::Path, rel: &str) -> Result<String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| file_error(rel, e))?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
@@ -296,11 +309,7 @@ impl Engine {
                 kind: "definition",
                 who: who.clone(),
                 file: Some(p.file.clone()),
-                words: {
-                    let w = done.iter().map(|f| f.what.clone()).collect::<Vec<_>>().join(", then ");
-                    let mut c = w.chars();
-                    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or(w)
-                },
+                words: fix_words(&done),
                 reason: format!(
                     "Hangar's own fix makes the file load. It changes {n} line{} of wording and nothing a run may do.{}",
                     if n == 1 { "" } else { "s" },
@@ -311,7 +320,7 @@ impl Engine {
                     }
                 ),
                 diff,
-                proof: "wording only; the file then loads".into(),
+                proof: "wording only".into(),
                 goes_live: live,
                 hash: sha(&text),
             });
@@ -566,6 +575,7 @@ impl Engine {
             return refuse("no_load", format!("{file} was put back: {why}. Nothing was changed."));
         }
         let words = done.iter().map(|f| f.what.clone()).collect::<Vec<_>>();
+        let shown = fix_words(&done);
         let (old_l, new_l) = (deffix::lines(&text), deffix::lines(&fixed));
         let lines = (0..old_l.len()).filter(|&i| old_l[i] != new_l[i]).count();
         self.audit(
@@ -585,7 +595,7 @@ impl Engine {
             kind: "definition".into(),
             subject: who_of(file),
             file: Some(file.to_string()),
-            words: words.join(", then "),
+            words: shown,
             suggestion_id: None,
             before: Some(text),
             after: Some(fixed),
@@ -748,7 +758,7 @@ impl Engine {
                 "me",
                 "definition.fix_undone",
                 format!("file:{file}"),
-                json!({ "file": file, "fixes": [f.words], "batch": f.batch }),
+                json!({ "file": file, "fixes": [lower_first(&f.words)], "batch": f.batch }),
             )
             .await;
         }

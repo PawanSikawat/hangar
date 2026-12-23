@@ -176,6 +176,8 @@ async fn one_confirm_applies_each_fix_with_its_own_audit_row_and_one_health_row_
     let done = h.e.apply_safe_fixes(&picks(&s)).await.expect("applies");
     assert_eq!((done.applied, done.refused), (3, 0), "{:#?}", done.results);
     assert!(done.results.iter().all(|r| r.applied && r.why.is_none() && r.refusal.is_none() && r.fix.is_some()));
+    assert_eq!(done.results[0].words, "Quote the value on line 2", "a result reads like the list: a sentence start");
+    assert_eq!(s.fixes[0].proof, "wording only", "the page adds that the file then loads, once");
     assert!(read(h.home.path(), NOTE).contains("description: \"Note: writes a note\""));
     assert!(read(h.home.path(), CI_FILE).contains("github: read"));
     assert!(h.e.registry().automations.contains_key("note"), "it loads and runs again");
@@ -553,7 +555,11 @@ async fn a_file_too_large_or_with_an_unset_profile_value_is_left_out_with_why() 
     let h = harness();
     let r = h.home.path();
     write(r, "automations/huge/automation.yaml", &format!("name: Huge\ndescription: Big: {}\n", "x".repeat(200 * 1024)));
-    write(r, "automations/profiled/automation.yaml", "name: Profiled\ndescription: \"Mail {{profile.nobody}}\"\nsteps:\n  - title: t\n    instructions: i\n");
+    write(
+        r,
+        "automations/profiled/automation.yaml",
+        "name: Profiled\ndescription: \"Mail {{profile.nobody}}\"\nsteps:\n  - title: t\n    instructions: i\n",
+    );
     h.e.reload();
     let s = h.e.safe_fixes().await.expect("lists");
     let left = |what: &str| s.left_out.iter().find(|l| l.what.contains(what)).unwrap_or_else(|| panic!("{what} in {:#?}", s.left_out));

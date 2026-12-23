@@ -1764,70 +1764,6 @@ await step("automations-definition-broken", async () => {
   writeFileSync(notesFile, notesOriginal);
   await api("POST", "/reload");
 });
-// #74: Fix all safe on Health. Two files that do not load, each with a fix of Hangar's own that changes wording only.
-const fixallNote = "name: Release notes\ndescription: Notes for each release\nsteps:\n  - title: Summarise\n    instructions: Summarise each merged PR: title, author, why it matters.\nlifecycle: single\n";
-const fixallOtherFile = join(home, "automations/walk-other/automation.yaml");
-const fixallOther = "name: Walk other\ndescription: Other: a second file that does not load\nsteps:\n  - title: Read\n    instructions: Read it.\nlifecycle: single\n";
-const fixallBreak = async () => {
-  writeFileSync(notesFile, fixallNote);
-  mkdirSync(dirname(fixallOtherFile), { recursive: true });
-  writeFileSync(fixallOtherFile, fixallOther);
-  await api("POST", "/reload");
-  await go("#/health");
-  await b.until("!!document.querySelector('[data-fixall]')");
-};
-await step("fixall-page", async () => {
-  await fixallBreak();
-  await expect(() => b.eval("Number(document.querySelector('[data-fixall]').textContent.match(/\\((\\d+)\\)/)?.[1]) >= 2"), "the button with its count");
-  await expect(() => b.eval("document.getElementById('fixall-card').textContent.includes('What counts as safe')"), "what counts as safe is explained");
-  await shoot("fixall-page");
-});
-await step("fixall-preview", async () => {
-  await b.eval("document.querySelector('[data-fixall]').click(); true");
-  await b.until("document.querySelector('.dialog')?.textContent.includes('No AI tool is asked')");
-  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('\"Summarise each merged PR: title, author, why it matters.\"') && document.querySelector('.dialog').textContent.includes('narrows only')"), "the exact combined change, each fix with its proof");
-  await expect(async () => readFileSync(notesFile, "utf8") === fixallNote && readFileSync(fixallOtherFile, "utf8") === fixallOther, "nothing is written before the confirm");
-  await shoot("fixall-preview");
-});
-await step("fixall-applied", async () => {
-  await b.click('.dialog [data-act="apply"]');
-  await b.until("document.getElementById('fixall-result')?.textContent.includes('applied')");
-  await expect(async () => readFileSync(notesFile, "utf8").includes('instructions: "Summarise') && readFileSync(fixallOtherFile, "utf8").includes('description: "Other: a second'), "each file is fixed");
-  await shoot("fixall-applied");
-});
-await step("fixall-undone", async () => {
-  await b.click("[data-fixall-undo]");
-  await b.until("document.getElementById('fixall-result')?.textContent.includes('Fix all safe undone')");
-  await expect(async () => readFileSync(notesFile, "utf8") === fixallNote && readFileSync(fixallOtherFile, "utf8") === fixallOther, "Undo puts every file back exactly");
-  await shoot("fixall-undone");
-});
-await step("fixall-partly", async () => {
-  await fixallBreak();
-  await b.eval("document.querySelector('[data-fixall]').click(); true");
-  await b.until("document.querySelector('.dialog')?.textContent.includes('No AI tool is asked')");
-  // The file changes after the preview: that fix is refused with nothing written, the other goes on.
-  writeFileSync(notesFile, `${fixallNote}# edited after the preview\n`);
-  await b.click('.dialog [data-act="apply"]');
-  await b.until("document.getElementById('fixall-result')?.textContent.includes('not applied')");
-  await expect(async () => readFileSync(notesFile, "utf8") === `${fixallNote}# edited after the preview\n`, "the stale file was not written");
-  await expect(async () => readFileSync(fixallOtherFile, "utf8").includes('description: "Other: a second'), "the other fix went in");
-  await expect(() => b.eval("document.getElementById('fixall-result').textContent.includes('the file changed since the preview')"), "the reason is named");
-  await shoot("fixall-partly");
-  await b.click("[data-fixall-undo]");
-  await b.until("!document.querySelector('[data-fixall-undo]')");
-  await expect(async () => readFileSync(fixallOtherFile, "utf8") === fixallOther, "Undo of the one that went in is exact");
-});
-await step("fixall-nothing", async () => {
-  rmSync(dirname(fixallOtherFile), { recursive: true, force: true });
-  writeFileSync(notesFile, fixallNote.replace("Summarise each merged PR: title, author, why it matters.", '"Summarise each merged PR: title, author, why it matters."'));
-  await api("POST", "/reload");
-  await go("#/health");
-  await b.until("!!document.getElementById('fixall-card')");
-  await expect(() => b.eval("!document.querySelector('[data-fixall]') || document.querySelector('[data-fixall]').disabled"), "no Fix all safe to press");
-  await shoot("fixall-nothing");
-  writeFileSync(notesFile, notesOriginal);
-  await api("POST", "/reload");
-});
 await step("audit-everything", async () => { await go("#/audit"); await shoot("audit-everything"); });
 await step("audit-drafts", async () => { await go("#/audit?subject=draft:"); await b.click("#view details summary"); await shoot("audit-drafts"); });
 await step("settings-default", async () => {
@@ -3293,6 +3229,70 @@ await step("overview-away-change", async () => {
   await expect(async () => (await api("GET", "/away")).on === false, "the stale change did not switch it back on");
 }, { expected: /409|Conflict/ });
 
+// #74: Fix all safe on Health. Two files that do not load, each with a fix of Hangar's own that changes wording only.
+const fixallNote = "name: Release notes\ndescription: Notes for each release\nsteps:\n  - title: Summarise\n    instructions: Summarise each merged PR: title, author, why it matters.\nlifecycle: single\n";
+const fixallOtherFile = join(home, "automations/walk-other/automation.yaml");
+const fixallOther = "name: Walk other\ndescription: Other: a second file that does not load\nsteps:\n  - title: Read\n    instructions: Read it.\nlifecycle: single\n";
+const fixallBreak = async () => {
+  writeFileSync(notesFile, fixallNote);
+  mkdirSync(dirname(fixallOtherFile), { recursive: true });
+  writeFileSync(fixallOtherFile, fixallOther);
+  await api("POST", "/reload");
+  await go("#/health");
+  await b.until("!!document.querySelector('[data-fixall]')");
+};
+await step("fixall-page", async () => {
+  await fixallBreak();
+  await expect(() => b.eval("Number(document.querySelector('[data-fixall]').textContent.match(/\\((\\d+)\\)/)?.[1]) >= 2"), "the button with its count");
+  await expect(() => b.eval("document.getElementById('fixall-card').textContent.includes('What counts as safe')"), "what counts as safe is explained");
+  await shoot("fixall-page");
+});
+await step("fixall-preview", async () => {
+  await b.eval("document.querySelector('[data-fixall]').click(); true");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('No AI tool is asked')");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('\"Summarise each merged PR: title, author, why it matters.\"') && document.querySelector('.dialog').textContent.includes('narrows only')"), "the exact combined change, each fix with its proof");
+  await expect(async () => readFileSync(notesFile, "utf8") === fixallNote && readFileSync(fixallOtherFile, "utf8") === fixallOther, "nothing is written before the confirm");
+  await shoot("fixall-preview");
+});
+await step("fixall-applied", async () => {
+  await b.click('.dialog [data-act="apply"]');
+  await b.until("document.getElementById('fixall-result')?.textContent.includes('applied')");
+  await expect(async () => readFileSync(notesFile, "utf8").includes('instructions: "Summarise') && readFileSync(fixallOtherFile, "utf8").includes('description: "Other: a second'), "each file is fixed");
+  await shoot("fixall-applied");
+});
+await step("fixall-undone", async () => {
+  await b.click("[data-fixall-undo]");
+  await b.until("document.getElementById('fixall-result')?.textContent.includes('Fix all safe undone')");
+  await expect(async () => readFileSync(notesFile, "utf8") === fixallNote && readFileSync(fixallOtherFile, "utf8") === fixallOther, "Undo puts every file back exactly");
+  await shoot("fixall-undone");
+});
+await step("fixall-partly", async () => {
+  await fixallBreak();
+  await b.eval("document.querySelector('[data-fixall]').click(); true");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('No AI tool is asked')");
+  // The file changes after the preview: that fix is refused with nothing written, the other goes on.
+  writeFileSync(notesFile, `${fixallNote}# edited after the preview\n`);
+  await b.click('.dialog [data-act="apply"]');
+  await b.until("document.getElementById('fixall-result')?.textContent.includes('not applied')");
+  await expect(async () => readFileSync(notesFile, "utf8") === `${fixallNote}# edited after the preview\n`, "the stale file was not written");
+  await expect(async () => readFileSync(fixallOtherFile, "utf8").includes('description: "Other: a second'), "the other fix went in");
+  await expect(() => b.eval("document.getElementById('fixall-result').textContent.includes('the file changed since the preview')"), "the reason is named");
+  await shoot("fixall-partly");
+  await b.click("[data-fixall-undo]");
+  await b.until("!document.querySelector('[data-fixall-undo]')");
+  await expect(async () => readFileSync(fixallOtherFile, "utf8") === fixallOther, "Undo of the one that went in is exact");
+});
+await step("fixall-nothing", async () => {
+  rmSync(dirname(fixallOtherFile), { recursive: true, force: true });
+  writeFileSync(notesFile, fixallNote.replace("Summarise each merged PR: title, author, why it matters.", '"Summarise each merged PR: title, author, why it matters."'));
+  await api("POST", "/reload");
+  await go("#/health");
+  await b.until("!!document.getElementById('fixall-card')");
+  await expect(() => b.eval("!document.querySelector('[data-fixall]') || document.querySelector('[data-fixall]').disabled"), "no Fix all safe to press");
+  await shoot("fixall-nothing");
+  writeFileSync(notesFile, notesOriginal);
+  await api("POST", "/reload");
+});
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {
