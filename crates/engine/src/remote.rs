@@ -347,11 +347,15 @@ impl<S: crate::Scope> Engine<S> {
         m: &remote::Message,
         approve: Option<&str>,
         reject: &str,
+        stop: Option<&str>,
         link: &str,
     ) -> std::result::Result<String, String> {
         match (&ch.secret, &ch.interactive) {
             (Secret::Telegram { token, chat }, Some(Interactive::Telegram { .. })) => {
                 let mut row = vec![];
+                if let Some(s) = stop {
+                    row.push(json!({ "text": "Stop", "callback_data": s }));
+                }
                 if let Some(a) = approve {
                     row.push(json!({ "text": "Approve", "callback_data": a }));
                 }
@@ -362,6 +366,9 @@ impl<S: crate::Scope> Engine<S> {
             }
             (_, Some(Interactive::Slack { bot_token, channel, .. })) => {
                 let mut buttons = vec![];
+                if let Some(s) = stop {
+                    buttons.push(json!({ "type": "button", "action_id": "hangar_stop", "style": "danger", "value": s, "text": { "type": "plain_text", "text": "Stop" } }));
+                }
                 if let Some(a) = approve {
                     buttons.push(json!({ "type": "button", "action_id": "hangar_approve", "style": "primary", "value": a, "text": { "type": "plain_text", "text": "Approve" } }));
                 }
@@ -478,10 +485,14 @@ impl<S: crate::Scope> Engine<S> {
         let name = reg.action(&d.action).map_or(d.action.as_str(), |a| a.name.as_str()).to_string();
         let base = self.alert_base();
         let limit = if channel == ChannelKind::Slack { remote::SLACK_LIMIT } else { remote::TELEGRAM_LIMIT };
-        let m = remote::message(&d, &name, &base, limit);
+        // A draft with a live countdown says what silence does and carries a Stop (#75).
+        let countdown = store.countdown(draft_id).await?.filter(|c| matches!(c.state.as_str(), "awaiting" | "running" | "paused"));
+        let delay = countdown.as_ref().map(|c| hangar_core::limits::duration_words(c.delay_secs));
+        let m = remote::message_with(&d, &name, &base, limit, delay.as_deref());
         let link = format!("{}/#/inbox/{}", base.trim_end_matches('/'), d.id);
         let chat = self.chat_target(&ch);
-        let result = self.post_offer(&ch, channel, &d.id, self.draft_seen(&d).await, chat, &m, m.truncated, &link).await;
+        let result =
+            self.post_offer(&ch, channel, &d.id, self.draft_seen(&d).await, chat, &m, m.truncated, countdown.is_some(), &link).await;
         match result {
             // Another caller holds the claim (it posts, or its own failure falls back to the alert).
             Ok(Posted::Lost) => Ok(Offered::Lost),
@@ -620,6 +631,7 @@ impl<S: crate::Scope> Engine<S> {
         chat: String,
         m: &remote::Message,
         no_approve: bool,
+        stoppable: bool,
         link: &str,
     ) -> std::result::Result<Posted, String> {
         let now = self.now();
@@ -629,7 +641,7 @@ impl<S: crate::Scope> Engine<S> {
         for o in &stale {
             self.edit_or_warn(ch, channel, o, "Hangar: these buttons expired. Open Hangar to decide.").await;
         }
-        let (approve, reject) = (remote::new_token(), remote::new_token());
+        let (approve, reject, stop) = (remote::new_token(), remote::new_token(), remote::new_token());
         let offer = Offer {
             id: hangar_core::model::new_id(),
             draft_id: draft_id.to_string(),
@@ -643,13 +655,17 @@ impl<S: crate::Scope> Engine<S> {
             decided_via: None,
             config,
         };
-        let tokens = vec![(remote::token_key(&approve), Verb::Approve), (remote::token_key(&reject), Verb::Reject)];
+        let mut tokens = vec![(remote::token_key(&approve), Verb::Approve), (remote::token_key(&reject), Verb::Reject)];
+        if stoppable {
+            tokens.push((remote::token_key(&stop), Verb::Stop));
+        }
         if !self.inner.store.add_offer(offer.clone(), tokens).await.map_err(|e| e.to_string())? {
             return Ok(Posted::Lost);
         }
         let a = remote::callback_data(Verb::Approve, &approve);
         let r = remote::callback_data(Verb::Reject, &reject);
-        match self.chat_send(ch, m, (!no_approve).then_some(a.as_str()), &r, link).await {
+        let s = remote::callback_data(Verb::Stop, &stop);
+        match self.chat_send(ch, m, (!no_approve).then_some(a.as_str()), &r, stoppable.then_some(s.as_str()), link).await {
             Ok(reference) => {
                 let _ = self.inner.store.set_offer_message(&offer.id, &reference).await;
                 // The channel may have been set up differently while this was posted (a new bot, the same chat): the
@@ -785,6 +801,17 @@ impl Engine {
             let text = format!("Already decided: it is {} now.", d.status);
             return self.stop_offer(&ch, &offer, &text).await;
         }
+        // Stop (#75) decides nothing: it only keeps a draft waiting, so it asks neither for the text hash nor for the
+        // checks that keep a decision out of a chat.
+        if verb == Verb::Stop {
+            return match self.stop_countdown(&id).await {
+                Ok(_) => Outcome { ok: true, text: "Stopped. It waits for you in Hangar.".to_string() },
+                Err(EngineError::Conflict(m)) | Err(EngineError::Invalid(m)) => {
+                    self.stop_offer(&ch, &offer, &cut(&format!("Not stopped: {m}"), 180)).await
+                }
+                Err(_) => self.stop_offer(&ch, &offer, "Not stopped: Hangar could not record it. Use the Inbox.").await,
+            };
+        }
         if self.draft_seen(&d).await != offer.text_hash {
             self.audit("me", "remote.refused", format!("draft:{id}"), json!({ "channel": p.channel, "why": "changed" })).await;
             return self.stop_offer(&ch, &offer, "This draft changed after it was shown. Nothing was decided; open it in Hangar.").await;
@@ -802,6 +829,7 @@ impl Engine {
                 self.decide_draft_via(&id, DraftEdit::default(), mode, origin).await
             }
             Verb::Reject => self.reject_draft_via(&id, None, origin).await,
+            Verb::Stop => Err(EngineError::Invalid("stopping a countdown is not a decision".into())),
         };
         match decided {
             Ok(done) => {
@@ -1038,7 +1066,7 @@ impl<S: crate::Scope> Engine<S> {
             truncated: false,
         };
         let link = format!("{}/#/alerts", self.alert_base().trim_end_matches('/'));
-        let sent = self.post_offer(&ch, channel, &id, String::new(), self.chat_target(&ch), &m, false, &link).await;
+        let sent = self.post_offer(&ch, channel, &id, String::new(), self.chat_target(&ch), &m, false, false, &link).await;
         self.audit("me", "alert.remote.test", format!("alerts:{channel}"), json!({ "sent": sent.is_ok() })).await;
         sent.map(|_| ()).map_err(|e| EngineError::Conflict(format!("the test offer was not posted: {e}")))
     }
@@ -1311,6 +1339,7 @@ pub(crate) fn decided_sentence(verb: Verb, via: Via, d: &Draft, now: chrono::Dat
         Verb::Approve if via == Via::Countdown => format!("{subject}: sent, nobody stopped it.{}", approved_note(d, now)),
         Verb::Approve => format!("{subject}: approved in {}.{}", via.label(), approved_note(d, now)),
         Verb::Reject => format!("{subject}: rejected in {}.", via.label()),
+        Verb::Stop => format!("{subject}: stopped. It waits for you."),
     }
 }
 

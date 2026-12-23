@@ -2224,3 +2224,162 @@ async fn the_inbox_lists_only_live_offers_as_offered() {
     h.e.store().age_offers(25).await.expect("aged");
     assert!(view().await.is_empty(), "past its expiry, not yet swept");
 }
+
+// ---- send unless you stop it (#75) -------------------------------------------------------------
+
+/// A home whose `log` action is carried out by a command and has a countdown, on a clock the test moves.
+async fn countdown_home() -> H {
+    harness_clock(
+        |r| {
+            write(r, "actions.yaml", "log:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat > /dev/null && echo logged']\n  stdin: body\n");
+            write(
+                r,
+                "automations/vote/automation.yaml",
+                "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\nsend_after:\n  log: { delay: 30m, contract: { targets: [\"example/lumen#7\"] } }\n",
+            );
+        },
+        hangar_engine::Clock::manual(),
+    )
+    .await
+}
+
+/// A draft that already went to the same place, so the place is known.
+async fn earlier_log(h: &H) {
+    use hangar_core::enums::{Closure, Policy, RunStatus, TriggerKind};
+    let now = h.clock.now();
+    let run = hangar_core::model::Run {
+        id: hangar_core::model::new_id(),
+        automation_id: "vote".into(),
+        case_id: None,
+        trigger: TriggerKind::Manual,
+        title: "Earlier".into(),
+        status: RunStatus::Succeeded,
+        closure: Closure::Closed,
+        summary: None,
+        error: None,
+        inputs: json!({}),
+        event: None,
+        findings: vec![],
+        cost_usd: None,
+        agent: None,
+        model: None,
+        tokens: None,
+        steps: vec![],
+        deadline: None,
+        context: Default::default(),
+        created_at: now,
+        started_at: Some(now),
+        finished_at: Some(now),
+        kind: hangar_core::model::RunKind::Real,
+        eval: None,
+        stop: None,
+    };
+    h.e.store().save_run(run.clone()).await.expect("run");
+    let d = Draft {
+        id: hangar_core::model::new_id(),
+        run_id: run.id,
+        automation_id: "vote".into(),
+        action: "log".into(),
+        target: Some("example/lumen#7".into()),
+        subject: Some("Earlier".into()),
+        body: "earlier".into(),
+        rationale: None,
+        policy: Policy::Approve,
+        status: DraftStatus::Sent,
+        outcome: None,
+        created_at: now,
+        decided_at: Some(now),
+        send_at: None,
+        nothing_sent: false,
+        changed: vec![],
+        delivery: None,
+        shadow: false,
+    };
+    h.e.store().save_draft(d).await.expect("draft");
+}
+
+async fn propose_log(h: &H, body: &str) -> Draft {
+    earlier_log(h).await;
+    h.exec.push_json(
+        json!({ "summary": "s", "drafts": [{ "action": "log", "target": "example/lumen#7", "subject": "Digest", "body": body }] }),
+    );
+    let run =
+        h.e.start_run("vote", StartRun::manual(json!({ "rc": "1" }).as_object().cloned().unwrap_or_else(Map::new))).await.expect("starts");
+    for _ in 0..3000 {
+        let r = h.e.store().get_run(&run.id).await.expect("run");
+        if r.status.is_terminal() && !h.e.is_active(&run.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0)
+}
+
+async fn until_state(h: &H, id: &str, want: &str) {
+    for _ in 0..3000 {
+        if h.e.store().countdown(id).await.expect("read").is_some_and(|c| c.state == want) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the countdown of {id} never became {want}");
+}
+
+#[tokio::test]
+async fn a_draft_with_a_countdown_is_offered_with_a_stop_and_stop_hands_it_back_to_the_owner() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    let sent = h.fake.calls("sendMessage").remove(0);
+    // The message says what silence does, with Stop first and the decisions beside it.
+    let text = sent.body["text"].as_str().unwrap_or_default().to_string();
+    assert!(text.contains("Send unless you stop it") && text.contains("30 min") && text.contains("Press Stop"), "{text}");
+    let buttons = tg_buttons(&sent);
+    assert_eq!(buttons.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Stop", "Approve", "Reject"]);
+    // The chat accepted it: that told the owner, and the countdown began.
+    until_state(&h, &d.id, "running").await;
+    assert_eq!(h.e.store().countdown(&d.id).await.expect("read").and_then(|c| c.delivered_via).as_deref(), Some("telegram"));
+    // Stop in the chat: nothing is decided, the draft waits as any draft does, and the chat gets a fresh offer without a Stop.
+    tg_press(&h, 1, OWNER, OWNER, &buttons[0].1);
+    until(|| !h.fake.calls("answerCallbackQuery").is_empty()).await;
+    assert_eq!(answer_to(&h, "cq1"), "Stopped. It waits for you in Hangar.");
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    assert_eq!(h.e.store().countdown(&d.id).await.expect("read").map(|c| c.state).as_deref(), Some("stopped"));
+    until(|| h.fake.calls("sendMessage").len() == 2).await;
+    let fresh = h.fake.calls("sendMessage").remove(1);
+    assert_eq!(tg_buttons(&fresh).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Approve", "Reject"]);
+    assert!(!fresh.body["text"].as_str().unwrap_or_default().contains("Send unless you stop it"));
+    until(|| {
+        h.fake.calls("editMessageText").iter().any(|c| c.body["text"].as_str().unwrap_or_default().contains("you stopped the countdown"))
+    })
+    .await;
+    // Pressing a Stop that was used does nothing more.
+    tg_press(&h, 2, OWNER, OWNER, &buttons[0].1);
+    until(|| h.fake.calls("answerCallbackQuery").len() == 2).await;
+    assert!(answer_to(&h, "cq2").starts_with("Already decided"), "{}", answer_to(&h, "cq2"));
+}
+
+#[tokio::test]
+async fn a_send_nobody_stopped_says_so_in_the_chat_message() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until_state(&h, &d.id, "running").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    // Hangar watches the half hour pass, as its scheduler does.
+    let mut sent = 0;
+    for _ in 0..60 {
+        h.clock.advance(Duration::from_secs(30));
+        sent += h.e.pass_countdowns().await;
+    }
+    assert_eq!(sent, 1);
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Sent);
+    until(|| {
+        h.fake.calls("editMessageText").iter().any(|c| c.body["text"].as_str().unwrap_or_default().contains("sent, nobody stopped it"))
+    })
+    .await;
+    assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), Some(Via::Countdown));
+    let offer = h.e.store().offers_for(&d.id).await.expect("offers").remove(0);
+    assert_eq!(offer.state, "closed");
+}

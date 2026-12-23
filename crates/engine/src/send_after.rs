@@ -466,6 +466,8 @@ impl<S: crate::Scope> Engine<S> {
         });
         self.countdown_stopped_in_chats(&d).await;
         self.inner.bus.publish("draft", Some(draft_id));
+        // An ordinary waiting draft is offered in a chat that can decide it, as any is: a fresh message, with no Stop.
+        self.offer_checked(draft_id).await;
         Ok(d)
     }
 

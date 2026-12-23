@@ -20,6 +20,11 @@ pub struct SuggestionQuery {
     status: Option<String>,
 }
 
+/// The delayed sends that are on, for the note on their action's page (#75).
+pub async fn send_afters(State(e): State<Engine>) -> ApiResult<Vec<hangar_engine::send_after::OnNote>> {
+    Ok(Json(e.send_afters().await?))
+}
+
 /// The autopilots that are on, for the "auto since" note (#44).
 pub async fn autopilots(State(e): State<Engine>) -> ApiResult<Vec<hangar_engine::autopilot::OnNote>> {
     Ok(Json(e.autopilots().await?))

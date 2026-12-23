@@ -28,6 +28,8 @@ str_enum! {
     pub enum Verb {
         Approve => "approve",
         Reject => "reject",
+        /// Stop a countdown (#75): the draft waits for the owner. Only offered with a countdown, and decides nothing.
+        Stop => "stop",
     }
 }
 
@@ -187,7 +189,12 @@ pub fn token_key(token: &str) -> String {
 
 /// A button's payload: `<verb letter>.<token>` (Telegram allows 64 bytes).
 pub fn callback_data(verb: Verb, token: &str) -> String {
-    format!("{}.{token}", if verb == Verb::Approve { "a" } else { "r" })
+    let v = match verb {
+        Verb::Approve => "a",
+        Verb::Reject => "r",
+        Verb::Stop => "s",
+    };
+    format!("{v}.{token}")
 }
 
 /// The inverse of [`callback_data`]. The verb is only a hint for the button's
@@ -198,6 +205,7 @@ pub fn parse_callback(data: &str) -> Option<(Verb, &str)> {
     let verb = match v {
         "a" => Verb::Approve,
         "r" => Verb::Reject,
+        "s" => Verb::Stop,
         _ => return None,
     };
     ok.then_some((verb, token))
@@ -337,6 +345,12 @@ fn clean_why(s: &str) -> String {
 /// full text between two markers (as much as `limit` characters allow), why it
 /// was proposed, and where to open it.
 pub fn message(d: &Draft, action_name: &str, base: &str, limit: usize) -> Message {
+    message_with(d, action_name, base, limit, None)
+}
+
+/// [`message`] for a draft with a countdown (#75): `countdown` is its delay in words. The message says it sends that
+/// long after it reaches the owner unless they press Stop, so the one who reads it knows what silence does.
+pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, countdown: Option<&str>) -> Message {
     let mut head = format!("Hangar: approval needed\n{} proposes: {}\n", d.automation_id, action_name);
     if let Some(r) = d.delivery.as_ref().and_then(|x| x.resolved.as_ref()) {
         head.push_str(&format!("Replies to: {} from {}\n", clip(&one_line(&r.subject), 100).0, clip(&one_line(&r.sender), 100).0));
@@ -363,10 +377,13 @@ pub fn message(d: &Draft, action_name: &str, base: &str, limit: usize) -> Messag
     }
     let link = format!("{}/#/inbox/{}", base.trim_end_matches('/'), d.id);
     // The header, the "why" and the link always show; the body gets the rest.
-    let room = limit.saturating_sub(head.chars().count() + tail.chars().count() + link.len() + 120);
+    let note = countdown.map_or_else(String::new, |delay| {
+        format!("\n\nSend unless you stop it: if nobody stops it, this goes {delay} after this message reaches you. Press Stop to keep it waiting.")
+    });
+    let room = limit.saturating_sub(head.chars().count() + tail.chars().count() + note.chars().count() + link.len() + 120);
     let (body, truncated) = clip(&quoted(&d.body), room.max(200));
     let more = if truncated { "\n\nToo long to approve here: open it for the rest." } else { "" };
-    Message { text: format!("{head}\n{DRAFT_START}\n{body}\n{DRAFT_END}{more}{tail}\n\nOpen in Hangar: {link}"), truncated }
+    Message { text: format!("{head}\n{DRAFT_START}\n{body}\n{DRAFT_END}{more}{tail}{note}\n\nOpen in Hangar: {link}"), truncated }
 }
 
 /// The same text for Slack: `<`, `>` and `&` escaped so nothing in it becomes
@@ -414,7 +431,7 @@ mod tests {
         assert!(a != b && a.len() == 32 && parse_callback(&callback_data(Verb::Approve, &a)).is_some());
         assert_eq!(token_key(t).len(), 64);
         assert_ne!(token_key(t), t);
-        for v in [Verb::Approve, Verb::Reject] {
+        for v in [Verb::Approve, Verb::Reject, Verb::Stop] {
             let data = callback_data(v, t);
             assert!(data.len() <= 64, "Telegram's limit");
             assert_eq!(parse_callback(&data), Some((v, t)));

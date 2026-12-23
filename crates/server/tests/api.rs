@@ -2082,6 +2082,56 @@ async fn an_earned_autopilot_is_offered_accepted_and_switched_back_through_the_a
     assert_eq!(a.get(&format!("/api/suggestions/{id}")).await["status"].as_str(), Some("undone"));
 }
 
+// ---- send unless you stop it (#75) -----------------------------------------------------------
+
+#[tokio::test]
+async fn a_draft_shows_its_countdown_outside_its_seen_and_stop_is_one_safe_route() {
+    let a = app_with("log:\n  name: Log\n  type: command\n  command: [sh, -c, 'cat >> HOME/out.log && echo logged']\n  stdin: body\n");
+    write(
+        a._home.path(),
+        "automations/vote/automation.yaml",
+        "name: Vote\nsend_after:\n  log: { delay: 30m, contract: { targets: [\"example/lumen#7\"] } }\n",
+    );
+    a.engine.reload();
+    assert!(a.engine.registry().problems.iter().all(|p| !format!("{p:?}").contains("send_after")), "{:?}", a.engine.registry().problems);
+    pending_log(&a, "earlier").await;
+    let d = pending_log(&a, "first").await;
+    let plain = pending_log(&a, "second").await;
+    a.engine.register_countdown(&d).await;
+    let draft = |list: &Value, id: &str| list.as_array().and_then(|l| l.iter().find(|x| x["id"] == id).cloned()).expect("draft");
+    // Not told yet: it says so.
+    let before = draft(&a.get("/api/drafts?status=pending").await, &d.id);
+    assert_eq!((before["countdown"]["state"].as_str(), before["countdown"]["stoppable"].as_bool()), (Some("awaiting"), Some(true)));
+    assert_eq!(draft(&a.get("/api/drafts?status=pending").await, &plain.id)["countdown"], Value::Null, "a draft with none says none");
+    // Told: it counts, and the page reads when it sends. The countdown is not part of what a decision names.
+    a.engine.note_delivered(&d.id, "macos").await;
+    let running = draft(&a.get("/api/drafts?status=pending").await, &d.id);
+    assert_eq!(running["countdown"]["state"], "running");
+    assert_eq!((running["countdown"]["delay"].as_str(), running["countdown"]["delivered_via"].as_str()), (Some("30 min"), Some("macos")));
+    assert!(
+        running["countdown"]["sends_at"].is_string() && running["countdown"]["left_secs"].as_i64().is_some_and(|s| s > 1700),
+        "{running}"
+    );
+    assert_eq!(before["seen"], running["seen"], "the countdown moving does not make the draft look changed");
+    let on = a.get("/api/send-afters").await;
+    assert_eq!(
+        (on[0]["automation"].as_str(), on[0]["action"].as_str(), on[0]["delay"].as_str()),
+        (Some("vote"), Some("log"), Some("30 min")),
+        "{on}"
+    );
+    // Stop: an ordinary waiting draft, once.
+    let (st, stopped) = a.send("POST", &format!("/api/drafts/{}/stop-countdown", d.id), None).await;
+    assert_eq!((st, stopped["status"].as_str()), (StatusCode::OK, Some("pending")), "{stopped}");
+    assert_eq!(draft(&a.get("/api/drafts?status=pending").await, &d.id)["countdown"]["state"], "stopped");
+    let (st, again) = a.send("POST", &format!("/api/drafts/{}/stop-countdown", d.id), None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{again}");
+    let (st, none) = a.send("POST", &format!("/api/drafts/{}/stop-countdown", plain.id), None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{none}");
+    // The owner's approval still names what was seen, and sends it.
+    let (st, done) = a.send("POST", &format!("/api/drafts/{}/approve", d.id), None).await;
+    assert_eq!((st, done["status"].as_str()), (StatusCode::OK, Some("sent")), "{done}");
+}
+
 // ---- deciding similar drafts as one batch (#45) ----------------------------------------------
 
 /// A pending `log` draft for `vote`, written to the store directly.

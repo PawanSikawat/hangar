@@ -48,6 +48,9 @@ pub struct DraftView {
     snooze_limit: Option<chrono::DateTime<chrono::Utc>>,
     /// Telegram and Slack (#43): why it is Inbox only, where it was decided, where it is offered.
     remote: hangar_engine::remote::RemoteDraftView,
+    /// Send unless you stop it (#75): its countdown, when it has one. Not part of `seen`: a countdown that moves
+    /// must not make every decision on the draft look stale.
+    countdown: Option<hangar_engine::send_after::CountdownView>,
 }
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiResult<Vec<DraftView>> {
@@ -76,6 +79,7 @@ async fn view(e: &Engine, d: Draft) -> DraftView {
         if d.status == DraftStatus::Pending { e.draft_deadline(&d).await.filter(|at| *at > chrono::Utc::now()) } else { None };
     DraftView {
         snooze_limit,
+        countdown: e.countdown_view(&d).await,
         remote: e.remote_view(&d).await,
         refused: hangar_engine::drafts::refused_by_hangar(d.outcome.as_deref()),
         run_title,
@@ -172,6 +176,12 @@ async fn seen_origin(e: &Engine, id: &str, seen: Seen) -> Result<Origin, ApiErro
 /// Undo a Send during its undo window.
 pub async fn undo(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
     Ok(Json(e.undo_send(&id).await?))
+}
+
+/// Stop a draft's countdown (#75): it waits for the owner as an ordinary draft. Safe by construction (it only
+/// withholds a send), so it names nothing it was made on.
+pub async fn stop_countdown(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
+    Ok(Json(e.stop_countdown(&id).await?))
 }
 
 /// Skip the rest of the undo window.
