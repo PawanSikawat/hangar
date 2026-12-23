@@ -103,3 +103,6 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 /* Today after the return: a deadline is the reason a line is first. */
 .tl-when.dl { color: var(--warn); }
 .away-back { margin-bottom: 4px; }
+/* A time that cannot be sent is said in the form, where the owner is looking; the dialog stays open. */
+.away-error { color: var(--bad); }
+.away-error:empty { display: none; }

@@ -74,11 +74,11 @@ const QUIET_NEWS = [NEWS[0], NEWS[3]];
 
 // ---- Away mode (#71) ----
 const DEADLINES = [
-  { when: "Thu 12:00", subject: "Re: [VOTE] Release 3.3.0rc1", automation: "release-vote", inside: true },
-  { when: "Fri 08:00", subject: "Reply to the security report", automation: "pr-review", inside: true },
-  { when: "Mon 10:00", subject: "Weekly digest for the platform channel", automation: "pr-digest", inside: false },
+  { when: "Thursday 12:00", subject: "Re: [VOTE] Release 3.3.0rc1", automation: "release-vote", inside: true },
+  { when: "Friday 08:00", subject: "Reply to the security report", automation: "pr-review", inside: true },
+  { when: "Monday 10:00", subject: "Weekly digest for the platform channel", automation: "pr-digest", inside: false },
 ];
-const AWAY_ON = { state: "on", started_when: "today 08:41", over_when: "Fri 18:00", until_when: "Fri 18:00", ended_early: false, critical_through: true };
+const AWAY_ON = { state: "on", started_when: "today 08:41", over_when: "Friday 18:00", until_when: "Friday 18:00", ended_early: false, critical_through: true };
 const AWAY_BACK = { state: "back", started_when: "Mon 18:00", over_when: "Fri 09:00", ended_early: false, critical_through: true };
 /** What came back, in the order the return list tells it: what went out on its own, what ended, then runs. */
 const RETURN_NEWS = [
@@ -111,10 +111,10 @@ function showAway(m) {
   b.innerHTML = v(awayBanner(m));
 }
 /** The "Away until…" dialog the Today button opens. */
-function awayDialog({ critical = true, preset = "tomorrow" } = {}) {
+function awayDialog({ critical = true, preset = "tomorrow", at = "", error = "", change = false } = {}) {
   const deadlines = DEADLINES.map((d) => ({ ...d, inside: preset === "week" ? true : d.inside }));
-  const form = awayForm({ preset, critical, deadlines });
-  dialog("Away until…", form, html`${btn("Cancel", { kind: "quiet" })}${btn("Away until…", { kind: "primary", icon: "clock" })}`, { icon: "clock" });
+  const form = awayForm({ preset, at, critical, deadlines, error, episode: change ? "e-1" : "" });
+  dialog(change ? "Change when you are back" : "Away until…", form, html`${btn("Cancel", { kind: "quiet" })}${btn(change ? "Change" : "Away until…", { kind: "primary", icon: "clock" })}`, { icon: "clock" });
 }
 const cant = (what) => `couldn't read ${what}: database is locked`;
 const q = (n) => questionBlock(n.question, null, { compact: true });
@@ -156,6 +156,8 @@ view("overview", {
     "away": { label: "Away until Fri 18:00: the banner, on every page", covers: ["PUT /away", "banner with Back now and Change…", "Hangar keeps working, holds what would interrupt", "the Away… button gives way to the banner"], tall: true, badges: { inbox: 9 }, render: () => overview({ banner: AWAY_ON, today: TODAY({ away: AWAY_ON }) }) },
     "away-dialog": { label: "Away…: when you are back, critical alerts, the deadlines it names", covers: ["presets and a picked time", "critical alerts break through by default", "a deadline inside the period is named, still not decided"], render: () => overview({ dlg: {} }) },
     "away-dialog-week": { label: "Away… for a week: every deadline inside it is named", covers: ["the list follows the time chosen"], render: () => overview({ dlg: { preset: "week" } }) },
+    "away-dialog-invalid": { label: "A time that cannot be sent keeps the dialog open, with the problem in the form", covers: ["checked before the dialog closes", "what was typed stays"], render: () => overview({ dlg: { preset: "pick", at: "2020-01-01T10:00", error: "Pick a time in the future." } }) },
+    "away-dialog-change": { label: "Change… shows the running period's own end", covers: ["prefilled with Friday 18:00, not tomorrow", "the period it was drawn from travels with the request"], render: () => overview({ banner: AWAY_ON, dlg: { change: true, preset: "pick", at: "2026-12-25T18:00" }, today: TODAY({ away: AWAY_ON }) }) },
     "away-dialog-critical-off": { label: "Away…, critical alerts turned off for the period", covers: ["explicit, for this period only", "says what it means for the deadlines"], render: () => overview({ dlg: { critical: false } }) },
     "away-return": { label: "Back: one list, what went out and ended, then what waits, soonest deadline first", covers: ["GET /today with away.state back", "reuses Since you were last here", "waiting drafts ordered by deadline, then critical", "counts from when you left"], tall: true, badges: { inbox: 9 }, render: () => overview({ today: RETURN() }) },
     "away-return-early": { label: "Back now: ended from the banner", covers: ["DELETE /away", "says you ended it"], tall: true, badges: { inbox: 9 }, render: () => overview({ today: RETURN({ away: { ...AWAY_BACK, over_when: "Wed 14:20", ended_early: true } }) }) },
