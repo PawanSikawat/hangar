@@ -48,11 +48,9 @@ async fn a_file_that_fails_after_it_was_written_is_put_back_and_its_journal_row_
     let note = BatchNote { batch: "b".into(), n: 1, of: 1 };
     let row = e.journal(&note, "definition", "x", "note.txt", "Quote it".into(), vec![], "before\n", "after\n");
     let id = row.id.clone();
-    let err = e
-        .write_journalled(row, &path, "note.txt", "before\n", "after\n", |_, _| Some("it would not load".into()))
-        .await
-        .err()
-        .expect("refused");
+    let Err(err) = e.write_journalled(row, &path, "note.txt", "before\n", "after\n", |_, _| Some("it would not load".into())).await else {
+        panic!("a file that fails after it was written is refused");
+    };
     assert_eq!(err.kind, "no_load");
     assert!(err.why.contains("was put back") && err.why.contains("Nothing was changed"), "{}", err.why);
     assert_eq!(std::fs::read_to_string(&path).expect("read"), "before\n", "exactly as it was");
@@ -69,14 +67,13 @@ async fn a_file_that_cannot_be_put_back_is_reported_as_changed_never_as_not_appl
     let row = e.journal(&note, "definition", "x", "note.txt", "Quote it".into(), vec![], "before\n", "after\n");
     // Something else edits the file right after it was written, so the put-back is refused (it would lose that edit).
     let edited = path.clone();
-    let (row, warning) = e
+    let written = e
         .write_journalled(row, &path, "note.txt", "before\n", "after\n", move |_, _| {
             std::fs::write(&edited, "someone else\n").expect("edit");
             Some("it would not load".into())
         })
-        .await
-        .ok()
-        .expect("the fix was made");
+        .await;
+    let Ok((row, warning)) = written else { panic!("the fix was made, so it is not refused") };
     let warning = warning.expect("said so");
     assert!(warning.contains("could not be put back") && warning.contains("left as fixed"), "{warning}");
     assert_eq!(std::fs::read_to_string(&path).expect("read"), "someone else\n");
