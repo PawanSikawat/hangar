@@ -3,7 +3,7 @@
 // What leaves the Mac is only Hangar's own words: the automation's id, the
 // kind, numbers and a link back to this app.
 import { desktopWords, sentWord } from "../desktop.js";
-import { view, layout, top, html, head, card, tbl, tabs, empty, lnk, btn, pill, alert, field, input, check, select, dialog, dialogActions, toasts, skelDetail, checkPill } from "../mock.js";
+import { view, layout, top, html, head, card, tbl, tabs, empty, lnk, btn, pill, alert, field, input, check, toggle, select, dialog, dialogActions, toasts, skelDetail, checkPill } from "../mock.js";
 
 // #51: the desktop target is named by the platform the server runs on (`os` in GET /api/meta).
 let W = desktopWords("macos");
@@ -29,10 +29,22 @@ const chatLine = (chat, who, owner) => chat === "on" || chat === "paused"
   : html`<div class="muted">Approve from ${who}: off. Decide a draft with a button in the chat; the Inbox stays the fallback.</div>`;
 const chatBtn = (chat) => chat === "on" || chat === "paused" ? html`${btn("Send a test offer", { cls: "sm" })}${btn("Approve from chat…", { cls: "sm" })}` : btn("Approve from chat…", { cls: "sm" });
 
-function channels({ failing = false, slack = true, teams = false, daily = false, chat = "", slackChat = "" } = {}) {
+// #72: a draft decided from the desktop notification. `desktop`: "" (not drawn), "off", "on", "no-actions", "no-bus", "macos".
+// Linux only; the switch is the owner's opt-in, the status says whether this machine can carry the buttons right now.
+const NOTE_NEVER = "never for held, flagged, over-contract or Inbox-only drafts";
+function desktopLine(d) {
+  if (d === "macos") return html`<div class="muted"><b>Approve from notifications: not on this Mac.</b> A notification from a script cannot carry buttons, and the only way to add them is a signed helper app, which Hangar does not ship. A notification opens the Inbox, where the draft waits.</div>`;
+  if (d === "no-actions") return html`<div>${toggle("Approve from notifications", false, { a: { disabled: true } })}</div><div class="warn">Not available: your notification server (mako 1.9) has no buttons (it does not list <span class="mono">actions</span>). Notifications still open the Inbox. Hangar checks again each time.</div>`;
+  if (d === "no-bus") return html`<div>${toggle("Approve from notifications", false, { a: { disabled: true } })}</div><div class="warn">Not available: no session bus (Hangar is not running inside a desktop session). Alerts reach your chats only; the Inbox decides drafts.</div>`;
+  if (d === "on") return html`<div>${toggle("Approve from notifications", true)} <span class="muted">· <b>on</b> · each button works once, for 24 hours, for exactly the text shown · ${NOTE_NEVER}</span></div><div class="muted">Available: your notification server offers buttons. Only its own answer counts; Hangar ignores a press from anything else. Last press 3m ago.</div>`;
+  if (d === "off") return html`<div>${toggle("Approve from notifications", false)} <span class="muted">· off. Decide a draft with buttons on the notification itself; the Inbox stays the fallback.</span></div><div class="muted">Available: your notification server offers buttons.</div>`;
+  return "";
+}
+
+function channels({ failing = false, slack = true, teams = false, daily = false, chat = "", slackChat = "", desktop = "" } = {}) {
   const row = (name, status, kinds, last, actions) => card({ icon: "bell", title: name, aside: status, body: html`<div class="pad stack"><div>${kinds}</div><div class="muted">${last}</div><div class="tune-btns">${actions}</div></div>` });
   return html`<div class="grid two">
-    ${row(W.card, checkPill("pass"), html`Every kind but <span class="mono">learning</span> · muted: learning`, `On ${W.lower} only, with the full detail.`, btn("Kinds…", { cls: "sm" }))}
+    ${row(W.card, checkPill("pass"), html`Every kind but <span class="mono">learning</span> · muted: learning`, html`On ${W.lower} only, with the full detail.${desktopLine(desktop)}`, html`${btn("Kinds…", { cls: "sm" })}${desktop === "on" ? btn("What you will see…", { cls: "sm" }) : ""}`)}
     ${slack ? row("Slack", failing ? checkPill("fail") : checkPill("pass"), html`held, run_failed, budget, disk, source, delivery, limits · <span class="mono">hooks.slack.com/…/•••••</span>`, failing ? html`<span class="bad">Last 3 sends failed: HTTP 404. Alerts wait; you were told once on ${W.lower}.</span>` : html`Last sent 4m ago.${chatLine(slackChat, "Slack", "U02…8Q")}`, html`${btn("Test", { cls: "sm" })}${btn("Kinds…", { cls: "sm" })}${chatBtn(slackChat)}${btn("Remove", { cls: "sm" })}`)
       : row("Slack", pill("not set up"), html`<span class="muted">An incoming webhook in your workspace.</span>`, "", btn("Set up…", { cls: "sm", kind: "primary" }))}
     ${teams ? row("Microsoft Teams", checkPill("pass"), html`held, run_failed, budget, disk, source, delivery, limits · <span class="mono">logic.azure.com/…/•••••</span>`, html`Last sent 1m ago. <span class="muted">Teams answers before it posts; if a test does not appear, check the workflow's run history.</span>`, html`${btn("Test", { cls: "sm" })}${btn("Kinds…", { cls: "sm" })}${btn("Remove", { cls: "sm" })}`)
@@ -43,7 +55,7 @@ function channels({ failing = false, slack = true, teams = false, daily = false,
   </div>`;
 }
 
-function page({ os = "macos", kind = "", none = false, loading = false, failing = false, slack = true, teams = false, daily = false, chat = "", slackChat = "" } = {}) {
+function page({ os = "macos", kind = "", none = false, loading = false, failing = false, slack = true, teams = false, daily = false, chat = "", slackChat = "", desktop = "" } = {}) {
   W = desktopWords(os);
   top(["Govern", "Alerts"]);
   const { detail } = layout("canvas");
@@ -51,7 +63,7 @@ function page({ os = "macos", kind = "", none = false, loading = false, failing 
   const rows = none ? [] : ROWS.filter((r) => !kind || r[1] === kind);
   detail(html`
     ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], `Everything Hangar tells you, and where it goes. What leaves ${W.lower} names the automation, what happened and a link back here; never a run's title, text or errors.`)}
-    ${channels({ failing, slack, teams, daily, chat, slackChat })}
+    ${channels({ failing, slack, teams, daily, chat, slackChat, desktop })}
     ${tabs([["Everything", null, ""], ["Runs", null, "run_failed"], ["Held", null, "held"], ["Budget", null, "budget"], ["Limits", null, "limits"], ["Learning", null, "learning"]], kind, "", { hrefFor: () => "#" })}
     ${rows.length ? card({ icon: "bell", title: "History", body: tbl([["When", "nw"], "Kind", "Automation", "Sent", "To"], rows.map(([when, k, auto, text, to]) => [
       `${when} ago`, html`<span class="mono">${k}</span>`, auto ? lnk(auto, "#") : html`<span class="muted">—</span>`, text, to.map((x) => sentWord(x === "macOS" ? "macos" : x, W)).join(", "),
@@ -144,6 +156,25 @@ function interactive(kind = "telegram", { bad = false, testing = false } = {}) {
   dialog(`Approve from ${tg ? "Telegram" : "Slack"}`, body, dialogActions("Save and send a test offer", { icon: "check" }), { icon: "bell", wide: true });
 }
 
+// #72: what the notification shows, so the owner knows exactly what a button decides. It carries the whole draft text
+// (the chat message's text, with its limit): only when all of it fits is Approve there; otherwise Reject and Open only.
+const NOTE_HEAD = html`<div>Hangar: approval needed</div><div>issue-triage proposes: Reply on the dev list</div><div>To: dev@lists.example.org</div><div>Subject: Re: [DISCUSS] Deprecate the legacy plugin API</div><div>&nbsp;</div><div>--- Draft text ---</div>`;
+function desktopPreview({ long = false } = {}) {
+  const text = long
+    ? html`<div>┃ Thanks for writing this up. I'm in favour of the direction, but I have three concerns about the migration path…</div><div>&nbsp;</div><div>Too long to approve here: open it for the rest.</div>`
+    : html`<div>┃ Thanks for writing this up. I'm in favour of the direction.</div><div>┃ Could the deprecation warning name the replacement?</div><div>--- Draft text ends ---</div>`;
+  const buttons = long ? html`${btn("Reject", { cls: "sm" })}${btn("Open", { cls: "sm" })}` : html`${btn("Approve", { cls: "sm", kind: "primary" })}${btn("Reject", { cls: "sm" })}${btn("Open", { cls: "sm" })}`;
+  const body = html`<div class="stack">
+    <div><b>What you will see on ${W.lower}</b></div>
+    <div class="mono ev-diff">${NOTE_HEAD}${text}</div>
+    <div class="tune-btns">${buttons}</div>
+    ${long ? alert("This draft is too long to read in a notification.", "Approve is not offered: you have not seen all of it. Reject and Open are. Open goes to the Inbox.", "warn") : ""}
+    <div class="muted">Each button works once, for 24 hours, for exactly the text shown. Approve goes through the same gate as the Inbox: if the draft changed, was decided elsewhere or the button was used, Hangar refuses and says why in a notification. An approval waits out the same undo window; Undo is in the Inbox.</div>
+    ${alert("The draft's text shows on your screen.", "It is on the notification, and in your notification centre until you clear it. Turn this on only where that is fine.", "info")}
+    <div class="muted"><b>Never offered here:</b> drafts from a held automation or a case flagged for possible injection, drafts over their action's contract, actions marked <span class="mono">never_remote: true</span>, actions that use a connector's <span class="mono">destructive</span> tools, and anything during quiet hours or while snoozed. Only the notification server's own answer for a notification Hangar sent counts.</div></div>`;
+  dialog("Approve from notifications", body, html`${btn("Close", { kind: "quiet" })}`, { icon: "bell", wide: true });
+}
+
 view("alerts", {
   label: "Alerts", icon: "bell", summary: "Every alert Hangar raised, and the channels it goes to.", shape: "canvas",
   states: {
@@ -171,6 +202,14 @@ view("alerts", {
     "chat-test": { label: "A test offer sent: nothing is decided (#43)", covers: ["POST /alerts/channels/:ch/interactive/test", "audited", "the press is checked against the owner id"], render: () => { page({ chat: "on" }); interactive("telegram", { testing: true }); } },
     "chat-tested": { label: "The test press came back from the right account (#43)", covers: ["alert.remote.test"], render: () => { page({ chat: "on" }); toasts([["Test offer reached Telegram and the press came back from you · nothing was decided", "ok"]]); } },
     "chat-paused": { label: "Slack's socket cannot open: buttons paused, the Inbox works (#43)", covers: ["backoff", "nothing decided by a timeout", "listener status"], render: () => page({ slackChat: "paused" }) },
+    "desktop-decide-off": { label: "Linux, buttons available, Approve from notifications off (#72)", covers: ["PUT /alerts/macos/decide", "opt-in switch", "status: available"], render: () => page({ os: "linux", desktop: "off" }) },
+    "desktop-decide-on": { label: "Linux, Approve from notifications on (#72)", covers: ["macos_decide", "only the notification server counts", "last press"], render: () => page({ os: "linux", desktop: "on" }) },
+    "desktop-decide-no-actions": { label: "Linux, the server has no actions: switch unavailable, says why (#72)", covers: ["GetCapabilities without actions", "plain notification as today"], render: () => page({ os: "linux", desktop: "no-actions" }) },
+    "desktop-decide-no-bus": { label: "Linux without a session bus: switch unavailable, says why (#72)", covers: ["DesktopStatus unavailable"], render: () => page({ os: "linux", desktop: "no-bus" }) },
+    "desktop-decide-macos": { label: "macOS keeps a notification that opens the Inbox, and says why (#72)", covers: ["osascript cannot add buttons", "no signed helper app"], render: () => page({ os: "macos", desktop: "macos" }) },
+    "desktop-decide-preview": { label: "What the notification shows: the whole text, Approve, Reject, Open (#72)", covers: ["text and limit as the chat shows it", "never-offered list", "privacy note"], render: () => { page({ os: "linux", desktop: "on" }); desktopPreview(); } },
+    "desktop-decide-long": { label: "A long draft: Reject and Open only, never Approve (#72)", covers: ["text does not fit: no Approve"], render: () => { page({ os: "linux", desktop: "on" }); desktopPreview({ long: true }); } },
+    "desktop-decide-refused": { label: "A press refused: a notification says why (#72)", covers: ["changed or decided draft refused with a reason"], render: () => { page({ os: "linux", desktop: "on" }); toasts([["Not decided: this draft changed after it was shown. Nothing was sent; open it in Hangar.", "bad"]]); } },
     tested: { label: "Test sent", covers: ["alert.channel.test"], render: () => { page(); toasts([["Test sent to Slack", "ok"]]); } },
     "linux-desktop": { label: "On Linux: the desktop target is 'This computer', its card 'Desktop notifications' (#51)", covers: ["GET /meta os", "stored key stays macos", "words only"], render: () => page({ os: "linux" }) },
     "linux-quiet": { label: "On Linux: quiet hours name 'This computer' (#51)", covers: ["quiet table row", "Where option"], render: () => { W = desktopWords("linux"); quietPage(); } },
