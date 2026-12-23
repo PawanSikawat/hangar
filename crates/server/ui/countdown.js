@@ -35,6 +35,17 @@ export function wantsPing(d) {
   return chat && (c.state === "running" || (c.state === "paused" && c.paused_for === "stop_gone"));
 }
 
+/** How long the page waits before it asks again after a hold: until it ends (a second past), at least a second, at most
+ *  6 hours (a timer longer than 2^31-1 ms fires at once, and an away period can last 90 days); a hold with no known end
+ *  (everything paused, settings unreadable) is asked about again every minute. An early fire just asks again and gets the
+ *  same hold. */
+export const HELD_SLOW_MS = 60_000;
+export const HELD_MAX_MS = 6 * 3600 * 1000;
+export function heldDelay(until, now = Date.now()) {
+  if (!until) return HELD_SLOW_MS;
+  return Math.min(HELD_MAX_MS, Math.max(1000, new Date(until).getTime() - now + 1000));
+}
+
 /** Whether a hold the last ping was told about is still on: the page does not ask again while it is. */
 export const holdOn = (held, id, now = Date.now()) => !!held && held.id === id && (!held.until || now < new Date(held.until).getTime());
 

@@ -2576,3 +2576,27 @@ async fn only_an_offer_with_a_stop_is_a_stop_the_countdown_can_stand_on() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(h.fake.calls("chat.postMessage").len(), 1, "no fresh Slack message");
 }
+
+#[tokio::test]
+async fn a_replacement_for_a_paused_countdown_says_it_is_paused_and_when_it_resumes_not_that_it_is_counting() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    until_state(&h, &d.id, "running").await;
+    // This computer is in quiet hours that last almost a day: the count pauses (Telegram has none of its own).
+    let around =
+        hangar_engine::quiet::window_around(chrono::Local::now(), chrono::Duration::hours(0), chrono::Duration::minutes(23 * 60 + 58));
+    h.e.set_alert_quiet(None, around).await.expect("quiet hours");
+    h.clock.advance(Duration::from_secs(30));
+    h.e.pass_countdowns().await;
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("row");
+    assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("quiet")));
+    // Its Stop is about to run out: the fresh message says what is true of a paused countdown.
+    h.clock.advance(Duration::from_secs(23 * 3600 + 55 * 60 - 30));
+    h.e.remote_upkeep().await;
+    until(|| h.fake.calls("sendMessage").len() == 2).await;
+    let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
+    assert!(fresh.contains("it is paused (it resumes at ") && fresh.contains("once it counts again it goes about"), "{fresh}");
+    assert!(!fresh.contains("it is counting"), "{fresh}");
+}

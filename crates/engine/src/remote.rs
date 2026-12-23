@@ -493,17 +493,19 @@ impl<S: crate::Scope> Engine<S> {
         // A draft with a live countdown says what silence does and carries a Stop (#75).
         let mut countdown = store.countdown(draft_id).await?.filter(|c| matches!(c.state.as_str(), "awaiting" | "running" | "paused"));
         // Not started: the delay. Counting or paused (a replacement of a message whose Stop ran low): what is left.
-        let (delay, left);
+        let (delay, left, resumes);
         let note = match countdown.as_ref() {
             None => None,
-            Some(c) if matches!(c.state.as_str(), "running" | "paused") => {
-                let secs = if c.state == "running" {
-                    c.due_at.map_or(0, |due| (due - self.now()).num_seconds().max(1))
-                } else {
-                    crate::send_after::resume_left(c)
-                };
-                left = left_words(secs);
+            Some(c) if c.state == "running" => {
+                left = left_words(c.due_at.map_or(0, |due| (due - self.now()).num_seconds().max(1)));
                 Some(remote::CountdownNote::In(left.as_str()))
+            }
+            // It is not counting now: a message that says it is would promise a send that is not coming.
+            Some(c) if c.state == "paused" => {
+                left = left_words(crate::send_after::resume_left(c));
+                let at = self.countdown_unwatched(self.now()).await.and_then(|u| u.until);
+                resumes = at.map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string());
+                Some(remote::CountdownNote::Paused { left: left.as_str(), resumes: resumes.as_deref() })
             }
             Some(c) => {
                 delay = hangar_core::limits::duration_words(c.delay_secs);

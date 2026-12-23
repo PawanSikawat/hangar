@@ -1,7 +1,7 @@
 // Self-test for the countdown's pure page parts (ui/countdown.js, #75): `node --test scripts/`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cdWords, cdLeft, nextPoll, tallyCells, cdPausedLine, cdResumeSends, HOLD, HOLD_END, wantsPing, holdOn } from "../crates/server/ui/countdown.js";
+import { cdWords, cdLeft, nextPoll, tallyCells, cdPausedLine, cdResumeSends, HOLD, HOLD_END, wantsPing, holdOn, heldDelay, HELD_SLOW_MS, HELD_MAX_MS } from "../crates/server/ui/countdown.js";
 
 test("a time left reads in whole units and is never 60 minutes or an hour and 60 minutes", () => {
   assert.equal(cdWords(0), "any moment now");
@@ -71,4 +71,18 @@ test("a hold the server reported keeps the page quiet until it ends, and never e
   assert.equal(holdOn(held, "d1", Date.parse("2026-12-23T07:00:01Z")), false, "the hold is over");
   assert.equal(holdOn({ id: "d1", why: "paused", until: null }, "d1", now), true);
   assert.equal(holdOn(null, "d1", now), false);
+});
+
+test("a hold with no known end is asked about every minute, and no timer is longer than the browser allows", () => {
+  const now = Date.parse("2026-12-23T06:00:00Z");
+  // No end (everything paused, settings unreadable): the hold is "on" for good, so the page re-asks on a slow timer.
+  assert.equal(holdOn({ id: "d1", why: "paused", until: null }, "d1", now + 10 * 86400e3), true);
+  assert.equal(heldDelay(null, now), HELD_SLOW_MS);
+  assert.equal(HELD_SLOW_MS, 60000);
+  // An end: a second past it, never under a second, and clamped to 6 hours (90 days of away would overflow 2^31-1 ms).
+  assert.equal(heldDelay("2026-12-23T07:00:00Z", now), 3601000);
+  assert.equal(heldDelay("2026-12-23T05:00:00Z", now), 1000, "an end already past: asks at once, but not in a tight loop");
+  assert.equal(heldDelay("2027-03-23T06:00:00Z", now), HELD_MAX_MS);
+  assert.ok(heldDelay("2099-01-01T00:00:00Z", now) <= 2 ** 31 - 1);
+  assert.ok(Object.keys(HOLD).every((why) => HOLD_END[why]), "every hold has words for its end");
 });

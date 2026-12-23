@@ -100,9 +100,9 @@ pub struct SeenAnswer {
 }
 
 /// Where the owner's attention is not: the first reason a notification would not be seen now.
-struct Unwatched {
-    why: &'static str,
-    until: Option<DateTime<Utc>>,
+pub(crate) struct Unwatched {
+    pub(crate) why: &'static str,
+    pub(crate) until: Option<DateTime<Utc>>,
 }
 
 impl<S: crate::Scope> Engine<S> {
@@ -189,7 +189,7 @@ impl<S: crate::Scope> Engine<S> {
     /// Why the owner could not be shown a draft now, or `None` when they could: everything paused, away time, any
     /// quiet window that is on (the desktop's or any channel's), and, failing closed, a setting or the away state that
     /// cannot be read (an unreadable file says nothing about whether the owner can be reached).
-    async fn countdown_unwatched(&self, now: DateTime<Utc>) -> Option<Unwatched> {
+    pub(crate) async fn countdown_unwatched(&self, now: DateTime<Utc>) -> Option<Unwatched> {
         if self.inner.store.paused_all().await.unwrap_or(true) {
             return Some(Unwatched { why: "paused", until: None });
         }

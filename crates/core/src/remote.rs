@@ -356,6 +356,9 @@ pub enum CountdownNote<'a> {
     /// Counting (or paused): it goes in about this long (what is left, in words) unless stopped. For a message that
     /// replaces one whose Stop was about to run out, where the full delay would promise more time than there is.
     In(&'a str),
+    /// Paused (quiet hours, away time, no Stop): it does not count now. `left` is what it goes after it counts again, and
+    /// `resumes` when it counts again, when that is known (`14:30`).
+    Paused { left: &'a str, resumes: Option<&'a str> },
 }
 
 /// [`message`] for a draft with a countdown (#75): the message says what silence does, so the one who reads it knows.
@@ -390,6 +393,12 @@ pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, coun
         CountdownNote::After(delay) => format!(
             "\n\nSend unless you stop it: if nobody stops it, this goes {delay} after this message reaches you. Press Stop to keep it waiting."
         ),
+        CountdownNote::Paused { left, resumes } => {
+            let when = resumes.map_or_else(String::new, |at| format!(" (it resumes at {at})"));
+            format!(
+                "\n\nSend unless you stop it: it is paused{when}; once it counts again it goes about {left} later unless you stop it. Press Stop to keep it waiting."
+            )
+        }
         CountdownNote::In(left) => {
             format!("\n\nSend unless you stop it: it is counting, and goes in about {left} unless you stop it. Press Stop to keep it waiting.")
         }

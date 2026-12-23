@@ -22,7 +22,7 @@ import { bindQuestion } from "../question-bind.js";
 import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } from "../snooze.js";
 import { when } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
-import { hm, cdLeft, cdWords, nextPoll, HOLD, HOLD_END, wantsPing, holdOn, cdResumeSends, cdPausedLine } from "../countdown.js";
+import { hm, cdLeft, cdWords, nextPoll, HOLD, HOLD_END, wantsPing, holdOn, heldDelay, cdResumeSends, cdPausedLine } from "../countdown.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, actionOf } from "../suggest.js";
 
 // ---- send unless you stop it (#75) ----------------------------------------------------------
@@ -812,10 +812,11 @@ export async function renderInbox(host, params) {
   function armSeen(d, again = false) {
     clearTimeout(seenTimer);
     if (!mounted || !wantsPing(d)) return;
-    // Opened again (the tab was shown, or the hold ended while it was open): a new open, so an old answer no longer holds.
-    if (again) { held = null; clearTimeout(heldTimer); }
+    // Opened again (the tab was shown, or the timer found the hold may be over): ask again. The answer is compared with the
+    // hold the page already shows, so an unchanged hold draws nothing.
+    if (again) clearTimeout(heldTimer);
     // The server answered that a hold is on: nothing changes until it ends, so the page is not drawn again and does not ask again.
-    if (holdOn(held, d.id)) return;
+    else if (holdOn(held, d.id)) return;
     seenTimer = setTimeout(async () => {
       if (!mounted || shown?.id !== d.id || document.visibilityState !== "visible") return;
       try {
@@ -824,11 +825,12 @@ export async function renderInbox(host, params) {
         const before = JSON.stringify(held);
         held = a && !a.started && HOLD[a.why] ? { id: d.id, why: a.why, until: a.until || null } : null;
         clearTimeout(heldTimer);
-        // The hold ends by itself: ask again once it has, if this draft is still the one open here and the tab is shown.
-        if (held?.until) {
+        // The hold ends by itself: ask again once it has (every minute when its end is not known, and at least every 6 hours
+        // for a long one), if this draft is still the one open here and the tab is shown.
+        if (held) {
           heldTimer = setTimeout(() => {
             if (mounted && shown?.id === d.id && document.visibilityState === "visible") armSeen(shown, true);
-          }, Math.max(1000, new Date(held.until) - Date.now() + 1000));
+          }, heldDelay(held.until));
         }
         await refresh();
         // Drawn again only when the answer changed what the page says, and through the path that keeps what is being typed.
