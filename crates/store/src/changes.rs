@@ -24,7 +24,7 @@ pub struct ChangeRecord {
     pub automation_id: String,
     pub applied_at: DateTime<Utc>,
     pub reverted_at: Option<DateTime<Utc>>,
-    /// `applied` or `reverted`.
+    /// `applying` (written to the journal before the first file is), `applied`, `reverted`, or `rolled_back` (never took effect).
     pub state: String,
     /// The owner's sentence, cut.
     pub sentence: String,
@@ -40,6 +40,9 @@ pub struct ChangeRecord {
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<ChangeRecord> {
     let files: String = r.get("files")?;
+    // A row whose files cannot be read is an error, never "no files": Undo and recovery must not act on a guess.
+    let files =
+        serde_json::from_str(&files).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?;
     let n = |k: &str| r.get::<_, i64>(k).map(|v| u32::try_from(v).unwrap_or(0));
     Ok(ChangeRecord {
         id: r.get("id")?,
@@ -48,7 +51,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<ChangeRecord> {
         reverted_at: r.get("reverted_at")?,
         state: r.get("state")?,
         sentence: r.get("sentence")?,
-        files: serde_json::from_str(&files).unwrap_or_default(),
+        files,
         included: n("included")?,
         total: n("total")?,
         widening_offered: n("widening_offered")?,
@@ -97,10 +100,27 @@ impl Store {
     pub async fn changes_of(&self, automation_id: &str, limit: usize) -> Result<Vec<ChangeRecord>> {
         let (a, n) = (automation_id.to_string(), i64::try_from(limit).unwrap_or(i64::MAX));
         self.call(move |c| {
-            let mut q = c.prepare("SELECT * FROM changes WHERE automation_id = ?1 ORDER BY applied_at DESC, id DESC LIMIT ?2")?;
+            let mut q = c.prepare(
+                "SELECT * FROM changes WHERE automation_id = ?1 AND state IN ('applied', 'reverted') ORDER BY applied_at DESC, id DESC LIMIT ?2",
+            )?;
             Ok(q.query_map(params![a, n], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
+    }
+
+    /// Changes whose journal row says `applying`: a stop caught them between the first write and the end.
+    pub async fn applying_changes(&self) -> Result<Vec<ChangeRecord>> {
+        self.call(move |c| {
+            let mut q = c.prepare("SELECT * FROM changes WHERE state = 'applying' ORDER BY applied_at, id")?;
+            Ok(q.query_map([], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Move a change from one state to another, once: true when this call did it (a compare-and-set).
+    pub async fn move_change(&self, id: &str, from: &str, to: &str) -> Result<bool> {
+        let (id, from, to) = (id.to_string(), from.to_string(), to.to_string());
+        self.call(move |c| Ok(c.execute("UPDATE changes SET state = ?3 WHERE id = ?1 AND state = ?2", params![id, from, to])? == 1)).await
     }
 
     /// Mark a change undone, once: true when this call did it (a compare-and-set on its state).
@@ -155,5 +175,30 @@ mod tests {
         assert!(!store.revert_change("a", now).await.expect("again"), "once");
         assert!(!store.revert_change("zzz", now).await.expect("none"));
         assert_eq!(store.change("a").await.expect("reads").map(|c| c.state).as_deref(), Some("reverted"));
+    }
+
+    #[tokio::test]
+    async fn the_journal_states_move_once_and_only_finished_changes_are_listed() {
+        let store = Store::in_memory().expect("store");
+        let now = Utc::now();
+        store.add_change(ChangeRecord { state: "applying".into(), ..record("j", now) }).await.expect("adds");
+        assert!(store.changes_of("pr-digest", 5).await.expect("lists").is_empty(), "a change still being written is not listed");
+        assert_eq!(store.applying_changes().await.expect("lists").len(), 1);
+        assert!(!store.move_change("j", "applied", "reverted").await.expect("moves"), "from the wrong state");
+        assert!(store.move_change("j", "applying", "applied").await.expect("moves"));
+        assert!(!store.move_change("j", "applying", "applied").await.expect("again"), "once");
+        assert_eq!(store.changes_of("pr-digest", 5).await.expect("lists").len(), 1);
+        assert!(store.applying_changes().await.expect("lists").is_empty());
+        store.add_change(ChangeRecord { state: "rolled_back".into(), ..record("r", now) }).await.expect("adds");
+        assert_eq!(store.changes_of("pr-digest", 5).await.expect("lists").len(), 1, "a rolled back change never took effect");
+    }
+
+    #[tokio::test]
+    async fn files_that_cannot_be_read_are_an_error_not_an_empty_list() {
+        let store = Store::in_memory().expect("store");
+        store.add_change(record("bad", Utc::now())).await.expect("adds");
+        store.call(|c| Ok(c.execute("UPDATE changes SET files = 'not json' WHERE id = 'bad'", [])?)).await.expect("corrupts");
+        assert!(store.change("bad").await.is_err());
+        assert!(store.changes_of("pr-digest", 5).await.is_err());
     }
 }

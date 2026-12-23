@@ -951,6 +951,10 @@ impl Engine {
         if settled > 0 {
             tracing::warn!("{settled} proposed change(s) were being written when Hangar stopped; settled from the files");
         }
+        let changes = self.settle_applying_changes().await;
+        if changes > 0 {
+            tracing::warn!("{changes} change(s) from Change… were being written when Hangar stopped; settled from the files");
+        }
         let skips = self.settle_applying_skips().await;
         if skips > 0 {
             tracing::warn!("{skips} skip(s) were being written when Hangar stopped; settled from the files");

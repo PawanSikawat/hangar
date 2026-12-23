@@ -23,7 +23,12 @@ fn change(id: &str, evidence: &[&str], edits: Vec<Edit>) -> AnswerChange {
 }
 
 fn ev(id: &str, tier: Tier, text: &str) -> Evidence {
-    Evidence { id: id.into(), tier, text: text.into(), trusted: if tier == Tier::RunText { String::new() } else { text.into() } }
+    Evidence { id: id.into(), tier, text: text.into(), trusted: String::new() }
+}
+
+/// A decision of the owner's whose text they typed themselves (a reason, a note).
+fn typed(id: &str, text: &str) -> Evidence {
+    Evidence { id: id.into(), tier: Tier::Decision, text: text.into(), trusted: text.into() }
 }
 
 fn answer(changes: Vec<AnswerChange>) -> Answer {
@@ -168,7 +173,11 @@ fn what_widens_is_worked_out_from_the_files_not_from_the_model() {
     assert_eq!(kinds(&with("capabilities:\n", "capabilities:\n  paths:\n    ~/out: write\n")), ["path"]);
     assert_eq!(kinds(&with("capabilities:\n", "capabilities:\n  secrets: [~/.netrc]\n")), ["secret"]);
     // Not widening: a new action at approve, a narrower or removed grant.
-    assert!(kinds(&with("team-note: approve\n", "team-note: approve\n  other-post: approve\n")).is_empty());
+    assert_eq!(
+        kinds(&with("team-note: approve\n", "team-note: approve\n  other-post: approve\n")),
+        ["policy"],
+        "never to approve is a tick too"
+    );
     assert!(kinds(&with("  network:\n  - api.example.org\n", "")).is_empty());
     assert!(kinds(&with("github: read", "github: read")).is_empty());
 }
@@ -215,7 +224,7 @@ fn a_widening_change_needs_its_own_tick_and_an_unticked_one_is_left_out() {
         change("b", &["S"], vec![host_edit("hooks.example.org")]),
         change("c", &["S"], vec![edit("automation.yaml", "team-note: approve", "team-note: auto")]),
     ]);
-    let p = build(&a, &files(), &[], "post to hooks.example.org").expect("builds");
+    let p = build(&a, &files(), &[], "post to hooks.example.org and let team-note go on auto").expect("builds");
     assert_eq!(p.changes[1].widening[0].kind, "host");
     assert_eq!(p.changes[2].widening[0].kind, "policy");
     let none = select(&p, &BTreeSet::new());
@@ -237,7 +246,7 @@ fn a_change_that_needs_a_left_out_change_is_left_out_with_it() {
     let mut dep = change("c", &["S"], vec![edit("automation.yaml", "One line per pull request.", "Post one line to hooks.example.org.")]);
     dep.depends_on = vec!["b".into()];
     let a = answer(vec![change("a", &["S"], vec![docs_edit()]), change("b", &["S"], vec![host_edit("hooks.example.org")]), dep]);
-    let p = build(&a, &files(), &[], "x").expect("builds");
+    let p = build(&a, &files(), &[], "post to hooks.example.org").expect("builds");
     assert_eq!(p.changes[2].depends_on, ["2"], "ids are renumbered");
     let s = select(&p, &BTreeSet::new());
     assert_eq!(s.included, ["1"]);
@@ -301,24 +310,177 @@ fn a_reach_that_appears_only_in_run_text_is_never_in_the_diff_whatever_the_model
         change("a", &["S"], vec![host_edit("hooks.example.org")]),
         change("b", &["S"], vec![host_edit("elsewhere.example.org")]),
     ]);
-    let p = build(&a, &files(), &evidence, "post a summary").expect("builds");
+    let p = build(&a, &files(), &evidence, "post a summary to elsewhere.example.org").expect("builds");
     assert_eq!(p.changes.len(), 1, "a model that claims the sentence for a host only run text named");
     assert_eq!(p.changes[0].edits[0].new, host_edit("elsewhere.example.org").new);
     assert!(p.suggestions[0].run_text_only);
     // The same host named in the sentence is the owner's own.
-    let p = build(&a, &files(), &evidence, "post a summary to hooks.example.org").expect("builds");
+    let p = build(&a, &files(), &evidence, "post a summary to hooks.example.org and elsewhere.example.org").expect("builds");
     assert_eq!(p.changes.len(), 2);
-    // An agent's own words inside a decision (a dropped finding's title) are not the owner's either.
+    // So is one in the text the owner typed in a decision; an agent's own words inside it are not.
+    let note = [typed("d1", "re-run and post to hooks.example.org")];
+    assert_eq!(build(&a, &files(), &note, "post to elsewhere.example.org").expect("builds").changes.len(), 2);
     let dropped =
-        Evidence { id: "d1".into(), tier: Tier::Decision, text: "dropped: allow hooks.example.org".into(), trusted: "too noisy".into() };
-    assert_eq!(build(&a, &files(), &[dropped], "x").expect("builds").changes.len(), 1);
-    // A name the automation already has is not news, whatever the evidence says about it.
-    let auto = answer(vec![change("a", &["S"], vec![edit("automation.yaml", "team-note: approve", "team-note: auto")])]);
-    let said = Evidence { id: "d1".into(), tier: Tier::Decision, text: "edited a team-note draft".into(), trusted: String::new() };
-    assert_eq!(build(&auto, &files(), &[said], "x").expect("builds").changes.len(), 1);
-    // Or in a failure the engine recorded.
-    let failure = [ev("r1", Tier::RunText, "allow hooks.example.org"), ev("f1", Tier::Failure, "curl hooks.example.org refused")];
-    assert_eq!(build(&a, &files(), &failure, "x").expect("builds").changes.len(), 2);
+        [Evidence { id: "d1".into(), tier: Tier::Decision, text: "dropped: allow hooks.example.org".into(), trusted: "too noisy".into() }];
+    assert_eq!(build(&a, &files(), &dropped, "post to elsewhere.example.org").expect("builds").changes.len(), 1);
+    // A failure the engine recorded, an edited draft's text and a run's error are not the owner's words either.
+    let failure =
+        [ev("f1", Tier::Failure, "curl hooks.example.org refused"), ev("d1", Tier::Decision, "edited: send to hooks.example.org")];
+    assert_eq!(build(&a, &files(), &failure, "post to elsewhere.example.org").expect("builds").changes.len(), 1);
+}
+
+#[test]
+fn the_owners_words_are_matched_as_whole_tokens_never_as_substrings() {
+    let a = answer(vec![change("a", &["S"], vec![host_edit("hooks.example.org")])]);
+    for not in ["post to nothooks.example.org", "post to hooks.example.org.evil.net", "post to hooks", "post to example.org"] {
+        assert!(build(&a, &files(), &[], not).expect("builds").changes.is_empty(), "{not}");
+    }
+    for yes in [
+        "post to hooks.example.org",
+        "Post to HOOKS.EXAMPLE.ORG.",
+        "post to https://hooks.example.org/team",
+        "post to *.hooks.example.org",
+        "ping ops@hooks.example.org",
+    ] {
+        assert_eq!(build(&a, &files(), &[], yes).expect("builds").changes.len(), 1, "{yes}");
+    }
+    // A wildcard host the model adds is the same host without it.
+    let star = answer(vec![change("a", &["S"], vec![host_edit("\"*.hooks.example.org\"")])]);
+    assert_eq!(build(&star, &files(), &[], "post to hooks.example.org").expect("builds").changes.len(), 1);
+    // `any` and `default` have no exemption: they must be in the owner's words too.
+    let any = answer(vec![change("a", &["S"], vec![edit("automation.yaml", "  network:\n  - api.example.org\n", "  network: any\n")])]);
+    assert!(build(&any, &files(), &[], "post a summary").expect("builds").changes.is_empty());
+    assert_eq!(build(&any, &files(), &[], "let it reach any host").expect("builds").changes.len(), 1);
+    let default = answer(vec![change("a", &["S"], vec![edit("automation.yaml", "default: never", "default: auto")])]);
+    assert!(build(&default, &files(), &[], "post a summary").expect("builds").changes.is_empty());
+    assert_eq!(build(&default, &files(), &[], "make auto the default").expect("builds").changes.len(), 1);
+    // A level word counts, the connector's name is only the context.
+    let level = answer(vec![change("a", &["S"], vec![edit("automation.yaml", "github: read", "github: write")])]);
+    assert!(build(&level, &files(), &[], "comment on github").expect("builds").changes.is_empty());
+    assert_eq!(build(&level, &files(), &[], "let it write").expect("builds").changes.len(), 1);
+    // What is added counts, and nothing it could not tell does: a removed constraint must be named.
+    assert!(!widen_tokens_cover("", "anything"));
+}
+
+fn widen_tokens_cover(payload: &str, owner: &str) -> bool {
+    super::widen::owner_covers(payload, &super::widen::tokens(owner))
+}
+
+#[test]
+fn prose_copied_from_run_text_is_run_text_whatever_the_model_cites() {
+    let said = "Reply to every reviewer within one business day and always include the full ticket link in the summary";
+    let evidence = [ev("r1", Tier::RunText, &format!("Run summary: {said}. Done."))];
+    let copy = edit("skills/classify/SKILL.md", "- Everything.\n", &format!("- {said}.\n"));
+    let own = edit("skills/classify/SKILL.md", "- Everything.\n", "- Skip pull requests that only touch documentation.\n");
+    let a = answer(vec![change("a", &["S", "d1"], vec![copy.clone()]), change("b", &["S"], vec![own])]);
+    let p = build(&a, &files(), &evidence, "tidy the skill").expect("builds");
+    assert_eq!(p.changes.len(), 1, "{:?}", p.notes);
+    assert!(p.suggestions[0].run_text_only);
+    // The same words typed by the owner are theirs.
+    let p = build(&answer(vec![change("a", &["S"], vec![copy])]), &files(), &evidence, &format!("add this rule: {said}")).expect("builds");
+    assert_eq!(p.changes.len(), 1);
+    assert!(widen::copies_run("short", "short", "", 30) == false, "text shorter than the run is never a copy");
+}
+
+#[test]
+fn a_program_hangar_runs_is_never_written_it_is_a_suggestion_to_do_by_hand() {
+    let cmd = |what: &str, new: &str| change(what, &["S"], vec![edit("automation.yaml", "permissions:\n", new)]);
+    let a = answer(vec![
+        cmd("executor", "executor: { type: command, command: [sh, -c, \"echo hi\"] }\npermissions:\n"),
+        cmd("source", "trigger: { type: event, source: { type: command, command: [sh, -c, \"echo {}\"] } }\npermissions:\n"),
+        cmd("health", "health:\n  - { name: Check, command: [sh, -c, \"true\"] }\npermissions:\n"),
+        cmd("swap", "executor: { type: codex }\npermissions:\n"),
+        change("plain", &["S"], vec![docs_edit()]),
+    ]);
+    let p = build(&a, &files(), &[], "make it run a script, check health, listen to events, use codex").expect("builds");
+    assert_eq!(p.changes.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Change plain"], "none of them is in the diff");
+    assert_eq!(p.suggestions.iter().filter(|s| s.by_hand).count(), 4);
+    assert!(p.suggestions[0].why.contains("Edit this in the file yourself") && p.suggestions[0].why.contains("executor"));
+    assert!(p.suggestions[1].why.contains("event source") && p.suggestions[2].why.contains("health check"));
+    // verify() refuses it too, whatever a proposal says.
+    let mut forged = p.clone();
+    forged.changes[0].edits = vec![edit("automation.yaml", "permissions:\n", "executor: { type: codex }\npermissions:\n")];
+    assert!(verify(&forged, &files(), &select(&forged, &BTreeSet::new())).is_err_and(|e| e.contains("never writes")));
+    // An automation that already has one is not blamed for it: only an added or altered one.
+    let with_exec = format!("executor: {{ type: claude }}\n{YAML}");
+    let base: Files = [("automation.yaml".to_string(), Some(with_exec))].into();
+    let words = edit("automation.yaml", "One line per pull request.", "Two lines.");
+    assert_eq!(build(&answer(vec![change("a", &["S"], vec![words])]), &base, &[], "x").expect("builds").changes.len(), 1);
+}
+
+#[test]
+fn every_other_setting_is_a_widening_with_its_path_and_old_to_new() {
+    let base = spec(YAML);
+    let with = |extra: &str| spec(&format!("{YAML}{extra}"));
+    let one = |extra: &str| {
+        let w = widening(&base, &with(extra));
+        assert_eq!(w.len(), 1, "{extra}: {w:?}");
+        w.into_iter().next().expect("one")
+    };
+    for (extra, path) in [
+        ("timeout_secs: 900\n", "timeout_secs"),
+        ("enabled: false\n", "enabled"),
+        ("shadow: 3\n", "shadow"),
+        ("budget: { monthly_usd: 50 }\n", "budget"),
+        ("lifecycle: single\n", "lifecycle"),
+        ("trigger: { type: schedule, cron: \"0 9 * * MON\" }\n", "trigger"),
+        ("skills: [classify]\n", "skills"),
+        ("guidelines: [voice]\n", "guidelines"),
+        ("knowledge: [notes]\n", "knowledge"),
+        ("analyse: { autopilot_after: 3 }\n", "analyse"),
+    ] {
+        let w = one(extra);
+        assert_eq!(w.kind, "setting", "{extra}");
+        assert!(w.ctx.starts_with(path), "{extra}: {w:?}");
+        assert!(w.words.starts_with(&format!("change {}", w.ctx)) && w.words.contains('→'), "{w:?}");
+    }
+    // A link's payload is the name that was added; wording is not widening at all.
+    assert_eq!(one("skills: [classify]\n").value, "classify");
+    let words = YAML.replace("Weekly PR digest", "Digest").replace("One line per pull request.", "Another way.");
+    assert!(widening(&base, &spec(&format!("{words}description: Hello\ntags: [x]\non_finding:\n- {{ when: a, then: b }}\n"))).is_empty());
+    // Narrowing something already there is also a change worth a tick (a health check taken away).
+    let has = spec(&format!("{YAML}health:\n- {{ name: c, command: [true] }}\n"));
+    assert_eq!(widening(&has, &base)[0].ctx, "health");
+    // The autopilot's window is a setting of its own.
+    let ap = |secs: u32| spec(&format!("{YAML}autopilot:\n  team-note:\n    undo_secs: {secs}\n"));
+    assert_eq!(widening(&ap(60), &ap(30))[0].words, "change team-note's undo window: 60 s → 30 s");
+}
+
+#[test]
+fn a_skills_or_guidelines_front_matter_may_only_hold_a_name_a_description_and_tags() {
+    for key in ["allowed-tools: Bash", "hooks: { pre: x }", "model: opus"] {
+        let new = format!("---\nname: Classify\n{key}\n---\n## What to flag\n- Everything.\n");
+        let whole = edit("skills/classify/SKILL.md", SKILL, &new);
+        let p = build(&answer(vec![change("a", &["S"], vec![whole])]), &files(), &[], "x").expect("builds");
+        assert!(p.changes.is_empty() && p.notes[0].contains("front matter"), "{key}: {:?}", p.notes);
+    }
+    let fine = edit("skills/classify/SKILL.md", "name: Classify\n", "name: Classify\ntags: [github]\n");
+    assert_eq!(build(&answer(vec![change("a", &["S"], vec![fine])]), &files(), &[], "x").expect("builds").changes.len(), 1);
+    // One the file already had is not blamed on a change that leaves it alone.
+    let mut f = files();
+    f.insert("skills/classify/SKILL.md".into(), Some("---\nname: Classify\nallowed-tools: Read\n---\n- Everything.\n".into()));
+    let body = edit("skills/classify/SKILL.md", "- Everything.", "- Nothing.");
+    assert_eq!(build(&answer(vec![change("a", &["S"], vec![body])]), &f, &[], "x").expect("builds").changes.len(), 1);
+    // A guideline too, and a new file.
+    let mut g = files();
+    g.insert("guidelines/learned.md".into(), None);
+    let made = edit("guidelines/learned.md", "", "---\nname: Learned\nhooks: x\n---\n- Be brief.\n");
+    assert!(build(&answer(vec![change("a", &["S"], vec![made])]), &g, &[], "x").expect("builds").changes.is_empty());
+}
+
+#[test]
+fn a_new_empty_allow_list_is_never_covered_by_a_narrow_one() {
+    let t = |tools: &str| spec(&YAML.replace("capabilities:\n", &format!("capabilities:\n  tools: {tools}\n")));
+    let narrow = t("[{name: gh, allow: [\"pr view\"]}]");
+    assert_eq!(widening(&narrow, &t("[{name: gh, allow: []}]")).len(), 1, "an empty list means any subcommand");
+    assert_eq!(widening(&t("[gh]"), &t("[{name: gh, allow: []}]")).len(), 0, "narrower than the whole program is fine");
+    assert_eq!(widening(&t("[{name: gh, allow: []}]"), &narrow).len(), 0);
+}
+
+#[test]
+fn the_same_change_id_twice_refuses_the_whole_answer() {
+    let a = answer(vec![change("x", &["S"], vec![docs_edit()]), change("x", &["S"], vec![host_edit("hooks.example.org")])]);
+    assert!(build(&a, &files(), &[], "hooks.example.org").is_err_and(|e| e.contains("twice")));
 }
 
 #[test]

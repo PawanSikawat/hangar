@@ -106,9 +106,21 @@ impl<S: crate::Scope> Engine<S> {
         let more = mine.len() > core::PAGE;
         mine.truncate(core::PAGE);
         let measures = self.history_measures(&mine).await;
+        // A change's audit row holds counts and ids only: its sentence is in the changes row, read here for its words.
+        let mut sentences: HashMap<String, String> = HashMap::new();
+        for (_, e) in mine.iter().filter(|(_, e)| e.action.starts_with(core::CHANGE_PREFIX)) {
+            if let Some(id) = e.detail.get("change").and_then(serde_json::Value::as_str) {
+                if let Ok(Some(c)) = self.inner.store.change(id).await {
+                    sentences.insert(id.to_string(), c.sentence);
+                }
+            }
+        }
         let rows = mine
             .into_iter()
-            .map(|(el, e)| {
+            .map(|(el, mut e)| {
+                if let Some(sentence) = e.detail.get("change").and_then(serde_json::Value::as_str).and_then(|id| sentences.get(id)) {
+                    e.detail["sentence"] = serde_json::json!(sentence);
+                }
                 let from = core::source(&e).filter(|(k, id)| measures.exists.contains(&format!("{k}:{id}")));
                 // Only the row that made the change carries how it did.
                 let applied = matches!(e.action.as_str(), "definition.evolved" | "definition.tuned");
