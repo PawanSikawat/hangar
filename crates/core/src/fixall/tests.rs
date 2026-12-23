@@ -76,6 +76,15 @@ fn raising_a_level_or_adding_a_host_is_a_widening_and_never_safe() {
 }
 
 #[test]
+fn a_level_fix_that_adds_a_program_hangar_runs_is_never_safe() {
+    let lowered = OK.replace("github: write", "github: read");
+    let with_check = format!("{lowered}health:\n- name: Always\n  command: [\"true\"]\n");
+    let (left, why) = level_safe(OK, &with_check).expect_err("a program Hangar runs outside the sandbox");
+    assert_eq!(left, Left::Widens);
+    assert!(why.contains("health check"), "{why}");
+}
+
+#[test]
 fn a_level_fix_that_changes_nothing_or_breaks_a_file_is_refused() {
     assert!(level_safe(OK, OK).expect_err("refused").1.contains("nothing"));
     assert!(level_safe("name: [\n", OK).expect_err("refused").1.contains("before"));

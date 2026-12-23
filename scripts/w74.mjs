@@ -3189,15 +3189,15 @@ await step("overview-away-change", async () => {
 const fixallPack = mkdtempSync(join(tmpdir(), "hangar-walk-pack-"));
 writeFileSync(join(fixallPack, "guide.md"), "# Install\nRun the installer.\n");
 const fixallFiles = {
-  [join(home, "knowledge/walk-broken/knowledge.yaml")]: 'name: Walk broken: one\nsources: [{ type: url, url: "https://example.org/walk" }]\n',
-  [join(home, "knowledge/walk-second/knowledge.yaml")]: 'name: Walk second: two\nsources: [{ type: url, url: "https://example.org/walk2" }]\n',
+  [join(home, "knowledge/walk-broken/knowledge.yaml")]: 'name: Walk broken: one\ndescription: A pack for the walk\nsources: [{ type: url, url: "https://example.org/walk" }]\n',
+  [join(home, "knowledge/walk-second/knowledge.yaml")]: 'name: Walk second: two\ndescription: Another pack for the walk\nsources: [{ type: url, url: "https://example.org/walk2" }]\n',
   [join(home, "automations/pr-digest/skills/walk-skill/SKILL.md")]: "---\nname: Walk skill\ndescription: Sorts: pull requests\n---\nBody\n",
 };
 const fixallXss = join(home, "guidelines", "<img src=x onerror=window.__xss=1>.md");
 const fixallSeed = async () => {
   for (const [f, text] of Object.entries(fixallFiles)) { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, text); }
   mkdirSync(join(home, "knowledge/walk-pack"), { recursive: true });
-  writeFileSync(join(home, "knowledge/walk-pack/knowledge.yaml"), `name: Walk pack\nsources: [{ type: dir, path: ${fixallPack} }]\naccess: lookup\n`);
+  writeFileSync(join(home, "knowledge/walk-pack/knowledge.yaml"), `name: Walk pack\ndescription: A local pack for the walk\nsources: [{ type: dir, path: ${fixallPack} }]\naccess: lookup\n`);
   writeFileSync(fixallXss, "no front matter here\n");
   await api("POST", "/reload");
   await go("#/health");

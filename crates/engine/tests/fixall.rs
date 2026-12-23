@@ -791,3 +791,83 @@ async fn a_pick_that_is_gone_or_not_a_level_is_refused_with_why() {
     assert_eq!(read(r, CI_FILE), CI);
     assert!(h.e.safe_fixes().await.expect("lists").fixes.iter().all(|f| f.kind != "level"));
 }
+
+#[tokio::test]
+async fn a_fix_that_leaves_a_problem_one_that_is_gone_and_a_pack_that_cannot_be_indexed_are_named_and_refused() {
+    let h = harness();
+    let r = h.home.path();
+    // Two problems in one file: Hangar's quote fix would leave an unknown field behind.
+    write(
+        r,
+        "knowledge/two/knowledge.yaml",
+        &format!("name: Two: packs\nsources: [{{ type: dir, path: {} }}]\naccess: lookup\nzzzzzzzz: 1\n", h.packs.path().display()),
+    );
+    // No fix of its own at all, and a pack that holds the Hangar home itself: Hangar will not index it.
+    write(r, "knowledge/lost/knowledge.yaml", "name: Lost\nsources: [{ type: dir, path: /tmp }]\n  access: lookup\n");
+    write(
+        r,
+        "knowledge/inside/knowledge.yaml",
+        &format!("name: Inside\nsources: [{{ type: dir, path: {} }}]\naccess: lookup\n", r.display()),
+    );
+    h.e.reload();
+    let s = h.e.safe_fixes().await.expect("lists");
+    assert_eq!(left(&s, "knowledge/two/knowledge.yaml").kind, Left::NeedsTool);
+    assert!(left(&s, "knowledge/two/knowledge.yaml").why.contains("leaves a problem"), "{:#?}", left(&s, "knowledge/two/knowledge.yaml"));
+    let forged = [
+        Pick { id: "definition:knowledge/two/knowledge.yaml".into(), hash: sha(&read(r, "knowledge/two/knowledge.yaml")) },
+        Pick { id: "definition:knowledge/lost/knowledge.yaml".into(), hash: sha(&read(r, "knowledge/lost/knowledge.yaml")) },
+    ];
+    let done = h.e.apply_safe_fixes(&forged).await.expect("answers");
+    assert_eq!(done.results.iter().map(|x| x.refusal).collect::<Vec<_>>(), [Some("unsafe"), Some("gone")], "{:#?}", done.results);
+    assert!(done.results[0].why.as_deref().unwrap_or_default().contains("leave a problem"));
+    let inside = s.fixes.iter().find(|f| f.id == "reindex:inside").expect("offered: it looks behind until Hangar tries");
+    let done = h.e.apply_safe_fixes(&[Pick { id: inside.id.clone(), hash: inside.hash.clone() }]).await.expect("answers");
+    assert_eq!(done.results[0].refusal, Some("failed"));
+    assert!(done.results[0].why.as_deref().unwrap_or_default().contains("holds this Hangar home"), "{:#?}", done.results);
+    assert!(done.batch.is_empty() && audit(&h.e, "health.").await.is_empty());
+}
+
+#[tokio::test]
+async fn levels_that_moved_since_the_preview_are_refused_and_a_level_undone_elsewhere_while_the_file_is_as_the_fix_left_it_is_put_back() {
+    let h = harness();
+    let r = h.home.path();
+    twelve_reads(&h.e).await;
+    let made = h.e.suggest_grants("ci").await.expect("judged");
+    assert_eq!(made.len(), 2);
+    let s = h.e.safe_fixes().await.expect("lists");
+    let level = s.fixes.iter().find(|f| f.kind == "level").expect("level").clone();
+    // A wrong hash is a changed file.
+    let done = h.e.apply_safe_fixes(&[Pick { id: level.id.clone(), hash: "x".into() }]).await.expect("answers");
+    assert_eq!(done.results[0].refusal, Some("stale"));
+    // One level moved by hand: the fix would not be what the suggestions say, so none of it is written.
+    write(r, CI_FILE, &CI.replace("github: write", "github: read"));
+    let done = h.e.apply_safe_fixes(&[Pick { id: level.id.clone(), hash: sha(&read(r, CI_FILE)) }]).await.expect("answers");
+    assert_eq!(done.results[0].refusal, Some("stale"), "{:#?}", done.results);
+    assert!(done.results[0].why.as_deref().unwrap_or_default().contains("a level is not as its suggestion says"));
+    // Both moved: nothing left to lower.
+    write(r, CI_FILE, &CI.replace("write", "read"));
+    let done = h.e.apply_safe_fixes(&[Pick { id: level.id.clone(), hash: sha(&read(r, CI_FILE)) }]).await.expect("answers");
+    assert!(done.results[0].why.as_deref().unwrap_or_default().contains("not as the suggestions say"), "{:#?}", done.results);
+    assert_eq!(read(r, CI_FILE), CI.replace("write", "read"), "never written");
+    for sg in &made {
+        assert_eq!(h.e.store().get_suggestion(&sg.id).await.expect("kept").status, SuggestionStatus::Pending, "claims are given back");
+    }
+
+    // Applied, then its suggestions are undone from their own cards while the file stays as the fix left it:
+    // Undo still puts the file back, and the suggestions are not undone twice.
+    write(r, CI_FILE, CI);
+    let s = h.e.safe_fixes().await.expect("lists again");
+    let level = s.fixes.iter().find(|f| f.kind == "level").expect("level").clone();
+    let done = h.e.apply_safe_fixes(&[Pick { id: level.id.clone(), hash: level.hash.clone() }]).await.expect("applies");
+    assert_eq!(done.applied, 1, "{:#?}", done.results);
+    for sg in &made {
+        h.e.store()
+            .transition_suggestion(&sg.id, SuggestionStatus::Applied, SuggestionStatus::Undone, None)
+            .await
+            .expect("undone elsewhere");
+    }
+    let undone = h.e.undo_safe_fixes(&done.batch, None).await.expect("undoes");
+    assert_eq!((undone.undone, undone.kept), (1, 0), "{:#?}", undone.results);
+    assert_eq!(read(r, CI_FILE), CI);
+    assert!(audit(&h.e, "definition.untuned").await.is_empty(), "nothing was undone twice");
+}
