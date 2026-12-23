@@ -80,14 +80,25 @@ function decideLine(view) {
   const d = view.desktop_decide;
   if (!d || d.state === "off") return "";
   if (d.state === "macos") return html`<div class="muted"><b>Approve from notifications: not on this Mac.</b> A notification from a script cannot carry buttons, and the only way to add them is a signed helper app, which Hangar does not ship. A notification opens the Inbox, where the draft waits.</div>`;
-  const can = d.state === "available" || d.state === "checking";
+  const verify = d.verify_first || [];
+  const can = (d.state === "available" || d.state === "checking") && !verify.length;
   const sw = toggle("Approve from notifications", d.on, { a: { "data-decide": "1", ...(can || d.on ? {} : { disabled: true }) } });
+  // #72: no button while an installed AI tool has not shown, by Verify safety's session bus line, that a run cannot reach the bus.
+  if (verify.length && (d.state === "available" || d.state === "checking")) {
+    const names = verify.join(" and ");
+    return d.on
+      ? html`<div>${sw} <span class="muted">· <b>on</b></span></div><div class="warn">Buttons are off now: ${names} has not passed Verify safety's session bus line on its current version. Notifications stay plain, and open ones were taken away. ${lnk(`Verify ${names}`, "#/agents")} to bring them back.</div>`
+      : html`<div>${sw}</div><div class="warn">Buttons stay off until Verify safety has passed its session bus line for ${names}: a run that could reach the desktop session bus could press Approve. ${lnk(`Verify ${names}`, "#/agents")} first; Hangar then offers them by itself.</div>${answered(d)}`;
+  }
   if (!can) return html`<div>${sw}</div><div class="warn">${d.on ? "Buttons are not available now: " : "Not available: "}${d.detail}. Notifications still open the Inbox. Hangar checks again each time.</div>`;
   const last = d.last_press ? html` Last press ${ago(d.last_press, " ago")}.` : "";
   return d.on
-    ? html`<div>${sw} <span class="muted">· <b>on</b> · each button works once, for 24 hours, for exactly the text shown · ${NOTE_NEVER}</span></div><div class="muted">${d.state === "checking" ? "Asking the notification service." : "Available: your notification server offers buttons."} Only its own answer counts; Hangar ignores a press from anything else.${last}</div>`
-    : html`<div>${sw} <span class="muted">· off. Decide a draft with buttons on the notification itself; the Inbox stays the fallback.</span></div><div class="muted">${d.state === "checking" ? "Asking the notification service." : "Available: your notification server offers buttons."}</div>`;
+    ? html`<div>${sw} <span class="muted">· <b>on</b> · each button works once, for 24 hours, for exactly the text shown · ${NOTE_NEVER}</span></div><div class="muted">${d.state === "checking" ? "Asking the notification service." : "Available: your notification server offers buttons."}${answered(d)} Only its own answer counts; Hangar ignores a press from anything else.${last}</div>`
+    : html`<div>${sw} <span class="muted">· off. Decide a draft with buttons on the notification itself; the Inbox stays the fallback.</span></div><div class="muted">${d.state === "checking" ? "Asking the notification service." : "Available: your notification server offers buttons."}${answered(d)}</div>`;
 }
+
+// Which program answers as the notification service (any program of the owner's can claim the name when no daemon holds it).
+const answered = (d) => d.answered_by ? html`<span class="muted"> Answered by <span class="mono">${d.answered_by}</span>.</span>` : "";
 
 // What the notification shows (the chats' text, with its limit): Approve only when all of it fits.
 const NOTE_HEAD = ["Hangar: approval needed", "issue-triage proposes: Reply on the dev list", "To: dev@lists.example.org", "Subject: Re: [DISCUSS] Deprecate the legacy plugin API", "", "--- Draft text ---"];

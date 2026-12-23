@@ -2202,18 +2202,20 @@ await step("alerts-desktop-decide", async () => {
   await api("PUT", "/alerts/macos/decide", { on: true }).then(() => { throw new Error("turned on with notifications off"); }, (e) => { if (!/notifications: false/.test(String(e.message))) throw e; });
   const states = {
     "alerts-desktop-decide-off": [{ on: false, state: "available", detail: "your notification server offers buttons", last_press: null }, "off. Decide a draft with buttons on the notification itself"],
-    "alerts-desktop-decide-on": [{ on: true, state: "available", detail: "your notification server offers buttons", last_press: new Date(Date.now() - 180000).toISOString() }, "each button works once, for 24 hours, for exactly the text shown"],
+    "alerts-desktop-decide-on": [{ on: true, state: "available", detail: "your notification server offers buttons", last_press: new Date(Date.now() - 180000).toISOString(), answered_by: "/usr/bin/mako" }, "Answered by /usr/bin/mako; only its own answer counts, for 24 hours, for exactly the text shown"],
+    "alerts-desktop-decide-verify": [{ on: false, state: "available", detail: "your notification server offers buttons", last_press: null, verify_first: ["Claude Code"], answered_by: "/usr/bin/mako" }, "Buttons stay off until Verify safety has passed its session bus line for Claude Code"],
+    "alerts-desktop-decide-on-unverified": [{ on: true, state: "available", detail: "your notification server offers buttons", last_press: null, verify_first: ["Claude Code"] }, "Buttons are off now: Claude Code has not passed Verify safety's session bus line"],
     "alerts-desktop-decide-no-actions": [{ on: false, state: "no_actions", detail: "the notification server has no buttons (it does not list `actions`)", last_press: null }, "Not available: the notification server has no buttons"],
     "alerts-desktop-decide-no-bus": [{ on: false, state: "unavailable", detail: "no session bus (no desktop session): alerts reach your chats only", last_press: null }, "Not available: no session bus"],
     "alerts-desktop-decide-macos": [{ on: false, state: "macos", detail: "macOS notifications cannot carry buttons", last_press: null }, "not on this Mac. A notification from a script cannot carry buttons"],
   };
   // Each state asks for a different filter, so the router draws the page again for each.
-  const filters = ["held", "budget", "limits", "learning", "run_failed"];
+  const filters = ["held", "budget", "limits", "learning", "run_failed", "delivery", "system"];
   for (const [n, [name, [d, text]]] of Object.entries(states).entries()) {
     const view = JSON.stringify({ ...off, desktop_decide: d });
     await b.eval(`(() => { window.__real ??= window.fetch; window.fetch = (u, o) => (/\\/api\\/alerts\\/settings$/.test(String(u)) ? Promise.resolve(new Response(${JSON.stringify(view)}, { headers: { "content-type": "application/json" } })) : window.__real(u, o)); location.hash = "#/alerts?kind=${filters[n]}"; return true; })()`);
     await b.until(`document.getElementById('channel-macos')?.textContent.includes(${JSON.stringify(text)})`, 8000);
-    const disabled = d.state === "no_actions" || d.state === "unavailable";
+    const disabled = d.state === "no_actions" || d.state === "unavailable" || (!!d.verify_first?.length && !d.on);
     await expect(() => b.eval(`(() => { const sw = document.querySelector('#channel-macos [data-decide]'); if (document.getElementById('channel-macos').textContent.includes('<time')) return false; return ${d.state === "macos" ? "!sw" : `!!sw && sw.disabled === ${disabled} && sw.checked === ${d.on}`}; })()`), `${name}: the switch is drawn as this state says`);
     if (d.on) {
       await b.click("#channel-macos [data-preview]");
