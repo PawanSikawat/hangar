@@ -1426,7 +1426,7 @@ mod tests {
         assert_eq!(n.actions_status().await, ActionsStatus::Available { owner: ":1.100".into() }, "reopened for the new owner");
         let newer = n.session().await.expect("the newer session");
         assert!(!Arc::ptr_eq(&old._watch, &newer._watch) && !newer._watch.0.is_finished());
-        s.conns.lock().expect("ok").remove(0);
+        drop(s.conns.lock().expect("ok").remove(0));
         for _ in 0..100_000 {
             if old._watch.0.is_finished() {
                 break;
