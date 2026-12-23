@@ -2214,7 +2214,7 @@ await step("alerts-desktop-decide", async () => {
     await b.eval(`(() => { window.__real ??= window.fetch; window.fetch = (u, o) => (/\\/api\\/alerts\\/settings$/.test(String(u)) ? Promise.resolve(new Response(${JSON.stringify(view)}, { headers: { "content-type": "application/json" } })) : window.__real(u, o)); location.hash = "#/alerts?kind=${filters[n]}"; return true; })()`);
     await b.until(`document.getElementById('channel-macos')?.textContent.includes(${JSON.stringify(text)})`, 8000);
     const disabled = d.state === "no_actions" || d.state === "unavailable";
-    await expect(() => b.eval(`(() => { const sw = document.querySelector('#channel-macos [data-decide]'); return ${d.state === "macos" ? "!sw" : `!!sw && sw.disabled === ${disabled} && sw.checked === ${d.on}`}; })()`), `${name}: the switch is drawn as this state says`);
+    await expect(() => b.eval(`(() => { const sw = document.querySelector('#channel-macos [data-decide]'); if (document.getElementById('channel-macos').textContent.includes('<time')) return false; return ${d.state === "macos" ? "!sw" : `!!sw && sw.disabled === ${disabled} && sw.checked === ${d.on}`}; })()`), `${name}: the switch is drawn as this state says`);
     if (d.on) {
       await b.click("#channel-macos [data-preview]");
       await b.until("document.querySelector('.dialog')?.textContent.includes('Only the notification server')");

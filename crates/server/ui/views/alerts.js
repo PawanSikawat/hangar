@@ -83,7 +83,7 @@ function decideLine(view) {
   const can = d.state === "available" || d.state === "checking";
   const sw = toggle("Approve from notifications", d.on, { a: { "data-decide": "1", ...(can || d.on ? {} : { disabled: true }) } });
   if (!can) return html`<div>${sw}</div><div class="warn">${d.on ? "Buttons are not available now: " : "Not available: "}${d.detail}. Notifications still open the Inbox. Hangar checks again each time.</div>`;
-  const last = d.last_press ? ` Last press ${ago(d.last_press, " ago")}.` : "";
+  const last = d.last_press ? html` Last press ${ago(d.last_press, " ago")}.` : "";
   return d.on
     ? html`<div>${sw} <span class="muted">· <b>on</b> · each button works once, for 24 hours, for exactly the text shown · ${NOTE_NEVER}</span></div><div class="muted">${d.state === "checking" ? "Asking the notification service." : "Available: your notification server offers buttons."} Only its own answer counts; Hangar ignores a press from anything else.${last}</div>`
     : html`<div>${sw} <span class="muted">· off. Decide a draft with buttons on the notification itself; the Inbox stays the fallback.</span></div><div class="muted">${d.state === "checking" ? "Asking the notification service." : "Available: your notification server offers buttons."}</div>`;
