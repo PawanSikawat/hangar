@@ -186,7 +186,8 @@ impl LinuxNotifier {
             return Err(SendError::Recent(why));
         }
         let mut slot = self.inner.session.lock().await;
-        if let Some(s) = slot.as_ref() {
+        // A session whose listener has ended hears no presses: it is opened again, not served from the cache.
+        if let Some(s) = slot.as_ref().filter(|s| !s._watch.0.is_finished()) {
             return Ok(s.clone());
         }
         if let Some(why) = self.recent_failure() {
@@ -223,7 +224,9 @@ impl LinuxNotifier {
         let mut stream = self.inner.clock.timeout(self.inner.timeout, subscribing).await.map_err(|_| SendError::TimedOut)?.map_err(step)?;
         let (conn, events, timeout, clock) = (conn.clone(), self.inner.events.clone(), self.inner.timeout, self.inner.clock.clone());
         let task = tokio::spawn(async move {
-            while let Some(Ok(msg)) = stream.next().await {
+            // A message that fails to read is skipped, not the end of the listener.
+            while let Some(msg) = stream.next().await {
+                let Ok(msg) = msg else { continue };
                 if let Some(event) = signal(&conn, &msg, timeout, &clock).await {
                     let _ = events.send(event);
                 }
@@ -352,9 +355,13 @@ impl LinuxNotifier {
         if self.inner.address.is_none() {
             return Peek::NoBus;
         }
-        let Ok(slot) = self.inner.session.try_lock() else { return Peek::Checking };
+        let Ok(mut slot) = self.inner.session.try_lock() else { return Peek::Checking };
         if let Some(s) = slot.as_ref() {
-            return Peek::Open(s.clone());
+            if !s._watch.0.is_finished() {
+                return Peek::Open(s.clone());
+            }
+            // Its listener ended (the bus closed the connection under it): not open any more.
+            *slot = None;
         }
         drop(slot);
         if let Some(why) = self.recent_failure() {
@@ -381,7 +388,7 @@ impl LinuxNotifier {
     /// and opened again (capabilities, markup and all) before anything is offered. With the owner's name.
     async fn current(&self, session: Session) -> Result<(Session, Option<String>), SendError> {
         let owner = name_owner(&session.conn, self.inner.timeout, &self.inner.clock).await;
-        if owner == session.owner {
+        if owner == session.owner && !session._watch.0.is_finished() {
             return Ok((session, owner));
         }
         {
@@ -1140,6 +1147,47 @@ mod tests {
         // Nobody owns the name: nothing to say. A pid with no process: nothing either.
         *s.owner.lock().expect("ok") = None;
         assert_eq!(n.service_program().await, None);
+        s.task.abort();
+    }
+
+    /// A session whose listener has ended hears no presses: it is not reported as available, and it is opened again.
+    #[tokio::test]
+    async fn a_session_whose_listener_ended_is_not_available_and_is_opened_again() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), Clock::system());
+        let mut events = n.events();
+        let session = n.session().await.expect("session");
+        assert_eq!(n.actions_status().await, ActionsStatus::Available { owner: OWNER.into() });
+        // The listener ends (as it does when the stream ends): the cached session must not be served as open.
+        session._watch.0.abort();
+        for _ in 0..10_000 {
+            if session._watch.0.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(session._watch.0.is_finished());
+        let mut status = n.actions_status().await;
+        assert_ne!(status, ActionsStatus::Available { owner: OWNER.into() }, "not served from a session that hears nothing");
+        while status == ActionsStatus::Checking {
+            tokio::task::yield_now().await;
+            status = n.actions_status().await;
+        }
+        assert_eq!(status, ActionsStatus::Available { owner: OWNER.into() }, "opened again");
+        // And the new session's listener works: a press comes through.
+        s.action(OWNER, 42, "a.real").await;
+        assert_eq!(next(&mut events).await, DesktopEvent::Action { id: 42, key: "a.real".into(), owner: OWNER.into() });
+        // Offering goes through the same check.
+        let again = n.session().await.expect("session");
+        again._watch.0.abort();
+        for _ in 0..10_000 {
+            if again._watch.0.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(n.show_offer(&offer()).await.is_ok(), "a dead listener is replaced before an offer is shown");
+        assert!(!n.session().await.expect("session")._watch.0.is_finished());
         s.task.abort();
     }
 
