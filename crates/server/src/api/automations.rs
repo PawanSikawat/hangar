@@ -362,3 +362,13 @@ pub async fn dismiss_gap(
     e.dismiss_gap(&id, &key, b.cases).await?;
     Ok(Json(e.knowledge_gaps(&id).await?))
 }
+
+/// Findings you keep dropping (#78), with your reasons.
+pub async fn drops(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<hangar_engine::drops::DropHint> {
+    Ok(Json(e.drop_hints(&id).await?))
+}
+
+/// On your click: a rule for the findings you keep dropping (a proposal in the Inbox).
+pub async fn propose_drops(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Option<hangar_core::analyse::Proposal>> {
+    Ok(Json(e.propose_drops(&id).await?))
+}

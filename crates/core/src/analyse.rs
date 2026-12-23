@@ -21,6 +21,9 @@ crate::str_enum! {
         DraftRejected => "draft_rejected",
         /// The owner rejected a proposed change (`detail` is the reason).
         ProposalRejected => "proposal_rejected",
+        /// The owner dropped an item a run raised (#78). `detail` is their
+        /// reason, `before` the item's title and `draft_id` holds the item's id.
+        ItemDropped => "item_dropped",
     }
 }
 
@@ -173,9 +176,79 @@ pub const LIMITS_COST_SOFT: Facet =
 pub const LIMITS_TIME_SOFT: Facet =
     Facet { id: "limits.time.soft", kind: "automation", signals: &[], risk: Risk::Low, metric: "measured runs over the soft time limit" };
 
+/// Findings the owner keeps dropping (#78): one learned rule, from the
+/// owner's own drops of one automation's items with their reasons. Written to
+/// `learned.md` like a guideline rule, so it is checked, measured and
+/// reverted the same way; measured by items of that kind the owner then
+/// creates by hand.
+pub const AUTOMATION_FINDINGS: Facet = Facet {
+    id: "automation.findings",
+    kind: "automation",
+    signals: &[SignalKind::ItemDropped],
+    risk: Risk::Low,
+    metric: "items of that kind you create by hand",
+};
+
 /// Every facet Hangar can evolve today.
-pub const FACETS: &[Facet] =
-    &[GUIDELINE_TEXT, TRIGGER_SCHEDULE, LIFECYCLE_STALE, EXECUTOR_MODEL, AUTOMATION_STEPS, LIMITS_COST_SOFT, LIMITS_TIME_SOFT];
+pub const FACETS: &[Facet] = &[
+    GUIDELINE_TEXT,
+    TRIGGER_SCHEDULE,
+    LIFECYCLE_STALE,
+    EXECUTOR_MODEL,
+    AUTOMATION_STEPS,
+    AUTOMATION_FINDINGS,
+    LIMITS_COST_SOFT,
+    LIMITS_TIME_SOFT,
+];
+
+/// Drops of one automation's items, and different runs they came from, before
+/// a rule is offered (#78).
+pub const DROPS_MIN: usize = 4;
+pub const DROPS_MIN_RUNS: usize = 3;
+/// Items of that kind made by hand after the rule, at which it is called worse.
+pub const BY_HAND_WORSE: usize = 2;
+/// The shortest word that counts when two titles are called the same kind.
+const KIND_WORD: usize = 4;
+
+/// The words of a title that can say what kind of item it is: lowercase
+/// letters and digits, at least four characters.
+pub fn title_words(title: &str) -> std::collections::BTreeSet<String> {
+    title.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= KIND_WORD).map(str::to_string).collect()
+}
+
+/// The words most of the dropped titles share (at least half of them, and at
+/// least two titles): what the kind is called, computed, never asked of a model.
+pub fn kind_words(titles: &[&str]) -> std::collections::BTreeSet<String> {
+    let mut count: std::collections::BTreeMap<String, usize> = Default::default();
+    for t in titles {
+        for w in title_words(t) {
+            *count.entry(w).or_default() += 1;
+        }
+    }
+    let need = titles.len().div_ceil(2).max(2);
+    count.into_iter().filter(|(_, n)| *n >= need).map(|(w, _)| w).collect()
+}
+
+/// Whether a title the owner typed is of the kind `words` name: it has two of
+/// them, or the one when that is all there is.
+pub fn is_kind(words: &std::collections::BTreeSet<String>, title: &str) -> bool {
+    let have = title_words(title);
+    !words.is_empty() && words.iter().filter(|w| have.contains(*w)).count() >= words.len().min(2)
+}
+
+/// Judge a rule for dropped findings: `by_hand` items of that kind created
+/// since it was accepted. `present`: the rule is still in the file.
+pub fn judge_drops(by_hand: usize, present: bool, expired: bool) -> Outcome {
+    if !present {
+        Outcome::Edited
+    } else if by_hand >= BY_HAND_WORSE {
+        Outcome::Worse
+    } else if expired {
+        Outcome::Kept
+    } else {
+        Outcome::Measuring
+    }
+}
 
 /// What an automation (or action) lets Hangar suggest for it (#14 slice 13):
 /// `analyse: { skip: [trigger.schedule], min_signals: 5 }`. Values are read
@@ -210,6 +283,7 @@ pub const AUTO_LOW: &str = "low";
 pub const AUTOMATION_SKIPPABLE: &[&str] = &[
     "guideline.text",
     "automation.steps",
+    "automation.findings",
     "trigger.schedule",
     "lifecycle.stale_after_days",
     "executor.model",
@@ -476,6 +550,35 @@ mod tests {
         let other: AnalyseSpec = crate::yaml::from_str("auto: medium\n").expect("loads");
         assert!(!other.auto_low());
         assert_eq!(other.warnings(AUTOMATION_SKIPPABLE, members), ["auto: `\"medium\"` is not `low`, so Hangar applies nothing itself"]);
+    }
+
+    #[test]
+    fn a_kind_is_the_words_most_dropped_titles_share() {
+        let titles = [
+            "Missing changelog entry for docs change",
+            "Changelog entry missing in docs fix",
+            "Add a changelog entry to the docs",
+            "Unused import",
+        ];
+        let words = kind_words(&titles);
+        assert_eq!(words.iter().map(String::as_str).collect::<Vec<_>>(), ["changelog", "docs", "entry"]);
+        assert!(is_kind(&words, "No changelog entry for my docs page"));
+        assert!(!is_kind(&words, "Changelog for the release"), "one word of three is not the kind");
+        assert!(!is_kind(&Default::default(), "anything"), "no shared words: nothing is of the kind");
+        assert!(is_kind(&kind_words(&["flaky retry", "flaky retry again"]), "a flaky Retry"));
+        assert!(kind_words(&["lonely", "other"]).is_empty(), "two titles with nothing in common");
+        let short = std::iter::once("ab".to_string()).collect();
+        assert!(!is_kind(&short, "ab cd"), "short words never count as evidence");
+    }
+
+    #[test]
+    fn a_rule_for_dropped_findings_is_judged_by_items_made_by_hand() {
+        assert_eq!(judge_drops(0, false, false), Outcome::Edited);
+        assert_eq!(judge_drops(5, false, true), Outcome::Edited, "the rule is gone: nothing to revert");
+        assert_eq!(judge_drops(1, true, false), Outcome::Measuring);
+        assert_eq!(judge_drops(BY_HAND_WORSE, true, false), Outcome::Worse);
+        assert_eq!(judge_drops(1, true, true), Outcome::Kept);
+        assert_eq!(judge_drops(2, true, true), Outcome::Worse, "late items still count");
     }
 
     #[test]

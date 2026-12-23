@@ -144,6 +144,10 @@ impl<S: crate::Scope> Engine<S> {
             )
             .await;
         }
+        if seen.status != ItemStatus::Dropped && item.status == ItemStatus::Dropped {
+            // Only here: the owner's own edit. The engine closes items elsewhere.
+            self.record_drop(&item).await;
+        }
         self.changed(&item).await;
         Ok((item, seen))
     }

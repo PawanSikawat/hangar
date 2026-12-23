@@ -90,7 +90,9 @@ impl Engine {
     /// when `tell` (a proposal the owner asked for needs no notice).
     pub(crate) async fn after_proposed(&self, p: &Proposal, name: &str, tell: bool) {
         let automation = p.element.strip_prefix("automation:").unwrap_or(&p.element).to_string();
-        if !self.auto_on(&automation) || core::facet(&p.facet).map(|f| f.risk) != Some(Risk::Low) {
+        // A rule that stops findings being raised is never applied by Hangar itself (#78).
+        if !self.auto_on(&automation) || core::facet(&p.facet).map(|f| f.risk) != Some(Risk::Low) || p.facet == core::AUTOMATION_FINDINGS.id
+        {
             if tell {
                 self.alert(
                     Alert::new(AlertKind::Learning, Rules::learning_proposal(&p.id)).of(&automation).at(format!("inbox/{}", p.id)),

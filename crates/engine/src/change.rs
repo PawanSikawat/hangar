@@ -506,7 +506,8 @@ impl<S: crate::Scope> Engine<S> {
                     rejected.push((format!("The owner rejected a draft. {}", owner_wrote(&why)), why));
                 }
                 SignalKind::DraftAsWritten => v.as_written += 1,
-                SignalKind::ProposalRejected => {}
+                // Change… reads dropped items from the items themselves.
+                SignalKind::ProposalRejected | SignalKind::ItemDropped => {}
             }
         }
         let items = store

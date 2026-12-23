@@ -94,6 +94,10 @@ pub struct LearnedRule {
     pub measure: Option<Measure>,
     /// The fingerprint of what the card shows of it (#62): Revert names it.
     pub seen: String,
+    /// A rule for findings the owner drops (#78): items of that kind the
+    /// owner has created by hand since it was accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_hand: Option<usize>,
 }
 
 /// What the automation page's Learning card shows.
@@ -260,11 +264,22 @@ impl<S: crate::Scope> Engine<S> {
         let now = self.now();
         let mut out = Vec::with_capacity(proposals.len());
         for p in proposals {
-            let measure = (p.status == ProposalStatus::Accepted)
-                .then(|| measure(p, &decisions, &std::fs::read_to_string(self.layout().root().join(&p.file)).unwrap_or_default(), now))
-                .flatten();
+            let text = std::fs::read_to_string(self.layout().root().join(&p.file)).unwrap_or_default();
+            let (mut by_hand, mut m) = (None, None);
+            if p.status == ProposalStatus::Accepted && p.facet == core::AUTOMATION_FINDINGS.id {
+                // Not drafts approved as written: items of that kind made by hand.
+                if let Some(at) = p.accepted_at {
+                    let n = self.by_hand(p).await?;
+                    let present = text.lines().any(|l| l.trim_end() == format!("- {}", p.rule));
+                    let outcome = core::judge_drops(n, present, now - at > chrono::Duration::days(core::MEASURE_DAYS));
+                    by_hand = Some(n);
+                    m = Some(Measure { before: Rate::default(), after: Rate::default(), outcome });
+                }
+            } else if p.status == ProposalStatus::Accepted {
+                m = measure(p, &decisions, &text, now);
+            }
             let seen = hangar_core::seen::proposal(p, self.proposal_question(p).await.as_ref());
-            out.push(LearnedRule { proposal: p.clone(), measure, seen });
+            out.push(LearnedRule { proposal: p.clone(), measure: m, seen, by_hand });
         }
         Ok(out)
     }
@@ -287,7 +302,11 @@ impl<S: crate::Scope> Engine<S> {
             let name = self.registry().automations.get(automation_id).map_or_else(|| automation_id.to_string(), |a| a.spec.name.clone());
             self.alert(
                 Alert::new(AlertKind::Learning, Rules::low()).of(automation_id).at(format!("automations/{automation_id}")),
-                &format!("A learned rule made drafts worse: {name}"),
+                &if r.by_hand.is_some() {
+                    format!("You are creating items by hand that a learned rule should have stopped: {name}")
+                } else {
+                    format!("A learned rule made drafts worse: {name}")
+                },
                 &format!("{} (Revert it from the automation's Learning card.)", r.proposal.rule),
             );
             self.inner.bus.publish("proposal", Some(&r.proposal.id));
@@ -353,7 +372,7 @@ impl<S: crate::Scope> Engine<S> {
     /// the run and its case when the owner decides, but a run can trip or a case
     /// be flagged afterwards, and then what was learned from it is suspect too
     /// (#40 EDIT-F04). The rest stay unused and are never asked about.
-    async fn trusted(&self, signals: Vec<Signal>) -> Result<Vec<Signal>> {
+    pub(crate) async fn trusted(&self, signals: Vec<Signal>) -> Result<Vec<Signal>> {
         let Some(oldest) = signals.iter().map(|s| s.at).min() else { return Ok(signals) };
         let suspect = self.inner.store.suspect_runs(oldest).await?;
         let flagged = self.inner.store.flagged_case_ids(None).await?;

@@ -192,6 +192,8 @@ pub fn routes() -> Router<Engine> {
         .route("/automations/{id}/tighten", post(automations::tighten))
         .route("/automations/{id}/steps", get(automations::steps))
         .route("/automations/{id}/steps/propose", post(automations::propose_step))
+        .route("/automations/{id}/drops", get(automations::drops))
+        .route("/automations/{id}/drops/propose", post(automations::propose_drops))
         .route("/automations/{id}/gaps/check", post(automations::check_gaps))
         .route("/automations/{id}/gaps/{key}/dismiss", post(automations::dismiss_gap))
         .route("/eval-sets/{set}/accept", post(automations::accept_evals))
