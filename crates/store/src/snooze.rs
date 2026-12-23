@@ -182,23 +182,27 @@ impl Store {
         .await
     }
 
-    /// The re-offer is done (offered, or refused for a reason that will not pass): never tried again. Compare-and-set: true only
-    /// for the caller that settled it.
-    pub async fn settle_reoffer(&self, key: &str, at: DateTime<Utc>) -> Result<bool> {
-        let key = key.to_string();
+    /// The re-offer is done (offered, or refused for a reason that will not pass): never tried again. Compare-and-set on the
+    /// snooze the caller loaded (`row`: its key, `until` and `created_at`): a draft snoozed again meanwhile is a new snooze,
+    /// which a stale pass must not settle. True only for the caller that settled it.
+    pub async fn settle_reoffer(&self, row: &SnoozeRow, at: DateTime<Utc>) -> Result<bool> {
+        let (key, until, created) = (row.key.clone(), row.until, row.created_at);
         self.call(move |c| {
-            Ok(c.execute("UPDATE snoozes SET reoffered_at = ?2 WHERE key = ?1 AND reoffered_at IS NULL", params![key, at])? > 0)
+            Ok(c.execute(
+                "UPDATE snoozes SET reoffered_at = ?4 WHERE key = ?1 AND until = ?2 AND created_at = ?3 AND reoffered_at IS NULL",
+                params![key, until, created, at],
+            )? > 0)
         })
         .await
     }
 
-    /// A post failed: how many have, and not to try again before `after`.
-    pub async fn fail_reoffer(&self, key: &str, tries: u32, after: DateTime<Utc>) -> Result<()> {
-        let key = key.to_string();
+    /// A post failed: how many have, and not to try again before `after`; on the snooze that was loaded, like [`Self::settle_reoffer`].
+    pub async fn fail_reoffer(&self, row: &SnoozeRow, tries: u32, after: DateTime<Utc>) -> Result<()> {
+        let (key, until, created) = (row.key.clone(), row.until, row.created_at);
         self.call(move |c| {
             c.execute(
-                "UPDATE snoozes SET reoffer_tries = ?2, reoffer_after = ?3 WHERE key = ?1 AND reoffered_at IS NULL",
-                params![key, tries, after],
+                "UPDATE snoozes SET reoffer_tries = ?4, reoffer_after = ?5 WHERE key = ?1 AND until = ?2 AND created_at = ?3 AND reoffered_at IS NULL",
+                params![key, until, created, tries, after],
             )?;
             Ok(())
         })
@@ -266,6 +270,23 @@ mod tests {
         assert!(s.active_snooze("need:held:x", later).await.expect("one").is_some_and(|r| r.returned_at.is_none() && !r.silence_critical));
         assert!(s.clear_snooze("need:held:x").await.expect("cleared"));
         assert!(!s.clear_snooze("need:held:x").await.expect("none"));
+    }
+
+    #[tokio::test]
+    async fn a_re_offer_is_settled_or_failed_only_on_the_snooze_it_was_loaded_from() {
+        let s = Store::in_memory().expect("store");
+        let now = Utc::now();
+        let mut a = snooze("draft:a", now - Duration::hours(1));
+        a.via = Some("telegram".into());
+        s.set_snooze(a.clone()).await.expect("first");
+        // A pass loaded that row; before it settles it, the owner snoozes the draft again.
+        let mut b = snooze("draft:a", now + Duration::hours(3));
+        b.created_at = now;
+        b.via = Some("slack".into());
+        s.set_snooze(b).await.expect("again");
+        assert!(!s.settle_reoffer(&a, now).await.expect("settle"), "the stale row settles nothing");
+        s.fail_reoffer(&a, 4, now + Duration::hours(1)).await.expect("fail");
+        assert_eq!(s.reoffer_state("draft:a").await.expect("state"), Reoffer::default(), "the new snooze is as it was set");
     }
 
     #[tokio::test]

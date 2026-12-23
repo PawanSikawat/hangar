@@ -284,7 +284,7 @@ impl<S: crate::Scope> Engine<S> {
                 continue;
             }
             let settle = || async {
-                let _ = store.settle_reoffer(&s.key, now).await;
+                let _ = store.settle_reoffer(&s, now).await;
             };
             let ch = self.alert_settings().ok().and_then(|x| x.channels.get(&channel).cloned()).filter(|c| c.interactive.is_some());
             let waiting = store.get_draft(id).await.is_ok_and(|d| d.status == DraftStatus::Pending);
@@ -304,11 +304,13 @@ impl<S: crate::Scope> Engine<S> {
                 // Refused for a reason that will not pass by waiting (the gate audited it), or already offered.
                 Ok(gate) => {
                     // Except a draft Hangar is still checking: it is offered by the check that finishes (`offer_checked`).
+                    // Nor one snoozed again since the pass began: that is a new snooze, with its own re-offer.
                     let unchecked = matches!(gate, super::Gate::Not)
-                        && match store.get_draft(id).await {
-                            Ok(d) => self.remote_refusal(&d).await == Some(hangar_core::remote::Refusal::Unchecked),
-                            Err(_) => false,
-                        };
+                        && (self.is_snoozed("draft", id).await
+                            || match store.get_draft(id).await {
+                                Ok(d) => self.remote_refusal(&d).await == Some(hangar_core::remote::Refusal::Unchecked),
+                                Err(_) => false,
+                            });
                     if !unchecked {
                         settle().await;
                     }
@@ -324,7 +326,7 @@ impl<S: crate::Scope> Engine<S> {
                 Ok(super::Offered::Not) => {
                     let tries = state.tries + 1;
                     let wait = (REOFFER_BACKOFF_FIRST * 2_i32.saturating_pow(tries.saturating_sub(1).min(10))).min(REOFFER_BACKOFF_MAX);
-                    let _ = store.fail_reoffer(&s.key, tries, now + wait).await;
+                    let _ = store.fail_reoffer(&s, tries, now + wait).await;
                 }
             }
         }

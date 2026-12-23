@@ -3573,3 +3573,24 @@ async fn a_chat_that_refuses_the_post_is_tried_again_with_backoff_not_every_pass
     assert_eq!(tries(&h), 4);
     assert!(h.e.store().reoffer_state(&key).await.expect("state").settled_at.is_some());
 }
+
+#[tokio::test]
+async fn snoozing_again_starts_a_new_re_offer_that_is_made_when_that_snooze_ends() {
+    let h = harness_manual().await;
+    telegram_on(&h).await;
+    let d = snoozed_and_due(&h, "Re: twice").await;
+    let key = format!("draft:{}", d.id);
+    h.e.return_snoozes(h.clock.now()).await;
+    offers_posted(&h.e, &d.id, 2).await;
+    assert!(h.e.store().reoffer_state(&key).await.expect("state").settled_at.is_some());
+    // The fresh message is snoozed again: the new snooze starts with nothing settled, and is re-offered in turn.
+    let fresh = message_of(&h, &d).await;
+    let before = tg_answers(&h).len();
+    tg_say(&h, 90, OWNER, OWNER, Some(fresh), "snooze 1h");
+    until(|| tg_answers(&h).len() == before + 1).await;
+    assert_eq!(h.e.store().reoffer_state(&key).await.expect("state"), hangar_store::Reoffer::default(), "reset by the new snooze");
+    h.clock.advance(Duration::from_secs(2 * 3600));
+    h.e.return_snoozes(h.clock.now()).await;
+    offers_posted(&h.e, &d.id, 3).await;
+    assert!(h.e.store().reoffer_state(&key).await.expect("state").settled_at.is_some());
+}
