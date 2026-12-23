@@ -192,7 +192,7 @@ impl Store {
     }
 
     /// The real runs of automations other than `automation_id` that finished in `[from, to]`, oldest first, as the
-    /// automation and the time (#77). One range over `finished_at` (migration 49).
+    /// automation and the time (#77). One range over `finished_at` (migration 50).
     pub async fn finished_in(&self, automation_id: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<(String, DateTime<Utc>)>> {
         let a = automation_id.to_string();
         self.call(move |c| {
