@@ -6,13 +6,9 @@
 import { api, post, del } from "./api.js";
 import { html, btn, alert, field, select, check, sect, row, meta, checkRing, runRing } from "./components.js";
 import { dialog, toast } from "./page.js";
-import { PRESETS, keyOf, when, snoozeBody, limitNote, snoozedToast } from "./quiet.js";
+import { PRESETS, keyOf, when, snoozeBody, limitNote, snoozedToast, snoozedWord } from "./quiet.js";
 
 export { keyOf };
-
-/** `snoozed` or, for one asked for by a short reply in a chat (#80), `snoozed from Slack`. */
-const CHATS = { telegram: "Telegram", slack: "Slack" };
-export const snoozedWord = (s) => (CHATS[s.via] ? `snoozed from ${CHATS[s.via]}` : "snoozed");
 
 /** Ask how long, then snooze. Resolves true when the row was snoozed. */
 export async function snoozeRow({ kind, id, critical = false, held = false, deadline = "" }) {

@@ -3,6 +3,13 @@
 
 export const PRESETS = [["1h", "In 1 hour"], ["3h", "In 3 hours"], ["tomorrow", "Tomorrow at 09:00"], ["monday", "Monday at 09:00"], ["pick", "At a time I pick…"]];
 
+/** The chats a decision or a snooze can come from (#80): the stored `via` as a name; `null` for anything else (the Inbox). */
+const CHAT_NAMES = { telegram: "Telegram", slack: "Slack" };
+export const chatName = (via) => CHAT_NAMES[via] || null;
+
+/** `snoozed`, or, for one asked for by a short reply in a chat, `snoozed from Slack`. */
+export const snoozedWord = (s) => (chatName(s.via) ? `snoozed from ${chatName(s.via)}` : "snoozed");
+
 /** The key the engine uses for a row. */
 export const keyOf = (kind, id) => `${kind}:${id}`;
 

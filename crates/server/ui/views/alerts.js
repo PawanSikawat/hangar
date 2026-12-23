@@ -38,7 +38,7 @@ function repliesLine(c, st) {
     const ways = (c.interactive.replies_setup || []).map((o) => html`for ${o.what}: the bot event <span class="mono">${o.event}</span> and the scope <span class="mono">${o.scope}</span>`);
     return html`<div class="warn"><b>Replies: no message heard since Hangar started.</b> If a reply in an offer's thread gets no answer, Slack is not sending message events for this conversation: in the app's Event Subscriptions and scopes add, ${ways.map((w, i) => html`${i ? " or, " : ""}${w}`)}, then reinstall the app to the workspace. The buttons work either way.</div>`;
   }
-  const heard = st.last_reply ? ` Last message heard ${ago(st.last_reply, " ago")}.` : "";
+  const heard = st.last_owner_reply ? ` Last reply ${ago(st.last_owner_reply, " ago")}, from you.` : "";
   return html`<div><b>Replies: on</b> <span class="muted">· snooze, why, reject: reply to a draft's message, from you only. Approve stays a button.${heard}</span></div>`;
 }
 
@@ -51,7 +51,7 @@ function chatLine(c) {
   return html`<div><b>Approve from ${who}: ${paused ? html`<span class="warn">paused</span>` : "on"}</b> · <span class="mono">${i.masked}</span> · never for held, flagged, over-contract or Inbox-only drafts</div>
     ${paused ? html`<div class="warn">Buttons paused: ${st.error || "no connection"} since ${ago(st.since, "")}. The Inbox still works and nothing is decided on a timeout. Retrying${st.retry_secs ? `, next try in ${st.retry_secs} s` : ""}.</div>`
       : html`<div class="muted">${st.state === "listening" ? "Listening (outbound only)." : "Connecting…"} ${st.last_press ? `Last press ${ago(st.last_press, " ago")}, from you.` : ""}</div>`}
-    ${paused ? "" : repliesLine(c, st)}`;
+    ${paused && (c.channel !== "slack" || st.last_reply) ? "" : repliesLine(c, st)}`;
 }
 
 const FILTERS = [["Everything", ""], ["Runs", "run_failed"], ["Held", "held"], ["Budget", "budget"], ["Limits", "limits"], ["Learning", "learning"]];
@@ -226,7 +226,7 @@ async function approveFromChat(ch, view, refresh) {
   const body = html`<div class="stack">
     ${field(slack ? "Your Slack member id" : "Your Telegram user id", input("", { name: "owner", ph: slack ? "U02ABCD8Q" : "5123456789" }), { help: OWNER_HELP[ch] })}
     ${slack ? html`${field("Bot token", input("", { name: "bot_token", ph: "xoxb-…" }), { help: `Posts the message and updates it (chat:write). Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("App-level token", input("", { name: "app_token", ph: "xapp-…" }), { help: `Opens Socket Mode (connections:write), an outbound WebSocket. Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("Channel id", input("", { name: "channel", ph: "D02ABCD8Q" }), { help: "Where offers are posted: a direct message with the app is best." })}`
-      : html`<div class="muted">Hangar asks Telegram for updates (long polling) with the bot you already set up: no public address, nothing listens on ${W.lower} but the app. Use a chat with only you in it: the chat id above must be your own.</div>`}
+      : html`<div class="muted">Hangar asks Telegram for updates (long polling) with the bot you already set up: no public address, nothing listens on ${W.lower} but the app. Replies (snooze, why, reject) need no extra step; reply to Hangar's message. Use a chat with only you in it: the chat id above must be your own.</div>`}
     <div><b>What you will see in ${NAMES[ch]}</b></div><div class="mono ev-diff">${PREVIEW.map((l) => html`<div>${l || html`&nbsp;`}</div>`)}</div>
     <div class="muted">Each button works once, for 24 hours, for exactly the text shown. Approve goes through the same gate as the Inbox: if the draft changed, was decided elsewhere or the button was used, Hangar refuses and says so. An approval waits out the same undo window; Undo is in the Inbox. A draft too long to read in the chat can only be rejected there. Turning this on sends "A draft waits" to this channel as an offer instead of a plain alert.</div>
     <div class="muted"><b>Never offered in chat:</b> drafts from a held automation or a case flagged for possible injection, drafts over their action's contract, actions marked <span class="mono">never_remote: true</span> in <span class="mono">actions.yaml</span>, and actions that use a connector's <span class="mono">destructive</span> tools. They wait in the Inbox.</div></div>`;

@@ -262,6 +262,51 @@ impl Store {
         .await
     }
 
+    /// Close every open offer of a draft that was snoozed (#80, #85): its buttons are dead and its tokens used, with no
+    /// `decided_via`, since nothing was decided. Returns the offers that were open, to edit their messages.
+    pub async fn close_offers_for_snooze(&self, draft_id: &str) -> Result<Vec<Offer>> {
+        let now = self.now();
+        let id = draft_id.to_string();
+        self.call(move |c| {
+            let tx = c.transaction()?;
+            let open = {
+                let mut q = tx.prepare(&format!(
+                    "SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND state = 'open' AND message_ref <> ''"
+                ))?;
+                q.query_map([&id], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for o in &open {
+                tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1", [&o.id])?;
+                tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![now, o.id])?;
+            }
+            tx.commit()?;
+            Ok(open)
+        })
+        .await
+    }
+
+    /// Note how a draft that a chat decided was decided (`reply`; a button leaves it empty), beside where (`decided_via`).
+    pub async fn set_decided_by(&self, draft_id: &str, by: &str) -> Result<()> {
+        let (id, by) = (draft_id.to_string(), by.to_string());
+        self.call(move |c| {
+            c.execute("UPDATE remote_offers SET decided_by = ?2 WHERE draft_id = ?1 AND decided_via IS NOT NULL", params![id, by])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// How a draft was decided in a chat, when it was not by a button: `reply`.
+    pub async fn decided_by(&self, draft_id: &str) -> Result<Option<String>> {
+        let id = draft_id.to_string();
+        self.call(move |c| {
+            Ok(c.query_row("SELECT decided_by FROM remote_offers WHERE draft_id = ?1 AND decided_by IS NOT NULL LIMIT 1", [&id], |r| {
+                r.get(0)
+            })
+            .optional()?)
+        })
+        .await
+    }
+
     /// End one offer without a decision (a refusal said why): its tokens die. Whether this call closed it:
     /// false when it was already closed (decided by a press, or closed by another path), so a caller that
     /// edits the message afterwards does not overwrite what that path wrote.
@@ -443,7 +488,7 @@ impl Store {
                 let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND decided_via IS NOT NULL"))?;
                 q.query_map([&id], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            tx.execute("UPDATE remote_offers SET decided_via = NULL WHERE draft_id = ?1", [&id])?;
+            tx.execute("UPDATE remote_offers SET decided_via = NULL, decided_by = NULL WHERE draft_id = ?1", [&id])?;
             tx.commit()?;
             Ok(was)
         })

@@ -218,7 +218,7 @@ impl Engine {
             let origin = Origin { via: Via::Inbox, expect: Some(s.seen.clone()) };
             let done = match verb {
                 Verb::Approve => self.decide_draft_in(&d.id, DraftEdit::default(), Deliver::Send, origin, Some(&together)).await,
-                Verb::Reject => self.reject_draft_in(&d.id, reason.clone(), origin, Some(&together)).await,
+                Verb::Reject => self.reject_draft_in(&d.id, reason.clone(), origin, Some(&together), None).await,
             };
             match done {
                 Ok(done) => {

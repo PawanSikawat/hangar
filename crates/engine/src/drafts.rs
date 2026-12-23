@@ -694,7 +694,12 @@ impl Engine {
     /// [`Self::reject_draft`] for a decision made in `origin.via` (#43); with
     /// `origin.expect` the draft must still be the text that was shown.
     pub async fn reject_draft_via(&self, id: &str, reason: Option<String>, origin: Origin) -> Result<Draft> {
-        self.reject_draft_in(id, reason, origin, None).await
+        self.reject_draft_in(id, reason, origin, None, None).await
+    }
+
+    /// [`Self::reject_draft_via`] for a short reply in a chat (#80): the audit row says it was by reply.
+    pub(crate) async fn reject_draft_by_reply(&self, id: &str, reason: Option<String>, origin: Origin) -> Result<Draft> {
+        self.reject_draft_in(id, reason, origin, None, Some("reply")).await
     }
 
     /// The one reject path, shared with a batch (#45).
@@ -704,6 +709,7 @@ impl Engine {
         reason: Option<String>,
         origin: Origin,
         together: Option<&Together>,
+        by: Option<&'static str>,
     ) -> Result<Draft> {
         if self.seen_differs(&origin, &self.inner.store.get_draft(id).await?, DraftStatus::Pending).await {
             return Err(self.seen_refusal(id, "changed").await);
@@ -733,7 +739,7 @@ impl Engine {
         self.record_decision(&d, None, d.outcome.as_deref()).await;
         self.friction_rejected(&d, origin.via, together.map(|t| t.size));
         let _ = self.suggest_contract(&d.action).await;
-        self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome, "channel": origin.via })).await;
+        self.audit("me", "draft.rejected", format!("draft:{id}"), json!({ "reason": d.outcome, "channel": origin.via, "by": by })).await;
         // The first rejection of an autopilot's draft switches it back (#44).
         self.autopilot_doubt(&d, "rejected").await;
         self.inner.bus.publish("draft", Some(id));

@@ -73,10 +73,14 @@ pub fn parse(text: &str) -> Reply {
     }
     // Everything else is a word or two, lower case, without a closing full stop.
     let lower = t.to_lowercase();
-    let words: Vec<&str> = lower.trim_end_matches(['.', '!']).split_whitespace().collect();
+    // A lone `?` is help; a closing `.`, `!` or `?` is not part of a word (`why?`).
+    if lower == "?" {
+        return Reply::Help;
+    }
+    let words: Vec<&str> = lower.trim_end_matches(['.', '!', '?']).split_whitespace().collect();
     match words.as_slice() {
         ["why"] => Reply::Why,
-        ["help"] | ["?"] => Reply::Help,
+        ["help"] => Reply::Help,
         ["snooze", rest @ ..] => {
             let rest = match rest {
                 ["until" | "for", r @ ..] => r,
@@ -234,6 +238,9 @@ mod tests {
         use Reply::*;
         let cases: &[(&str, Reply)] = &[
             ("why", Why),
+            ("why?", Why),
+            ("Why?!", Why),
+            ("help?", Help),
             ("  WHY.  ", Why),
             ("help", Help),
             ("?", Help),

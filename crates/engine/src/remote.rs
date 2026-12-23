@@ -125,6 +125,8 @@ pub struct ListenerStatus {
     /// The last message of any kind the connection heard in a chat (#80): replies are heard only when the channel delivers
     /// message events, so the page says "not heard yet" until one has come.
     pub last_reply: Option<DateTime<Utc>>,
+    /// The last reply from the owner that Hangar read (#80): a snooze, a why, a reject, help; not a button press.
+    pub last_owner_reply: Option<DateTime<Utc>>,
 }
 
 /// A channel's interactivity as the page shows it: masked, with its connection.
@@ -144,6 +146,8 @@ pub struct RemoteDraftView {
     pub inbox_only: Option<String>,
     /// Where it was decided, when that was a chat.
     pub decided_via: Option<Via>,
+    /// How it was decided there, when not by a button: `reply` (#80).
+    pub decided_by: Option<String>,
     /// The chats it is offered in right now.
     pub offered_on: Vec<ChannelKind>,
 }
@@ -216,6 +220,9 @@ pub(crate) struct ChatState {
     pub retry_after: Mutex<Option<Duration>>,
     /// Per refused presser: when its last refusal was audited and how many were left out since.
     pub refusals: Mutex<HashMap<String, (crate::Mono, u32)>>,
+    /// The deliveries of messages heard lately (`telegram:<update_id>`, `slack:<event_id>`), so one that a service delivers
+    /// twice (Telegram after a reconnect, Slack's retry) is read once (#80).
+    pub recent: Mutex<std::collections::VecDeque<String>>,
     pub status: Mutex<HashMap<ChannelKind, ListenerStatus>>,
     /// The last press on a desktop notification (#72), and whether its listener is running.
     pub desktop_press: Mutex<Option<DateTime<Utc>>>,
@@ -234,6 +241,7 @@ impl Default for ChatState {
             edit_locks: Mutex::new(HashMap::new()),
             retry_after: Mutex::new(None),
             refusals: Mutex::new(HashMap::new()),
+            recent: Mutex::new(std::collections::VecDeque::new()),
             status: Mutex::new(HashMap::new()),
             desktop_press: Mutex::new(None),
             desktop_started: std::sync::atomic::AtomicBool::new(false),
@@ -338,11 +346,12 @@ impl<S: crate::Scope> Engine<S> {
             .map(|o| o.channel)
             .collect();
         let decided_via = store.decided_via(&d.id).await.ok().flatten();
+        let decided_by = store.decided_by(&d.id).await.ok().flatten();
         // Buttons are offered somewhere: a chat is set up for them, or the desktop notification carries them (#72).
         let buttons = !self.interactive_channels().is_empty() || self.alert_settings().is_ok_and(|s| s.macos_decide);
         let inbox_only =
             if d.status == DraftStatus::Pending && buttons { self.remote_refusal(d).await.map(|r| r.reason().to_string()) } else { None };
-        RemoteDraftView { inbox_only, decided_via, offered_on }
+        RemoteDraftView { inbox_only, decided_via, decided_by, offered_on }
     }
 
     // ---- the chat APIs --------------------------------------------------------------
@@ -1292,13 +1301,22 @@ impl<S: crate::Scope> Engine<S> {
         if let Ok(mut s) = self.inner.chat_state.status.lock() {
             let keep = s.get(&channel).and_then(|o| o.last_press);
             let keep_reply = s.get(&channel).and_then(|o| o.last_reply);
+            let keep_owner_reply = s.get(&channel).and_then(|o| o.last_owner_reply);
             let since = match s.get(&channel) {
                 Some(o) if o.state == state => o.since,
                 _ => self.now(),
             };
             s.insert(
                 channel,
-                ListenerStatus { state, since, error, retry_secs: retry.map(|d| d.as_secs()), last_press: keep, last_reply: keep_reply },
+                ListenerStatus {
+                    state,
+                    since,
+                    error,
+                    retry_secs: retry.map(|d| d.as_secs()),
+                    last_press: keep,
+                    last_reply: keep_reply,
+                    last_owner_reply: keep_owner_reply,
+                },
             );
             drop(s);
             self.inner.bus.publish("alert", None);
@@ -1433,6 +1451,20 @@ impl Engine {
         });
     }
 
+    /// Whether this delivery is the first: a service can deliver the same update twice, and a reply is read once. The newest
+    /// few hundred are remembered.
+    fn first_delivery(&self, key: String) -> bool {
+        let Ok(mut recent) = self.inner.chat_state.recent.lock() else { return true };
+        if recent.contains(&key) {
+            return false;
+        }
+        if recent.len() >= 512 {
+            recent.pop_front();
+        }
+        recent.push_back(key);
+        true
+    }
+
     /// A message was heard on `channel` (any message: it proves the channel delivers them).
     fn heard(&self, channel: ChannelKind) {
         if let Ok(mut s) = self.inner.chat_state.status.lock()
@@ -1458,11 +1490,20 @@ impl Engine {
         }
     }
 
-    /// Handle a reply in a task of its own, in the same slots as presses. Busy: nothing is read and nothing is said (a flood
-    /// of replies from a stranger gets no answer; the owner has the buttons).
+    /// Handle a reply in a task of its own, in the same slots as presses. Only the owner's replies get here (strangers are
+    /// refused by `route_reply`); when every slot is taken the owner is told Hangar is busy.
     fn spawn_reply(&self, said: Said) {
         let e = self.clone();
-        let Ok(permit) = self.inner.chat_state.press_slots.clone().try_acquire_owned() else { return };
+        let Ok(permit) = self.inner.chat_state.press_slots.clone().try_acquire_owned() else {
+            // Only the owner's replies get here: a press is told Hangar is busy, and so is a reply.
+            tokio::spawn(async move {
+                let ch = e.alert_settings().ok().and_then(|s| s.channels.get(&said.channel).cloned());
+                if let Some(ch) = ch {
+                    let _ = e.say_in_reply(&ch, &said, "Hangar is busy with other replies and presses; try again in a moment.").await;
+                }
+            });
+            return;
+        };
         tokio::spawn(async move {
             let _held = permit;
             let Some(text) = e.remote_reply(said.clone()).await else { return };
@@ -1491,9 +1532,15 @@ impl Engine {
                 }
                 // A message (#80): heard, and read only when it is a reply to an offer.
                 if u["message"].is_object() {
-                    self.heard(ChannelKind::Telegram);
-                    if let Some(said) = telegram_said(&u["message"]) {
-                        self.route_reply(said).await;
+                    // A delivery seen before (after a reconnect) is not read again.
+                    let fresh = u["update_id"].as_i64().is_none_or(|n| self.first_delivery(format!("telegram:{n}")));
+                    if fresh {
+                        if u["message"]["from"]["is_bot"] != true {
+                            self.heard(ChannelKind::Telegram);
+                        }
+                        if let Some(said) = telegram_said(&u["message"]) {
+                            self.route_reply(said).await;
+                        }
                     }
                     continue;
                 }
@@ -1565,9 +1612,17 @@ impl Engine {
             }
             // A message in the chat (#80): heard, and read only when it is a reply in an offer's thread.
             if env["type"] == "events_api" && env["payload"]["event"]["type"] == "message" {
-                self.heard(ChannelKind::Slack);
-                if let Some(said) = slack_said(&env["payload"]["event"]) {
-                    self.route_reply(said).await;
+                let ev = &env["payload"]["event"];
+                // Slack retries an event it thinks was missed, with the same id.
+                let fresh = env["payload"]["event_id"].as_str().is_none_or(|id| self.first_delivery(format!("slack:{id}")));
+                if fresh {
+                    // Only a person's message says the channel delivers them: Hangar's own posts come back as events too.
+                    if ev.get("bot_id").is_none_or(Value::is_null) && ev["subtype"] != "bot_message" {
+                        self.heard(ChannelKind::Slack);
+                    }
+                    if let Some(said) = slack_said(ev) {
+                        self.route_reply(said).await;
+                    }
                 }
             }
         }
@@ -1576,6 +1631,12 @@ impl Engine {
 
 /// A Telegram `message` as what was said, when it is a reply to another message (#80).
 fn telegram_said(m: &Value) -> Option<Said> {
+    // A forwarded message, or one sent through another bot, is not something the owner typed as a reply.
+    if ["forward_origin", "forward_date", "via_bot"].iter().any(|k| m.get(k).is_some_and(|v| !v.is_null()))
+        || m["is_automatic_forward"] == true
+    {
+        return None;
+    }
     let reply_to = m["reply_to_message"]["message_id"].as_i64()?;
     Some(Said {
         channel: ChannelKind::Telegram,

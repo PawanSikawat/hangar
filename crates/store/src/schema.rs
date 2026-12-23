@@ -727,7 +727,7 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX changes_automation ON changes (automation_id, applied_at);
     "#,
-    // 47: where a snooze was asked for (#80): `telegram` or `slack` for a short reply in a chat, empty in the Inbox. The Inbox
+    // 47: where a snooze was asked for (#80): `telegram` or `slack` for a short reply in a chat, NULL in the Inbox. The Inbox
     // shows it ("snoozed from Slack"), and when the snooze ends it names the chat the draft is offered in again, once:
     // `reoffered_at` is set when that is done (posted, or refused for a reason that will not pass), and while a post keeps
     // failing `reoffer_tries` and `reoffer_after` hold the backoff. Nothing decides on any of it: the offer passes the usual gate.
@@ -736,6 +736,8 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE snoozes ADD COLUMN reoffered_at TEXT;
     ALTER TABLE snoozes ADD COLUMN reoffer_tries INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE snoozes ADD COLUMN reoffer_after TEXT;
+    -- How a draft was decided in a chat when it was not a button: `reply` (#80, #85). NULL for a button.
+    ALTER TABLE remote_offers ADD COLUMN decided_by TEXT;
     "#,
 ];
 

@@ -92,7 +92,7 @@ impl Engine {
         if let Ok(mut g) = self.inner.chat_state.status.lock()
             && let Some(st) = g.get_mut(&s.channel)
         {
-            st.last_press = Some(now);
+            st.last_owner_reply = Some(now);
         }
         let (reason, snooze) = match &asked {
             Reply::Help => return Some(reply::help_text()),
@@ -151,7 +151,7 @@ impl Engine {
         let (why, text) = if offer.state == "open" && offer.expires_at <= now {
             ("expired", "This message expired. Open Hangar to decide; nothing was changed.".to_string())
         } else if offer.state == "open" {
-            ("wrong_offer", "This message belongs to an earlier setup of this chat. Open Hangar; nothing was changed.".to_string())
+            ("wrong_offer", "This message is from an earlier setup; nothing was changed.".to_string())
         } else {
             match self.inner.store.get_draft(&offer.draft_id).await {
                 Ok(d) if d.status != DraftStatus::Pending => {
@@ -161,7 +161,8 @@ impl Engine {
             }
         };
         self.refuse_reply(s, offer, why).await;
-        text
+        // The way to the draft, as the offer has it: a closed message is not the place to decide it.
+        format!("{text}\n\nOpen in Hangar: {}/#/inbox/{}", self.alert_base().trim_end_matches('/'), offer.draft_id)
     }
 
     /// One audit line for a refused reply: the channel, the reason and who, never the text of the reply. A stranger's
@@ -220,12 +221,15 @@ impl Engine {
             return self.stop_offer(Some(ch), offer, &text).await.text;
         }
         let origin = Origin { via, expect: Some(offer.text_hash.clone()) };
-        match self.reject_draft_via(id, reason.clone(), origin).await {
+        match self.reject_draft_by_reply(id, reason.clone(), origin).await {
             // `reject_draft_via` closed every open message of the draft, this one included, and edited them.
-            Ok(_) => match reason.filter(|r| !r.trim().is_empty()) {
-                Some(r) => format!("Rejected from {}. Your reason is kept:\n{}", via.label(), hangar_core::remote::quoted(&r)),
-                None => format!("Rejected from {}, with no reason.", via.label()),
-            },
+            Ok(_) => {
+                let _ = self.inner.store.set_decided_by(id, "reply").await;
+                match reason.filter(|r| !r.trim().is_empty()) {
+                    Some(r) => format!("Rejected from {}. Your reason is kept:\n{}", via.label(), hangar_core::remote::quoted(&r)),
+                    None => format!("Rejected from {}, with no reason.", via.label()),
+                }
+            }
             Err(e) => self.stop_offer(Some(ch), offer, &cut(&format!("Not decided: {}", why_not(&e)), 180)).await.text,
         }
     }

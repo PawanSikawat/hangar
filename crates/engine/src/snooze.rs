@@ -236,6 +236,13 @@ impl<S: crate::Scope> Engine<S> {
             json!({ "until": until, "silence_critical": silence_critical, "clamped": clamped.is_some(), "via": via }),
         )
         .await;
+        // A snoozed draft has no live button anywhere (#85): every message still offering it says it is snoozed. A chat's reply
+        // ended its own message first; a snooze from the Inbox ends them all. Nothing was decided, so no `decided_via`.
+        if kind == "draft" {
+            let open = self.inner.store.close_offers_for_snooze(id).await.unwrap_or_default();
+            let when = until.with_timezone(&Local).format("%a %-d %b %H:%M");
+            self.spawn_edits(id, open, format!("Hangar: snoozed until {when}. It waits in Hangar."));
+        }
         self.friction(FrictionKind::SnoozeSet, |e| {
             e.element = crate::friction::tag(kind);
             e.duration_ms = Some(u64::try_from((until - now).num_milliseconds()).unwrap_or(0));
