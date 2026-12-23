@@ -2527,7 +2527,7 @@ await step("inbox-suggestion-routine", async () => {
   try {
     await go(`#/inbox/${x.id}`);
     await expect(() => b.eval("document.body.textContent.includes('Run Docs link check weekdays at 09:00') && document.body.textContent.includes('starts runs without you')"), "the schedule and the widening");
-    await expect(() => b.eval("document.body.textContent.includes('About 22 runs a month; its runs report no cost') && document.body.textContent.includes('No monthly budget applies.')"), "the cost line and the budget");
+    await expect(() => b.eval("document.body.textContent.includes('About 22 runs a month; its runs report no cost') && document.body.textContent.includes('Its monthly budget is $300.00 (budget.monthly_usd in hangar.yaml).')"), "the cost line and the budget");
     await expect(() => b.eval("/between \\d\\d:\\d\\d and \\d\\d:\\d\\d \\(local time\\)/.test(document.body.textContent)"), "the time window, in local time");
     await shoot("inbox-suggestion-routine");
     await b.click('[data-q="change"]');
