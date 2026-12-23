@@ -1156,10 +1156,19 @@ async fn an_offer_is_for_actions_with_an_undo_window_and_its_delay_is_picked_bef
     h.e.edit_send_after("digest", "reply", change, Some(&preview.hash), false).await.expect("written");
     assert_eq!(h.e.send_afters().await.expect("on")[0].delay_secs, 600);
     let off = h.e.edit_send_after("digest", "reply", hangar_engine::send_after::SendAfterChange::Off, None, true).await.expect("preview");
+    let turned_off =
+        h.e.edit_send_after("digest", "reply", hangar_engine::send_after::SendAfterChange::Off, Some(&off.hash), false).await.expect("off");
+    assert!(h.e.send_afters().await.expect("on").is_empty());
+    // Undo of the turn-off (#85) puts the entry back and the accepted offer is applied again, as it was.
+    h.e.undo_send_after("digest", &turned_off.audit.expect("row")).await.expect("undone");
+    assert_eq!(h.e.send_afters().await.expect("on")[0].delay_secs, 600);
+    let again = h.e.suggestions(Some("digest"), &[SuggestionStatus::Applied]).await.expect("list");
+    assert!(again.iter().any(|s| s.suggestion.facet == "send_after.reply"), "the offer is applied again");
+    let off = h.e.edit_send_after("digest", "reply", hangar_engine::send_after::SendAfterChange::Off, None, true).await.expect("preview");
     h.e.edit_send_after("digest", "reply", hangar_engine::send_after::SendAfterChange::Off, Some(&off.hash), false).await.expect("off");
     assert!(h.e.send_afters().await.expect("on").is_empty());
     assert!(h.e.edit_send_after("digest", "reply", change, None, true).await.is_err(), "nothing left to change");
-    assert_eq!(audits(&h, "send_after.changed").await.len(), 2);
+    assert_eq!(audits(&h, "send_after.changed").await.len(), 3);
     // A hand-written entry works the same.
     write(h.home.path(), "automations/digest/automation.yaml", FILE);
     h.e.reload();
@@ -1443,4 +1452,21 @@ async fn a_changed_delay_or_a_turn_off_is_in_history_and_can_be_undone_once() {
     ] {
         assert!(words.contains(&want), "{want} in {words:?}");
     }
+}
+
+/// A row that did not record what it replaced is never guessed at (#85).
+#[tokio::test]
+async fn an_undo_of_a_change_that_recorded_nothing_to_put_back_is_refused() {
+    let h = harness();
+    write(h.home.path(), "automations/digest/automation.yaml", FILE);
+    h.e.reload();
+    let row = hangar_core::model::AuditEntry::new(
+        "me",
+        "send_after.changed",
+        "automation:digest",
+        json!({ "automation": "digest", "action": "solo", "off": true }),
+    );
+    let id = row.id.clone();
+    h.e.store().audit(row).await.expect("audited");
+    assert!(matches!(h.e.undo_send_after("digest", &id).await, Err(EngineError::Invalid(m)) if m.contains("will not guess")));
 }
