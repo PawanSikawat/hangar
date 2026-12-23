@@ -13,7 +13,7 @@ import { applyGrant } from "../grants.js";
 import { fixProblem } from "../fix.js";
 import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
 import { showHistory } from "../history.js";
-import { openChangeBox, lastChangeCard, wireUndo } from "../change.js";
+import { openChangeBox, restoreChangeBox, lastChangeCard, wireUndo } from "../change.js";
 import { showScope } from "../scope.js";
 import { showLimits } from "../limits.js";
 import { showWhy } from "../why.js";
@@ -743,6 +743,8 @@ export async function renderAutomations(host, params) {
       </div>`);
     detail.querySelector("[data-run]").onclick = () => startRun(a);
     detail.querySelector("[data-change]")?.addEventListener("click", () => openChangeBox(detail.querySelector("#change-slot"), a, () => showDetail()));
+    // A redraw of this page does not lose a sentence half-typed in the Change… box.
+    restoreChangeBox(detail.querySelector("#change-slot"), a, () => showDetail());
     api(`/automations/${a.id}/change/last`).then((c) => {
       const slot = detail.querySelector("#change-card-slot");
       if (!slot || !c) return;

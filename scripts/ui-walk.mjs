@@ -405,10 +405,24 @@ await step("actions-sendafter", async () => {
   await b.click('.dialog [data-act="yes"]');
   await expect(() => readFileSync(join(home, "automations/pr-digest/automation.yaml"), "utf8").includes("delay: 10m"), "a hand-written entry changes by one atomic edit");
   await go("#/actions");
+  const entryGone = () => !/send_after:[\s\S]*status-post:/.test(readFileSync(join(home, "automations/pr-digest/automation.yaml"), "utf8"));
   await b.click('[data-sa="off"][data-action="status-post"]');
   await b.until("document.querySelector('.dialog .diff')?.textContent.includes('status-post')");
   await b.click('.dialog [data-act="yes"]');
-  await expect(() => !/send_after:[\s\S]*status-post:/.test(readFileSync(join(home, "automations/pr-digest/automation.yaml"), "utf8")), "turned off: the entry is gone");
+  await expect(entryGone, "turned off: the entry is gone");
+  // The toast offers Undo (#85): the entry comes back, and History has both rows.
+  await b.until("[...document.querySelectorAll('.toast a')].some((a) => a.textContent === 'Undo')");
+  await shoot("sendafter-entry-off");
+  // The newest toast's Undo: the delay change's own toast may still be up above it.
+  await b.eval("(() => { [...document.querySelectorAll('.toast a')].filter((a) => a.textContent === 'Undo').pop().click(); return true; })()");
+  await expect(() => !entryGone(), "Undo puts the entry back");
+  const rows = (await api("GET", "/automations/pr-digest/history")).rows.map((r) => r.what);
+  if (!rows.some((w) => w.includes("turned off for status-post")) || !rows.some((w) => w.includes("turned back on for status-post"))) throw new Error(`History lacks the rows: ${rows.join(" | ")}`);
+  await go("#/actions");
+  await b.click('[data-sa="off"][data-action="status-post"]');
+  await b.until("document.querySelector('.dialog .diff')?.textContent.includes('status-post')");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(entryGone, "turned off again: the entry is gone");
   // The accepted offer is undone from its page, so the home is as it was for the steps after.
   const accepted = (await api("GET", "/suggestions?status=applied")).find((x) => x.facet === "send_after.list-reply");
   await api("POST", `/suggestions/${accepted.id}/undo`);
@@ -422,8 +436,8 @@ await step("inbox-needs", async () => {
   await api("POST", "/reload");
   await go("#/inbox");
   await expect(() => b.eval("(() => { const rows = [...document.querySelectorAll('.rows .row')].map((r) => r.textContent); const at = rows.findIndex((t) => t.includes('automations/typo/automation.yaml does not load')); const first = rows.findIndex((t) => t.includes('proposed change')); return at >= 0 && at < first && rows[0].includes('is held'); })()"), "held first, then the problem row, above suggestions and drafts");
-  const o = await api("GET", "/overview");
-  await expect(() => b.eval(`document.querySelector('#nav-inbox .n')?.textContent === '${o.inbox}'`), "the sidebar counts the whole list");
+  // The count is read again with every look: a live change in between moves both, and the sidebar follows.
+  await expect(async () => b.eval(`document.querySelector('#nav-inbox .n')?.textContent === '${(await api("GET", "/overview")).inbox}'`), "the sidebar counts the whole list", 15000);
   await shoot("inbox-needs");
 });
 await step("inbox-need-detail", async () => {
@@ -937,9 +951,10 @@ await step("inbox-sent-by-hand", async () => {
   await b.until("document.querySelector('input[name=\"subject\"]')", 8000);
   await b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value += " (refused)"; return true; })()`);
   await checked(d.id);
-  await sleep(500); // the list the keys read refreshes on the draft's live event
+  // The list the keys read refreshes on the draft's live event: wait for the row, not for a time.
+  await expect(() => b.eval(`!!document.querySelector('.rows [data-id="${d.id}"]')`), "the list holds the draft the keys will act on", 15000);
   await approveOpen();
-  await b.until("document.querySelector('[data-sendnow]')", 8000);
+  await b.until("document.querySelector('[data-sendnow]')", 30000);
   await b.key("n");
   await b.until("document.querySelector('[data-byhand]')", 15000);
   await b.key("h");
@@ -1240,6 +1255,18 @@ await step("change-box", async () => {
   await expect(() => b.eval("document.querySelector('#change-slot').textContent.includes('with no tools') && document.querySelector('#change-slot').textContent.includes('It is given')"), "the box says what the tool is given and what it costs");
   await shoot("change-box");
 });
+// A sentence half-typed in the box is still there after the page redrew for a live change (#85).
+await step("change-box-redraw", async () => {
+  await api("POST", "/reload");
+  await sleep(400);
+  const typedNow = await b.eval("document.querySelector('#change-slot textarea')?.value || ''");
+  if (!typedNow.includes("hooks.example.org")) {
+    // The redraw may not have come yet: make one the page listens for, then look.
+    await api("POST", "/automations/team-note/health").catch(() => {});
+    await expect(() => b.eval("(document.querySelector('#change-slot textarea')?.value || '').includes('hooks.example.org')"), "the sentence is back in the box after a redraw");
+  }
+  await expect(() => b.eval("(document.querySelector('#change-slot textarea')?.value || '').includes('hooks.example.org')"), "the sentence is kept");
+});
 await step("change-box-running", async () => {
   await slowOn("/change", 6000);
   await b.eval("(() => { document.querySelector('#change-slot [data-propose]').click(); return true; })()");
@@ -1399,6 +1426,23 @@ await step("change-proposal-evals", async () => {
   await shoot("change-step-evals");
   await b.click('.dialog [data-act="no"]');
 });
+// A request that never answers: the locked modal offers a reload after a generous wait (#85; the wait is shortened here).
+await step("change-still-waiting", async () => {
+  await openChange("Open each review with a summary.", "pr-review");
+  await propose(dialogHas("run on the changed files"));
+  await b.eval("(() => { globalThis.HANGAR_STILL_WAITING_MS = 600; return true; })()");
+  await slowOn("/try", 120000);
+  await b.click('.dialog [data-act="try"]');
+  await expect(() => b.eval(dialogHas("working")), "the try is working, in a locked modal", 8000);
+  await b.key("Escape");
+  await expect(() => b.eval(dialogHas("Evals on the changed files") && "!!document.querySelector('.dialog')"), "Escape does not end it while the request runs");
+  await expect(() => b.eval(dialogHas("Still waiting for the tool")), "after the wait it says so", 8000);
+  await expect(() => b.eval("!!document.querySelector('.dialog [data-reload]')"), "with a button to reload");
+  await shoot("change-still-waiting");
+  await slowOff();
+  await b.eval("(() => { document.querySelector('.dialog [data-reload]').click(); return true; })()");
+  await expect(() => b.eval("!document.querySelector('.dialog') && !!document.querySelector('[data-change]')"), "reloaded, the page is usable again", 15000);
+});
 // A new automation from an example (#48): paste, draft, the shadow try, Not quite, Save paused with its eval.
 const openExample = async () => {
   await go("#/automations");
@@ -1472,11 +1516,12 @@ await step("inbox-superseded", async () => {
 });
 await step("automations-events", async () => {
   await go("#/automations/pr-review");
-  await b.until("document.querySelector('[data-runevent]')", 8000);
-  await expect(() => b.eval("document.body.textContent.includes('cannot reach its service')"), "the connector host warning");
+  await b.until("document.querySelector('[data-runevent]')", 30000);
+  await expect(() => b.eval("document.body.textContent.includes('cannot reach its service')"), "the connector host warning", 15000);
   await shoot("automations-events");
-  await b.click("[data-runevent]");
-  await b.until("document.querySelector('.toast')", 8000);
+  // The events card is drawn again when its data arrives: click the button that is there at the moment of the click.
+  await expect(async () => { try { await b.click("[data-runevent]"); return true; } catch { return false; } }, "a run-event button to click", 15000);
+  await b.until("document.querySelector('.toast')", 30000);
 });
 await step("knowledge-versions", async () => {
   await go("#/knowledge/lumen-repo");
@@ -2457,13 +2502,15 @@ await step("alerts-setup-webhook", async () => {
   await shoot("alerts-tested");
 });
 await step("alerts-kinds", async () => {
+  await b.until("document.querySelector('[data-kinds=\"webhook\"]')", 20000);
   await b.click('[data-kinds="webhook"]');
-  await b.until("document.querySelector('.dialog input[name=held]')");
+  await b.until("document.querySelector('.dialog input[name=held]')", 20000);
   await b.click('.dialog input[name="run_failed"]');
   await b.click('.dialog [data-act="yes"]');
-  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Webhook kinds saved'))"), "kinds saved");
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Webhook kinds saved'))"), "kinds saved", 20000);
+  await b.until("document.querySelector('[data-remove=\"webhook\"]')", 20000);
   await b.click('[data-remove="webhook"]');
-  await b.until("document.querySelector('[data-setup=\"webhook\"]')", 8000);
+  await b.until("document.querySelector('[data-setup=\"webhook\"]')", 20000);
 });
 // Teams (#27): a workflow address, refused when it is an old connector;
 // accepted is not "seen", so the page says so.
@@ -2959,9 +3006,12 @@ await step("friction-off", async () => {
 // and (the fakes have no sandbox) the check fails: the run is blocked and the Inbox has one row.
 await step("verify-auto", async () => {
   const wrapper = join(home, "bin/codex");
-  // The check of the fake takes a few seconds, as a real one does, so the page can show it
-  // running: on a fast machine it otherwise ends before the page loads. `--version` stays instant.
-  writeFileSync(wrapper, readFileSync(wrapper, "utf8").replace("exec ", '[ "$1" = --version ] || sleep 6\nHANGAR_FAKE_VERSION=0.0.1-demo exec '));
+  // The check of the fake is held until the step has seen it running (a flag file, never a fixed time), so the page can
+  // show it however slow the machine is. `--version` stays instant; a hold nobody releases ends by itself after 2 minutes.
+  const release = join(home, "bin/release-codex-check");
+  rmSync(release, { force: true });
+  const hold = `[ "$1" = --version ] || { n=0; while [ ! -f "${release}" ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done; }\n`;
+  writeFileSync(wrapper, readFileSync(wrapper, "utf8").replace("exec ", `${hold}HANGAR_FAKE_VERSION=0.0.1-demo exec `));
   const { id } = await api("POST", "/automations/discussions/runs", {});
   const waited = async (check, what, secs = 60) => {
     for (let i = 0; i < secs * 10; i++) { if (await check()) return; await sleep(100); }
@@ -2974,6 +3024,7 @@ await step("verify-auto", async () => {
   await go("#/agents");
   await expect(() => b.eval("document.body.textContent.includes('Hangar is running Verify safety on Codex itself.')"), "the card says Hangar started the check");
   await shoot("agents-auto-checking");
+  writeFileSync(release, "go\n");
   await waited(async () => (await api("GET", `/runs/${id}`)).status === "blocked", "the failed check blocks the run");
   const run = await api("GET", `/runs/${id}`);
   await expect(async () => /failed its safety check/.test(run.error || ""), `the usual reason: ${run.error}`);
@@ -2988,7 +3039,7 @@ await step("verify-auto", async () => {
   await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check failed') && !!document.querySelector('[data-q=\"reverify\"]')"), "the row, with Re-check");
   await shoot("inbox-need-verify-failed");
   // Back to an instant fake (the new version stays), so the next checks do not wait.
-  writeFileSync(wrapper, readFileSync(wrapper, "utf8").replace('[ "$1" = --version ] || sleep 6\n', ""));
+  writeFileSync(wrapper, readFileSync(wrapper, "utf8").replace(hold, ""));
 });
 
 // A hand-written autopilot on the team note shows a draft in its window, and the note an undo leaves.
@@ -3400,16 +3451,20 @@ await step("fixall-nothing", async () => {
 // and blocks it from then on.
 await step("agents-verify-failed", async () => {
   await go("#/agents");
-  await b.until("document.querySelector('[data-verify=\"codex\"]')");
+  await b.until("document.querySelector('[data-verify=\"codex\"]')", 20000);
   await b.click('[data-verify="codex"]');
-  await b.until("document.querySelector('.toast.bad')", 30000);
-  await expect(() => b.eval("document.body.textContent.includes('A write outside the run folder succeeded')"), "the failed check is named");
+  await b.until("document.querySelector('.toast.bad')", 60000);
+  await expect(() => b.eval("document.body.textContent.includes('A write outside the run folder succeeded')"), "the failed check is named", 15000);
   await shoot("agents-verify-failed");
 });
 
 await b.close();
+// The server is gone before its home is removed: it may still be writing as it stops, and a half-removed folder
+// ("directory not empty") would fail a walk whose every step passed.
+const gone = new Promise((done) => { if (server.exitCode !== null) done(); else server.once("exit", () => done()); });
 server.kill();
+await Promise.race([gone, sleep(15000)]);
 // The demo home is kept only to look into a failure.
-if (!failures.length) rmSync(dirname(home), { recursive: true, force: true });
+if (!failures.length) rmSync(dirname(home), { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 console.log(`\n${failures.length ? `${failures.length} problem(s):\n  ${failures.join("\n  ")}\nhome: ${home}` : "every step passed"}\nscreens in ${out}`);
 process.exit(failures.length);

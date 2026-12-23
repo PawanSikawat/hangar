@@ -31,12 +31,38 @@ const here = (el) => {
   return () => !!host?.isConnected && location.hash.split("?")[0] === at;
 };
 
-/** A modal that says what is happening, with nothing to click; `close()` ends it. */
+/** How long a locked "working" modal waits for the server before it offers the way out: longer than the server's own
+ *  3-minute tool timeout, so an answer or an error always comes first. */
+const STILL_WAITING_MS = 4 * 60 * 1000;
+const waitMs = () => (Number.isFinite(globalThis.HANGAR_STILL_WAITING_MS) ? globalThis.HANGAR_STILL_WAITING_MS : STILL_WAITING_MS);
+
+/** A modal that says what is happening, with nothing to click; `close()` ends it. If the server never answers, it
+ *  says so after a generous wait and offers a reload: the owner is never stuck behind a locked modal (#85). */
 function working(title, body) {
   let close = () => {};
+  let timer = null;
   // The one hidden button is how it ends, so the dialog's own listeners are released the way every dialog's are.
-  dialog(title, body, html`<span hidden><button type="button" data-act="done"></button></span>`, { icon: "sparkle", wide: true, locked: true, onOpen: (dlg) => { close = () => dlg.querySelector('[data-act="done"]')?.click(); } });
+  dialog(title, body, html`<span hidden><button type="button" data-act="done"></button></span>`, { icon: "sparkle", wide: true, locked: true, onOpen: (dlg) => {
+    close = () => { clearTimeout(timer); dlg.querySelector('[data-act="done"]')?.click(); };
+    timer = setTimeout(() => {
+      dlg.querySelector(".db").innerHTML = v(html`<div class="stack" data-stillwaiting>${alert("Still waiting for the tool…", "It has not answered in 4 minutes. If you reload the page nothing is lost: nothing has been written, and your sentence is on the automation's page again.", "warn")}</div>`);
+      dlg.querySelector(".actions").innerHTML = v(btn("Reload the page", { kind: "primary", icon: "refresh", data: { reload: "1" } }));
+      dlg.querySelector("[data-reload]").onclick = () => location.reload();
+    }, waitMs());
+  } });
   return () => close();
+}
+
+/** What was typed in each automation's Change… box and not yet proposed, so a live redraw of the page (which rebuilds
+ *  the Definition card) puts the box back with the sentence in it (#85). */
+const typed = new Map();
+
+/** After a redraw: open the box again, with its sentence, when one was being written. */
+export async function restoreChangeBox(slot, a, done) {
+  if (!slot || !typed.has(a.id) || slot.innerHTML.trim()) return;
+  await openChangeBox(slot, a, done);
+  const area = slot.querySelector("textarea");
+  if (area) { area.value = typed.get(a.id); area.setSelectionRange(area.value.length, area.value.length); }
 }
 
 /** The Change… box inside the Definition card: one sentence, what the tool is given, and what it costs. */
@@ -56,9 +82,10 @@ export async function openChangeBox(slot, a, done) {
     <div class="muted" data-running hidden></div>
   </div>`);
   const area = slot.querySelector("textarea");
+  area.addEventListener("input", () => typed.set(a.id, area.value));
   area.focus();
   const [go, stop, note] = ["[data-propose]", "[data-cancelbox]", "[data-running]"].map((q) => slot.querySelector(q));
-  stop.onclick = () => { slot.innerHTML = ""; };
+  stop.onclick = () => { slot.innerHTML = ""; typed.delete(a.id); };
   go.onclick = async () => {
     if (go.disabled) return;
     const sentence = area.value.trim();
@@ -70,7 +97,7 @@ export async function openChangeBox(slot, a, done) {
     note.textContent = "Asking… up to 3 minutes. The box stays as it is until the answer comes; nothing is written.";
     const unlock = () => { go.disabled = stop.disabled = area.disabled = false; go.lastChild.textContent = " Propose the change"; note.hidden = true; };
     const stillHere = here(slot);
-    await propose(a, sentence, flow, done, stillHere, () => { slot.innerHTML = ""; }, unlock);
+    await propose(a, sentence, flow, done, stillHere, () => { slot.innerHTML = ""; typed.delete(a.id); }, unlock);
   };
 }
 

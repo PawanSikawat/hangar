@@ -796,7 +796,8 @@ impl Engine {
         .await?;
         // What Undo needs to put it back: the entry as it was (the whole entry for a turn-off, the delay for a change).
         let was = core::entry_in(&original, action);
-        let applied = if change == SendAfterChange::Off { self.applied_send_after(automation_id, action).await.ok().flatten() } else { None };
+        let applied =
+            if change == SendAfterChange::Off { self.applied_send_after(automation_id, action).await.ok().flatten() } else { None };
         let entry = AuditEntry::new(
             "me",
             "send_after.changed",
@@ -834,7 +835,11 @@ impl Engine {
         let rows = self
             .inner
             .store
-            .list_audit(hangar_store::AuditFilter { subject: Some(subject.clone()), action_prefix: Some("send_after.".into()), ..Default::default() })
+            .list_audit(hangar_store::AuditFilter {
+                subject: Some(subject.clone()),
+                action_prefix: Some("send_after.".into()),
+                ..Default::default()
+            })
             .await?;
         let Some(at) = rows.iter().position(|e| e.id == audit_id && e.action == "send_after.changed") else {
             return Err(EngineError::NotFound(format!("change {audit_id}")));
@@ -847,7 +852,9 @@ impl Engine {
         }
         // Newest first: anything before it in the list is later, for this action.
         if rows[..at].iter().any(|r| r.detail.get("action").and_then(|v| v.as_str()) == Some(action.as_str())) {
-            return Err(EngineError::Conflict(format!("{action}'s send unless you stop it was changed again since, so this cannot be undone")));
+            return Err(EngineError::Conflict(format!(
+                "{action}'s send unless you stop it was changed again since, so this cannot be undone"
+            )));
         }
         let was = text("was").and_then(|j| SendAfterSpec::from_json(&j)).ok_or_else(|| {
             EngineError::Invalid("that change did not record what it replaced, so Hangar will not guess what to put back".into())
@@ -859,12 +866,7 @@ impl Engine {
         let (act, old) = (action.clone(), was.clone());
         let stale = || EngineError::Conflict(format!("{rel} no longer has {action}'s entry as that change left it, so nothing was undone"));
         let original = crate::definitions::read_lf(&path, &rel)?;
-        let preview = SendAfterPreview {
-            file: rel.clone(),
-            diff: String::new(),
-            hash: crate::tune::sha(&original),
-            audit: None,
-        };
+        let preview = SendAfterPreview { file: rel.clone(), diff: String::new(), hash: crate::tune::sha(&original), audit: None };
         self.edit_definition(
             &path,
             |t| {
@@ -898,7 +900,13 @@ impl Engine {
         }
         if off {
             if let Some(sid) = text("suggestion") {
-                if self.inner.store.transition_suggestion(&sid, SuggestionStatus::Undone, SuggestionStatus::Applied, None).await.unwrap_or(false) {
+                if self
+                    .inner
+                    .store
+                    .transition_suggestion(&sid, SuggestionStatus::Undone, SuggestionStatus::Applied, None)
+                    .await
+                    .unwrap_or(false)
+                {
                     self.inner.bus.publish("suggestion", Some(&sid));
                 }
             }

@@ -141,7 +141,9 @@ impl Store {
         let id = id.to_string();
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let did = tx.execute("UPDATE changes SET state = 'rolled_back', files = '[]' WHERE id = ?1 AND state = 'applying'", params![id])? == 1;
+            let did = tx
+                .execute("UPDATE changes SET state = 'rolled_back', files = '[]' WHERE id = ?1 AND state = 'applying'", params![id])?
+                == 1;
             if let (true, Some(e)) = (did, &audit) {
                 crate::audit::append(&tx, e)?;
             }
@@ -157,8 +159,9 @@ impl Store {
         let id = id.to_string();
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let did =
-                tx.execute("UPDATE changes SET state = 'reverted', reverted_at = ?2 WHERE id = ?1 AND state = 'applied'", params![id, at])? == 1;
+            let did = tx
+                .execute("UPDATE changes SET state = 'reverted', reverted_at = ?2 WHERE id = ?1 AND state = 'applied'", params![id, at])?
+                == 1;
             if let (true, Some(e)) = (did, &audit) {
                 crate::audit::append(&tx, e)?;
             }

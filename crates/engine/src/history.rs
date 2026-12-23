@@ -59,10 +59,7 @@ impl<S: crate::Scope> Engine<S> {
             self.inner.store.list_audit(AuditFilter { action_prefix: Some(core::CHANGE_PREFIX.into()), ..Default::default() }).await?,
         );
         entries.extend(
-            self.inner
-                .store
-                .list_audit(AuditFilter { action_prefix: Some(core::SEND_AFTER_PREFIX.into()), ..Default::default() })
-                .await?,
+            self.inner.store.list_audit(AuditFilter { action_prefix: Some(core::SEND_AFTER_PREFIX.into()), ..Default::default() }).await?,
         );
         entries.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
         let proposals: HashMap<String, String> =

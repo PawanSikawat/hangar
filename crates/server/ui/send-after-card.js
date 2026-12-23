@@ -23,19 +23,28 @@ export function sendAfterCard(notes) {
     note: "The policy stays approve. Turning it off, or an undo of a send, removes the send_after entry; drafts then wait for you as before. Each draft sent this way counts toward earned autopilot as an unchanged approval." });
 }
 
-/** Preview one change, then write it with the hash as previewed. Resolves true when written. */
+/** Preview one change, then write it with the hash as previewed. Resolves with the audit row of what was written (what
+ *  Undo names), or null when nothing was written. */
 async function change(auto, action, body, title, what) {
   let dry;
   try {
     dry = await post(`/automations/${auto}/send-after`, { action, ...body, dry_run: true });
-  } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
+  } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return null; }
   const d = await dialog(title, html`<div>Hangar changes one part of <span class="mono">${dry.file}</span>; nothing else in the file changes:</div>${diff(lines(dry.diff))}<div class="muted">${what}</div>`,
     html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Change", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "clock", wide: true });
-  if (d?.act !== "yes") return false;
+  if (d?.act !== "yes") return null;
   try {
-    await post(`/automations/${auto}/send-after`, { action, ...body, hash: dry.hash });
-    return true;
-  } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
+    return (await post(`/automations/${auto}/send-after`, { action, ...body, hash: dry.hash })).audit || "written";
+  } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return null; }
+}
+
+/** The toast after a change, with Undo: it puts back the old delay or the entry, and History says so. */
+function written(auto, audit, text, redraw) {
+  toast(text, "ok", audit === "written" ? null : { label: "Undo", onClick: async () => {
+    try { await post(`/automations/${auto}/send-after/undo`, { audit }); toast("Put back: the entry is as it was", "ok"); } catch (e) { toast(`Not undone: ${e.message}`, "bad"); }
+    redraw();
+  } });
+  redraw();
 }
 
 /** Wire the buttons inside `root`; `redraw` runs after a change was written. */
@@ -44,14 +53,16 @@ export function bindSendAfter(root, redraw) {
     b.onclick = async () => {
       const { auto, action, sa } = b.dataset;
       if (sa === "off") {
-        if (await change(auto, action, { off: true }, `Turn off send unless you stop it for ${action}?`, `${action} drafts from ${auto} wait for you again, as before. A countdown that is running ends.`)) { toast("Turned off: its drafts wait for you again", "ok"); redraw(); }
+        const audit = await change(auto, action, { off: true }, `Turn off send unless you stop it for ${action}?`, `${action} drafts from ${auto} wait for you again, as before. A countdown that is running ends.`);
+        if (audit) written(auto, audit, "Turned off: its drafts wait for you again", redraw);
         return;
       }
       const pick = await dialog(`How long should ${action} drafts wait?`, html`<div>After you open the draft, or Telegram or Slack shows it with Stop. You see the exact change before it is written.</div>`,
         html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${DELAYS.map(([secs, words]) => btn(words, { data: { act: String(secs) } }))}`, { icon: "clock" });
       const secs = Number(pick?.act);
       if (!secs) return;
-      if (await change(auto, action, { delay_secs: secs }, `Change the delay to ${DELAYS.find(([s]) => s === secs)?.[1]}?`, "Countdowns already running keep the delay they started with.")) { toast("Delay changed", "ok"); redraw(); }
+      const audit = await change(auto, action, { delay_secs: secs }, `Change the delay to ${DELAYS.find(([s]) => s === secs)?.[1]}?`, "Countdowns already running keep the delay they started with.");
+      if (audit) written(auto, audit, "Delay changed", redraw);
     };
   });
 }

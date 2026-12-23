@@ -1428,7 +1428,8 @@ async fn a_changed_delay_or_a_turn_off_is_in_history_and_can_be_undone_once() {
     let b = write_change(Delay(1800)).await;
     assert!(matches!(h.e.undo_send_after("digest", &a).await, Err(EngineError::Conflict(m)) if m.contains("changed again")));
     // The file changed by hand since: nothing is undone.
-    std::fs::write(h.home.path().join("automations/digest/automation.yaml"), file(&h).replace("delay: 30m", "delay: 1h")).expect("hand edit");
+    std::fs::write(h.home.path().join("automations/digest/automation.yaml"), file(&h).replace("delay: 30m", "delay: 1h"))
+        .expect("hand edit");
     h.e.reload();
     assert!(matches!(h.e.undo_send_after("digest", &b).await, Err(EngineError::Conflict(m)) if m.contains("as that change left it")));
     // All of it is in History, in words.
