@@ -10,7 +10,7 @@
 // the buttons), while that offer is live. Telegram: a reply to the offer message. Slack: a reply in its thread.
 //
 // This file draws the chat messages, the Inbox, Audit and Alerts lines the feature adds, and the friction measure.
-import { view, layout, top, html, head, card, kv, grid, btn, pill, lnk, meta, row, runRing, checkRing, dhead, tabs, alert, tbl, code } from "../mock.js";
+import { view, layout, top, html, head, card, kv, grid, btn, pill, lnk, meta, row, runRing, checkRing, dhead, tabs, alert, tbl, code, empty } from "../mock.js";
 
 const mono = (t) => html`<span class="mono">${t}</span>`;
 const SUBJECT = "Re: [DISCUSS] Deprecate the legacy plugin API";
@@ -166,14 +166,14 @@ function snoozedPage(from) {
   L(html`${list("pending", [["d2", "Comment on example/lumen#4711", "2h", "", false]])}
     <div class="sect"><b>Snoozed</b> <span class="muted">1</span></div>
     <div class="sect-rows">${row(checkRing("warn"), html`<a href="#">${SUBJECT}</a>`, "until Mon 09:00", meta([html`<span class="info">snoozed from ${from}</span>`, "pr-review"]), { on: true, id: "sz" })}</div>`);
-  D(inboxDetail({ status: "pending", from }));
+  D(empty("Snoozed", `Snoozed from ${from} by a reply. Away until Mon 21 Dec 09:00; it comes back by itself.`, { icon: "clock", btns: btn("Bring back now", { cls: "sm" }) }));
 }
 
 function auditPage() {
   top(["Govern", "Audit log"]);
   const R = [
     ["6m", "me", "draft.rejected", "draft:0193a9…7c", { via: "telegram", by: "reply", reason: "wrong list" }],
-    ["1h", "me", "draft.snoozed", "draft:0193a2…10", { via: "slack", by: "reply", until: "Mon 21 Dec 09:00" }],
+    ["1h", "me", "row.snoozed", "draft:0193a2…10", { until: "Mon 21 Dec 09:00", silence_critical: false, clamped: false, via: "slack" }],
     ["1h", "me", "remote.reply", "draft:0193a2…10", { channel: "slack", kind: "why" }],
     ["2h", "hangar", "remote.refused", "draft:0193a1…55", { channel: "telegram", by: "reply", why: "not_owner" }],
     ["3h", "hangar", "remote.refused", "draft:0193a0…08", { channel: "slack", by: "reply", why: "expired" }],
@@ -192,10 +192,11 @@ function alertsPage({ missing = false } = {}) {
   const on = html`<div><b>Replies: on</b> <span class="muted">· snooze, why, reject: reply to a draft's message, from you only. Approve stays a button.</span></div>`;
   const line = (who, owner, hint) => html`<div><b>Approve from ${who}: on</b> · owner ${mono(owner)} · never for held, flagged, over-contract or Inbox-only drafts</div>
     <div class="muted">Listening (outbound only). Last press 12m ago, from you.</div>${hint || on}`;
-  const slackHint = html`<div class="warn"><b>Replies: no message heard since Hangar started.</b> Slack: in the app's Event Subscriptions add the bot event for the configured conversation and its scope, then reinstall the app to the workspace: a direct message (${mono("D…")}) needs ${mono("message.im")} and ${mono("im:history")}; a channel (${mono("C…")}) ${mono("message.channels")} and ${mono("channels:history")} if it is public, or ${mono("message.groups")} and ${mono("groups:history")} if it is private; an older private channel or a group DM (${mono("G…")}) ${mono("message.groups")} and ${mono("groups:history")}, or ${mono("message.mpim")} and ${mono("mpim:history")}. The buttons still work.</div>`;
+  const slackHint = html`<div class="warn"><b>Replies: not heard.</b> Slack: in the app's Event Subscriptions add the bot event ${mono("message.im")}, add the scope ${mono("im:history")}, then reinstall the app to the workspace. Replies work in a direct message with the app (the configured channel), as the buttons do. The buttons still work.</div>`;
+  const tgHint = html`<div class="warn"><b>Replies: not heard in a group.</b> Telegram: Hangar now asks for ${mono("message")} updates (${mono("allowed_updates")}); nothing to do for a direct chat with the bot. In a group, turn the bot's privacy mode off in BotFather (${mono("/setprivacy")} → Disable), then remove and re-add the bot. The buttons still work.</div>`;
   layout("canvas").detail(html`${head("Alerts", ["where Hangar tells you"], "Channels, kinds and quiet hours.")}
     ${card({ title: "Channels", body: tbl(["Channel", "State", "Kinds", "Status"], [
-      ["Telegram", pill("pass", "ok"), html`budget, disk, held · bot ${mono("•••••:AAE…")}, chat ${mono("5123…")}`, line("Telegram", "5123…", "")],
+      ["Telegram", pill("pass", "ok"), html`budget, disk, held · bot ${mono("•••••:AAE…")}, chat ${mono("5123…")}`, line("Telegram", "5123…", missing ? tgHint : "")],
       ["Slack", pill("pass", "ok"), html`held, run_failed, budget · ${mono("hooks.slack.com/…/•••••")}`, line("Slack", "U02…8Q", missing ? slackHint : "")],
     ]), note: "Replies have no setting of their own: they work wherever Approve from chat is on, and are heard only from its owner." })}`);
 }
@@ -203,14 +204,12 @@ function alertsPage({ missing = false } = {}) {
 function frictionPage() {
   top(["App", "Settings", "Friction"]);
   layout("canvas").detail(html`${head("Friction log", ["this machine only", "12,408 events", "kept 180 days"], "How much effort Hangar asks of you.")}
-    ${card({ icon: "send", title: "Decisions made in chat", aside: "last 8 weeks, by kind", body: tbl(["Kind", ["Count", "num"], "Detail"], [
-      ["Approve (button)", html`<b>41</b>`, "from Telegram 29 · from Slack 12"],
-      ["Reject (button)", html`<b>9</b>`, "from Telegram 6 · from Slack 3"],
-      ["Reject (reply)", html`<b>5</b>`, "4 with a reason · 1 without"],
-      ["Snooze (reply)", html`<b>12</b>`, "1h 3 · 3h 2 · tomorrow 4 · monday 3"],
-      ["Why (reply)", html`<b>7</b>`, "asked before 5 approvals, 1 rejection; 1 left waiting"],
-      ["Not understood", html`<b>3</b>`, "answered with help; the text is not kept"],
-    ]), note: "Counted as kind chat.reply with the verb as its element (a snooze also counts as snooze.set, a reject as draft.decided). Counts only: kinds and numbers, never the text of a reply or a reason. If “not understood” stays high, the phrases do not fit how you write." })}`);
+    ${card({ icon: "send", title: "Decisions made in chat", aside: "last 8 weeks, by kind", body: tbl(["Measure", ["Value", "num"], "Detail"], [
+      ["Short replies read in chat", html`<b>31</b>`, "snooze, why, reject, help and unknown; counted as chat.reply by verb"],
+      ["Replies Hangar did not understand", html`<b>3</b>`, "10% of the replies read; answered with help, the text is not kept"],
+      ["Rows snoozed", html`<b>12</b>`, "a snooze by reply is counted here too, as snooze.set"],
+      ["Approved as drafted", html`<b>41</b>`, "a decision from chat is a decision as any other: from Telegram or Slack, by button"],
+    ]), note: "Counts only: kinds and numbers, never the text of a reply or a reason." })}`);
 }
 
 // ---- states ---------------------------------------------------------------------------------------------------
@@ -231,7 +230,7 @@ view("replies", {
     snoozed: { label: "Inbox: snoozed by a Slack reply, in the Snoozed section", sel: true, tall: true, covers: ["draft snoozed via slack", "Bring back now"], render: () => snoozedPage("Slack") },
     audit: { label: "Audit log: reject with a reason, snooze, why, refusals and an unknown reply", shape: "canvas", nav: "audit", tall: true, covers: ["draft.rejected {reason, via}", "draft.snoozed", "remote.reply", "remote.refused"], render: auditPage },
     alerts: { label: "Alerts: Replies on, beside Approve from chat", shape: "canvas", nav: "alerts", covers: ["Replies line per channel"], render: () => alertsPage() },
-    "alerts-not-heard": { label: "Alerts: no reply heard since Hangar started (Slack events missing; the steps follow the conversation kind)", shape: "canvas", nav: "alerts", covers: ["listener sees no message events", "what to change"], render: () => alertsPage({ missing: true }) },
+    "alerts-not-heard": { label: "Alerts: replies not heard yet (Slack events missing, Telegram group privacy)", shape: "canvas", nav: "alerts", covers: ["listener sees no message events", "what to change"], render: () => alertsPage({ missing: true }) },
     friction: { label: "Friction log: decisions made in chat, by kind", shape: "canvas", nav: "settings", covers: ["friction kind chat.reply, element snooze|why|reject|help|unknown; the decision itself stays draft.decided (how, via)", "snooze.set for a snooze"], render: frictionPage },
   },
 });
