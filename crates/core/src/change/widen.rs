@@ -119,7 +119,8 @@ fn show(v: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    // What the owner sees is what is there: no control, bidi or zero-width character can reorder or hide it.
+    crate::kindex::strip_hidden(&s).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The items of an array that are in `a` and not in `b`, as one string, when they are plain strings.
@@ -131,8 +132,16 @@ fn string_items(a: &Value, b: &Value) -> Option<String> {
 
 /// Leaf keys that only name a kind and carry no choice of the owner's.
 const STRUCTURAL: &[&str] = &["type"];
-/// Leaf keys that are structure when a trigger is new (their default comes with it) but a choice when flipped.
-const DEFAULTED: &[&str] = &["catch_up", "first_poll"];
+/// Leaf keys that are structure when a trigger is new and hold their default (it comes with the trigger); any other
+/// value, or a flip of one that was there, is the owner's choice.
+fn is_default(key: &str, v: &Value) -> bool {
+    let default = match key {
+        "catch_up" => crate::enums::CatchUp::default().to_string(),
+        "first_poll" => crate::spec::automation::FirstPoll::default().to_string(),
+        _ => return false,
+    };
+    v.as_str() == Some(default.as_str())
+}
 
 /// What a scalar leaf adds, as words the owner could have written: a cron schedule is its non-zero, non-wildcard fields.
 fn scalar_words(key: &str, v: &Value) -> String {
@@ -153,10 +162,10 @@ struct Leaf {
 }
 
 impl Leaf {
-    /// What the owner must have said: the new value, or `removed <path>` for a leaf taken away (its old value is not theirs).
+    /// What the owner must have said: the new value. A leaf taken away has none: it is carried apart (`Widen::removed`).
     fn payload(&self) -> String {
         if self.new.is_null() {
-            return format!("removed {}", self.path);
+            return String::new();
         }
         scalar_words(self.path.rsplit('.').next().unwrap_or(&self.path), &self.new)
     }
@@ -171,8 +180,8 @@ fn changed_leaves(path: &str, a: &Value, b: &Value, out: &mut Vec<Leaf>) {
             let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
             for k in keys.into_iter().filter(|k| !STRUCTURAL.contains(&k.as_str())) {
                 let (old, new) = (x.get(k).unwrap_or(&Value::Null), y.get(k).unwrap_or(&Value::Null));
-                // A default that arrives with a new trigger is structure; a flip of one that was there is the owner's choice.
-                if DEFAULTED.contains(&k.as_str()) && old.is_null() {
+                // A default that arrives with a new trigger is structure; any other value is the owner's choice.
+                if old.is_null() && is_default(k, new) {
                     continue;
                 }
                 changed_leaves(&format!("{path}.{k}"), old, new, out);
@@ -199,17 +208,18 @@ fn settings(old: &AutomationSpec, new: &AutomationSpec, out: &mut Vec<Widen>) {
         // A list of names (skills, guidelines, knowledge): the payload is what was added, or what was taken away.
         let mut leaves = Vec::new();
         changed_leaves(path, &a, &b, &mut leaves);
-        let payload = string_items(&b, &a)
-            .filter(|s| !s.is_empty())
-            .or_else(|| string_items(&a, &b))
-            .unwrap_or_else(|| leaves.iter().map(Leaf::payload).collect::<Vec<_>>().join(" "));
+        let payload = string_items(&b, &a).filter(|s| !s.is_empty()).or_else(|| string_items(&a, &b)).unwrap_or_else(|| {
+            leaves.iter().map(Leaf::payload).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
+        });
+        // Leaves taken away are carried as such, never as words of the payload: no value can pass for one.
+        let removed: Vec<String> = leaves.iter().filter(|l| l.new.is_null()).map(|l| l.path.clone()).collect();
         // The tick names every changed leaf, whole: the owner sees what they are agreeing to, not a cut.
         let what = match leaves.as_slice() {
             [one] if one.path == *path => format!("{} → {}", show(&one.old), show(&one.new)),
             [] => format!("{} → {}", show(&a), show(&b)),
-            _ => leaves.iter().map(|l| format!("{}: {} → {}", l.path, show(&l.old), show(&l.new))).collect::<Vec<_>>().join("; "),
+            _ => leaves.iter().map(|l| format!("{}: {} → {}", show(&Value::String(l.path.clone())), show(&l.old), show(&l.new))).collect::<Vec<_>>().join("; "),
         };
-        out.push(Widen::new("setting", path.as_str(), payload, format!("change {path}: {what}")));
+        out.push(Widen::new("setting", path.as_str(), payload, format!("change {path}: {what}")).with_removed(removed));
     }
 }
 
@@ -350,29 +360,45 @@ pub fn tokens(text: &str) -> BTreeSet<String> {
     out
 }
 
-/// Words with which an owner asks for a limit, a cap or a setting to be taken away.
-const REMOVAL: &[&str] = &["remove", "removed", "removing", "delete", "deleted", "drop", "unlimited", "no", "without", "disable", "stop"];
-
 /// Whether every token of the added `payload` is in the owner's own words (`owner`: their sentence and what they typed
 /// in their decisions). An empty payload is never covered: Hangar cannot tell what it adds.
 pub fn owner_covers(payload: &str, owner: &BTreeSet<String>) -> bool {
-    let mut want = Vec::new();
-    let mut words = payload.split_whitespace();
-    let mut removal = false;
-    while let Some(w) = words.next() {
-        // `removed <path>`: a taking-away is the owner's only if they said so; the old value they cap is not their word.
-        if w == "removed" {
-            removal = true;
-            words.next();
-            continue;
-        }
-        let t = norm(w);
-        if !t.is_empty() {
-            want.push(t);
-        }
-    }
-    let said_removal = !removal || REMOVAL.iter().any(|w| owner.contains(*w));
-    (!want.is_empty() || removal) && said_removal && want.iter().all(|t| owner.contains(t))
+    let want: Vec<String> = payload.split_whitespace().map(norm).filter(|t| !t.is_empty()).collect();
+    !want.is_empty() && want.iter().all(|t| owner.contains(t))
+}
+
+/// Words that name what a removed leaf is, besides its own key: a budget's `monthly_usd` is also "budget", "cap", "limit".
+fn leaf_names(path: &str) -> BTreeSet<String> {
+    const UNITS: &[&str] = &["secs", "usd", "days", "hours", "mins", "s"];
+    let mut names: BTreeSet<String> = path.split(['.', '_']).filter(|p| !p.is_empty() && !UNITS.contains(p)).map(str::to_lowercase).collect();
+    let last = path.rsplit('.').next().unwrap_or(path);
+    let aliases: &[&str] = match last {
+        "monthly_usd" | "max_budget_usd" | "max_usd" => &["budget", "cap", "limit"],
+        "timeout_secs" => &["timeout"],
+        "stale_after_days" => &["reminder"],
+        _ => &[],
+    };
+    names.extend(aliases.iter().map(|a| (*a).to_string()));
+    names
+}
+
+/// Whether the owner's words ask for this leaf to be taken away: a removal word, and the leaf's own name (or a
+/// plain name for it). "No rush" asks for no removal, and one removal word never covers every leaf.
+fn removal_covered(path: &str, owner: &BTreeSet<String>, text: &str) -> bool {
+    let names = leaf_names(path);
+    let said = |w: &str| owner.contains(w);
+    let word = ["remove", "removed", "removing", "delete", "deleted", "drop", "unlimited", "disable", "without"].iter().any(|w| said(w));
+    // "no budget", "no timeout": `no` counts only right before the leaf's name, never on its own ("no rush").
+    let lower = text.to_lowercase();
+    let flat: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|t| !t.is_empty()).collect();
+    let no_name = flat.windows(2).any(|w| w[0] == "no" && names.contains(w[1]));
+    (word || no_name) && names.iter().any(|n| said(n))
+}
+
+/// Whether everything a widening adds is in the owner's own words: its value, and each leaf it takes away.
+pub fn widen_covered(w: &super::Widen, owner: &BTreeSet<String>, text: &str) -> bool {
+    let value_ok = if w.value.is_empty() { !w.removed.is_empty() } else { owner_covers(&w.value, owner) };
+    value_ok && w.removed.iter().all(|p| removal_covered(p, owner, text))
 }
 
 /// Windows of `n` characters of `text` read as words in lowercase.

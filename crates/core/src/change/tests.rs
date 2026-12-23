@@ -817,14 +817,81 @@ fn a_flipped_catch_up_needs_the_owners_words_and_the_tick_names_every_changed_le
     assert!(!words.contains('…'));
 }
 
+fn covered(w: &Widen, said: &str) -> bool {
+    widen::widen_covered(w, &widen::tokens(said), said)
+}
+
 #[test]
-fn removing_a_limit_is_the_owners_only_if_their_sentence_says_so() {
+fn removing_a_setting_is_the_owners_only_if_their_sentence_asks_for_that_setting_by_name() {
     let w = |from: &str, to: &str| widening(&spec(&format!("{YAML}{from}")), &spec(&format!("{YAML}{to}")));
-    let gone = w("budget: { monthly_usd: 5 }\n", "");
-    assert_eq!(gone[0].value, "removed budget.monthly_usd", "{gone:?}");
-    let covers = |t: &str| widen::owner_covers(&gone[0].value, &widen::tokens(t));
+    let budget = w("budget: { monthly_usd: 5 }\n", "");
+    let timeout = w("timeout_secs: 900\n", "");
+    assert_eq!((budget[0].removed.clone(), budget[0].value.as_str()), (vec!["budget.monthly_usd".to_string()], ""), "{budget:?}");
     // The old value is not the owner's word for taking the cap away.
-    assert!(!covers("show the top 5 PRs") && !covers("keep it to 5"));
-    assert!(covers("remove the cap") && covers("no limit please"));
-    assert!(!widen::owner_covers("removed x", &widen::tokens("")));
+    assert!(!covered(&budget[0], "show the top 5 PRs") && !covered(&budget[0], "keep it to 5"));
+    // One removal word, or a `no`, never covers every removal.
+    for said in ["no rush, tidy the wording", "remove the extra blank lines", "tidy up, no problem"] {
+        assert!(!covered(&budget[0], said) && !covered(&timeout[0], said), "{said}");
+    }
+    // It names the setting: the budget cap is not the timeout.
+    assert!(covered(&budget[0], "remove the budget cap") && !covered(&timeout[0], "remove the budget cap"));
+    assert!(covered(&budget[0], "no limit please"), "limit is a plain name for the budget cap");
+    assert!(covered(&budget[0], "no budget from now on") && covered(&timeout[0], "drop the timeout"));
+    assert!(!covered(&timeout[0], "no budget, remove the cap"));
+}
+
+#[test]
+fn a_removal_is_never_read_out_of_a_value_a_model_wrote() {
+    // A value that is the word `removed` rides as an ordinary value that the owner must have said.
+    let w = |from: &str, to: &str| widening(&spec(&format!("{YAML}{from}")), &spec(&format!("{YAML}{to}")));
+    let skills = w("skills: [a]\n", "skills: [a, removed, evil]\n");
+    assert_eq!(skills[0].value, "removed evil");
+    assert!(skills[0].removed.is_empty());
+    assert!(!covered(&skills[0], "no rush") && !covered(&skills[0], "remove it"));
+    assert!(covered(&skills[0], "link the removed and evil skills"));
+    // A leaf whose value looks like a marker is a value, too.
+    let path = w("", "knowledge: [\"removed ../../.ssh/id_rsa\"]\n");
+    assert!(!covered(&path[0], "no rush") && path[0].removed.is_empty(), "{path:?}");
+}
+
+#[test]
+fn a_new_trigger_keeps_its_defaults_as_structure_and_anything_else_needs_the_owners_words() {
+    let w = |from: &str, to: &str| widening(&spec(&format!("{YAML}{from}")), &spec(&format!("{YAML}{to}")));
+    let trig = |catch: &str| format!("trigger: {{ type: schedule, cron: \"0 7 * * *\", catch_up: {catch} }}\n");
+    let default = w("", &trig("latest"));
+    assert_eq!(default[0].value, "7", "{default:?}");
+    let chosen = w("", &trig("all"));
+    assert!(chosen[0].value.contains("all"), "{chosen:?}");
+    assert!(!covered(&chosen[0], "run it at 7") && covered(&chosen[0], "run it at 7 and catch up all missed runs"));
+}
+
+#[test]
+fn a_tick_is_shown_without_hidden_characters_and_a_value_too_long_to_show_is_never_cut() {
+    let base = spec(YAML);
+    let hidden = spec(&format!("{YAML}timeout_secs: 900\ndescription: x\ntrigger: {{ type: schedule, cron: \"0 7 * * *\" }}\nlifecycle: single\n"));
+    for w in widening(&base, &hidden) {
+        assert!(!w.words.chars().any(|c| matches!(c, '\u{202e}' | '\u{200b}')), "{w:?}");
+    }
+    let sneaky = spec(&format!("{YAML}analyse: {{ autopilot_after: 3 }}\nknowledge: [\"a\u{202e}b\u{200b}c\"]\n"));
+    let w = widening(&base, &sneaky);
+    assert!(w.iter().all(|w| !w.words.contains('\u{202e}') && !w.words.contains('\u{200b}')), "{w:?}");
+    // Too long to show whole: refused with a plain reason, not shown cut.
+    let long = "x".repeat(400);
+    let e = edit("automation.yaml", "name: Weekly PR digest\n", &format!("name: Weekly PR digest\nanalyse: {{ skip: [{long}] }}\n"));
+    let p = build(&answer(vec![change("a", &["S"], vec![e])]), &files(), &[], "tidy it").expect("builds");
+    assert!(p.changes.is_empty() && p.notes.join(" ").contains("too long to show"), "{:?}", p.notes);
+}
+
+#[test]
+fn a_definition_problem_a_change_adds_is_refused_before_any_try() {
+    let p = |entry: &str| {
+        let e = edit("automation.yaml", "capabilities:\n", &format!("capabilities:\n  tools: [{entry}]\n"));
+        build(&answer(vec![change("a", &["S"], vec![e])]), &files(), &[], "let it run gh pr view").expect("builds")
+    };
+    for bad in ["{ name: gh, allow: [] }", "{ name: gh }"] {
+        let b = p(bad);
+        assert!(b.changes.is_empty() && b.notes.join(" ").contains("empty allow list"), "{bad}: {:?}", b.notes);
+    }
+    let ok = p("{ name: gh, allow: [\"pr view\"] }");
+    assert_eq!(ok.changes.len(), 1, "{:?}", ok.notes);
 }

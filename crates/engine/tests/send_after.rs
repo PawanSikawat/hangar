@@ -1470,3 +1470,32 @@ async fn an_undo_of_a_change_that_recorded_nothing_to_put_back_is_refused() {
     h.e.store().audit(row).await.expect("audited");
     assert!(matches!(h.e.undo_send_after("digest", &id).await, Err(EngineError::Invalid(m)) if m.contains("will not guess")));
 }
+
+/// Undo of an earlier change works once the later one was undone, in the order C1, C2, Undo(C2), Undo(C1) (#85), and a
+/// change whose audit row could not be written offers no Undo.
+#[tokio::test]
+async fn an_earlier_change_can_be_undone_after_the_later_one_was_and_no_row_means_no_undo() {
+    use hangar_engine::send_after::SendAfterChange::Delay;
+    let h = harness();
+    write(h.home.path(), "automations/digest/automation.yaml", FILE);
+    h.e.reload();
+    let file = |h: &H| std::fs::read_to_string(h.home.path().join("automations/digest/automation.yaml")).expect("file");
+    let before = file(&h);
+    let go = |change| {
+        let h = &h;
+        async move {
+            let p = h.e.edit_send_after("digest", "solo", change, None, true).await.expect("preview");
+            h.e.edit_send_after("digest", "solo", change, Some(&p.hash), false).await.expect("written").audit
+        }
+    };
+    let c1 = go(Delay(600)).await.expect("row 1");
+    let c2 = go(Delay(3600)).await.expect("row 2");
+    assert!(matches!(h.e.undo_send_after("digest", &c1).await, Err(EngineError::Conflict(m)) if m.contains("changed again")));
+    h.e.undo_send_after("digest", &c2).await.expect("C2 undone");
+    h.e.undo_send_after("digest", &c1).await.expect("then C1 undone");
+    assert_eq!(file(&h), before);
+    // The log cannot be written: the change is written, and nothing names a row, so nothing offers an Undo.
+    h.e.store().fail_writes(&["audit"], true).await.expect("breaks");
+    assert_eq!(go(Delay(600)).await, None);
+    h.e.store().fail_writes(&["audit"], false).await.expect("heals");
+}

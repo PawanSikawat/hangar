@@ -1287,7 +1287,8 @@ impl Engine {
                 "checked": checked, "widening_offered": rec.widening_offered, "widening_ticked": rec.widening_ticked,
                 "suggestions_added": k.added.len() }),
         );
-        if !self.inner.store.move_change(&id, "applying", "applied", Some(entry)).await? {
+        let store = &self.inner.store;
+        if !self.settle_with_audit(entry, |e| store.move_change(&id, "applying", "applied", e)).await? {
             return Err(EngineError::Conflict("this change was settled by another process while it was written".into()));
         }
         let as_proposed = view.applying == view.of;
@@ -1305,6 +1306,37 @@ impl Engine {
             widening_ticked: view.widening_ticked,
             checked,
         })
+    }
+
+    /// A change's state and its audit row, in one transaction. When that write fails (the audit table cannot be
+    /// written), the state is written alone, with a warning, and the audit row is tried again in the background:
+    /// the files are already changed, so the owner is never told the change failed, and the row never stays
+    /// `applying` for an audit log's sake (#85). A state that cannot be written either is the error.
+    async fn settle_with_audit<F, Fut>(&self, entry: AuditEntry, write: F) -> Result<bool>
+    where
+        F: Fn(Option<AuditEntry>) -> Fut,
+        Fut: std::future::Future<Output = hangar_store::Result<bool>>,
+    {
+        match write(Some(entry.clone())).await {
+            Ok(did) => Ok(did),
+            Err(e) => {
+                tracing::warn!("a change was settled without its audit row, which is tried again: {e}");
+                let did = write(None).await?;
+                if did {
+                    let engine = self.clone();
+                    tokio::spawn(async move {
+                        for wait in [5u64, 30, 120, 600] {
+                            engine.inner.clock.sleep(Duration::from_secs(wait)).await;
+                            if engine.inner.store.audit(entry.clone()).await.is_ok() {
+                                return;
+                            }
+                        }
+                        tracing::warn!("the audit row of a change could not be written: {}", entry.id);
+                    });
+                }
+                Ok(did)
+            }
+        }
     }
 
     /// A write that failed partway: every file is put back, guarded by the text it was given. All back: the row is
@@ -1387,7 +1419,8 @@ impl Engine {
             format!("automation:{}", rec.automation_id),
             json!({ "change": rec.id, "automation": rec.automation_id, "files": rec.files.len() }),
         );
-        if self.inner.store.revert_change(change_id, self.now(), Some(entry)).await? {
+        let (store, at) = (&self.inner.store, self.now());
+        if self.settle_with_audit(entry, |e| store.revert_change(change_id, at, e)).await? {
             self.inner.bus.publish("registry", None);
             self.inner.bus.publish("change", Some(&rec.automation_id));
         }
@@ -1436,7 +1469,8 @@ impl Engine {
                         "total": rec.total, "checked": rec.checked, "widening_offered": rec.widening_offered,
                         "widening_ticked": rec.widening_ticked, "after_stop": true }),
                 );
-                if self.inner.store.move_change(&rec.id, "applying", "applied", Some(entry)).await.unwrap_or(false) {
+                let store = &self.inner.store;
+                if self.settle_with_audit(entry, |e| store.move_change(&rec.id, "applying", "applied", e)).await.unwrap_or(false) {
                     settled += 1;
                 }
                 continue;
@@ -1468,7 +1502,12 @@ impl Engine {
                     json!({ "change": rec.id, "automation": rec.automation_id, "kept": kept }),
                 )
             });
-            if self.inner.store.roll_back_change(&rec.id, entry).await.unwrap_or(false) {
+            let store = &self.inner.store;
+            let rolled = match entry {
+                Some(entry) => self.settle_with_audit(entry, |e| store.roll_back_change(&rec.id, e)).await,
+                None => store.roll_back_change(&rec.id, None).await.map_err(EngineError::from),
+            };
+            if rolled.unwrap_or(false) {
                 settled += 1;
             }
         }

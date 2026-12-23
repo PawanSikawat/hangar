@@ -75,15 +75,13 @@ impl Doc {
 /// body. A leading byte-order mark is not part of the text (#24).
 fn split_front_matter(text: &str) -> Result<(Option<yaml::Value>, &str), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Some(rest) = text.strip_prefix("---").filter(|r| r.starts_with('\n') || r.starts_with("\r\n")) else {
+    // The one splitter (`tag_edit::split_front`): front matter closes only at a line that is exactly `---`, where every
+    // other reader (Hangar's editors, Change…, the AI tools) closes it too.
+    let Some((front, tail)) = crate::tag_edit::split_front(text)? else {
         return Ok((None, text));
     };
-    let Some(end) = rest.find("\n---") else {
-        return Err("front matter starts with `---` but never closes".into());
-    };
-    let front: yaml::Value = yaml::from_str(&rest[..end]).map_err(|e| format!("front matter: {e}"))?;
-    let after = &rest[end + 4..];
-    let body = after.split_once('\n').map_or("", |(_, b)| b);
+    let front: yaml::Value = yaml::from_str(front).map_err(|e| format!("front matter: {e}"))?;
+    let body = tail.split_once('\n').map_or("", |(_, b)| b);
     Ok((Some(front), body))
 }
 
@@ -139,6 +137,20 @@ mod tests {
     #[test]
     fn unclosed_front_matter_is_an_error() {
         assert!(parse("---\nname: x\nbody").is_err());
+    }
+
+    /// The loader closes front matter where every other reader does: at a line that is exactly `---` (#85).
+    #[test]
+    fn front_matter_closes_only_at_a_bare_fence() {
+        for text in ["---\nname: x\n----\nbody", "---\nname: x\ndescription: a --- b\n"] {
+            assert!(parse(text).is_err(), "{text:?} closed early");
+        }
+        // `---k: 1` is a line of the front matter (a key), and the next bare fence closes it.
+        assert_eq!(parse("---\nname: x\n---k: 1\n---\nbody").expect("parses").body, "body");
+        let d = parse("---\nname: x\n---\n---k\nbody").expect("parses");
+        assert_eq!(d.body, "---k\nbody");
+        let d = parse("---\r\nname: x\r\n---\r\nbody").expect("parses");
+        assert_eq!(d.body, "body");
     }
 
     #[test]

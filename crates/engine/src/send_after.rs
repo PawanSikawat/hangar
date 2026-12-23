@@ -806,10 +806,15 @@ impl Engine {
                 "delay_secs": if let SendAfterChange::Delay(s) = change { Some(s) } else { None },
                 "was": was.as_ref().map(core::SendAfterSpec::to_json), "suggestion": applied.as_ref().map(|s| s.id.clone()) }),
         );
+        // No row, no Undo: an answer that names a row that was never written would offer an Undo that cannot work.
         let audit_id = entry.id.clone();
-        if let Err(e) = self.inner.store.audit(entry).await {
-            tracing::warn!("could not write the audit log: {e}");
-        }
+        let audit_id = match self.inner.store.audit(entry).await {
+            Ok(()) => Some(audit_id),
+            Err(e) => {
+                tracing::warn!("could not write the audit log: {e}");
+                None
+            }
+        };
         if change == SendAfterChange::Off {
             if let Ok(Some(s)) = self.applied_send_after(automation_id, action).await {
                 if self
@@ -824,7 +829,7 @@ impl Engine {
             }
         }
         self.inner.bus.publish("automation", Some(automation_id));
-        Ok(SendAfterPreview { audit: Some(audit_id), ..preview })
+        Ok(SendAfterPreview { audit: audit_id, ..preview })
     }
 
     /// Put back what [`Engine::edit_send_after`] changed (#85): the old delay, or the entry that was turned off. It is
@@ -850,8 +855,17 @@ impl Engine {
         if rows.iter().any(|r| r.action == "send_after.undone" && r.detail.get("undid").and_then(|v| v.as_str()) == Some(audit_id)) {
             return Err(EngineError::Conflict("this change was already undone".into()));
         }
-        // Newest first: anything before it in the list is later, for this action.
-        if rows[..at].iter().any(|r| r.detail.get("action").and_then(|v| v.as_str()) == Some(action.as_str())) {
+        // Newest first: anything before it in the list is later, for this action. A later change that was itself undone
+        // is gone (and so are the undo rows): only a later change still standing blocks this one, and the file is
+        // checked against what this change left either way.
+        let undone: Vec<&str> =
+            rows.iter().filter(|r| r.action == "send_after.undone").filter_map(|r| r.detail.get("undid").and_then(|v| v.as_str())).collect();
+        let standing = |r: &&hangar_core::model::AuditEntry| {
+            r.action == "send_after.changed"
+                && r.detail.get("action").and_then(|v| v.as_str()) == Some(action.as_str())
+                && !undone.contains(&r.id.as_str())
+        };
+        if rows[..at].iter().any(|r| standing(&r)) {
             return Err(EngineError::Conflict(format!(
                 "{action}'s send unless you stop it was changed again since, so this cannot be undone"
             )));
@@ -895,9 +909,13 @@ impl Engine {
             json!({ "automation": automation_id, "action": action, "file": rel, "undid": audit_id, "off": off, "delay_secs": was.delay_secs }),
         );
         let audit_id = entry.id.clone();
-        if let Err(e) = self.inner.store.audit(entry).await {
-            tracing::warn!("could not write the audit log: {e}");
-        }
+        let audit_id = match self.inner.store.audit(entry).await {
+            Ok(()) => Some(audit_id),
+            Err(e) => {
+                tracing::warn!("could not write the audit log: {e}");
+                None
+            }
+        };
         if off {
             if let Some(sid) = text("suggestion") {
                 if self
@@ -912,7 +930,7 @@ impl Engine {
             }
         }
         self.inner.bus.publish("automation", Some(automation_id));
-        Ok(SendAfterPreview { audit: Some(audit_id), ..preview })
+        Ok(SendAfterPreview { audit: audit_id, ..preview })
     }
 
     /// An Undo of a draft a countdown sent: the draft is the owner's again, never counts down again, and the step is

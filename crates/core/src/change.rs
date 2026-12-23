@@ -35,6 +35,8 @@ pub const MAX_EDIT_BYTES: usize = 32 * 1024;
 pub const SENTENCE_ID: &str = "S";
 /// A copied run of this many characters from run text, that the owner did not write, makes added prose run text.
 const PROSE_RUN: usize = 30;
+/// The longest tick label shown whole; a change whose label is longer is for the owner to make by hand.
+const MAX_TICK: usize = 300;
 
 mod widen;
 pub use widen::{by_hand_only, widening};
@@ -129,16 +131,24 @@ pub struct Widen {
     pub value: String,
     /// In words, for the tick.
     pub words: String,
+    /// Settings (dotted paths) the change takes away. Never parsed out of words: set only by Hangar's own comparison,
+    /// and each needs the owner to ask for it by name.
+    pub removed: Vec<String>,
 }
 
 impl Widen {
     pub(crate) fn new(kind: &'static str, ctx: impl Into<String>, value: impl Into<String>, words: impl Into<String>) -> Widen {
-        Widen { kind, ctx: ctx.into(), value: value.into(), words: words.into() }
+        Widen { kind, ctx: ctx.into(), value: value.into(), words: words.into(), removed: Vec::new() }
+    }
+
+    pub(crate) fn with_removed(mut self, removed: Vec<String>) -> Widen {
+        self.removed = removed;
+        self
     }
 
     /// A stable key: the same widening gets the same key in a change and in the whole result.
     pub fn key(&self) -> String {
-        format!("{}:{}:{}:{}", self.kind, self.ctx, self.value, self.words)
+        format!("{}:{}:{}:{}:{}", self.kind, self.ctx, self.value, self.words, self.removed.join(","))
     }
 }
 
@@ -384,6 +394,7 @@ fn added_text(c: &Change) -> String {
 /// owner's own sentence (never a suggestion they ticked: that came from the runs).
 pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &str) -> Result<Proposal, String> {
     let base = spec_of(files).map_err(|e| format!("the automation does not load as it is: {e}"))?;
+    let base_problems = base.validate();
     let mut seen = BTreeSet::new();
     if let Some(d) = answer.changes.iter().map(|c| c.id.as_str()).find(|id| !seen.insert(*id)) {
         return Err(format!("the tool used the change id `{d}` twice"));
@@ -461,6 +472,12 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
                 continue;
             }
         };
+        // The definition must hold up as the files are read at a run: a problem it adds (an empty `allow: []`, say) is
+        // refused here, before any try runs it and before anything is written.
+        if let Some(bad) = new.validate().into_iter().find(|m| !base_problems.contains(m)) {
+            refuse(&mut p, format!("it would leave a problem in the definition: {bad}"));
+            continue;
+        }
         // A program Hangar runs outside the sandbox is never written here: it is a suggestion, to do by hand.
         if let Some(what) = widen::by_hand_only(&base, &new) {
             p.gone.insert(id.clone(), format!("it writes {what}"));
@@ -477,9 +494,14 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
             continue;
         }
         change.widening = widening(&base, &new);
+        // Every tick is shown whole, never cut: a changed value too long to show is for the owner to change by hand.
+        if change.widening.iter().any(|w| w.words.chars().count() > MAX_TICK) {
+            refuse(&mut p, "a changed value is too long to show; change it by hand".into());
+            continue;
+        }
         // What a change adds must be in the owner's own words; so must prose it copies from the runs. The model's
         // citations are a hint, never a gate.
-        let tainted = change.widening.iter().any(|w| !widen::owner_covers(&w.value, &owner_tokens))
+        let tainted = change.widening.iter().any(|w| !widen::widen_covered(w, &owner_tokens, &owner_text))
             || widen::copies_run(&added_text(&change), &from_runs, &owner_text, PROSE_RUN);
         let cited_backing = change.evidence.iter().any(|e| backing.contains(e));
         let cited_sentence = change.evidence.iter().any(|e| e == SENTENCE_ID);

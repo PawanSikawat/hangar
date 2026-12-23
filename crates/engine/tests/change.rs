@@ -1244,31 +1244,60 @@ async fn an_evidence_read_that_fails_is_an_error_and_not_a_thinner_proposal() {
     assert!(h.e.propose_change("pr-digest", "Add a summary.", None).await.is_ok(), "and it works again once they can be read");
 }
 
-/// The state and its audit row are one write (#85): an audit log that cannot be written leaves the change `applying`,
-/// and the next start finishes it with its audit row, so a change never exists without one.
+/// The state and its audit row are one write (#85), and an audit log that cannot be written never leaves the files
+/// changed with the change reported as failed: the state is written alone, and the audit row is tried again.
 #[tokio::test]
-async fn a_change_never_becomes_applied_without_its_audit_row() {
-    let h = harness();
+async fn a_change_is_settled_even_when_its_audit_row_cannot_be_written_and_the_row_follows() {
+    let clock = hangar_engine::Clock::manual();
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", SETTINGS);
+    write(r, "actions.yaml", "team-note:\n  name: Team note\n  description: Post a note\n  type: manual\n");
+    write(r, "connectors.yaml", "github:\n  name: GitHub\n  levels: { read: ['Bash(gh pr view *)'] }\n");
+    write(r, "automations/pr-digest/automation.yaml", AUTOMATION);
+    let exec = ScriptedExecutor::new();
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .clock(clock.clone())
+        .build()
+        .expect("engine");
+    let h = H { home, e, exec };
     seed(&h).await;
     h.exec.push_json(answer(vec![change("a", &["S"], &[], vec![text_edit()])], vec![]));
     let v = h.e.propose_change("pr-digest", "Add a summary.", None).await.expect("proposed");
     h.exec.push_json(json!({ "summary": "ok" }));
     h.e.try_change(&v.id, &[]).await.expect("tried");
     h.e.store().fail_writes(&["audit"], true).await.expect("breaks");
-    assert!(h.e.apply_change(&v.id, &[], &v.hash, false).await.is_err());
-    let rows = h.e.store().applying_changes().await.expect("rows");
-    assert_eq!(rows.len(), 1, "still applying: neither the state nor the audit row landed");
-    assert!(h.e.store().changes_of("pr-digest", 5).await.expect("rows").is_empty());
-    h.e.store().fail_writes(&["audit"], false).await.expect("heals");
-    assert_eq!(h.e.settle_applying_changes().await, 1);
-    assert_eq!(audit(&h, "change.applied").await.len(), 1, "settled with its row");
+    // The files are written, so the owner is not told it failed: it is applied, with the audit row still to come.
+    let applied = h.e.apply_change(&v.id, &[], &v.hash, false).await.expect("applied");
+    assert!(read(&h, "automation.yaml").contains("two-line summary"));
     assert_eq!(h.e.store().changes_of("pr-digest", 5).await.expect("rows").len(), 1);
-    // Undo is the same: the state moves only with its row.
-    let id = h.e.store().changes_of("pr-digest", 5).await.expect("rows").remove(0).id;
-    h.e.store().fail_writes(&["audit"], true).await.expect("breaks");
-    assert!(h.e.revert_change(&id).await.is_err());
-    assert_eq!(h.e.store().change(&id).await.expect("reads").expect("row").state, "applied");
+    assert!(h.e.store().applying_changes().await.expect("rows").is_empty(), "never left applying for an audit log's sake");
+    assert!(audit(&h, "change.applied").await.is_empty());
     h.e.store().fail_writes(&["audit"], false).await.expect("heals");
-    h.e.revert_change(&id).await.expect("undone");
-    assert_eq!(audit(&h, "change.reverted").await.len(), 1);
+    for _ in 0..5 {
+        clock.advance(Duration::from_secs(5));
+        tokio::task::yield_now().await;
+        if !audit(&h, "change.applied").await.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(audit(&h, "change.applied").await.len(), 1, "the row follows once the log can be written");
+    // Undo is the same: it is undone, and its row follows.
+    h.e.store().fail_writes(&["audit"], true).await.expect("breaks");
+    h.e.revert_change(&applied.change_id).await.expect("undone");
+    assert_eq!(h.e.store().change(&applied.change_id).await.expect("reads").expect("row").state, "reverted");
+    // A stop caught mid-apply, settled while the log cannot be written: finished, its row follows.
+    let new_yaml = AUTOMATION.replace("One line", "Two lines");
+    write(h.home.path(), "automations/pr-digest/automation.yaml", &new_yaml);
+    h.e.store().add_change(record("applying", vec![yaml_files(&new_yaml)])).await.expect("journal");
+    assert_eq!(h.e.settle_applying_changes().await, 1);
+    h.e.store().fail_writes(&["audit"], false).await.expect("heals");
+    for _ in 0..5 {
+        clock.advance(Duration::from_secs(5));
+        tokio::task::yield_now().await;
+    }
+    assert!(audit(&h, "change.reverted").await.len() + audit(&h, "change.applied").await.len() >= 2, "rows follow");
 }
