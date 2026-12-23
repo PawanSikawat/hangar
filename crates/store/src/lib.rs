@@ -56,7 +56,7 @@ pub use kindex::{Changed, DocChange, DocStat, Entry, Fetch, HITS_PER_DOC, Hit, K
 pub use remote::{CLAIM_GRACE_MINUTES, Offer, TokenUse};
 pub use runs::RunFilter;
 pub use send_after::Countdown;
-pub use snooze::{KEEP_RETURNED_DAYS, SnoozeRow};
+pub use snooze::{KEEP_RETURNED_DAYS, Reoffer, SnoozeRow};
 pub use spend::{Cap, SpendRow, Totals};
 pub use state::{KEEP_VERSIONS, KnowledgeState, KnowledgeVersion, TriggerState};
 pub use tune::RunYield;

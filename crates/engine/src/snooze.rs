@@ -397,30 +397,6 @@ impl<S: crate::Scope> Engine<S> {
         n
     }
 
-    /// A draft snoozed by a reply in a chat (#80) promised "it comes back here, with fresh buttons": when its snooze has
-    /// ended it is offered again in that chat, through the one gate every offer passes (still waiting, not snoozed, not
-    /// in quiet hours or away time, allowed in a chat). A gate that holds it is asked again on the next pass, so it comes
-    /// when the hours end; an offer posted after the snooze ended (by anything) is the one that was promised. A snooze
-    /// from the Inbox has no chat and posts nothing.
-    async fn reoffer_returned(&self, now: DateTime<Utc>) {
-        let store = &self.inner.store;
-        for s in store.ended_snoozes(now).await.unwrap_or_default() {
-            let channel = match s.via.as_deref() {
-                Some("telegram") => hangar_core::alerts::ChannelKind::Telegram,
-                Some("slack") => hangar_core::alerts::ChannelKind::Slack,
-                _ => continue,
-            };
-            let Some(id) = s.key.strip_prefix("draft:") else { continue };
-            if s.returned_at.is_none() || !store.get_draft(id).await.is_ok_and(|d| d.status == DraftStatus::Pending) {
-                continue;
-            }
-            let offered = store.offers_for(id).await.unwrap_or_default().iter().any(|o| o.channel == channel && o.created_at >= s.until);
-            if !offered {
-                let _ = self.offer_remote(id, channel, now, crate::remote::Fallback::Held).await;
-            }
-        }
-    }
-
     /// [`Self::return_snoozes`]'s first half: the snoozes that ended are noted as back.
     async fn mark_returned_snoozes(&self, now: DateTime<Utc>) -> usize {
         let store = &self.inner.store;

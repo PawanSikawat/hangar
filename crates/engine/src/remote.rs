@@ -127,13 +127,6 @@ pub struct ListenerStatus {
     pub last_reply: Option<DateTime<Utc>>,
 }
 
-/// The event and scope a Slack app needs for replies.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct RepliesSetup {
-    pub event: &'static str,
-    pub scope: &'static str,
-}
-
 /// A channel's interactivity as the page shows it: masked, with its connection.
 #[derive(Debug, Clone, Serialize)]
 pub struct InteractiveView {
@@ -141,7 +134,7 @@ pub struct InteractiveView {
     pub status: Option<ListenerStatus>,
     /// What a Slack app must send for replies to be heard in the configured conversation: the bot event and the scope, by the
     /// kind of its id (#80). `None` for Telegram, which needs nothing.
-    pub replies_setup: Option<RepliesSetup>,
+    pub replies_setup: Option<Vec<hangar_core::reply::SlackEvents>>,
 }
 
 /// What the Inbox shows about a draft and the chats.
@@ -1287,10 +1280,7 @@ impl<S: crate::Scope> Engine<S> {
     pub(crate) fn interactive_view(&self, channel: ChannelKind, c: Option<&Channel>) -> Option<InteractiveView> {
         let i = c?.interactive.as_ref()?;
         let replies_setup = match i {
-            Interactive::Slack { channel, .. } => {
-                let (event, scope) = hangar_core::reply::slack_setup(channel);
-                Some(RepliesSetup { event, scope })
-            }
+            Interactive::Slack { channel, .. } => Some(hangar_core::reply::slack_setup(channel)),
             Interactive::Telegram { .. } => None,
         };
         Some(InteractiveView { masked: i.masked(), status: self.chat_status(channel), replies_setup })

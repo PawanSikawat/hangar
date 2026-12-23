@@ -2,7 +2,8 @@
 //! critical alerts meanwhile. Whether a row is hidden is `until > now` at the moment of reading,
 //! never a timer, so a Hangar that was stopped through the end of a snooze shows the row again at
 //! its next start. A snooze changes only what the list shows and what notifies: nothing here is
-//! read by a gate, a hold or a policy.
+//! read by a gate, a hold or a policy. One thing outlives it: a snooze asked for in a chat (`via`, #80) names the chat the
+//! draft is offered in again when it ends, once (`reoffered_at`), through the same gate as any offer.
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{OptionalExtension, Row, params};
@@ -30,8 +31,18 @@ pub struct SnoozeRow {
     pub cause: String,
     /// When it was seen to have ended (the note "snoozed, now back"), once it has.
     pub returned_at: Option<DateTime<Utc>>,
-    /// Where it was asked for, when not in the Inbox: `telegram` or `slack` (a short reply, #80). Only displayed.
+    /// Where it was asked for, when not in the Inbox: `telegram` or `slack` (a short reply, #80). The Inbox shows it
+    /// ("snoozed from Slack"), and when the snooze ends it names the chat the draft is offered in again (never a decision: the
+    /// offer passes the usual gate).
     pub via: Option<String>,
+}
+
+/// Where the re-offer of a returned chat snooze stands.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Reoffer {
+    pub settled_at: Option<DateTime<Utc>>,
+    pub tries: u32,
+    pub after: Option<DateTime<Utc>>,
 }
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<SnoozeRow> {
@@ -54,7 +65,8 @@ impl Store {
             c.execute(
                 "INSERT INTO snoozes (key, kind, until, silence_critical, created_at, cause, returned_at, via) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)
                  ON CONFLICT(key) DO UPDATE SET kind = excluded.kind, until = excluded.until,
-                   silence_critical = excluded.silence_critical, created_at = excluded.created_at, cause = excluded.cause, returned_at = NULL, via = excluded.via",
+                   silence_critical = excluded.silence_critical, created_at = excluded.created_at, cause = excluded.cause, returned_at = NULL, via = excluded.via,
+                   reoffered_at = NULL, reoffer_tries = 0, reoffer_after = NULL",
                 params![s.key, s.kind, s.until, i64::from(s.silence_critical), s.created_at, s.cause, s.via],
             )?;
             Ok(())
@@ -154,6 +166,43 @@ impl Store {
             conn.execute("DELETE FROM snoozes WHERE key = ?1", params![format!("need:{k}")])?;
         }
         Ok(gone.len())
+    }
+
+    /// Where the re-offer of a returned chat snooze stands (#80): settled (posted, or refused for good), how many posts failed,
+    /// and when the next try may be made.
+    pub async fn reoffer_state(&self, key: &str) -> Result<Reoffer> {
+        let key = key.to_string();
+        self.call(move |c| {
+            Ok(c.query_row("SELECT reoffered_at, reoffer_tries, reoffer_after FROM snoozes WHERE key = ?1", params![key], |r| {
+                Ok(Reoffer { settled_at: r.get(0)?, tries: r.get(1)?, after: r.get(2)? })
+            })
+            .optional()?
+            .unwrap_or_default())
+        })
+        .await
+    }
+
+    /// The re-offer is done (offered, or refused for a reason that will not pass): never tried again. Compare-and-set: true only
+    /// for the caller that settled it.
+    pub async fn settle_reoffer(&self, key: &str, at: DateTime<Utc>) -> Result<bool> {
+        let key = key.to_string();
+        self.call(move |c| {
+            Ok(c.execute("UPDATE snoozes SET reoffered_at = ?2 WHERE key = ?1 AND reoffered_at IS NULL", params![key, at])? > 0)
+        })
+        .await
+    }
+
+    /// A post failed: how many have, and not to try again before `after`.
+    pub async fn fail_reoffer(&self, key: &str, tries: u32, after: DateTime<Utc>) -> Result<()> {
+        let key = key.to_string();
+        self.call(move |c| {
+            c.execute(
+                "UPDATE snoozes SET reoffer_tries = ?2, reoffer_after = ?3 WHERE key = ?1 AND reoffered_at IS NULL",
+                params![key, tries, after],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Note that an ended snooze was seen to have returned. Compare-and-set: true only for the

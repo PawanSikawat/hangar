@@ -160,13 +160,27 @@ pub fn private_chat(channel: ChannelKind, chat: &str, owner: &str) -> bool {
     }
 }
 
-/// What a Slack app must send for replies to be heard in the configured conversation: the bot event and the scope, by the
-/// kind of id (`D` a direct message, `C` a public channel, `G` a private one).
-pub fn slack_setup(channel: &str) -> (&'static str, &'static str) {
+/// One way a Slack app can be set up so replies are heard: the kind of conversation it fits, the bot event and the scope.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SlackEvents {
+    pub what: &'static str,
+    pub event: &'static str,
+    pub scope: &'static str,
+}
+
+/// What a Slack app must send for replies to be heard in the configured conversation. An id's first letter does not say
+/// public or private: `D` is a direct message; `C` is a public channel, or a private one (modern private channels have `C`
+/// ids too); `G` is a legacy private channel or a group direct message. So `C` and `G` list both ways.
+pub fn slack_setup(channel: &str) -> Vec<SlackEvents> {
+    let o = |what, event, scope| SlackEvents { what, event, scope };
     match channel.chars().next() {
-        Some('C') => ("message.channels", "channels:history"),
-        Some('G') => ("message.groups", "groups:history"),
-        _ => ("message.im", "im:history"),
+        Some('C') => {
+            vec![o("a public channel", "message.channels", "channels:history"), o("a private channel", "message.groups", "groups:history")]
+        }
+        Some('G') => {
+            vec![o("a private channel", "message.groups", "groups:history"), o("a group direct message", "message.mpim", "mpim:history")]
+        }
+        _ => vec![o("a direct message", "message.im", "im:history")],
     }
 }
 
@@ -330,10 +344,18 @@ mod tests {
 
     #[test]
     fn the_events_slack_must_send_depend_on_the_kind_of_conversation() {
-        assert_eq!(slack_setup("D02ABCD8Q"), ("message.im", "im:history"));
-        assert_eq!(slack_setup("C02ABCD8Q"), ("message.channels", "channels:history"));
-        assert_eq!(slack_setup("G02ABCD8Q"), ("message.groups", "groups:history"));
-        assert_eq!(slack_setup(""), ("message.im", "im:history"));
+        let pairs = |c: &str| slack_setup(c).iter().map(|o| (o.what, o.event, o.scope)).collect::<Vec<_>>();
+        assert_eq!(pairs("D02ABCD8Q"), [("a direct message", "message.im", "im:history")]);
+        assert_eq!(
+            pairs("C02ABCD8Q"),
+            [("a public channel", "message.channels", "channels:history"), ("a private channel", "message.groups", "groups:history")],
+            "a modern private channel has a C id too"
+        );
+        assert_eq!(
+            pairs("G02ABCD8Q"),
+            [("a private channel", "message.groups", "groups:history"), ("a group direct message", "message.mpim", "mpim:history")]
+        );
+        assert_eq!(pairs(""), pairs("D1"));
     }
 
     #[test]

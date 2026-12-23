@@ -3373,16 +3373,17 @@ async fn the_slack_steps_for_replies_are_those_of_the_configured_kind_of_convers
         .expect("telegram");
     h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("telegram interactive");
     for (channel, want) in [
-        ("D02ABCD8Q", ("message.im", "im:history")),
-        ("C02ABCD8Q", ("message.channels", "channels:history")),
-        ("G02ABCD8Q", ("message.groups", "groups:history")),
+        ("D02ABCD8Q", vec![("message.im", "im:history")]),
+        ("C02ABCD8Q", vec![("message.channels", "channels:history"), ("message.groups", "groups:history")]),
+        ("G02ABCD8Q", vec![("message.groups", "groups:history"), ("message.mpim", "mpim:history")]),
     ] {
         h.e.set_alert_interactive(ChannelKind::Slack, SLACK_USER.into(), Some(BOT.into()), Some(APP.into()), Some(channel.into()))
             .await
             .expect("interactive");
         let view = h.e.alerts_view().await;
         let slack = view.channels.iter().find(|c| c.channel == ChannelKind::Slack).and_then(|c| c.interactive.as_ref()).expect("slack");
-        assert_eq!(slack.replies_setup.as_ref().map(|s| (s.event, s.scope)), Some(want), "{channel}");
+        let got: Vec<_> = slack.replies_setup.iter().flatten().map(|o| (o.event, o.scope)).collect();
+        assert_eq!(got, want, "{channel}");
     }
     let view = h.e.alerts_view().await;
     let tg = view.channels.iter().find(|c| c.channel == ChannelKind::Telegram).and_then(|c| c.interactive.as_ref()).expect("telegram");
@@ -3467,4 +3468,108 @@ async fn a_slack_reply_is_stored_as_typed_not_as_slack_wrote_it() {
     let tsb = h.e.store().offers_for(&b.id).await.expect("offers")[0].message_ref.clone();
     h.fake.ws_send(&slack_say(SLACK_USER, SLACK_CHAT, Some(&tsb), "2.1", &format!("reject: {}", "&amp;".repeat(400)), "e2", json!({})));
     status_is(&h.e, &b.id, DraftStatus::Rejected).await;
+}
+
+// ---- the re-offer settles once (#80) ------------------------------------------------------
+
+/// A draft offered in Telegram and snoozed by a reply for an hour; the draft, with that time passed.
+async fn snoozed_and_due(h: &H, subject: &str) -> Draft {
+    let d = offered(h, subject).await;
+    let m = message_of(h, &d).await;
+    let before = tg_answers(h).len();
+    tg_say(h, 50 + before as i64, OWNER, OWNER, Some(m), "snooze 1h");
+    until(|| tg_answers(h).len() == before + 1).await;
+    h.clock.advance(Duration::from_secs(2 * 3600));
+    d
+}
+
+#[tokio::test]
+async fn a_draft_the_gate_refuses_for_good_is_asked_once_and_audited_once() {
+    let h = harness_manual().await;
+    telegram_on(&h).await;
+    let d = snoozed_and_due(&h, "Re: held meanwhile").await;
+    h.e.store().trip("vote", &d.run_id).await.expect("held");
+    let posted = h.fake.calls("sendMessage").len();
+    for _ in 0..6 {
+        h.e.return_snoozes(h.clock.now()).await;
+    }
+    assert_eq!(h.fake.calls("sendMessage").len(), posted, "nothing is posted for a held run");
+    let refused = audit_of(&h.e, &format!("draft:{}", d.id)).await.into_iter().filter(|a| a.action == "remote.not_offered").count();
+    assert_eq!(refused, 1, "one audit row however many passes run");
+    assert!(
+        h.e.store().reoffer_state(&format!("draft:{}", d.id)).await.expect("state").settled_at.is_some(),
+        "settled: it stays in the Inbox"
+    );
+    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").len(), 1);
+}
+
+#[tokio::test]
+async fn quiet_hours_defer_the_re_offer_without_settling_it_and_it_is_posted_once() {
+    use chrono::{Duration as Dur, Local};
+    let h = harness_manual().await;
+    telegram_on(&h).await;
+    let d = snoozed_and_due(&h, "Re: quiet").await;
+    let key = format!("draft:{}", d.id);
+    h.e.set_alert_quiet(
+        Some(ChannelKind::Telegram),
+        hangar_engine::quiet::window_around(Local::now() + Dur::hours(2), Dur::hours(1), Dur::hours(1)),
+    )
+    .await
+    .expect("quiet");
+    let posted = h.fake.calls("sendMessage").len();
+    for _ in 0..3 {
+        h.e.return_snoozes(h.clock.now()).await;
+    }
+    assert_eq!(h.fake.calls("sendMessage").len(), posted);
+    let state = h.e.store().reoffer_state(&key).await.expect("state");
+    assert_eq!((state.settled_at, state.tries), (None, 0), "held by the time: nothing recorded, asked again later");
+    assert!(audit_of(&h.e, &key).await.iter().all(|a| a.action != "remote.not_offered"));
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_core::alerts::Quiet::default()).await.expect("no quiet");
+    for _ in 0..4 {
+        h.e.return_snoozes(h.clock.now()).await;
+    }
+    offers_posted(&h.e, &d.id, 2).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), posted + 1, "posted once");
+    assert!(h.e.store().reoffer_state(&key).await.expect("state").settled_at.is_some());
+}
+
+#[tokio::test]
+async fn a_chat_that_refuses_the_post_is_tried_again_with_backoff_not_every_pass() {
+    let h = harness_manual().await;
+    telegram_on(&h).await;
+    let d = snoozed_and_due(&h, "Re: chat down").await;
+    let key = format!("draft:{}", d.id);
+    h.fake.set_down(true);
+    let base = h.fake.calls("sendMessage").len();
+    let tries = |h: &H| h.fake.calls("sendMessage").len() - base;
+    let passes = |h: &H| {
+        let e = h.e.clone();
+        let now = h.clock.now();
+        async move {
+            for _ in 0..5 {
+                e.return_snoozes(now).await;
+            }
+        }
+    };
+    passes(&h).await;
+    assert_eq!(tries(&h), 1, "one try however many passes");
+    h.clock.advance(Duration::from_secs(61));
+    passes(&h).await;
+    assert_eq!(tries(&h), 2, "after a minute");
+    h.clock.advance(Duration::from_secs(61));
+    passes(&h).await;
+    assert_eq!(tries(&h), 2, "the wait doubled: two minutes, not one");
+    h.clock.advance(Duration::from_secs(61));
+    passes(&h).await;
+    assert_eq!(tries(&h), 3);
+    let state = h.e.store().reoffer_state(&key).await.expect("state");
+    assert_eq!((state.tries, state.settled_at.is_none()), (3, true), "counted on the row");
+    assert!(state.after.is_some_and(|t| t > h.clock.now() + chrono::Duration::minutes(3)), "the next wait is four minutes");
+    // The chat is back: the next try is after the wait, and it posts, once.
+    h.fake.set_down(false);
+    h.clock.advance(Duration::from_secs(3600));
+    passes(&h).await;
+    offers_posted(&h.e, &d.id, 2).await;
+    assert_eq!(tries(&h), 4);
+    assert!(h.e.store().reoffer_state(&key).await.expect("state").settled_at.is_some());
 }

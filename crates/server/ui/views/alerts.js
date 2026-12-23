@@ -35,8 +35,8 @@ const PREVIEW = ["Hangar: approval needed", "issue-triage proposes: Reply on the
 /** What replies in the chat do (#80), and, for Slack, how to get them heard: its app must send message events. */
 function repliesLine(c, st) {
   if (c.channel === "slack" && !st.last_reply) {
-    const s = c.interactive.replies_setup || { event: "message.im", scope: "im:history" };
-    return html`<div class="warn"><b>Replies: no message heard since Hangar started.</b> If a reply in an offer's thread gets no answer, Slack is not sending message events for this conversation: in the app's Event Subscriptions add the bot event <span class="mono">${s.event}</span>, add the scope <span class="mono">${s.scope}</span>, then reinstall the app to the workspace. The buttons work either way.</div>`;
+    const ways = (c.interactive.replies_setup || []).map((o) => html`for ${o.what}: the bot event <span class="mono">${o.event}</span> and the scope <span class="mono">${o.scope}</span>`);
+    return html`<div class="warn"><b>Replies: no message heard since Hangar started.</b> If a reply in an offer's thread gets no answer, Slack is not sending message events for this conversation: in the app's Event Subscriptions and scopes add, ${ways.map((w, i) => html`${i ? " or, " : ""}${w}`)}, then reinstall the app to the workspace. The buttons work either way.</div>`;
   }
   const heard = st.last_reply ? ` Last message heard ${ago(st.last_reply, " ago")}.` : "";
   return html`<div><b>Replies: on</b> <span class="muted">· snooze, why, reject: reply to a draft's message, from you only. Approve stays a button.${heard}</span></div>`;
