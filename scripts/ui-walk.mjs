@@ -303,9 +303,12 @@ await step("inbox-sendafter-held", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Opened here, but quiet hours hold it until') && document.body.textContent.includes('if this draft is still open here') && !document.querySelector('[data-stop]')"), "says it is held, and has nothing to stop yet");
   await shoot("sendafter-held");
   await b.eval("const t = document.querySelector('textarea.draft-body'); t.value += ' (typed)'; t.dispatchEvent(new Event('input', { bubbles: true }))");
+  // The page has asked (it says it is held): from here on it must not ask again while the hold lasts. Counted from now,
+  // so a late first ask on a slow machine is not taken for a second one.
+  await b.eval("window.__seen = 0");
   await sleep(4600);
   const pings = await b.eval("window.__seen");
-  if (pings !== 1) throw new Error(`a held open asks the server once: ${pings} requests in 4.6 s`);
+  if (pings !== 0) throw new Error(`a held open asks the server once: ${pings} more requests in 4.6 s after it was held`);
   if (!(await b.eval("document.querySelector('textarea.draft-body')?.value.endsWith('(typed)')"))) throw new Error("the held open redrew the pane and wiped what was typed");
   if ((await statusDraft("Status, next week")).countdown.state !== "awaiting") throw new Error("an open in quiet hours started it");
   await api("PUT", "/alerts/quiet/macos", { days: [], critical_through: true });
@@ -980,8 +983,10 @@ await step("inbox-sent-changed", async () => {
   await expect(() => b.eval(`document.querySelector('textarea[name="body"]')?.value.includes("The PR: https://github.com/example/lumen/pull/4711") && document.querySelector('input[name="subject"]')?.value.endsWith("(rewritten)")`), "the edits are still in the pane");
   await approveOpen();
   await b.until("document.querySelector('[data-sendnow]')", 8000);
+  // "Sending…" lasts as long as the send takes, which can be a moment: the page is watched for it, not polled for it.
+  await b.eval("(() => { window.__sawSending = false; const look = () => { if (document.body.textContent.includes('Sending now') && !document.querySelector('[data-undo]')) window.__sawSending = true; }; new MutationObserver(look).observe(document.body, { subtree: true, childList: true, characterData: true }); look(); return true; })()");
   await b.key("n");
-  await expect(() => b.eval("document.body.textContent.includes('Sending now') && !document.querySelector('[data-undo]')"), "Send now stops the countdown and shows Sending…");
+  await expect(() => b.eval("window.__sawSending === true"), "Send now stops the countdown and shows Sending…", 15000);
   await shoot("inbox-sending-now");
   await b.until("document.body.textContent.includes('changed the text')", 15000);
   await expect(() => b.eval("document.body.textContent.includes('https://www.google.com/url?q=https://github.com/example/lumen/pull/4711')"), "the rewritten link is shown");
@@ -1266,11 +1271,22 @@ await step("change-box", async () => {
 // A sentence half-typed in the box is still there after the page redrew for a live change (#85).
 await step("change-box-redraw", async () => {
   // Mark the box, make the page draw itself again, and wait for the new draw (the mark is gone): the sentence is in it.
-  await b.eval("(() => { document.querySelector('#change-slot').dataset.before = '1'; return true; })()");
-  await api("POST", "/reload");
-  await api("POST", "/automations/team-note/health").catch(() => {});
-  await expect(() => b.eval("(() => { const s = document.querySelector('#change-slot'); return !!s && !s.dataset.before; })()"), "the page was drawn again", 20000);
+  // A page with the cursor in a pane is never redrawn under it, so the cursor leaves the box first: the redraw is the one
+  // that would have lost the sentence.
+  await b.eval("(() => { document.activeElement?.blur(); document.querySelector('#change-slot').dataset.before = '1'; return true; })()");
+  // A real change of the definition (a comment line), loaded: the page draws itself again for it.
+  const file = join(home, "automations/team-note/automation.yaml");
+  const original = readFileSync(file, "utf8");
+  try {
+    writeFileSync(file, `${original}# touched by the walk\n`);
+    await api("POST", "/reload");
+    await expect(() => b.eval("(() => { const s = document.querySelector('#change-slot'); return !!s && !s.dataset.before; })()"), "the page was drawn again", 20000);
+  } finally {
+    writeFileSync(file, original);
+    await api("POST", "/reload");
+  }
   await expect(() => b.eval("(document.querySelector('#change-slot textarea')?.value || '').includes('hooks.example.org')"), "the sentence is back in the box after a redraw", 20000);
+  await expect(() => b.eval("document.activeElement !== document.querySelector('#change-slot textarea')"), "the redraw does not take focus the box had not");
 });
 await step("change-box-running", async () => {
   await slowOn("/change", 6000);
