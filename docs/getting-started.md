@@ -20,7 +20,7 @@ From source: `cargo install --git https://github.com/PawanSikawat/hangar hangar`
 
 Runs need an AI tool signed in: [Claude Code](https://claude.com/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or Antigravity (`agy`). Each must pass `hangar verify <tool>` (or Verify safety on the AI tools page) once per installed version before it runs anything. The demo below needs none of them.
 
-Alerts (a draft waiting, a failed run) show as desktop notifications on macOS and on a Linux desktop (any notification service on the session D-Bus: GNOME, KDE and others). On a Linux server, over SSH or anywhere without a desktop session there are none, and Health says so; route alerts to Slack, Telegram or another chat on the Alerts page instead.
+Alerts (a draft waiting, a failed run) show as desktop notifications on macOS and on a Linux desktop (any notification service on the session D-Bus: GNOME, KDE and others). On a Linux server, over SSH or anywhere without a desktop session there are none, and Health says so; route alerts to Slack, Telegram or another chat on the Alerts page instead. On Linux a notification can also carry Approve, Reject and Open (Alerts → Approve from notifications).
 
 ## Try it: `hangar test`
 

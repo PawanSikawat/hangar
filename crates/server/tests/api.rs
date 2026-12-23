@@ -3023,7 +3023,9 @@ async fn away_mode_is_switched_on_changed_and_ended_through_the_api() {
     assert_eq!((s, v["on"].as_bool(), v["over_at"].is_string()), (StatusCode::OK, Some(false), true), "{v}");
     let (_, o) = a.send("GET", "/api/overview", None).await;
     assert!(o["away"].is_null());
+}
 
+#[tokio::test]
 async fn approving_from_notifications_is_a_switch_the_server_refuses_where_buttons_cannot_work() {
     let notifier = RecordingNotifier::default();
     let a = app_with_notifier("reply:\n  name: Reply\n  type: manual\n", notifier.clone());
