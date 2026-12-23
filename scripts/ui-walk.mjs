@@ -2720,12 +2720,8 @@ await step("alerts-chat-paused", async () => {
   await b.until("document.getElementById('channel-slack')?.textContent.includes('Approve from Slack: paused')", 15000);
   await expect(() => b.eval("document.getElementById('channel-slack').textContent.includes('The Inbox still works and nothing is decided on a timeout') && !document.body.textContent.includes('xoxb-')"), "paused, with why, and no token");
   await shoot("alerts-chat-paused");
-  // Replies (#80, #85): nothing from Slack has been heard, so the card says so with the steps for this conversation's kind of id.
-  await expect(() => b.eval("(() => { const t = document.getElementById('channel-slack').textContent; return t.includes('no message heard since Hangar started') && t.includes('message.im') && t.includes('im:history'); })()"), "a direct message needs message.im and im:history");
-  await api("PUT", "/alerts/channels/slack/interactive", { owner: "U02ABCD8Q", bot_token: ["xoxb", "1234567890-abcdefghijkl"].join("-"), app_token: ["xapp", "1-A0123-4567890-abcdef"].join("-"), channel: "C02ABCD8Q" });
-  await go("#/alerts");
-  await expect(() => b.eval("(() => { const t = document.getElementById('channel-slack')?.textContent || ''; return t.includes('message.channels') && t.includes('message.groups') && t.includes('groups:history'); })()"), "a C id may be public or private: both ways are listed");
-  await shoot("alerts-chat-replies-slack");
+  // Replies (#80): while the connection is down nothing is being heard, so the card says nothing about replies; the Telegram card, listening, does.
+  await expect(() => b.eval("!document.getElementById('channel-slack').textContent.includes('Replies:') && document.getElementById('channel-telegram').textContent.includes('Replies: on')"), "no replies line on a paused connection");
   await api("DELETE", "/alerts/channels/slack/interactive");
   await api("DELETE", "/alerts/channels/slack");
   await api("DELETE", "/alerts/channels/telegram/interactive");
