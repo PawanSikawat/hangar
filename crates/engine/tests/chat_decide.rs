@@ -3942,3 +3942,33 @@ async fn a_changed_bot_starts_its_deliveries_afresh() {
     until(|| tg_answers(&h).len() == 2).await;
     let _ = d;
 }
+
+#[tokio::test]
+async fn a_chat_turned_off_while_a_draft_was_snoozed_settles_its_re_offer_without_posting() {
+    let h = harness_manual().await;
+    telegram_on(&h).await;
+    let d = snoozed_and_due(&h, "Re: chat turned off").await;
+    let key = format!("draft:{}", d.id);
+    h.e.remove_alert_interactive(ChannelKind::Telegram).await.expect("off");
+    let posted = h.fake.calls("sendMessage").len();
+    h.e.return_snoozes(h.clock.now()).await;
+    h.e.return_snoozes(h.clock.now()).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), posted, "nothing to post to");
+    assert!(h.e.store().reoffer_state(&key).await.expect("state").settled_at.is_some(), "settled: the draft waits in the Inbox");
+}
+
+#[tokio::test]
+async fn an_offer_is_not_made_twice_after_a_snooze_when_another_path_already_made_it() {
+    let h = harness_manual().await;
+    telegram_on(&h).await;
+    let d = snoozed_and_due(&h, "Re: offered meanwhile").await;
+    let key = format!("draft:{}", d.id);
+    // The delivery check (or anything else) offers it first, after the snooze ended.
+    h.e.return_snoozes(h.clock.now()).await;
+    offers_posted(&h.e, &d.id, 2).await;
+    let posted = h.fake.calls("sendMessage").len();
+    h.e.offer_checked(&d.id).await;
+    h.e.return_snoozes(h.clock.now()).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), posted);
+    assert!(h.e.store().reoffer_state(&key).await.expect("state").settled_at.is_some());
+}
