@@ -286,7 +286,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// After a decision: tell the owner, once, when an accepted rule turned
     /// out worse (the Learning card suggests Revert; nothing is changed).
-    async fn check_measures(&self, automation_id: &str) {
+    pub(crate) async fn check_measures(&self, automation_id: &str) {
         self.check_model_measures(automation_id).await;
         let el = element(automation_id);
         let Ok(proposals) = self.inner.store.proposals(Some(&el), &[ProposalStatus::Accepted]).await else { return };

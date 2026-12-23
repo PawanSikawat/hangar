@@ -166,15 +166,6 @@ impl Engine {
         if self.skipped(automation_id, AUTOMATION_FINDINGS.id) {
             return Err(EngineError::Conflict(crate::analyse::SKIPPED.into()));
         }
-        let drops = self.counted_drops(automation_id).await?;
-        let runs: BTreeSet<&str> = drops.iter().filter_map(|s| s.run_id.as_deref()).collect();
-        if drops.len() < DROPS_MIN || runs.len() < DROPS_MIN_RUNS {
-            return Err(EngineError::Invalid(format!(
-                "a rule needs at least {DROPS_MIN} dropped items from {DROPS_MIN_RUNS} different runs; there are {} from {}",
-                drops.len(),
-                runs.len()
-            )));
-        }
         let el = crate::analyse::element(automation_id);
         let proposals = self.inner.store.proposals(Some(&el), &[]).await?;
         if proposals.iter().any(|p| matches!(p.status, ProposalStatus::Pending | ProposalStatus::Snoozed | ProposalStatus::Applying)) {
@@ -185,6 +176,15 @@ impl Engine {
         }
         if self.learning(automation_id).await?.measuring {
             return Err(EngineError::Conflict("a learned rule is still being measured: one at a time".into()));
+        }
+        let drops = self.counted_drops(automation_id).await?;
+        let runs: BTreeSet<&str> = drops.iter().filter_map(|s| s.run_id.as_deref()).collect();
+        if drops.len() < DROPS_MIN || runs.len() < DROPS_MIN_RUNS {
+            return Err(EngineError::Invalid(format!(
+                "a rule needs at least {DROPS_MIN} dropped items from {DROPS_MIN_RUNS} different runs; there are {} from {}",
+                drops.len(),
+                runs.len()
+            )));
         }
         let path = self.learned_path(automation_id)?;
         let current = std::fs::read_to_string(&path).unwrap_or_default();
@@ -273,5 +273,53 @@ impl<S: crate::Scope> Engine<S> {
         let words = core::kind_words(&titles.iter().map(String::as_str).collect::<Vec<_>>());
         let items = self.inner.store.list_items(hangar_store::ItemFilter { limit: Some(5000), ..Default::default() }).await?;
         Ok(items.iter().filter(|i| i.run_id.is_none() && i.created_at >= at && core::is_kind(&words, &i.title)).count())
+    }
+
+    /// After the owner creates an item by hand: flag, once, a rule for
+    /// dropped findings that items of its kind keep coming back despite.
+    pub(crate) async fn check_drop_measures(&self) {
+        let Ok(accepted) = self.inner.store.proposals(None, &[ProposalStatus::Accepted]).await else { return };
+        let mut done = BTreeSet::new();
+        for p in accepted.iter().filter(|p| p.facet == AUTOMATION_FINDINGS.id) {
+            if let Some(a) = p.element.strip_prefix("automation:") {
+                if done.insert(a.to_string()) {
+                    self.check_measures(a).await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run cannot cause a drop: the engine closing an item as dropped (a
+    /// rejected draft's item) is not the owner's edit, so it records nothing.
+    #[tokio::test]
+    async fn the_engine_closing_an_item_is_not_a_drop_signal() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::create_dir_all(home.path().join("automations/review")).expect("dir");
+        std::fs::write(home.path().join("automations/review/automation.yaml"), "name: Review\nsteps:\n  - { title: Review }\n").expect("file");
+        let e = Engine::builder(home.path()).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        let run: hangar_core::model::Run = serde_json::from_value(serde_json::json!({
+            "id": "r1", "automation_id": "review", "trigger": "manual", "title": "t", "status": "succeeded", "closure": "open",
+            "inputs": {}, "findings": [], "steps": [], "context": {}, "created_at": Utc::now(), "kind": "real"
+        }))
+        .expect("run");
+        e.store().save_run(run).await.expect("run saved");
+        let item = e
+            .create_item(crate::items::NewItem { title: "Changelog entry".into(), run_id: Some("r1".into()), ..Default::default() })
+            .await
+            .expect("item");
+        let closed = e.close_item_if_open(&item.id, ItemStatus::Dropped, Some("rejected".into())).await.expect("closed");
+        assert_eq!(closed.status, ItemStatus::Dropped);
+        let signals = || e.store().signals("automation:review", Utc::now() - Duration::days(1));
+        assert!(signals().await.expect("signals").is_empty(), "the engine's close is not the owner's drop");
+        e.record_drop(&closed).await;
+        assert_eq!(signals().await.expect("signals").len(), 1, "the owner's drop is");
+        assert_eq!(safety_word("Do not flag Security items"), Some("security"));
+        assert_eq!(safety_word("Skip missing entries"), None);
     }
 }

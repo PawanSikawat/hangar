@@ -107,6 +107,10 @@ impl<S: crate::Scope> Engine<S> {
         self.inner.store.save_item(item.clone()).await?;
         self.audit("me", "item.created", format!("item:{}", item.id), json!({ "title": item.title })).await;
         self.changed(&item).await;
+        if item.run_id.is_none() {
+            // Made by hand: a rule for dropped findings may be failing (#78).
+            self.check_drop_measures().await;
+        }
         if n.triage {
             self.spawn_triage(&item.id);
         }
