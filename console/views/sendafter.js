@@ -120,6 +120,35 @@ const notStarted = () => detail({
     note: "Opening the draft during quiet hours or away time does not count; neither does a plain alert, a folded summary, a desktop notification, Teams or a webhook." }),
 });
 
+// Opened here while quiet hours hold it: it was shown, but nothing started and nothing is kept, so there is no Stop yet.
+const notStartedHeld = () => detail({
+  buttons: waitingButtons({ stop: false }), proposed: "3m",
+  banner: alert("Opened here, but quiet hours hold it until 07:00.", html`This computer is in quiet hours, so the countdown did not start, and this open is not kept. It starts when you open this draft again after 07:00, or when Slack or Telegram shows it with Stop. Until then it waits as any draft does: Send or Reject it here at any time. Nothing sends meanwhile.`, "warn"),
+  cards: card({ icon: "clock", title: "Countdown", aside: "not started", body: html`<div class="pad stack">${grid(3, [
+    kv("Will send after", "30 minutes", "from when you open it again, or a chat shows it with Stop"),
+    kv("Shown with Stop", html`<span class="warn">held</span>`, "quiet hours until 07:00"),
+    kv("It goes", "only if you do not stop it", "and every check still passes")])}</div>` ,
+    note: "Opening the draft during quiet hours or away time never starts it later by itself." }),
+});
+
+// A chat showed it with Stop while this computer's quiet hours hold it: told, so Stop works, but not counting yet.
+const toldHeld = () => detail({
+  buttons: waitingButtons({ stop: true }), proposed: "3m",
+  banner: alert("Telegram showed it with Stop, but it is not counting yet.", html`This computer is in quiet hours until 07:00, so the countdown waits. It starts by itself once it can count, and sends unless you stop it. Stop works now: the draft then waits for you as any draft does. Nothing sends meanwhile.`, "warn"),
+  cards: card({ icon: "clock", title: "Countdown", aside: "not started", body: html`<div class="pad stack">${grid(3, [
+    kv("Will send after", "30 minutes", "from when it can count"),
+    kv("Shown with Stop", "Telegram", "quiet hours hold the count until 07:00"),
+    kv("It goes", "only if you do not stop it", "and every check still passes")])}</div>` ,
+    note: "A countdown that was told but could not count yet can still be stopped, and then never starts." }),
+});
+
+// Its Telegram message with Stop could not be replaced: the countdown waits until a Stop is live again.
+const pausedNoStop = () => detail({
+  pillText: "paused", tone: "warn", buttons: waitingButtons({ stop: true }), proposed: "23h",
+  banner: alert("Paused: the Stop in Telegram is gone. 6 min left.", html`The Telegram message that showed this draft with Stop expired, and Hangar could not post a fresh one. The countdown does not run without a Stop you can press. It counts again when a new message with Stop is posted, or when you open this draft here; Stop and Send work here now.`, "warn"),
+  cards: countdownCard({ bar: 0.9, left: "6 min", sendsAt: "6 min after a Stop is live again", since: "yesterday 14:00", via: "Telegram", paused: "resumes when a Stop is live again, or when you open it here" }),
+});
+
 const pausedQuiet = () => detail({
   pillText: "paused", tone: "warn", buttons: waitingButtons({ stop: true }), proposed: "8h",
   banner: alert("Paused for quiet hours until 07:00. 12 min left.", html`The countdown does not run while you cannot be told. It resumes at 07:00 with the 12 minutes it had left, and sends at 07:12 unless you stop it. Stop and Approve work now.`, "warn"),
@@ -315,6 +344,9 @@ view("sendafter", {
   states: {
     running: { label: "Countdown running: sends at 14:30 unless you stop it", sel: true, tall: true, covers: ["countdown row running", "Stop key s, Approve key a", "counting since the delivery"], render: page("d9", row1("running"), running) },
     "not-started": { label: "The countdown has not started: no notification has reached you", sel: true, tall: true, covers: ["countdown row waiting_delivery", "starts on a delivered notification only"], render: page("d9", row1("waiting", "3m"), notStarted) },
+    "not-started-held": { label: "Opened during quiet hours: held until they end, not kept, nothing to stop yet", sel: true, tall: true, covers: ["/seen answers started: false, why: quiet", "an open in a quiet window is not kept"], render: page("d9", row1("waiting", "3m"), notStartedHeld) },
+    "told-held": { label: "A chat showed it with Stop during quiet hours: not counting yet, Stop works", sel: true, tall: true, covers: ["Stop on an awaiting row with a delivery"], render: page("d9", row1("waiting", "3m"), toldHeld) },
+    "paused-no-stop": { label: "Paused: the chat's Stop is gone and could not be replaced", sel: true, tall: true, covers: ["paused_for: stop_gone", "replaced before expiry"], render: page("d9", row1("paused", "23h"), pausedNoStop) },
     "paused-quiet": { label: "Paused for quiet hours: the time left is kept", sel: true, tall: true, covers: ["paused, resumes with the time left"], render: page("d9", row1("paused", "8h"), pausedQuiet) },
     "paused-away": { label: "Paused while away: resumes when you are back", sel: true, tall: true, covers: ["away mode (#71) holds the countdown"], render: page("d9", row1("away", "1d"), pausedAway) },
     stopped: { label: "Stopped by you: an ordinary waiting draft", sel: true, tall: true, covers: ["POST /drafts/:id/stop", "compare-and-set once", "no second countdown"], render: page("d9", row1("stopped", "31m"), stopped) },
