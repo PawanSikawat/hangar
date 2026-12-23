@@ -481,7 +481,12 @@ impl<S: crate::Scope> Engine<S> {
             return Ok(Gate::Not);
         }
         let now = self.now();
-        if store.offers_for(draft_id).await?.iter().any(|o| o.is_live(channel, chat, config, now) && !o.retiring && !o.message_ref.is_empty()) {
+        if store
+            .offers_for(draft_id)
+            .await?
+            .iter()
+            .any(|o| o.is_live(channel, chat, config, now) && !o.retiring && !o.message_ref.is_empty())
+        {
             return Ok(Gate::Already);
         }
         if let Some(why) = self.remote_refusal(&d).await {
@@ -1090,9 +1095,6 @@ impl<S: crate::Scope> Engine<S> {
         let Ok(expiring) = self.inner.store.open_offers_expiring(now + margin).await else { return };
         for o in expiring {
             // A desktop notification has no Stop to go dead (#72); it is taken away when it expires.
-            if o.channel == ChannelKind::Desktop {
-                continue;
-            }
             let live = matches!(
                 self.inner.store.countdown(&o.draft_id).await,
                 Ok(Some(c)) if matches!(c.state.as_str(), "awaiting" | "running" | "paused")

@@ -888,3 +888,123 @@ async fn presses_while_busy_are_told_to_wait() {
     told_has(&h, "Hangar: decided: Approved.").await;
     assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Sent, "decided once");
 }
+
+// ---- with send unless you stop it (#75) --------------------------------------------------------
+
+/// A home whose `log` action is carried out by a command and has a 30 minute countdown, on a clock the test moves.
+async fn countdown_home() -> H {
+    harness_with(
+        |r| {
+            write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n");
+            write(
+                r,
+                "actions.yaml",
+                "log:\n  name: Log\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  destination: [thread_id]\n  undo_secs: 3600\n  instructions: Reply.\n",
+            );
+            write(
+                r,
+                "automations/vote/automation.yaml",
+                "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\nsend_after:\n  log: { delay: 30m, contract: { targets: [\"example/lumen#7\"] } }\n",
+            );
+        },
+        hangar_engine::Clock::manual(),
+    )
+    .await
+}
+
+/// A draft with a countdown is offered on the desktop with Approve and Reject only. Nothing in the notification
+/// stops the countdown, so it neither names a delay nor starts one, and it is not replaced as it nears its expiry:
+/// it is taken away.
+#[tokio::test]
+async fn a_notification_never_carries_a_stop_starts_a_countdown_or_is_replaced_before_it_expires() {
+    use hangar_core::enums::{Closure, Policy, RunStatus, TriggerKind};
+    let h = countdown_home().await;
+    on(&h).await;
+    // A draft that already went to the same place, so the place is known.
+    let now = h.clock.now();
+    let run = hangar_core::model::Run {
+        id: hangar_core::model::new_id(),
+        automation_id: "vote".into(),
+        case_id: None,
+        trigger: TriggerKind::Manual,
+        title: "Earlier".into(),
+        status: RunStatus::Succeeded,
+        closure: Closure::Closed,
+        summary: None,
+        error: None,
+        inputs: json!({}),
+        event: None,
+        findings: vec![],
+        cost_usd: None,
+        agent: None,
+        model: None,
+        tokens: None,
+        steps: vec![],
+        deadline: None,
+        context: Default::default(),
+        created_at: now,
+        started_at: Some(now),
+        finished_at: Some(now),
+        kind: hangar_core::model::RunKind::Real,
+        eval: None,
+        stop: None,
+    };
+    h.e.store().save_run(run.clone()).await.expect("run");
+    let earlier = Draft {
+        id: hangar_core::model::new_id(),
+        run_id: run.id,
+        automation_id: "vote".into(),
+        action: "log".into(),
+        target: Some("example/lumen#7".into()),
+        subject: Some("Earlier".into()),
+        body: "earlier".into(),
+        rationale: None,
+        policy: Policy::Approve,
+        status: DraftStatus::Sent,
+        outcome: None,
+        created_at: now,
+        decided_at: Some(now),
+        send_at: None,
+        nothing_sent: false,
+        changed: vec![],
+        delivery: None,
+        shadow: false,
+    };
+    h.e.store().save_draft(earlier).await.expect("draft");
+
+    h.exec.push_json(
+        json!({ "summary": "s", "drafts": [{ "action": "log", "target": "example/lumen#7", "subject": "Digest", "body": "Digest ready" }] }),
+    );
+    let run =
+        h.e.start_run("vote", StartRun::manual(json!({ "rc": "1" }).as_object().cloned().unwrap_or_else(Map::new))).await.expect("starts");
+    until(|| offers(&h) == 1).await;
+    let d = h.e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0);
+    let (id, shown) = offer(&h, 0);
+
+    // Approve and Reject, and no Stop, nor a word about a delay.
+    assert!(!labels(&shown).contains(&"Stop"), "{:?}", labels(&shown));
+    assert!(key_of(&shown, "Approve").is_some() && key_of(&shown, "Reject").is_some());
+    let text = format!("{}\n{}", shown.summary, shown.body);
+    assert!(!text.contains("Stop") && !text.contains("30 min") && !text.contains("unless"), "{text}");
+
+    // A notification handed to the desktop is not a delivery that can be stopped: the countdown does not start,
+    // and a long wait sends nothing.
+    h.clock.advance(Duration::from_secs(31 * 60));
+    assert_eq!(h.e.pass_countdowns().await, 0);
+    let c = h.e.store().countdown(&d.id).await.expect("read");
+    assert!(c.as_ref().is_some_and(|c| c.delivered_via.is_none() && c.state == "awaiting"), "{c:?}");
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+
+    // As the offer nears its expiry it is not retired and replaced (that is a Stop's rule): it stays as it is, and
+    // is taken away once it expires.
+    h.clock.advance(Duration::from_secs(23 * 3600 + 20 * 60));
+    h.e.remote_upkeep().await;
+    let open = h.e.store().offers_for(&d.id).await.expect("offers");
+    assert!(open.iter().all(|o| !o.retiring), "{open:?}");
+    assert_eq!(offers(&h), 1, "no fresh notification");
+    assert!(h.notifier.closed.lock().expect("closed").is_empty());
+    h.clock.advance(Duration::from_secs(30 * 60));
+    h.e.remote_upkeep().await;
+    until(|| h.notifier.closed.lock().expect("closed").contains(&id)).await;
+    assert_eq!(offered(&h.e, &d.id).await, 0);
+}
