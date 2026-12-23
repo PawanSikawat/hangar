@@ -302,6 +302,7 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
         "temp-read",
         "tool-shell-hardlink",
         "tool-shell-existing-hardlink",
+        "session-bus",
     ]
     .into_iter()
     .map(check)
