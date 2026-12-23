@@ -63,11 +63,11 @@ function countdownCard({ bar = 0.2, left = "24 min", sendsAt = "14:30", since = 
       <div class="meter"><i style="width:${pct}%;background:${paused ? "var(--warn)" : "var(--text-2)"}"></i></div>
       ${grid(3, [
         kv(paused ? "Time left (kept)" : "Time left", left, paused ? paused : `sends at ${sendsAt}`),
-        kv("Counting since", since, `a notification reached you via ${via}`),
+        kv("Counting since", since, via === "the Inbox" ? "you opened it here" : `${via} showed it with Stop`),
         kv("It goes", "as Send does", "the same check as Approve, against exactly this text"),
       ])}
     </div>`,
-    note: html`The countdown runs only while you could have seen the draft: it starts when a notification was delivered, and does not run during quiet hours or away time. A change to the text, the recipients or the action ends it: the draft then waits for you.`,
+    note: html`The countdown runs only while you could have seen the draft with a way to stop it: it starts when you open the draft here, or when Slack or Telegram shows it with Stop. It does not run during quiet hours or away time. A change to the text, the recipients or the action ends it: the draft then waits for you.`,
   });
 }
 
@@ -112,12 +112,12 @@ const running = () => detail({
 
 const notStarted = () => detail({
   buttons: waitingButtons(), proposed: "3m",
-  banner: alert("The countdown has not started.", html`It starts when a notification reaches you: a message posted in Telegram or Slack, or a notification shown on This Mac. None has yet: Telegram is retrying, and This Mac is in quiet hours until 07:00. Until then this draft waits as any draft does. Approve or Reject it here at any time.`, "warn"),
+  banner: alert("The countdown has not started.", html`It starts when you open this draft here, or when Slack or Telegram shows it with a Stop button. A desktop notification starts nothing: Hangar cannot know it was seen. Until then this draft waits as any draft does. Approve or Reject it here at any time.`, "warn"),
   cards: card({ icon: "clock", title: "Countdown", aside: "not started", body: html`<div class="pad stack">${grid(3, [
-    kv("Will send after", "30 minutes", "of a delivered notification"),
-    kv("Delivered to", html`<span class="warn">nobody yet</span>`, "Telegram: retrying · This Mac: held by quiet hours"),
+    kv("Will send after", "30 minutes", "from when you open it or a chat shows it with Stop"),
+    kv("Shown with Stop", html`<span class="warn">not yet</span>`, "not opened here · no Telegram or Slack offer posted"),
     kv("It goes", "only if you do not stop it", "and every check still passes")])}</div>`,
-    note: "A message folded into a quiet-hours or away summary counts only when that summary is sent." }),
+    note: "Opening the draft during quiet hours or away time does not count; neither does a plain alert, a folded summary, a desktop notification, Teams or a webhook." }),
 });
 
 const pausedQuiet = () => detail({
@@ -129,7 +129,7 @@ const pausedQuiet = () => detail({
 const pausedAway = () => detail({
   pillText: "paused", tone: "warn", buttons: waitingButtons({ stop: true }), proposed: "1d",
   banner: alert("Paused while you are away, until Fri 18:00. 18 min left.", html`Away mode holds the countdown. When you are back (Fri 18:00, or Back now) it resumes with its 18 minutes and the draft is among what waits on the return list. Nothing sends while you are away.`, "warn"),
-  cards: countdownCard({ bar: 0.4, left: "18 min", sendsAt: "18 min after you are back", since: "Tue 14:00", via: "This Mac", paused: "resumes when you are back" }),
+  cards: countdownCard({ bar: 0.4, left: "18 min", sendsAt: "18 min after you are back", since: "Tue 14:00", via: "the Inbox", paused: "resumes when you are back" }),
 });
 
 const stopped = () => detail({
@@ -276,13 +276,13 @@ function chatPage() {
     ${bubble("Hangar", html`<b>Team note: 7 open PRs, 3 waiting on review</b>`, html`<span>To team@example.org · a new message · 7 open PRs on example/lumen, 3 waiting on review.</span>`, html`<span>Sends at 14:30 unless you stop it.</span>`, chatBtns("Stop", "Approve", "Reject"))}
     ${bubble("Hangar", html`<b>Team note: 7 open PRs, 3 waiting on review</b>`, html`<span>Stopped at 14:12. It waits for you in Hangar.</span>`)}
     ${bubble("Hangar", html`<b>Team note: 7 open PRs, 3 waiting on review</b>`, html`<span>Sent at 14:30: nobody stopped it. Undo in Hangar for the next 60 s.</span>`)}
-  </div>`, note: "Each button works once and only for the text shown; one that no longer matches says so. The countdown starts when this message was posted, not before." });
-  layout("canvas").detail(html`${head("Send unless you stop it in chat", ["Telegram and Slack"], "The offer message is the notification: the countdown starts once it was posted. A stopped or sent draft edits the message to say so, and its buttons stop working.")}
+  </div>`, note: "Each button works once and only for the text shown; one that no longer matches says so. The countdown starts when this message was posted, not before; a message that expires is replaced by a fresh one with a new Stop." });
+  layout("canvas").detail(html`${head("Send unless you stop it in chat", ["Telegram and Slack"], "The offer message names the delay and carries Stop: the countdown starts once it was posted. A stopped or sent draft edits the message to say so, and its buttons stop working.")}
     ${grid(2, [col("Telegram"), col("Slack")])}
     ${card({ icon: "bell", title: "This Mac", aside: "desktop notification", body: html`<div class="pad stack">
-      ${bubble("Hangar · This Mac", html`<b>Sends at 14:30 unless you stop it</b>`, html`<span>Team note: 7 open PRs, 3 waiting on review. Open Hangar to Stop or Approve.</span>`)}
+      ${bubble("Hangar · This Mac", html`<b>Approval needed: Weekly PR digest</b>`, html`<span>Team note draft. Open Hangar to read it; it counts down once you open it there.</span>`)}
       ${bubble("Hangar · Linux desktop, with Approve from notifications on (#72)", html`<b>Sends at 14:30 unless you stop it</b>`, html`<span>Team note: 7 open PRs, 3 waiting on review.</span>`, chatBtns("Stop", "Approve"))}
-    </div>`, note: "The countdown starts when the notification was shown, not before. A notification that could not be shown starts nothing." })}`);
+    </div>`, note: "A desktop notification starts nothing: Hangar can only hand it to the system. It starts when you open the draft in Hangar, or when Telegram or Slack shows it with Stop. (With #72, a notification that carries Stop may count too.)" })}`);
 }
 
 function frictionPage() {
