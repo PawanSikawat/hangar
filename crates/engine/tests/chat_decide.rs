@@ -2235,22 +2235,21 @@ async fn countdown_home() -> H {
 
 /// [`countdown_home`] with the entry's delay as given.
 async fn countdown_home_with(delay: &str) -> H {
+    harness_clock(|r| countdown_files(r, delay), hangar_engine::Clock::manual()).await
+}
+
+/// What a home needs for the `log` action to count down after `delay`.
+fn countdown_files(r: &Path, delay: &str) {
     let entry = format!(
         "name: Vote\ninputs: [{{ name: rc, required: true }}]\npermissions: {{ default: approve }}\nsend_after:\n  log: {{ delay: {delay}, contract: {{ targets: [\"example/lumen#7\"] }} }}\n"
     );
-    harness_clock(
-        move |r| {
-            write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n");
-            write(
-                r,
-                "actions.yaml",
-                "log:\n  name: Log\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  destination: [thread_id]\n  undo_secs: 3600\n  instructions: Reply.\n",
-            );
-            write(r, "automations/vote/automation.yaml", &entry);
-        },
-        hangar_engine::Clock::manual(),
-    )
-    .await
+    write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search]\n    write: [mcp__g__reply]\n");
+    write(
+        r,
+        "actions.yaml",
+        "log:\n  name: Log\n  type: agent\n  connector: gmail\n  send: mcp__g__reply\n  destination: [thread_id]\n  undo_secs: 3600\n  instructions: Reply.\n",
+    );
+    write(r, "automations/vote/automation.yaml", &entry);
 }
 
 /// A draft that already went to the same place, so the place is known.
@@ -2627,4 +2626,171 @@ async fn a_message_for_a_countdown_paused_for_want_of_a_stop_says_it_is_the_stop
     let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
     assert!(fresh.contains("This message is its Stop, so it counts again from now"), "{fresh}");
     assert!(!fresh.contains("resumes") && !fresh.contains("it is counting"), "{fresh}");
+}
+
+// ---- a countdown draft offered on Telegram and on the desktop at once (#72 with #75) ---------------
+
+/// The unique bus name of the stand-in notification service.
+const SERVICE: &str = ":1.50";
+
+/// A home with the countdown and a notification service that has buttons, every installed tool verified for them.
+async fn countdown_and_desktop_home() -> H {
+    let h = harness_clock(
+        |r| {
+            countdown_files(r, "30m");
+            // The only AI tool is the stand-in, so what Verify safety recorded for it is all that is asked.
+            write(r, "hangar.yaml", &common::desktop_yaml(r, false));
+        },
+        hangar_engine::Clock::manual(),
+    )
+    .await;
+    common::verified_claude(&h.e, Some(hangar_core::enums::CheckStatus::Pass)).await;
+    h.notifier.set_status(hangar_engine::notify::ActionsStatus::Available { owner: SERVICE.into() });
+    h.e.set_desktop_decide(true).await.expect("turned on");
+    h.e.spawn_chat();
+    h
+}
+
+/// The `n`th offer the notification service was given: its id and what it shows.
+fn shown(h: &H, n: usize) -> (u32, hangar_engine::notify::DesktopOffer) {
+    h.notifier.offers.lock().expect("offers").clone().remove(n)
+}
+
+fn shown_count(h: &H) -> usize {
+    h.notifier.offers.lock().expect("offers").len()
+}
+
+fn closed_on_desktop(h: &H, id: u32) -> bool {
+    h.notifier.closed.lock().expect("closed").contains(&id)
+}
+
+/// The open offers of a draft on a channel.
+async fn open_on(h: &H, draft: &str, channel: ChannelKind) -> Vec<hangar_store::Offer> {
+    h.e.store().offers_for(draft).await.expect("offers").into_iter().filter(|o| o.channel == channel && o.state == "open").collect()
+}
+
+async fn countdown_of(h: &H, id: &str) -> Option<hangar_store::Countdown> {
+    h.e.store().countdown(id).await.expect("read")
+}
+
+/// The desktop offer alone starts nothing. When Telegram offers the same kind of draft too, Telegram's offer (with its
+/// Stop) starts the countdown and is the Stop that is replaced before it expires; the desktop offer is not replaced, its
+/// expiry changes nothing about the countdown, and while it is open it does not stand in for a Telegram Stop that is gone
+/// (the Stop-token filter of `has_live_offer`; the channel check of `has_live_stop` is pinned by the test below).
+/// A decision made on the desktop takes the Telegram message away too.
+#[tokio::test]
+async fn a_desktop_offer_beside_telegram_starts_nothing_is_not_replaced_is_no_stop_and_a_decision_closes_both() {
+    use hangar_engine::notify::DesktopEvent;
+    let h = countdown_and_desktop_home().await;
+
+    // 1. Only the desktop offers: nothing starts, however long it waits.
+    let d1 = propose_log(&h, "Digest one").await;
+    until(|| shown_count(&h) == 1).await;
+    let (_, one) = shown(&h, 0);
+    assert!(!one.buttons.iter().any(|(_, l)| l == "Stop"), "{:?}", one.buttons);
+    h.clock.advance(Duration::from_secs(31 * 60));
+    assert_eq!(h.e.pass_countdowns().await, 0);
+    let c1 = countdown_of(&h, &d1.id).await;
+    assert!(c1.as_ref().is_some_and(|c| c.state == "awaiting" && c.delivered_via.is_none()), "{c1:?}");
+
+    // 2. Telegram joins: its offer, which names the delay and carries Stop, starts the countdown, and the record says
+    // it was Telegram that told the owner.
+    telegram_on(&h).await;
+    let d2 = propose_log(&h, "Digest two").await;
+    until(|| h.fake.calls("sendMessage").len() == 1 && shown_count(&h) == 2).await;
+    until_state(&h, &d2.id, "running").await;
+    assert_eq!(countdown_of(&h, &d2.id).await.and_then(|c| c.delivered_via).as_deref(), Some("telegram"));
+    let first = h.fake.calls("sendMessage").remove(0);
+    assert_eq!(tg_buttons(&first).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Stop", "Approve", "Reject"]);
+    let (two_id, two) = shown(&h, 1);
+    assert!(!two.buttons.iter().any(|(_, l)| l == "Stop"), "the notification has no Stop: {:?}", two.buttons);
+    let desktop_offer = open_on(&h, &d2.id, ChannelKind::Desktop).await;
+    assert_eq!(desktop_offer.len(), 1);
+    let desktop_row = desktop_offer[0].id.clone();
+
+    // 3. Near the end of the buttons' day only Telegram's Stop is replaced; the notification stays as it is.
+    h.clock.advance(Duration::from_secs(23 * 3600 + 55 * 60));
+    h.e.remote_upkeep().await;
+    until(|| h.fake.calls("sendMessage").len() == 2).await;
+    let fresh = h.fake.calls("sendMessage").remove(1);
+    assert_eq!(tg_buttons(&fresh).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Stop", "Approve", "Reject"]);
+    assert_eq!(shown_count(&h), 2, "no fresh notification");
+    let still = open_on(&h, &d2.id, ChannelKind::Desktop).await;
+    assert!(still.len() == 1 && still[0].id == desktop_row && !still[0].retiring, "{still:?}");
+    assert!(!closed_on_desktop(&h, two_id));
+    assert_eq!(countdown_of(&h, &d2.id).await.map(|c| c.state).as_deref(), Some("running"));
+
+    // 4. The notification expires, and the countdown, which stood on Telegram's fresh Stop, goes on as it was.
+    h.clock.advance(Duration::from_secs(10 * 60));
+    h.e.remote_upkeep().await;
+    until(|| closed_on_desktop(&h, two_id)).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 2, "no further replacement was needed");
+    assert_eq!(countdown_of(&h, &d2.id).await.map(|c| c.state).as_deref(), Some("running"));
+    assert_eq!(open_on(&h, &d2.id, ChannelKind::Telegram).await.len(), 1);
+
+    // Rejected on Telegram, so no running countdown is left behind for what follows.
+    tg_press(&h, 1, OWNER, OWNER, &tg_buttons(&fresh)[2].1);
+    status_is(&h.e, &d2.id, DraftStatus::Rejected).await;
+
+    // 5. The notification's offer has no Stop token, so it is not a Stop (`has_live_offer` counts only offers that have
+    // one): when Telegram's Stop is gone while the notification is still open, the countdown pauses for want of a Stop,
+    // as it would with no notification at all.
+    let d3 = propose_log(&h, "Digest three").await;
+    until(|| h.fake.calls("sendMessage").len() == 3 && shown_count(&h) == 3).await;
+    until_state(&h, &d3.id, "running").await;
+    let tg = open_on(&h, &d3.id, ChannelKind::Telegram).await;
+    assert_eq!(tg.len(), 1);
+    assert!(h.e.store().finish_offer(&tg[0].id).await.expect("finished"));
+    assert_eq!(open_on(&h, &d3.id, ChannelKind::Desktop).await.len(), 1, "the notification is open");
+    for _ in 0..2 {
+        h.e.pass_countdowns().await;
+    }
+    let c3 = countdown_of(&h, &d3.id).await.expect("row");
+    assert_eq!((c3.state.as_str(), c3.paused_for.as_deref()), ("paused", Some("stop_gone")), "{c3:?}");
+    assert_eq!(h.e.store().get_draft(&d3.id).await.expect("draft").status, DraftStatus::Pending);
+
+    // 6. Approved on the desktop: the notification is taken away and Telegram's message says it was decided.
+    let d4 = propose_log(&h, "Digest four").await;
+    until(|| h.fake.calls("sendMessage").len() == 4 && shown_count(&h) == 4).await;
+    let (four_id, four) = shown(&h, 3);
+    let approve = four.buttons.iter().find(|(_, l)| l == "Approve").map(|(k, _)| k.clone()).expect("approve");
+    h.notifier.emit(DesktopEvent::Action { id: four_id, key: approve, owner: SERVICE.into() });
+    until(|| closed_on_desktop(&h, four_id)).await;
+    for _ in 0..3000 {
+        if h.e.store().get_draft(&d4.id).await.expect("draft").status != DraftStatus::Pending {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_ne!(h.e.store().get_draft(&d4.id).await.expect("draft").status, DraftStatus::Pending);
+    assert_eq!(h.e.store().decided_via(&d4.id).await.expect("via"), Some(Via::Desktop));
+    until(|| h.fake.calls("editMessageText").iter().any(|c| c.body["message_id"].as_i64() == Some(4))).await;
+    assert!(open_on(&h, &d4.id, ChannelKind::Telegram).await.is_empty());
+    assert!(open_on(&h, &d4.id, ChannelKind::Desktop).await.is_empty());
+}
+
+/// A countdown whose delivery was a channel that carries no Stop (a desktop notification, #72; Teams or a webhook) is not
+/// one a chat's Stop has to keep alive: no offer is asked for. A delivery by a chat (Telegram, Slack) counts only while
+/// an offer of it that carries a Stop is open: with none, it pauses as `stop_gone`.
+#[tokio::test]
+async fn a_countdown_needs_a_live_stop_offer_only_when_a_chat_started_it() {
+    let h = countdown_home().await;
+    let without_a_stop = ["desktop", "teams", "webhook"];
+    for via in without_a_stop.into_iter().chain(["telegram", "slack"]) {
+        let d = propose_log(&h, &format!("Digest by {via}")).await;
+        let seen = h.e.draft_seen(&d).await;
+        h.e.note_delivered(&d.id, via, Some(&seen)).await;
+        until_state(&h, &d.id, "running").await;
+        for _ in 0..3 {
+            h.e.pass_countdowns().await;
+        }
+        let c = h.e.store().countdown(&d.id).await.expect("read").expect("row");
+        if without_a_stop.contains(&via) {
+            assert_eq!((c.state.as_str(), c.delivered_via.as_deref()), ("running", Some(via)), "{via}: {c:?}");
+        } else {
+            assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")), "{via}: {c:?}");
+        }
+        // Rejected, so the next draft does not supersede a live countdown.
+        h.e.reject_draft(&d.id, None).await.expect("rejected");
+    }
 }

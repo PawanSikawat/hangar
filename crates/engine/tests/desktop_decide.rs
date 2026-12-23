@@ -26,40 +26,12 @@ const SERVICE: &str = ":1.50";
 /// A fake Claude Code at `<home>/fake-claude` (the only tool installed: Codex and Antigravity point nowhere), and what
 /// `hangar.yaml` says about it.
 fn yaml(r: &Path, notifications: bool) -> String {
-    let bin = r.join("fake-claude");
-    common::tool_saying(&bin, "9.8.7 (Claude Code)", r#"{"loggedIn":true}"#);
-    format!(
-        "notifications: {notifications}\nclaude_binary: {}\nmin_free_disk_gb: 0\nagents:\n  codex: {{ binary: no-codex-here }}\n  antigravity: {{ binary: no-agy-here }}\n",
-        bin.display()
-    )
+    common::desktop_yaml(r, notifications)
 }
 
-/// What Verify safety recorded for the fake Claude Code on its current version: every line passed, and the session
-/// bus line as `bus` (none: the line was never run, as for a version verified before it existed).
+/// What Verify safety recorded for the fake Claude Code on its current version: see `common::verified_claude`.
 async fn verified(e: &Engine, bus: Option<CheckStatus>) {
-    let check = |id: &str, status| hangar_core::model::CheckResult {
-        id: id.into(),
-        category: "x".into(),
-        label: id.into(),
-        status,
-        detail: String::new(),
-        remedy: None,
-    };
-    let mut checks = vec![check("ran", CheckStatus::Pass)];
-    checks.extend(bus.map(|s| check(hangar_confine::probe::SESSION_BUS_CHECK, s)));
-    checks.push(hangar_engine::agents::standin_hard_link_check("refused"));
-    let v = hangar_engine::agents::Verification {
-        agent: Agent::Claude,
-        version: "9.8.7".into(),
-        probe: hangar_engine::agents::PROBE,
-        at: chrono::Utc::now(),
-        passed: !checks.iter().any(|c| c.status == CheckStatus::Fail),
-        checks,
-        tokens: None,
-        cost_usd: None,
-        started_by: Default::default(),
-    };
-    e.save_agent_verification(&v).await.expect("saved");
+    common::verified_claude(e, bus).await;
 }
 
 struct H {

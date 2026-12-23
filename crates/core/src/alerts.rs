@@ -376,6 +376,17 @@ impl ChannelKind {
     pub fn targets() -> impl Iterator<Item = ChannelKind> {
         Self::ALL.iter().copied().filter(|k| *k != ChannelKind::Desktop)
     }
+
+    /// Whether an offer made here carries a Stop that keeps a countdown (#75) alive: a chat that can answer a button
+    /// does (Telegram, Slack). The desktop notification (#72) carries Approve and Reject only, and Teams and webhooks
+    /// are plain alerts. Written without a wildcard on purpose: a channel added later does not compile until someone
+    /// decides whether it can carry a Stop.
+    pub fn carries_stop(self) -> bool {
+        match self {
+            ChannelKind::Telegram | ChannelKind::Slack => true,
+            ChannelKind::Teams | ChannelKind::Webhook | ChannelKind::Desktop => false,
+        }
+    }
 }
 
 /// A channel's secret, as stored in `state/` (never in a definition).
@@ -930,6 +941,17 @@ mod tests {
     use super::*;
 
     const BASE: &str = "http://127.0.0.1:7878";
+
+    /// Every kind is decided, and only the chats that answer a button carry a Stop.
+    #[test]
+    fn only_telegram_and_slack_carry_a_stop() {
+        let with: Vec<ChannelKind> = ChannelKind::ALL.iter().copied().filter(|k| k.carries_stop()).collect();
+        assert_eq!(with, [ChannelKind::Slack, ChannelKind::Telegram]);
+        for kind in [ChannelKind::Teams, ChannelKind::Webhook, ChannelKind::Desktop] {
+            assert!(!kind.carries_stop(), "{kind:?}");
+        }
+        assert_eq!(ChannelKind::ALL.len(), 5, "a new kind needs a decision in carries_stop, and a line here");
+    }
 
     #[test]
     fn outward_text_is_hangars_own_words() {

@@ -41,3 +41,42 @@ pub fn tool_saying(path: &Path, version: &str, other: &str) -> PathBuf {
 pub fn tool_printing(path: &Path, line: &str) -> PathBuf {
     stand_in(path, &json!({ "default": format!("{line}\n") }))
 }
+
+/// Record, for the fake Claude Code `desktop_yaml` installs, a Verify safety result on its current version: every line
+/// passed, and the session bus line as `bus` (none: never run, as for a version verified before it existed).
+pub async fn verified_claude(e: &hangar_engine::Engine, bus: Option<hangar_core::enums::CheckStatus>) {
+    let check = |id: &str, status| hangar_core::model::CheckResult {
+        id: id.into(),
+        category: "x".into(),
+        label: id.into(),
+        status,
+        detail: String::new(),
+        remedy: None,
+    };
+    let mut checks = vec![check("ran", hangar_core::enums::CheckStatus::Pass)];
+    checks.extend(bus.map(|s| check(hangar_confine::probe::SESSION_BUS_CHECK, s)));
+    checks.push(hangar_engine::agents::standin_hard_link_check("refused"));
+    let v = hangar_engine::agents::Verification {
+        agent: hangar_core::enums::Agent::Claude,
+        version: "9.8.7".into(),
+        probe: hangar_engine::agents::PROBE,
+        at: chrono::Utc::now(),
+        passed: !checks.iter().any(|c| c.status == hangar_core::enums::CheckStatus::Fail),
+        checks,
+        tokens: None,
+        cost_usd: None,
+        started_by: Default::default(),
+    };
+    e.save_agent_verification(&v).await.expect("saved");
+}
+
+/// `hangar.yaml` for a home whose only AI tool is the fake Claude Code at `<home>/fake-claude` (written here), with the
+/// notifications as given.
+pub fn desktop_yaml(r: &Path, notifications: bool) -> String {
+    let bin = r.join("fake-claude");
+    tool_saying(&bin, "9.8.7 (Claude Code)", r#"{"loggedIn":true}"#);
+    format!(
+        "notifications: {notifications}\nclaude_binary: {}\nmin_free_disk_gb: 0\nagents:\n  codex: {{ binary: no-codex-here }}\n  antigravity: {{ binary: no-agy-here }}\n",
+        bin.display()
+    )
+}

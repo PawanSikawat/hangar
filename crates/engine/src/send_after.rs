@@ -457,13 +457,15 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     /// Whether a Stop that was shown with the countdown can still be pressed: always for the Inbox (or a countdown not
-    /// started by a chat), and for a chat while an offer of it that its buttons can still answer is open.
+    /// started by a chat), and for a chat while an offer of it that its buttons can still answer is open. Which channels
+    /// carry a Stop is `ChannelKind::carries_stop`, decided for every kind there, so a delivery named for a channel that
+    /// carries none (a desktop notification, #72) is never read as a chat whose Stop must be kept alive.
     async fn has_live_stop(&self, row: &Countdown) -> bool {
         let chat = row
             .delivered_via
             .as_deref()
             .and_then(|v| v.parse::<hangar_core::alerts::ChannelKind>().ok())
-            .is_some_and(|c| hangar_core::remote::Via::of(c).is_some());
+            .is_some_and(hangar_core::alerts::ChannelKind::carries_stop);
         !chat || self.has_live_offer(&row.draft_id).await
     }
 
