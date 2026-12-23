@@ -345,6 +345,7 @@ impl Engine {
             title: Some(old.title.clone()),
             retry_of: Some(old.id.clone()),
             actor: "hangar".into(),
+            via: None,
             agent: None,
             model: None,
             context: RunContext {

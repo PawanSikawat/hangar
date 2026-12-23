@@ -10,7 +10,7 @@ import { dialog, toast } from "./page.js";
 const WHAT = {
   proposals: ["proposing rules", "rules from your edits and rules for steps", "You rejected the last two proposals here."],
   "action.contract": ["suggesting contract rules", "tighter contracts", "You turned down the last three contract suggestions here."],
-  "trigger.routine": ["suggesting a schedule", "a schedule for what you start by hand", "You turned down the last three schedules here."],
+  "trigger.routine": ["suggesting schedules", "schedule suggestions", "You turned down the last three schedules here."],
   "capabilities.connectors": ["suggesting lower connector levels", "lower connector levels", "You turned down the last three connector-level suggestions here."],
 };
 const what = (o) => WHAT[o.family] || [`suggesting ${o.family}`, o.family, "You turned these down several times in a row."];

@@ -2502,33 +2502,68 @@ await step("runs-over-soft", async () => {
   await shoot("runs-over-soft");
 });
 
-// A routine becomes a schedule (#77): the docs link check, started by hand at about nine on weekdays.
+// A routine becomes a schedule (#77): the docs link check and the example script, started by hand at about nine on
+// weekdays (the demo seeds the owner's own starts, made in the app).
+const routineOf = async (automation) => {
+  const x = (await api("GET", "/suggestions?status=pending")).find((y) => y.facet === "trigger.routine" && y.automation_id === automation);
+  if (!x) throw new Error(`no schedule is offered for ${automation}: the demo's routine starts were not counted`);
+  return x;
+};
+const toastHas = (text) => b.eval(`[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`);
 await step("automations-routine", async () => {
+  await routineOf("docs-links");
   await go("#/automations/docs-links");
   await b.until("document.getElementById('settings-card')", 8000);
-  await expect(() => b.eval("document.getElementById('settings-card').textContent.includes('Run it weekdays at 09:00') || /Run it weekdays at 0\\d:\\d\\d/.test(document.getElementById('settings-card').textContent)"), "the schedule offered, in words");
-  await expect(() => b.eval("document.getElementById('settings-card').textContent.includes('type: schedule') && document.getElementById('settings-card').textContent.includes('catch_up: skip')"), "the exact line it adds");
+  await expect(() => b.eval("document.getElementById('settings-card').textContent.includes('Run it weekdays at 09:00')"), "the schedule offered, in words, exactly");
+  await expect(() => b.eval("document.getElementById('settings-card').textContent.includes('trigger: { type: schedule, cron: \"0 9 * * 1-5\", catch_up: skip }')"), "the exact line it adds");
+  await expect(() => b.eval("document.getElementById('settings-card').textContent.includes('about 22 runs a month; its runs report no cost')"), "the runs a month, no cost claimed");
   await b.eval("document.getElementById('settings-card').scrollIntoView()");
   await shoot("automations-routine");
 });
 await step("inbox-suggestion-routine", async () => {
   const file = join(home, "automations/docs-links/automation.yaml");
   const before = readFileSync(file, "utf8");
-  const x = (await api("GET", "/suggestions?status=pending")).find((y) => y.facet === "trigger.routine");
+  const x = await routineOf("docs-links");
+  try {
+    await go(`#/inbox/${x.id}`);
+    await expect(() => b.eval("document.body.textContent.includes('Run Docs link check weekdays at 09:00') && document.body.textContent.includes('starts runs without you')"), "the schedule and the widening");
+    await expect(() => b.eval("document.body.textContent.includes('About 22 runs a month; its runs report no cost') && document.body.textContent.includes('No monthly budget applies.')"), "the cost line and the budget");
+    await expect(() => b.eval("/between \\d\\d:\\d\\d and \\d\\d:\\d\\d \\(local time\\)/.test(document.body.textContent)"), "the time window, in local time");
+    await shoot("inbox-suggestion-routine");
+    await b.click('[data-q="change"]');
+    await b.until("document.querySelector('.dialog')?.textContent.includes('This starts runs without you')", 8000);
+    await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('about 22 runs a month') && document.querySelector('.dialog').textContent.includes('local time')"), "the dialog's cost, and that times are local");
+    await shoot("inbox-suggestion-routine-confirm");
+    await b.click('.dialog [data-act="yes"]');
+    await expect(() => toastHas("Scheduled weekdays at 09:00"), "scheduled");
+    if (!readFileSync(file, "utf8").includes('trigger: { type: schedule, cron: "0 9 * * 1-5", catch_up: skip }')) throw new Error("the schedule line is in automation.yaml");
+    await go("#/automations/docs-links");
+    await b.until("document.querySelector('[data-undo]')", 8000);
+    await expect(() => b.eval("document.getElementById('settings-card').textContent.includes('replaces “started by hand”') && document.getElementById('settings-card').textContent.includes('next run')"), "the applied row, with when it runs next");
+    await shoot("automations-routine-applied");
+    await b.click("[data-undo]");
+    await expect(() => toastHas("is started by hand again"), "undone");
+    if (readFileSync(file, "utf8") !== before) throw new Error("undo puts the file back exactly");
+    await go(`#/inbox/${x.id}`);
+    await expect(() => b.eval("document.body.textContent.includes('Undone: it is started by hand again.')"), "the Inbox says so");
+  } finally {
+    // Whatever failed above, the file the walk shares with later steps is what the demo wrote.
+    if (readFileSync(file, "utf8") !== before) await api("POST", `/suggestions/${x.id}/undo`).catch(() => {});
+  }
+});
+await step("inbox-suggestion-routine-keep", async () => {
+  const file = join(home, "automations/example-script/automation.yaml");
+  const before = readFileSync(file, "utf8");
+  const x = await routineOf("example-script");
   await go(`#/inbox/${x.id}`);
-  await expect(() => b.eval("document.body.textContent.includes('Docs link check') && document.body.textContent.includes('starts runs without you') && document.body.textContent.includes('What it would cost')"), "the schedule, the widening and the cost");
-  await shoot("inbox-suggestion-routine");
-  await b.click('[data-q="change"]');
-  await b.until("document.querySelector('.dialog')?.textContent.includes('This starts runs without you')", 8000);
-  await shoot("inbox-suggestion-routine-confirm");
-  await b.click('.dialog [data-act="yes"]');
-  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Scheduled weekdays at'))"), "scheduled");
-  if (!/trigger: \{ type: schedule, cron: "\d+ 9 \* \* 1-5", catch_up: skip \}/.test(readFileSync(file, "utf8"))) throw new Error("the schedule line is in automation.yaml");
-  await go("#/automations/docs-links");
-  await b.until("document.querySelector('[data-undo]')", 8000);
-  await b.click("[data-undo]");
-  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('started by hand again'))"), "undone");
-  if (readFileSync(file, "utf8") !== before) throw new Error("undo puts the file back exactly");
+  await expect(() => b.eval("document.body.textContent.includes('Run Example script weekdays at 09:00')"), "the offer for the example script");
+  await b.click('[data-q="keep"]');
+  await expect(() => toastHas("Kept as is. Hangar will not suggest weekdays at 09:00"), "kept as is");
+  if (readFileSync(file, "utf8") !== before) throw new Error("Keep as is writes nothing");
+  await go(`#/inbox/${x.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Kept as is.')"), "the Inbox says so");
+  const again = (await api("GET", "/suggestions?status=pending")).some((y) => y.facet === "trigger.routine" && y.automation_id === "example-script");
+  if (again) throw new Error("a kept-as-is offer comes back");
 });
 
 // Alerts (#26): the history the demo raised, and a channel set up, tested,

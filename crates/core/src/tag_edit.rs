@@ -77,9 +77,14 @@ pub fn set_top_entry(src: &str, key: &str, entry: Option<&str>, after: &[&str]) 
     } else if !new_lines.is_empty() {
         let anchor = after.iter().find_map(|k| lines.iter().position(|l| is_top_key(l, k)));
         let at = anchor.map_or(lines.len(), |i| {
+            // After the whole entry: a blank line inside a block sequence does not end it, but blank lines at
+            // its end are not part of it.
             let mut j = i + 1;
-            while j < lines.len() && (lines[j].starts_with(' ') || lines[j].starts_with('\t') || lines[j].starts_with('-')) {
+            while j < lines.len() && is_continuation(&lines[j]) {
                 j += 1;
+            }
+            while j > i + 1 && lines[j - 1].trim().is_empty() {
+                j -= 1;
             }
             j
         });
@@ -545,6 +550,16 @@ mod tests {
         assert_eq!(top_entry(block, "trigger").as_deref(), Some("trigger:\n  type: manual\n  # why"));
         assert_eq!(top_entry("name: a\n", "trigger"), None);
         assert_eq!(top_entry("trigger: x", "trigger").as_deref(), Some("trigger: x"));
+        // A new entry goes after the whole of the entry it follows, a blank line inside its sequence included.
+        let seq = "name: a\ntags:\n  - a\n\n  - b\n\nother: 1\n";
+        assert_eq!(
+            set_top_entry(seq, "trigger", Some("trigger: { type: manual }"), &["tags"]),
+            "name: a\ntags:\n  - a\n\n  - b\ntrigger: { type: manual }\n\nother: 1\n"
+        );
+        assert_eq!(
+            set_top_entry("tags:\n  - a\n\n  - b", "trigger", Some("trigger: { type: manual }"), &["tags"]),
+            "tags:\n  - a\n\n  - b\ntrigger: { type: manual }"
+        );
         // A replaced entry goes back byte for byte, present or absent.
         for src in [flow, block, "name: a\ndescription: d\ntags: [x]\n"] {
             let old = top_entry(src, "trigger");

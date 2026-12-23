@@ -771,6 +771,11 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE proposals ADD COLUMN worse_told_at TEXT;
     UPDATE proposals SET worse_told_at = (SELECT min(at) FROM audit WHERE action = 'rule.worse' AND subject = 'proposal:' || proposals.id);
     "#,
+    // 50: Routines become schedules (#77). The automations that finished a run just before the owner's starts are found
+    // by one range over `finished_at`; before this index that was a scan of every run.
+    r#"
+    CREATE INDEX runs_by_finished ON runs (finished_at) WHERE finished_at IS NOT NULL;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -798,6 +803,10 @@ mod tests {
             ("SELECT action FROM drafts WHERE automation_id = 'a' AND created_at >= '2026'", "drafts_by_automation"),
             ("SELECT subject FROM audit WHERE action IN ('run.tripped', 'run.flagged') AND at >= '2026'", "audit_by_action"),
             ("SELECT id FROM audit WHERE action >= 'definition.' AND action < 'definition/' ORDER BY at DESC", "audit_by_action"),
+            (
+                "SELECT automation_id, finished_at FROM runs WHERE kind = 'real' AND automation_id <> 'a' AND finished_at >= '2026' AND finished_at <= '2027'",
+                "runs_by_finished",
+            ),
         ] {
             let plan: Vec<String> = c
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))

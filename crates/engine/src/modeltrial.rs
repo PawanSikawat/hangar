@@ -408,6 +408,7 @@ impl Engine {
             title: Some(real.title.clone()),
             retry_of: None,
             actor: "hangar".into(),
+            via: None,
             agent: None,
             model: Some(TO.into()),
             context: RunContext { history_before: Some(real.created_at), ..RunContext::default() },

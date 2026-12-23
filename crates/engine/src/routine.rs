@@ -5,7 +5,9 @@
 //! - no model is involved: the evidence is run records, read by
 //!   `hangar_core::routine::judge`;
 //! - only the owner's own starts count: real runs of the manual trigger that
-//!   Hangar audited as the owner's (`Store::manual_starts`), started with the
+//!   Hangar audited as the owner's, made in the app (`via: ui` in the
+//!   `run.queued` entry: `hangar run` says `cli`, so a crontab line never
+//!   counts; `Store::manual_starts`), started with the
 //!   inputs and the AI tool a scheduled run would have. Re-runs, retries,
 //!   evals, twins, tries, event, follow-up, scheduled and automatic runs are
 //!   never counted;
@@ -15,8 +17,8 @@
 //!   shown) and goes through the same atomic edit-reload-undo path as every
 //!   other definition change, with an audit entry and an exact Undo;
 //! - left out: event automations, automations that already have a schedule,
-//!   held or paused ones, and ones a scheduled run could not start (an input
-//!   that is required and has no default).
+//!   disabled, held or paused ones, and ones a scheduled run could not start
+//!   (an input that is required and has no default).
 
 use chrono::{Duration, Local};
 use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
@@ -28,6 +30,7 @@ use hangar_core::spec::automation::{AutomationSpec, TriggerSpec};
 use hangar_core::tag_edit::{set_top_entry, top_entry};
 use hangar_core::tune::{Suggestion, SuggestionStatus};
 use serde_json::json;
+use std::collections::BTreeMap;
 
 use crate::{Engine, EngineError, Result};
 
@@ -102,6 +105,14 @@ fn plain(r: &Run) -> bool {
         && c.auto_retry.is_none()
 }
 
+/// A turned-down offer keeps the automation quiet this long, whatever the schedule would be then.
+const QUIET_DAYS: i64 = 60;
+
+/// Whether an automation could be started by a schedule: no required input without a default.
+fn schedulable(a: &hangar_core::registry::Automation) -> bool {
+    crate::runner::resolve_inputs(&a.spec.inputs, serde_json::Map::new()).is_ok()
+}
+
 impl<S: crate::Scope> Engine<S> {
     /// Offer a schedule to an automation the owner starts by hand at about the same time on most days.
     pub async fn suggest_routine(&self, automation_id: &str) -> Result<Option<Suggestion>> {
@@ -110,7 +121,7 @@ impl<S: crate::Scope> Engine<S> {
         }
         let reg = self.registry();
         let Some(a) = reg.automations.get(automation_id) else { return Ok(None) };
-        if !matches!(a.spec.trigger, TriggerSpec::Manual) {
+        if !a.spec.enabled || !matches!(a.spec.trigger, TriggerSpec::Manual) {
             return Ok(None);
         }
         let state = self.inner.store.trigger_state(automation_id).await?;
@@ -121,9 +132,22 @@ impl<S: crate::Scope> Engine<S> {
         let Ok(defaults) = crate::runner::resolve_inputs(&a.spec.inputs, serde_json::Map::new()) else { return Ok(None) };
         let declared = reg.settings.complete(&reg.executor_of(&a.spec));
         let past = self.inner.store.suggestions(Some(automation_id), &[]).await?;
-        let open = |s: &Suggestion| matches!(s.status, SuggestionStatus::Pending | SuggestionStatus::Applying);
-        let refused = |s: &Suggestion| matches!(s.status, SuggestionStatus::Dismissed | SuggestionStatus::Undone);
         let now = self.now();
+        // One open at a time; and a turned-down offer (kept as is, or undone) keeps it quiet for good measure, whatever
+        // the schedule would be then: a cron that shifted by a quarter of an hour is the same offer.
+        let quiet = |s: &Suggestion| {
+            s.facet == TRIGGER_ROUTINE.id
+                && match s.status {
+                    SuggestionStatus::Pending | SuggestionStatus::Applying => true,
+                    SuggestionStatus::Dismissed | SuggestionStatus::Undone => {
+                        s.decided_at.is_none_or(|d| now - d < Duration::days(QUIET_DAYS))
+                    }
+                    _ => false,
+                }
+        };
+        if past.iter().any(quiet) {
+            return Ok(None);
+        }
         let since = now - Duration::days(core::WINDOW_DAYS);
         let starts: Vec<Start> = self
             .inner
@@ -141,9 +165,6 @@ impl<S: crate::Scope> Engine<S> {
             .collect();
         let Some(routine) = core::judge(&starts, now, |t| t.with_timezone(&Local).naive_local()) else { return Ok(None) };
         let to = core::trigger_entry(&routine.cron);
-        if past.iter().any(|s| s.facet == TRIGGER_ROUTINE.id && (open(s) || (refused(s) && s.to == to))) {
-            return Ok(None);
-        }
         // Only what Change can write, exactly as it will write it.
         let path = a.dir.join(layout::AUTOMATION_FILE);
         let rel = self.layout().relative(&path);
@@ -153,13 +174,14 @@ impl<S: crate::Scope> Engine<S> {
         if widening_check(&text, &edited, &rel).is_err() {
             return Ok(None);
         }
+        // Every finished real run that reported a cost: a failed or cancelled run costs money too.
         let costs: Vec<f64> = self
             .inner
             .store
             .run_yields(automation_id, since)
             .await?
             .iter()
-            .filter(|y| y.run.status == hangar_core::enums::RunStatus::Succeeded)
+            .filter(|y| y.run.status.is_terminal())
             .filter_map(|y| y.run.cost_usd)
             .collect();
         let s = Suggestion {
@@ -172,7 +194,7 @@ impl<S: crate::Scope> Engine<S> {
             evidence: routine.runs.clone(),
             days: routine.days,
             // What the schedule would cost a month, from the recent runs; not what the starts cost.
-            cost_usd: core::monthly_cost(&costs, routine.weekdays),
+            cost_usd: core::monthly_cost(&costs, routine.dow.len()),
             status: SuggestionStatus::Pending,
             reason: None,
             created_at: now,
@@ -203,37 +225,79 @@ impl<S: crate::Scope> Engine<S> {
         Ok(Some(s))
     }
 
-    /// What the card shows beyond the suggestion: runs and cost a month, the cap, and a run it usually follows.
+    /// What the card shows beyond the suggestion. Only a pending offer is looked into (the runs just before the starts,
+    /// the cap); an applied one carries just when it runs next; the rest carry nothing.
     pub(crate) async fn routine_facts(&self, s: &Suggestion) -> Option<core::Facts> {
-        let cron = core::cron_of_entry(&s.to)?;
-        let weekdays = cron.ends_with("1-5");
-        let reg = self.registry();
-        let mut before = Vec::new();
-        for id in &s.evidence {
-            let Ok(run) = self.inner.store.get_run(id).await else { continue };
-            let from = run.created_at - Duration::minutes(core::CHAIN_MINUTES);
-            before.push(self.inner.store.finished_between(&s.automation_id, from, run.created_at).await.unwrap_or_default());
+        if !matches!(s.status, SuggestionStatus::Pending | SuggestionStatus::Applied) {
+            return None;
         }
-        let after = core::chained(&before, before.len()).and_then(|(id, starts)| {
-            let name = reg.automations.get(&id)?.spec.name.clone();
-            Some(core::After { automation_id: id, name, starts, of: before.len() })
-        });
+        let cron = core::cron_of_entry(&s.to)?;
+        let days = core::dow_set(cron.split_whitespace().nth(4)?)?.len();
+        let next_run = crate::triggers::next_fire(cron, self.now());
+        let per_month = core::runs_per_month(days);
+        if s.status == SuggestionStatus::Applied {
+            return Some(core::Facts { per_month, cost_usd: s.cost_usd, cap_usd: None, cap_in: None, next_run, after: None });
+        }
+        let cap = self.monthly_cap(&s.automation_id);
         Some(core::Facts {
-            per_month: (core::runs_per_month(weekdays) * 10.0).round() / 10.0,
+            per_month,
             cost_usd: s.cost_usd,
-            cap_usd: self.monthly_cap(&s.automation_id),
-            after,
+            cap_usd: cap.map(|c| c.0),
+            cap_in: cap.map(|c| c.1.to_string()),
+            next_run,
+            after: self.routine_after(s).await,
         })
+    }
+
+    /// "You usually start it right after A finishes": information only. One query over the span of the evidence;
+    /// an automation that finishes runs all the time is no predecessor (it is before every start by chance).
+    async fn routine_after(&self, s: &Suggestion) -> Option<core::After> {
+        let mut starts = Vec::new();
+        for id in &s.evidence {
+            if let Ok(run) = self.inner.store.get_run(id).await {
+                starts.push(run.created_at);
+            }
+        }
+        let (first, last) = (starts.iter().min()?, starts.iter().max()?);
+        let span = Duration::minutes(core::CHAIN_MINUTES);
+        let finished = self.inner.store.finished_in(&s.automation_id, *first - span, *last).await.ok()?;
+        let reg = self.registry();
+        let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
+        for (id, _) in &finished {
+            *totals.entry(id.as_str()).or_default() += 1;
+        }
+        let by_clock = |id: &str| reg.automations.get(id).is_some_and(|a| matches!(a.spec.trigger, TriggerSpec::Schedule { .. }));
+        let before: Vec<Vec<String>> = starts
+            .iter()
+            .map(|at| {
+                finished
+                    .iter()
+                    .filter(|(id, t)| {
+                        *t <= *at && *t >= *at - span && core::plausible_predecessor(totals[id.as_str()], starts.len(), by_clock(id))
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .collect();
+        let (id, n) = core::chained(&before, starts.len())?;
+        let name = reg.automations.get(&id)?.spec.name.clone();
+        Some(core::After { automation_id: id, name, starts: n, of: starts.len() })
     }
 
     /// Why a pending routine no longer holds, if it does not.
     pub(crate) async fn routine_no_longer(&self, s: &Suggestion) -> Option<String> {
         let reg = self.registry();
         let Some(a) = reg.automations.get(&s.automation_id) else { return Some("the automation is gone".into()) };
+        if !a.spec.enabled {
+            return Some("it is disabled".into());
+        }
         match &a.spec.trigger {
             TriggerSpec::Manual => {}
             TriggerSpec::Schedule { .. } => return Some("it runs on a schedule now".into()),
             TriggerSpec::Event { .. } => return Some("it starts on events now".into()),
+        }
+        if !schedulable(a) {
+            return Some("it has an input a schedule could not give".into());
         }
         // Fail closed: what cannot be checked again is no longer suggested.
         match self.inner.store.trigger_state(&s.automation_id).await {
@@ -242,5 +306,48 @@ impl<S: crate::Scope> Engine<S> {
             Ok(_) => None,
             Err(e) => Some(format!("it could not be checked again ({e})")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TO: &str = "trigger: { type: schedule, cron: \"0 9 * * 1-5\", catch_up: skip }";
+
+    #[test]
+    fn a_file_that_is_not_one_plain_manual_automation_is_refused_never_rewritten() {
+        // Several documents in one file do not load as an automation, so nothing is written.
+        let multi = "name: a\ntrigger: { type: manual }\n---\nname: b\ntrigger: { type: manual }\n";
+        assert!(matches!(rewrite(multi, "trigger: { type: manual }", TO, "x.yaml"), Err(EngineError::Conflict(_))));
+        // A tab-indented line is not YAML Hangar can load, so the file is refused, not guessed at.
+        let tabbed = "name: a\ntrigger: { type: manual }\n\t# note\n";
+        assert!(matches!(rewrite(tabbed, "trigger: { type: manual }\n\t# note", TO, "x.yaml"), Err(EngineError::Conflict(_))));
+        // A schedule, or an entry that is not as shown, is refused.
+        assert!(matches!(
+            rewrite("name: a\ntrigger: { type: manual }\n", "trigger: { type: manual }  # x", TO, "x"),
+            Err(EngineError::Conflict(_))
+        ));
+        let scheduled = "name: a\ntrigger: { type: schedule, cron: \"0 7 * * *\" }\n";
+        assert!(matches!(rewrite(scheduled, "trigger: { type: schedule, cron: \"0 7 * * *\" }", TO, "x"), Err(EngineError::Conflict(_))));
+        // Only a schedule line Hangar wrote goes forward, and only that line goes back.
+        assert!(matches!(
+            rewrite("name: a\ntrigger: { type: manual }\n", "trigger: { type: manual }", "trigger: { type: event }", "x"),
+            Err(EngineError::Invalid(_))
+        ));
+        let back = rewrite(&format!("name: a\n{TO}\n"), TO, "", "x").expect("a schedule Hangar wrote goes back, to no line at all");
+        assert_eq!(back, "name: a\n");
+    }
+
+    #[test]
+    fn a_change_to_anything_but_the_trigger_is_refused() {
+        let old = "name: a\ntrigger: { type: manual }\ntags: [x]\n";
+        assert!(widening_check(old, &format!("name: a\n{TO}\ntags: [x]\n"), "x").is_ok());
+        assert!(matches!(widening_check(old, &format!("name: a\n{TO}\ntags: [x, y]\n"), "x"), Err(EngineError::Invalid(_))));
+        assert!(
+            matches!(widening_check(old, "name: a\ntrigger: { type: manual }\ntimeout_secs: 99\n", "x"), Err(EngineError::Invalid(_))),
+            "a widening elsewhere"
+        );
+        assert!(matches!(widening_check(old, "not: [valid", "x"), Err(EngineError::Invalid(_))));
     }
 }

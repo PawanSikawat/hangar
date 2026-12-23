@@ -789,7 +789,7 @@ async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> 
     let engine = Engine::builder(&home).watch_disk(true).build()?;
     engine.record_children();
     let inputs: Map<String, Value> = inputs.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
-    let run = engine.start_run(automation, StartRun::manual(inputs)).await?;
+    let run = engine.start_run(automation, StartRun { via: Some("cli"), ..StartRun::manual(inputs) }).await?;
     println!("Run {} started: {}", run.id, run.title);
     // Ctrl+C or SIGTERM stops the run and its tool, as it does under `serve` (#40 Y4-F03): the
     // tool is in its own process group, so the terminal's signal reaches only this process.

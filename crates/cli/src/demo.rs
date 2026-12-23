@@ -274,7 +274,7 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
     quiet_threads(engine).await?;
     review_costs(engine).await?;
     // A routine (#77): the docs link check, started by hand at about nine on eleven weekdays.
-    routine(engine).await?;
+    routines(engine).await?;
 
     // The digest's week notes you approved ten times without a change (#44):
     // Hangar offers to let them send on their own.
@@ -708,45 +708,48 @@ async fn ci_watch(engine: &Engine) -> Result<()> {
     Ok(())
 }
 
-/// Three earlier reviews, as records (they happened before the demo began),
-/// each over the review's soft cost limit on a different day (#25): with
-/// today's storage review that is a soft limit passed again and again, so
-/// Health warns and a new soft limit is suggested.
-/// The owner's own manual starts of the docs link check, as records (they happened before the demo began):
-/// eleven weekdays in the last three weeks at about ten past nine, so Hangar suggests a schedule (#77).
-async fn routine(engine: &Engine) -> Result<()> {
+/// The owner's own manual starts of two automations, as records (they happened before the demo began): weekdays in the
+/// last three weeks at about nine, made in the app, so Hangar suggests a schedule for each (#77). The docs link check
+/// runs on Antigravity, the example script is a command.
+async fn routines(engine: &Engine) -> Result<()> {
+    routine(engine, "docs-links", "Docs link check", Some(Agent::Antigravity), json!({}), 11).await?;
+    routine(engine, "example-script", "Example script", None, json!({ "topic": "hangar" }), 10).await?;
+    Ok(())
+}
+
+async fn routine(engine: &Engine, id: &str, title: &str, agent: Option<Agent>, inputs: Value, count: usize) -> Result<()> {
     use chrono::{Datelike as _, Local, TimeZone as _};
     use hangar_core::enums::{Closure, TriggerKind};
     let today = Local::now().date_naive();
     let mut made = 0;
-    for ago in 1..=21 {
+    for ago in 1..=20 {
         let day = today - chrono::Duration::days(ago);
-        if made == 11 {
+        if made == count {
             break;
         }
         if matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
             continue;
         }
         made += 1;
-        let Some(at) = Local.from_local_datetime(&day.and_hms_opt(9, 5 + (made % 4) * 3, 0).unwrap_or_default()).earliest() else {
+        let Some(at) = Local.from_local_datetime(&day.and_hms_opt(9, 5 + (made % 4) as u32 * 3, 0).unwrap_or_default()).earliest() else {
             continue;
         };
         let at = at.with_timezone(&chrono::Utc);
         let run = hangar_core::model::Run {
             id: hangar_core::model::new_id(),
-            automation_id: "docs-links".into(),
+            automation_id: id.into(),
             case_id: None,
             trigger: TriggerKind::Manual,
-            title: "Docs link check".into(),
+            title: title.into(),
             status: RunStatus::Succeeded,
             closure: Closure::Closed,
             summary: None,
             error: None,
-            inputs: json!({}),
+            inputs: inputs.clone(),
             event: None,
             findings: vec![],
             cost_usd: None,
-            agent: Some(Agent::Antigravity),
+            agent,
             model: None,
             tokens: None,
             steps: vec![],
@@ -759,15 +762,22 @@ async fn routine(engine: &Engine) -> Result<()> {
             eval: None,
             stop: None,
         };
-        let id = run.id.clone();
+        let run_id = run.id.clone();
         engine.store().save_run(run).await?;
-        // The audit entry the Run button writes: the mark of the owner's own start.
-        engine.store().audit(hangar_core::model::AuditEntry::new("me", "run.queued", format!("run:{id}"), json!({}))).await?;
+        // The audit entry the Run button writes: the mark of the owner's own start, made in the app.
+        engine
+            .store()
+            .audit(hangar_core::model::AuditEntry::new("me", "run.queued", format!("run:{run_id}"), json!({ "via": "ui" })))
+            .await?;
     }
-    engine.suggest_routine("docs-links").await?;
+    engine.suggest_routine(id).await?;
     Ok(())
 }
 
+/// Three earlier reviews, as records (they happened before the demo began),
+/// each over the review's soft cost limit on a different day (#25): with
+/// today's storage review that is a soft limit passed again and again, so
+/// Health warns and a new soft limit is suggested.
 async fn review_costs(engine: &Engine) -> Result<()> {
     use hangar_core::enums::{Closure, TriggerKind};
     let now = chrono::Utc::now();

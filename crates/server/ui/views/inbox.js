@@ -23,7 +23,7 @@ import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } fr
 import { when, chatName } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
 import { hm, cdLeft, cdWords, nextPoll, HOLD, HOLD_END, wantsPing, seenState, seenStep, askOnce, cdResumeSends, cdPausedLine } from "../countdown.js";
-import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, isRoutine, routineLines, routineCost, routineCap, routineAfter, actionOf } from "../suggest.js";
+import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, isRoutine, routineLines, routineCost, routinePerRun, routineBudget, routineCap, routineAfter, timeSpan, actionOf } from "../suggest.js";
 
 // ---- send unless you stop it (#75) ----------------------------------------------------------
 const VIA = { inbox: "the Inbox", telegram: "Telegram", slack: "Slack" };
@@ -243,7 +243,7 @@ export async function renderInbox(host, params) {
       runRing("queued"),
       html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isRoutine(x) ? `Run ${x.name} ${x.to_words}` : isSendAfter(x) ? `Send ${x.send_after.action_name} drafts from ${x.name} after ${x.send_after.delay} unless you stop them?` : isAutopilot(x) ? `Let ${x.autopilot.action_name} drafts from ${x.name} send on their own?` : isLimit(x) ? `Raise ${x.name}'s soft ${x.facet.split(".")[1]} limit` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
       ago(x.created_at),
-      meta([html`<span class="info">${isSendAfter(x) ? "send unless you stop it" : isAutopilot(x) ? "earned autopilot" : isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isSendAfter(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days` : isAutopilot(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days · last on ${day(x.autopilot?.last)}` : isLimit(x) ? `${x.runs} measured runs over it` : isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isRoutine(x) ? `from your own starts on ${x.days} days` : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
+      meta([html`<span class="info">${isSendAfter(x) ? "send unless you stop it" : isAutopilot(x) ? "earned autopilot" : isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isSendAfter(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days` : isAutopilot(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days · last on ${day(x.autopilot?.last)}` : isLimit(x) ? `${x.runs} measured runs over it` : isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isRoutine(x) ? `from ${x.runs} of your own starts` : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
       { on: x.id === p.id, id: x.id },
     )), ...groups.map((g) => row(
       runRing("queued"),
@@ -610,15 +610,16 @@ export async function renderInbox(host, params) {
       ${x.status === "applied" ? alert(`Changed: it now runs ${x.to_words}.`, html`Undo it from ${lnk("the automation's Learning card", `#/automations/${x.automation_id}`)} while the file still says so; the line that was there goes back exactly.`, "ok") : ""}
       ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
       ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not suggest ${x.to_words} for ${x.name} again.`) : ""}
+      ${x.status === "undone" ? alert("Undone: it is started by hand again.", "The line that was there is back exactly. Hangar will not suggest this schedule again.") : ""}
       ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
         body: html`<div class="pad">${diff(routineLines(x))}</div>`,
         note: html`Only <span class="mono">trigger:</span> changes, when you click Change. A schedule starts runs without you, so Hangar checks the parsed file before and after, and Undo puts back exactly what was there. <span class="mono">catch_up: skip</span>: a run missed while Hangar was off is not made up. Times are your local time, as for every schedule.` })}
-      ${alert("Why:", `You started it by hand on ${x.days} different days in the last 3 weeks, at about the same time (within an hour), on most of the days it would run. Only your own starts count: not re-runs, retries, evals, event or scheduled runs, and not a start made with other inputs or another AI tool than a schedule would use.`)}
-      ${alert("What it would cost:", `${routineCost(x)[0].toUpperCase()}${routineCost(x).slice(1)}${x.routine?.cost_usd != null ? " (from its recent runs)" : ""}.${cap ? ` ${cap}` : x.routine?.cap_usd == null ? " It has no monthly budget; the home's cap still applies." : ""}`, cap ? "warn" : "info")}
+      ${alert("Why:", `You started it by hand on ${x.days} different days in the last 3 weeks${runs.length ? `, between ${timeSpan(runs.map((r) => r.created_at))} (local time)` : ""}, on most of the days it would run. Only your own starts count, made in the app: not re-runs, retries, evals, event or scheduled runs, nor \`hangar run\`, and not a start made with other inputs or another AI tool than a schedule would use.`)}
+      ${x.routine ? alert("What it would cost:", `${routineCost(x)[0].toUpperCase()}${routineCost(x).slice(1)}${routinePerRun(x) != null ? ` (from its recent runs, $${routinePerRun(x).toFixed(2)} a run)` : ""}. ${cap || routineBudget(x)}`, cap ? "warn" : "info") : ""}
       ${after ? alert("A pattern:", after, "info") : ""}
       ${card({ icon: "runs", title: "Your starts", tag: x.runs,
-        body: runs.length ? tbl(["When", "Run", "Cost"], [...runs.map((r) => [ago(r.created_at), lnk(r.title, `#/runs/${r.id}`), r.cost_usd != null ? `$${r.cost_usd.toFixed(2)}` : html`<span class="muted">not reported</span>`]), ...(x.runs > runs.length ? [["", html`<span class="muted">and ${x.runs - runs.length} more</span>`, ""]] : [])]) : html`<div class="empty-line">Its runs are no longer kept.</div>`,
-        note: "Counted: runs you started yourself (the Run button or hangar run) in the last 3 weeks, the newest on each day." })}`);
+        body: runs.length ? tbl(["When", "Run", "Cost"], [...runs.map((r) => [html`${ago(r.created_at, " ago")} <span class="muted">${timeSpan([r.created_at]).split(" and ")[0]}</span>`, lnk(r.title, `#/runs/${r.id}`), r.cost_usd != null ? `$${r.cost_usd.toFixed(2)}` : html`<span class="muted">not reported</span>`]), ...(x.runs > runs.length ? [["", html`<span class="muted">and ${x.runs - runs.length} more</span>`, ""]] : [])]) : html`<div class="empty-line">Its runs are no longer kept.</div>`,
+        note: "Counted: runs you started yourself in the app (the Run button) in the last 3 weeks, the newest on each day." })}`);
     if (!pending) return;
     bindSetting(x);
   }

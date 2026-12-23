@@ -171,8 +171,8 @@ impl Store {
     }
 
     /// The owner's own manual starts of an automation since `since`, newest first (#77): real runs of the
-    /// `manual` trigger with no case and no event whose creation Hangar audited as the owner's (`run.queued` by
-    /// `me`, which only the app's Run button and `hangar run` write). A re-run, a retry (trigger `retry`), an eval,
+    /// `manual` trigger with no case and no event whose creation Hangar audited as the owner's, made in the app (`run.queued` by
+    /// `me` with `via: ui`, which only the app's Run button writes: `hangar run` says `cli`, so a crontab line never counts). A re-run, a retry (trigger `retry`), an eval,
     /// a twin, a try of a draft, a scheduled, event or automatic run is never among them.
     pub async fn manual_starts(&self, automation_id: &str, since: DateTime<Utc>) -> Result<Vec<Run>> {
         let a = automation_id.to_string();
@@ -180,7 +180,8 @@ impl Store {
             let mut q = c.prepare(&format!(
                 "SELECT {} FROM runs WHERE automation_id = ?1 AND kind = 'real' AND trigger = 'manual'
                    AND case_id IS NULL AND event IS NULL AND created_at >= ?2
-                   AND EXISTS (SELECT 1 FROM audit a WHERE a.subject = 'run:' || runs.id AND a.action = 'run.queued' AND a.actor = 'me')
+                   AND EXISTS (SELECT 1 FROM audit a WHERE a.subject = 'run:' || runs.id AND a.action = 'run.queued' AND a.actor = 'me'
+                        AND json_extract(a.detail, '$.via') = 'ui')
                  ORDER BY created_at DESC, id DESC",
                 crate::runs::COLUMNS
             ))?;
@@ -190,15 +191,16 @@ impl Store {
         .await
     }
 
-    /// The automations other than `automation_id` with a real run that finished in `[from, to]` (#77).
-    pub async fn finished_between(&self, automation_id: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<String>> {
+    /// The real runs of automations other than `automation_id` that finished in `[from, to]`, oldest first, as the
+    /// automation and the time (#77). One range over `finished_at` (migration 49).
+    pub async fn finished_in(&self, automation_id: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<(String, DateTime<Utc>)>> {
         let a = automation_id.to_string();
         self.call(move |c| {
             let mut q = c.prepare(
-                "SELECT DISTINCT automation_id FROM runs WHERE kind = 'real' AND automation_id <> ?1 AND finished_at >= ?2 AND finished_at <= ?3
-                 ORDER BY automation_id",
+                "SELECT automation_id, finished_at FROM runs WHERE kind = 'real' AND automation_id <> ?1 AND finished_at >= ?2 AND finished_at <= ?3
+                 ORDER BY finished_at",
             )?;
-            let rows = q.query_map(params![a, from, to], |r| r.get::<_, String>(0))?;
+            let rows = q.query_map(params![a, from, to], |r| Ok((r.get::<_, String>(0)?, r.get::<_, DateTime<Utc>>(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await

@@ -80,7 +80,7 @@ pub async fn start(
     crate::extract::OptJson(b): crate::extract::OptJson<StartBody>,
 ) -> ApiResult<Run> {
     let model = b.model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
-    let req = StartRun { agent: b.agent, model, ..StartRun::manual(b.inputs) };
+    let req = StartRun { agent: b.agent, model, via: Some("ui"), ..StartRun::manual(b.inputs) };
     Ok(Json(e.start_run(&id, req).await?))
 }
 

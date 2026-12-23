@@ -76,6 +76,10 @@ pub struct StartRun {
     pub retry_of: Option<String>,
     /// Who started it, for the audit log.
     pub actor: String,
+    /// Where an owner's start came from, for the audit log (#77): `ui` for the app's Run button, `cli` for `hangar run`.
+    /// Only `ui` counts as a start by hand when Hangar looks for a routine: a crontab line or a script that runs
+    /// `hangar run` is a schedule the owner already keeps.
+    pub via: Option<&'static str>,
     /// "Run with": another AI tool (and model) for this run only.
     pub agent: Option<Agent>,
     pub model: Option<String>,
@@ -119,6 +123,7 @@ impl StartRun {
             title: None,
             retry_of: None,
             actor: "me".into(),
+            via: None,
             agent: None,
             model: None,
             context: RunContext::default(),
@@ -240,7 +245,7 @@ impl Engine {
             &req.actor,
             "run.queued",
             format!("run:{}", run.id),
-            json!({ "automation": automation_id, "trigger": run.trigger, "retry_of": req.retry_of, "agent": run.agent, "model": run.model }),
+            json!({ "automation": automation_id, "trigger": run.trigger, "retry_of": req.retry_of, "agent": run.agent, "model": run.model, "via": req.via }),
         )
         .await;
         self.inner.bus.publish("run", Some(&run.id));
@@ -371,6 +376,7 @@ impl Engine {
             title: Some(format!("Re-run: {}", old.title.trim_start_matches("Re-run: "))),
             retry_of: Some(old.id.clone()),
             actor: "me".into(),
+            via: None,
             agent: old.agent,
             model: old.model.clone(),
             context: RunContext {
@@ -399,6 +405,7 @@ impl Engine {
             title: Some(old.title.clone()),
             retry_of: Some(old.id.clone()),
             actor: "me".into(),
+            via: None,
             agent: None,
             model: None,
             context: RunContext::default(),

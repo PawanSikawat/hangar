@@ -178,9 +178,11 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
-    /// The tightest monthly cap that applies to an automation (its own, the home's), or `None` without one.
-    pub(crate) fn monthly_cap(&self, automation_id: &str) -> Option<f64> {
-        self.caps(Some(automation_id)).into_iter().map(|c| c.monthly_usd).reduce(f64::min)
+    /// The tightest monthly cap that applies to an automation (its own, the home's), with the file it is written in, or
+    /// `None` when no cap applies at all.
+    pub(crate) fn monthly_cap(&self, automation_id: &str) -> Option<(f64, &'static str)> {
+        let file = |c: &Cap| if c.automation_id.is_some() { "automation.yaml" } else { "hangar.yaml" };
+        self.caps(Some(automation_id)).into_iter().map(|c| (c.monthly_usd, file(&c))).reduce(|a, b| if b.0 < a.0 { b } else { a })
     }
 
     /// What is left this month under the tightest cap that applies (the

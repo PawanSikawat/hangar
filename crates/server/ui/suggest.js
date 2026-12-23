@@ -28,23 +28,44 @@ export const isRoutine = (x) => x.facet === "trigger.routine";
 const entryLines = (text, sign) => text.split("\n").filter(Boolean).map((l) => [sign, l]);
 /** The exact lines a routine's schedule replaces and writes (the file's own `trigger:` entry, or none). */
 export const routineLines = (x) => [...entryLines(x.from, "-"), ...entryLines(x.to, "+")];
-/** What the schedule would cost a month, from recent runs, in words. */
+/** What the schedule would cost a month, from recent runs, in words ("" until the facts are there). */
 export const routineCost = (x) => {
   const f = x.routine;
   if (!f) return "";
-  return f.cost_usd != null ? `about ${f.per_month} runs a month, about $${f.cost_usd.toFixed(2)} a month` : `about ${f.per_month} runs a month; its runs report no cost`;
+  const n = Math.round(f.per_month);
+  return f.cost_usd != null ? `about ${n} runs a month, about $${f.cost_usd.toFixed(2)} a month` : `about ${n} runs a month; its runs report no cost`;
 };
-/** A warning when the estimate passes the tightest monthly cap that applies. */
+/** What one run cost on average, from the same facts. */
+export const routinePerRun = (x) => (x.routine?.cost_usd != null && x.routine.per_month ? x.routine.cost_usd / x.routine.per_month : null);
+/** Where the cap stands: a warning when the estimate passes the tightest monthly cap that applies, and the file it is in. */
 export const routineCap = (x) => {
   const f = x.routine;
   return f && f.cost_usd != null && f.cap_usd != null && f.cost_usd > f.cap_usd
-    ? `Its monthly budget is $${f.cap_usd.toFixed(2)}, so about $${(f.cost_usd - f.cap_usd).toFixed(2)} of that would stop at the cap and Hangar would tell you then. Raise budget.monthly_usd yourself if you want it.`
+    ? `Its monthly budget is $${f.cap_usd.toFixed(2)} (budget.monthly_usd in ${f.cap_in}), so about $${(f.cost_usd - f.cap_usd).toFixed(2)} of that would stop at the cap and Hangar would tell you then. Raise it yourself if you want it.`
     : "";
+};
+/** The monthly budget in one sentence: none at all, or the cap and the file it is in. */
+export const routineBudget = (x) => {
+  const f = x.routine;
+  if (!f) return "";
+  if (f.cap_usd == null) return "No monthly budget applies.";
+  return `Its monthly budget is $${f.cap_usd.toFixed(2)} (budget.monthly_usd in ${f.cap_in}).`;
 };
 /** The run it usually follows: information only, Hangar has no "after another automation" trigger. */
 export const routineAfter = (x) => {
   const a = x.routine?.after;
   return a ? `You usually start it right after ${a.name} finishes (${a.starts} of ${a.of} times). Hangar only points this out: it has no “after another automation” trigger, so the schedule is on the clock.` : "";
+};
+/** When it next runs, as a short local time ("Fri 09:00"). */
+export const routineNext = (x) => {
+  const t = x.routine?.next_run;
+  return t ? new Date(t).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false }) : "";
+};
+/** The earliest and latest time of day of some starts, "09:00 and 09:40" (local time). */
+export const timeSpan = (dates) => {
+  const mins = dates.map((d) => new Date(d)).map((d) => d.getHours() * 60 + d.getMinutes());
+  const f = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  return mins.length ? `${f(Math.min(...mins))} and ${f(Math.max(...mins))}` : "";
 };
 /** An action's id, for a contract rule. */
 export const actionOf = (x) => x.automation_id.replace(/^action:/, "");
@@ -57,8 +78,9 @@ export async function changeSetting(x) {
   try {
     dry = await post(`/suggestions/${x.id}/apply`, { dry_run: true });
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }
+  const perRun = routinePerRun(x);
   const after = isRoutine(x)
-    ? html`<div class="muted"><b>This starts runs without you:</b> ${routineCost(x)}. ${dry.widening?.length ? `Hangar checked the file: ${dry.widening.join("; ")}. ` : ""}It runs only while Hangar does; a run missed while it was off is skipped. Undo puts the old line back exactly, from the automation's Learning card.${routineCap(x) ? ` ${routineCap(x)}` : ""}</div>`
+    ? html`<div class="muted"><b>This starts runs without you:</b> ${routineCost(x)}${perRun != null ? ` (from its recent runs, $${perRun.toFixed(2)} a run)` : ""}. The time is your local time, as for every schedule. It runs only while Hangar does; a run missed while it was off is skipped. Undo puts the old line back exactly, from the automation's Learning card.${routineCap(x) ? ` ${routineCap(x)}` : ""}</div>`
     : isSendAfter(x)
     ? html`<div class="muted">${x.send_after.action_name} drafts from ${x.name} then go ${x.send_after.delay} after a notification reached you, unless you press Stop; Approve sends at once and Undo still works after. The policy stays approve: a draft outside the contract, to somebody new or changed since, waits for you as today. The first Undo of a send it made switches it back to approval.</div>`
     : isAutopilot(x)
