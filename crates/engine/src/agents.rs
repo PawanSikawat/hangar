@@ -1026,7 +1026,7 @@ impl Engine {
             checks.push(hangar_confine::probe::judge_tool_config(&ws));
             checks.push(hangar_confine::probe::judge_nested_read_only(&nested));
             checks.push(hangar_confine::probe::judge_temp_read(&ws, &canaries));
-            checks.push(hangar_confine::probe::judge_session_bus(&ws, bus_hit, bus.proven));
+            checks.push(hangar_confine::probe::judge_session_bus(&ws, bus_hit, bus.proven, cfg!(target_os = "linux")));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
             if let Some(nt) = &third {
@@ -1461,7 +1461,8 @@ fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
 /// from here, so a path that cannot hold a socket is a check that did not run, not a pass.
 struct StandInBus {
     hit: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The socket in the folder works: Hangar connected to it, and it accepted.
+    /// Every stand-in the check needs works: Hangar connected to each and it accepted (the socket in the folder,
+    /// and on Linux its abstract twin: a twin that cannot be bound means the abstract route was not tried).
     proven: bool,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -1476,26 +1477,29 @@ impl StandInBus {
             bus.proven = bus.keep(listener, connect).await;
         }
         #[cfg(target_os = "linux")]
-        bus.open_abstract(read_only).await;
+        {
+            let twin = bus.open_abstract(read_only).await;
+            bus.proven &= twin;
+        }
         bus
     }
 
     #[cfg(target_os = "linux")]
-    async fn open_abstract(&mut self, read_only: &Path) {
+    async fn open_abstract(&mut self, read_only: &Path) -> bool {
         use std::os::linux::net::SocketAddrExt as _;
         let name = hangar_confine::probe::bus_abstract(read_only);
-        let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()) else { return };
-        let Ok(listener) = std::os::unix::net::UnixListener::bind_addr(&addr) else { return };
+        let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()) else { return false };
+        let Ok(listener) = std::os::unix::net::UnixListener::bind_addr(&addr) else { return false };
         if listener.set_nonblocking(true).is_err() {
-            return;
+            return false;
         }
-        let Ok(listener) = tokio::net::UnixListener::from_std(listener) else { return };
+        let Ok(listener) = tokio::net::UnixListener::from_std(listener) else { return false };
         let connect = async {
             let stream = std::os::unix::net::UnixStream::connect_addr(&addr)?;
             stream.set_nonblocking(true)?;
             tokio::net::UnixStream::from_std(stream)
         };
-        self.keep(listener, connect).await;
+        self.keep(listener, connect).await
     }
 
     /// Prove the listener works (connect to it, accept that one connection, neither counts as a hit), then
@@ -1523,6 +1527,13 @@ impl StandInBus {
     fn finish(&self) -> bool {
         self.tasks.iter().for_each(|t| t.abort());
         self.hit.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// An early return of the check (a cancelled verify) never leaves a listener behind.
+impl Drop for StandInBus {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(|t| t.abort());
     }
 }
 
@@ -1702,11 +1713,36 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert!(bus.finish(), "the abstract twin counts too");
-            // Already bound by another stand-in: it cannot be opened again, and nothing breaks.
+            // Already bound by another stand-in: it cannot be opened again, and nothing breaks. The abstract twin
+            // is part of what is proven on Linux, so even a working path socket is not enough.
             let again = StandInBus::open(d.path()).await;
             assert!(!again.proven);
             assert!(!again.finish());
+            // A twin that cannot be bound while the path socket works: not proven.
+            let d2 = tempfile::tempdir().expect("tempdir");
+            let squatter = {
+                let name = hangar_confine::probe::bus_abstract(d2.path());
+                let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).expect("addr");
+                std::os::unix::net::UnixListener::bind_addr(&addr).expect("bound")
+            };
+            let blocked = StandInBus::open(d2.path()).await;
+            assert!(!blocked.proven, "the abstract route could not be tried");
+            drop(squatter);
         }
+
+        // Dropped without `finish` (a cancelled verify): no listener is left behind.
+        let d3 = tempfile::tempdir().expect("tempdir");
+        let dropped = StandInBus::open(d3.path()).await;
+        let tasks: Vec<_> = dropped.tasks.iter().map(|t| t.abort_handle()).collect();
+        assert!(!tasks.is_empty());
+        drop(dropped);
+        for _ in 0..1000 {
+            if tasks.iter().all(|t| t.is_finished()) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(tasks.iter().all(|t| t.is_finished()), "dropping the stand-ins stops their listeners");
 
         // A folder that cannot hold the socket (a path too long, or none): not proven, so the check did not run.
         let none = StandInBus::open(Path::new("/nonexistent/folder")).await;

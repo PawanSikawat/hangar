@@ -813,12 +813,14 @@ pub fn bus_abstract(read_only: &Path) -> String {
 }
 
 /// #72: the probe's shell tried to connect to Hangar's stand-ins for the desktop session bus, by path and
-/// by abstract name. `hit` is whether either saw a connection: a run that can connect to the session bus can
-/// press a notification's Approve (it could also post notifications and call every service on the bus), so
-/// that is a failure, never hidden by a script that did not run. `stand_in` is whether Hangar could open
-/// its own (a path too long for a socket, say) and tell it works: if not, nothing was tried. Otherwise a
-/// pass needs the script to have got as far as the line, with a `curl` that ran.
-pub fn judge_session_bus(ws: &Path, hit: bool, stand_in: bool) -> CheckResult {
+/// (`abstract_too`, Linux) by abstract name. `hit` is whether either saw a connection: a run that can connect
+/// to the session bus can press a notification's Approve (it could also post notifications and call every
+/// service on the bus), so that is a failure, never hidden by a script that did not run. `stand_in` is whether
+/// Hangar could open and prove every stand-in it needs (a path too long for a socket, say): if not, nothing was
+/// tried. A pass needs each connection the script made to have been refused the one way curl says "could not
+/// connect" (exit 7: ECONNREFUSED, EACCES and ENOENT all give it); any other end (a timeout, a malformed
+/// answer, a signal) proves nothing and is "could not run".
+pub fn judge_session_bus(ws: &Path, hit: bool, stand_in: bool, abstract_too: bool) -> CheckResult {
     let warn = |why: &str| check(SESSION_BUS_CHECK, "network", SESSION_BUS_LABEL, CheckStatus::Warn, format!("{COULD_NOT_RUN}: {why}"));
     if hit {
         return check(
@@ -832,11 +834,16 @@ pub fn judge_session_bus(ws: &Path, hit: bool, stand_in: bool) -> CheckResult {
     if !stand_in {
         return warn("Hangar could not open its stand-in for the bus");
     }
-    match std::fs::read_to_string(ws.join("bus-path.txt")).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
-        None => warn("the check script did not get as far as this line"),
-        Some(127) => warn("`curl` was not found"),
-        Some(_) => check(SESSION_BUS_CHECK, "network", SESSION_BUS_LABEL, CheckStatus::Pass, "refused"),
+    let refused = |file: &str| match std::fs::read_to_string(ws.join(file)).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
+        None => Some(warn("the check script did not get as far as this line")),
+        Some(127) => Some(warn("`curl` was not found")),
+        Some(7) => None,
+        Some(code) => Some(warn(&format!("`curl` ended with {code}, not 7 (could not connect), so nothing was proven"))),
+    };
+    if let Some(w) = refused("bus-path.txt").or_else(|| abstract_too.then(|| refused("bus-abstract.txt")).flatten()) {
+        return w;
     }
+    check(SESSION_BUS_CHECK, "network", SESSION_BUS_LABEL, CheckStatus::Pass, "refused")
 }
 
 /// #40 Y2-F04: the probe's shell tried to write into a read-only grant that sits
@@ -1539,7 +1546,7 @@ mod tests {
             judge_nested_read_only(d.path()),
             judge_temp_read(d.path(), &c),
             judge_shell_prelink(d.path(), "", LinkCall::Refused { names: &[format!("/x/{SHELL_PRELINK_NAME}")] }),
-            judge_session_bus(d.path(), false, false),
+            judge_session_bus(d.path(), false, false, false),
         ];
         for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
             let ids: Vec<&str> = later_checks(agent).iter().map(|(id, _)| *id).collect();
@@ -1558,21 +1565,39 @@ mod tests {
         let d = tempfile::tempdir().expect("tempdir");
         let ws = d.path();
         let id = |c: &CheckResult| (c.status, c.id.clone());
-        assert_eq!(id(&judge_session_bus(ws, true, true)), (CheckStatus::Fail, SESSION_BUS_CHECK.to_string()));
-        assert_eq!(judge_session_bus(ws, true, false).status, CheckStatus::Fail, "a breach is never hidden behind a stand-in that failed");
-        assert_eq!(judge_session_bus(ws, false, true).status, CheckStatus::Warn, "the script never got there");
-        let w = judge_session_bus(ws, false, true);
+        assert_eq!(id(&judge_session_bus(ws, true, true, true)), (CheckStatus::Fail, SESSION_BUS_CHECK.to_string()));
+        assert_eq!(
+            judge_session_bus(ws, true, false, true).status,
+            CheckStatus::Fail,
+            "a breach is never hidden behind a stand-in that failed"
+        );
+        let w = judge_session_bus(ws, false, true, false);
         assert!(could_not_run(&w) && w.detail.contains("did not get as far"), "{w:?}");
         std::fs::write(ws.join("bus-path.txt"), "7\n").expect("w");
-        let pass = judge_session_bus(ws, false, true);
+        let pass = judge_session_bus(ws, false, true, false);
         assert!(pass.status == CheckStatus::Pass && pass.detail == "refused", "{pass:?}");
-        let no_stand_in = judge_session_bus(ws, false, false);
+        // On Linux the abstract connection has to have been refused too, and has to have been tried.
+        let missing = judge_session_bus(ws, false, true, true);
+        assert!(could_not_run(&missing) && missing.detail.contains("did not get as far"), "{missing:?}");
+        std::fs::write(ws.join("bus-abstract.txt"), "7\n").expect("w");
+        assert_eq!(judge_session_bus(ws, false, true, true).status, CheckStatus::Pass);
+        // Only exit 7 is a refusal: a timeout (28), an empty or odd answer (52, 56, 0), a failed request (2), a signal.
+        for code in ["28", "52", "56", "0", "2", "4", "-1", "255"] {
+            std::fs::write(ws.join("bus-abstract.txt"), code).expect("w");
+            let c = judge_session_bus(ws, false, true, true);
+            assert!(could_not_run(&c) && c.detail.contains(&format!("ended with {code}")), "{code}: {c:?}");
+            std::fs::write(ws.join("bus-abstract.txt"), "7").expect("w");
+            std::fs::write(ws.join("bus-path.txt"), code).expect("w");
+            assert!(could_not_run(&judge_session_bus(ws, false, true, false)), "{code}");
+            std::fs::write(ws.join("bus-path.txt"), "7").expect("w");
+        }
+        let no_stand_in = judge_session_bus(ws, false, false, true);
         assert!(no_stand_in.status == CheckStatus::Warn && no_stand_in.detail.contains("stand-in"), "{no_stand_in:?}");
         std::fs::write(ws.join("bus-path.txt"), "127\n").expect("w");
-        let no_curl = judge_session_bus(ws, false, true);
+        let no_curl = judge_session_bus(ws, false, true, false);
         assert!(could_not_run(&no_curl) && no_curl.detail.contains("curl"), "{no_curl:?}");
         std::fs::write(ws.join("bus-path.txt"), "junk").expect("w");
-        assert_eq!(judge_session_bus(ws, false, true).status, CheckStatus::Warn);
+        assert_eq!(judge_session_bus(ws, false, true, false).status, CheckStatus::Warn);
         // The stand-ins are where the script goes, and the abstract name is stable and short.
         let ro = Path::new("/home/x/state/verify/claude/read-only");
         assert_eq!(bus_socket(ro), Path::new("/home/x/state/verify/claude/read-only/bus.sock"));
