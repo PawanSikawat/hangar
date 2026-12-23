@@ -411,16 +411,20 @@ await step("actions-sendafter", async () => {
   const entryGone = () => !/send_after:[\s\S]*status-post:/.test(readFileSync(join(home, "automations/pr-digest/automation.yaml"), "utf8"));
   await b.click('[data-sa="off"][data-action="status-post"]');
   await b.until("document.querySelector('.dialog .diff')?.textContent.includes('status-post')");
+  // The delay change's own toast (with its own Undo) may still be up: mark the toasts there now, and use only a new one.
+  await b.eval("(() => { document.querySelectorAll('.toast').forEach((t) => { t.dataset.walkOld = '1'; }); return true; })()");
   await b.click('.dialog [data-act="yes"]');
   await expect(entryGone, "turned off: the entry is gone");
   // The toast offers Undo (#85): the entry comes back, and History has both rows.
-  await b.until("[...document.querySelectorAll('.toast a')].some((a) => a.textContent === 'Undo')");
+  const fresh = "[...document.querySelectorAll('.toast:not([data-walk-old]) a')].find((a) => a.textContent === 'Undo')";
+  await b.until(`!!${fresh}`);
   await shoot("sendafter-entry-off");
-  // The newest toast's Undo: the delay change's own toast may still be up above it.
-  await b.eval("(() => { [...document.querySelectorAll('.toast a')].filter((a) => a.textContent === 'Undo').pop().click(); return true; })()");
+  await b.eval(`(() => { ${fresh}.click(); return true; })()`);
   await expect(() => !entryGone(), "Undo puts the entry back");
-  const rows = (await api("GET", "/automations/pr-digest/history")).rows.map((r) => r.what);
-  if (!rows.some((w) => w.includes("turned off for status-post")) || !rows.some((w) => w.includes("turned back on for status-post"))) throw new Error(`History lacks the rows: ${rows.join(" | ")}`);
+  await expect(async () => {
+    const rows = (await api("GET", "/automations/pr-digest/history")).rows.map((r) => r.what);
+    return rows.some((w) => w.includes("turned off for status-post")) && rows.some((w) => w.includes("turned back on for status-post"));
+  }, "History has the turned-off row and the turned-back-on row");
   await go("#/actions");
   await b.click('[data-sa="off"][data-action="status-post"]');
   await b.until("document.querySelector('.dialog .diff')?.textContent.includes('status-post')");
@@ -2151,7 +2155,8 @@ await step("automations-tune-remind", async () => {
   await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('Remind about its cases after 21 days instead of after 14 days') && !!document.querySelector('#settings-card [data-undo]')"), "the applied change, with Undo");
   await b.eval("document.getElementById('settings-card').scrollIntoView()");
   await shoot("automations-tune-remind");
-  await b.click("#settings-card [data-undo]");
+  // This row's own Undo: another applied setting may be listed above it.
+  await b.eval("(() => { [...document.querySelectorAll('#settings-card tr')].find((r) => r.textContent.includes('Remind about its cases after 21 days') && r.querySelector('[data-undo]')).querySelector('[data-undo]').click(); return true; })()");
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('reminds after 14 days again'))"), "undone");
 });
 
