@@ -670,6 +670,7 @@ impl Engine {
             scratch: "starter",
             req,
             busy: "another try is running: wait for it to finish, then try again",
+            automation: None,
         })
         .await
     }

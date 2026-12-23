@@ -336,6 +336,8 @@ pub struct Inner {
     pub(crate) fixes: Mutex<Vec<crate::fix::Kept>>,
     /// Problems whose fix is being asked for right now (one ask each).
     pub(crate) fix_asking: Mutex<HashSet<String>>,
+    /// Proposed changes (#83) waiting for the owner's tick and Apply.
+    pub(crate) changes: Mutex<Vec<crate::change::Kept>>,
     /// The last `analyse.md` problem the owner was told about (told once).
     pub(crate) rules_told: Mutex<Option<String>>,
     /// Packs' declared names, per pack generation (#15 slice 6).
@@ -565,6 +567,7 @@ impl EngineBuilder {
                 resolver,
                 fixes: Mutex::new(Vec::new()),
                 fix_asking: Mutex::new(HashSet::new()),
+                changes: Mutex::new(Vec::new()),
                 rules_told: Mutex::new(None),
                 entity_maps: Mutex::new(HashMap::new()),
                 friction_session: hangar_core::friction::Tag::fresh("engine"),

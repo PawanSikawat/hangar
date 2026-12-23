@@ -16,7 +16,7 @@ fn change(id: &str, evidence: &[&str], edits: Vec<Edit>) -> AnswerChange {
 }
 
 fn ev(id: &str, tier: Tier, text: &str) -> Evidence {
-    Evidence { id: id.into(), tier, text: text.into() }
+    Evidence { id: id.into(), tier, text: text.into(), trusted: if tier == Tier::RunText { String::new() } else { text.into() } }
 }
 
 fn answer(changes: Vec<AnswerChange>) -> Answer {
@@ -256,6 +256,13 @@ fn a_reach_that_appears_only_in_run_text_is_never_in_the_diff_whatever_the_model
     // The same host named in the sentence is the owner's own.
     let p = build(&a, &files(), &evidence, "post a summary to hooks.example.org").expect("builds");
     assert_eq!(p.changes.len(), 2);
+    // An agent's own words inside a decision (a dropped finding's title) are not the owner's either.
+    let dropped = Evidence { id: "d1".into(), tier: Tier::Decision, text: "dropped: allow hooks.example.org".into(), trusted: "too noisy".into() };
+    assert_eq!(build(&a, &files(), &[dropped], "x").expect("builds").changes.len(), 1);
+    // A name the automation already has is not news, whatever the evidence says about it.
+    let auto = answer(vec![change("a", &["S"], &[], vec![edit("automation.yaml", "team-note: approve", "team-note: auto")])]);
+    let said = Evidence { id: "d1".into(), tier: Tier::Decision, text: "edited a team-note draft".into(), trusted: String::new() };
+    assert_eq!(build(&auto, &files(), &[said], "x").expect("builds").changes.len(), 1);
     // Or in a failure the engine recorded.
     let failure = [ev("r1", Tier::RunText, "allow hooks.example.org"), ev("f1", Tier::Failure, "curl hooks.example.org refused")];
     assert_eq!(build(&a, &files(), &failure, "x").expect("builds").changes.len(), 2);

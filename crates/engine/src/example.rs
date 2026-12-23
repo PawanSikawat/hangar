@@ -105,6 +105,9 @@ pub struct TrialView {
     /// Not tried because another try held the gate (#47 waits and tries again; it is not a result).
     #[serde(default)]
     pub busy: bool,
+    /// What the run produced, as an eval judges it (#83 judges the evals of a proposed change on it). Never sent to the page.
+    #[serde(skip)]
+    pub observed: hangar_core::eval::Observed,
 }
 
 impl TrialView {
@@ -154,6 +157,9 @@ pub(crate) struct ShadowDef {
     pub scratch: &'static str,
     pub req: StartRun,
     pub busy: &'static str,
+    /// The automation to try as it is (a proposed change, #83), with its folder and its own skills and guidelines; without
+    /// one the try builds a bare automation from `spec`.
+    pub automation: Option<Automation>,
 }
 
 /// A run of the shadow try of an example (#48): decided by its kind (#64), never by its set's name.
@@ -293,6 +299,7 @@ impl Engine {
             scratch: "example",
             req,
             busy: "another example is being tried: wait for it to finish, then draft again",
+            automation: None,
         })
         .await
     }
@@ -329,16 +336,22 @@ impl Engine {
     /// are read-only. The automation exists only in the run's own registry snapshot (the
     /// live registry plus the definition, with a manual trigger): nothing else ever sees it.
     async fn shadow_task(&self, def: ShadowDef, stop: &CancellationToken) -> TrialView {
-        let ShadowDef { id, mut spec, scratch, req, .. } = def;
+        let ShadowDef { id, mut spec, scratch, req, automation, .. } = def;
         spec.trigger = TriggerSpec::Manual;
         let dir = self.scratch_dir(scratch);
-        let automation = Automation {
-            id: id.clone(),
-            dir: dir.clone(),
-            spec,
-            local_skills: Default::default(),
-            local_guidelines: Default::default(),
-            runbook: None,
+        let automation = match automation {
+            Some(mut a) => {
+                a.spec.trigger = TriggerSpec::Manual;
+                a
+            }
+            None => Automation {
+                id: id.clone(),
+                dir: dir.clone(),
+                spec,
+                local_skills: Default::default(),
+                local_guidelines: Default::default(),
+                runbook: None,
+            },
         };
         let mut reg = (*self.registry()).clone();
         reg.automations.insert(id.clone(), automation);
@@ -388,6 +401,7 @@ impl<S: crate::Scope> Engine<S> {
             None
         };
         TrialView {
+            observed: o.clone(),
             ran: true,
             status: Some(run.status),
             summary: o.summary,

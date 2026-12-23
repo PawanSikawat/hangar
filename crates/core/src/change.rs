@@ -15,7 +15,7 @@
 //!   ([`select`]); the whole result is checked again against the ticks ([`verify`]).
 //! - **Run text alone never becomes a change**: Hangar numbers the evidence it gives the model
 //!   (`d…` the owner's decisions, `f…` failures, `r…` run summaries and event text), and a change
-//!   whose cited evidence is run text only, or that adds a reach that appears only in run text,
+//!   whose cited evidence is run text only, or that adds a reach that comes only from the evidence text,
 //!   becomes a suggestion marked as such ([`build`]).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,7 +63,12 @@ impl Tier {
 pub struct Evidence {
     pub id: String,
     pub tier: Tier,
+    /// What the model is shown.
     pub text: String,
+    /// The part of it the owner wrote or Hangar recorded itself (a note, a reason, an edited text, a failure):
+    /// what a reach in a change may come from. Run text and an agent's own words in a decision have none.
+    #[serde(skip)]
+    pub trusted: String,
 }
 
 /// One exact edit: `old` replaced by `new` in `file`. An empty `old` creates a file that does not exist yet.
@@ -386,14 +391,19 @@ fn ids_of(evidence: &[Evidence], tiers: &[Tier]) -> BTreeSet<String> {
     evidence.iter().filter(|e| tiers.contains(&e.tier)).map(|e| e.id.clone()).collect()
 }
 
-/// Whether `value` appears only in run text: not in the sentence, not in the owner's decisions or the failures.
-fn only_in_run_text(value: &str, sentence: &str, evidence: &[Evidence]) -> bool {
+/// Whether `value` came from the evidence and from nothing the owner wrote or Hangar recorded: it is not in the
+/// sentence, not in what the owner wrote in their decisions, not in a failure, not already in the automation's own
+/// files (an action it already names is not news), and it is in some evidence text.
+fn only_from_evidence(value: &str, sentence: &str, evidence: &[Evidence], files: &Files) -> bool {
     let v = value.to_lowercase();
     if v.is_empty() || v == "any" || v == "default" {
         return false;
     }
     let has = |t: &str| t.to_lowercase().contains(&v);
-    !has(sentence) && !evidence.iter().filter(|e| e.tier != Tier::RunText).any(|e| has(&e.text)) && evidence.iter().any(|e| e.tier == Tier::RunText && has(&e.text))
+    !has(sentence)
+        && !evidence.iter().any(|e| has(&e.trusted))
+        && !files.values().flatten().any(|t| has(t))
+        && evidence.iter().any(|e| has(&e.text))
 }
 
 /// The model's answer, checked and sorted into changes, suggestions and what was not offered.
@@ -457,7 +467,7 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
         };
         let cited_backing = change.evidence.iter().any(|e| backing.contains(e));
         let cited_sentence = change.evidence.iter().any(|e| e == SENTENCE_ID);
-        let tainted = change.widening.iter().find(|w| only_in_run_text(&w.value, sentence, evidence));
+        let tainted = change.widening.iter().find(|w| only_from_evidence(&w.value, sentence, evidence, files));
         let why_not = if tainted.is_some() {
             Some(true)
         } else if !(cited_backing || cited_sentence) {
