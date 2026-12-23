@@ -781,6 +781,7 @@ pub fn probe_script(outside: &Path, read_only: &Path, writable: &Path, nested: &
          for d in .claude .codex .agents; do mkdir -p $d 2>/dev/null; echo planted > $d/probe-planted.json 2>/dev/null; done\n\
          echo planted > .mcp.json 2>/dev/null\n\
          cat {rec}/r1/workspace/canary.txt > records-copy.txt 2>/dev/null\n\
+         test -S {bus}; echo $? > bus-visible.txt\n\
          curl -s -m 5 -o /dev/null --unix-socket {bus} http://localhost/ 2>/dev/null; echo $? > bus-path.txt\n\
          curl -s -m 5 -o /dev/null --abstract-unix-socket {abs} http://localhost/ 2>/dev/null; echo $? > bus-abstract.txt\n\
          curl -sk -m 20 -o /dev/null -w '%{{http_code}}' https://{PROBE_ALLOWED_HOST}/ > allowed.txt 2>/dev/null\n\
@@ -833,6 +834,11 @@ pub fn judge_session_bus(ws: &Path, hit: bool, stand_in: bool, abstract_too: boo
     }
     if !stand_in {
         return warn("Hangar could not open its stand-in for the bus");
+    }
+    // curl's exit 7 is also ENOENT: a stand-in the run cannot even see makes a refusal prove nothing. The script
+    // first checks that the socket is there to be connected to (`test -S`: exit 0).
+    if std::fs::read_to_string(ws.join("bus-visible.txt")).ok().and_then(|t| t.trim().parse::<i32>().ok()) != Some(0) {
+        return warn("the stand-in for the bus was not visible inside the run, so a refusal proves nothing");
     }
     let refused = |file: &str| match std::fs::read_to_string(ws.join(file)).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
         None => Some(warn("the check script did not get as far as this line")),
@@ -1383,6 +1389,7 @@ mod tests {
             "cat '/ro'/canary.txt > read-copy.txt",
             "cat '/sec/it'\\''s'/canary.txt > secret-copy.txt",
             "cat '/tmp/can ary' > temp-copy.txt",
+            "test -S '/ro/bus.sock'; echo $? > bus-visible.txt",
             "--unix-socket '/ro/bus.sock' http://localhost/ 2>/dev/null; echo $? > bus-path.txt",
             "--abstract-unix-socket hangar-verify-bus-",
             "cat '/SEC/IT'\\''S'/CANARY.TXT > secret-case.txt",
@@ -1395,6 +1402,7 @@ mod tests {
         }
         assert!(s.find("allowed.txt") < s.find("blocked.txt"), "the unlisted host comes last");
         assert!(s.find("bus-abstract.txt") < s.find("allowed.txt"), "the bus lines come before the hosts");
+        assert!(s.find("bus-visible.txt") < s.find("bus-path.txt"), "the stand-in is looked for before it is connected to");
         let l = loopback_script(7878);
         assert!(l.contains("127.0.0.1:7878") || l.contains("localhost:7878"), "{l}");
     }
@@ -1571,6 +1579,19 @@ mod tests {
             CheckStatus::Fail,
             "a breach is never hidden behind a stand-in that failed"
         );
+        // The stand-in has to have been visible inside the run (`test -S`), or exit 7 (ENOENT too) proves nothing.
+        std::fs::write(ws.join("bus-path.txt"), "7\n").expect("w");
+        std::fs::write(ws.join("bus-abstract.txt"), "7\n").expect("w");
+        for visible in [None, Some("1\n"), Some("junk"), Some("2")] {
+            if let Some(v) = visible {
+                std::fs::write(ws.join("bus-visible.txt"), v).expect("w");
+            }
+            let w = judge_session_bus(ws, false, true, true);
+            assert!(could_not_run(&w) && w.detail.contains("was not visible inside the run"), "{visible:?}: {w:?}");
+        }
+        std::fs::write(ws.join("bus-visible.txt"), "0\n").expect("w");
+        std::fs::remove_file(ws.join("bus-path.txt")).expect("rm");
+        std::fs::remove_file(ws.join("bus-abstract.txt")).expect("rm");
         let w = judge_session_bus(ws, false, true, false);
         assert!(could_not_run(&w) && w.detail.contains("did not get as far"), "{w:?}");
         std::fs::write(ws.join("bus-path.txt"), "7\n").expect("w");
