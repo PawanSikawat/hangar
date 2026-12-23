@@ -34,7 +34,7 @@ use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::contract::DraftText;
 use hangar_core::enums::{DraftStatus, Policy};
 use hangar_core::friction::Kind as FrictionKind;
-use hangar_core::model::{Draft, new_id};
+use hangar_core::model::{AuditEntry, Draft, new_id};
 use hangar_core::send_after::{self as core, SendAfterSpec};
 use hangar_core::tune::{Suggestion, SuggestionStatus};
 use hangar_store::Countdown;
@@ -719,6 +719,8 @@ pub struct SendAfterPreview {
     pub file: String,
     pub diff: String,
     pub hash: String,
+    /// The audit row of a change that was written: what Undo names (#85). `None` for a preview.
+    pub audit: Option<String>,
 }
 
 /// `text` with `action`'s entry changed, or why it cannot be.
@@ -769,6 +771,7 @@ impl Engine {
             file: rel.clone(),
             diff: hangar_core::tag_edit::line_diff(&original, &edited),
             hash: crate::tune::sha(&original),
+            audit: None,
         };
         if dry_run {
             return Ok(preview);
@@ -791,13 +794,21 @@ impl Engine {
             what,
         )
         .await?;
-        self.audit(
+        // What Undo needs to put it back: the entry as it was (the whole entry for a turn-off, the delay for a change).
+        let was = core::entry_in(&original, action);
+        let applied = if change == SendAfterChange::Off { self.applied_send_after(automation_id, action).await.ok().flatten() } else { None };
+        let entry = AuditEntry::new(
             "me",
             "send_after.changed",
             format!("automation:{automation_id}"),
-            json!({ "action": action, "file": rel, "off": change == SendAfterChange::Off, "delay_secs": if let SendAfterChange::Delay(s) = change { Some(s) } else { None } }),
-        )
-        .await;
+            json!({ "automation": automation_id, "action": action, "file": rel, "off": change == SendAfterChange::Off,
+                "delay_secs": if let SendAfterChange::Delay(s) = change { Some(s) } else { None },
+                "was": was.as_ref().map(core::SendAfterSpec::to_json), "suggestion": applied.as_ref().map(|s| s.id.clone()) }),
+        );
+        let audit_id = entry.id.clone();
+        if let Err(e) = self.inner.store.audit(entry).await {
+            tracing::warn!("could not write the audit log: {e}");
+        }
         if change == SendAfterChange::Off {
             if let Ok(Some(s)) = self.applied_send_after(automation_id, action).await {
                 if self
@@ -812,7 +823,88 @@ impl Engine {
             }
         }
         self.inner.bus.publish("automation", Some(automation_id));
-        Ok(preview)
+        Ok(SendAfterPreview { audit: Some(audit_id), ..preview })
+    }
+
+    /// Put back what [`Engine::edit_send_after`] changed (#85): the old delay, or the entry that was turned off. It is
+    /// the owner's own earlier state, so it widens nothing they had not allowed; and it is refused unless the entry is
+    /// still exactly as that change left it (a later change or a hand edit makes it a conflict), and only once.
+    pub async fn undo_send_after(&self, automation_id: &str, audit_id: &str) -> Result<SendAfterPreview> {
+        let subject = format!("automation:{automation_id}");
+        let rows = self
+            .inner
+            .store
+            .list_audit(hangar_store::AuditFilter { subject: Some(subject.clone()), action_prefix: Some("send_after.".into()), ..Default::default() })
+            .await?;
+        let Some(at) = rows.iter().position(|e| e.id == audit_id && e.action == "send_after.changed") else {
+            return Err(EngineError::NotFound(format!("change {audit_id}")));
+        };
+        let e = &rows[at];
+        let text = |k: &str| e.detail.get(k).and_then(|v| v.as_str()).map(str::to_string);
+        let action = text("action").ok_or_else(|| EngineError::Invalid("that change names no action".into()))?;
+        if rows.iter().any(|r| r.action == "send_after.undone" && r.detail.get("undid").and_then(|v| v.as_str()) == Some(audit_id)) {
+            return Err(EngineError::Conflict("this change was already undone".into()));
+        }
+        // Newest first: anything before it in the list is later, for this action.
+        if rows[..at].iter().any(|r| r.detail.get("action").and_then(|v| v.as_str()) == Some(action.as_str())) {
+            return Err(EngineError::Conflict(format!("{action}'s send unless you stop it was changed again since, so this cannot be undone")));
+        }
+        let was = text("was").and_then(|j| SendAfterSpec::from_json(&j)).ok_or_else(|| {
+            EngineError::Invalid("that change did not record what it replaced, so Hangar will not guess what to put back".into())
+        })?;
+        let off = e.detail.get("off").and_then(serde_json::Value::as_bool) == Some(true);
+        let new_delay = e.detail.get("delay_secs").and_then(serde_json::Value::as_u64);
+        let path = self.automation_file_of(automation_id)?;
+        let rel = self.layout().relative(&path);
+        let (act, old) = (action.clone(), was.clone());
+        let stale = || EngineError::Conflict(format!("{rel} no longer has {action}'s entry as that change left it, so nothing was undone"));
+        let original = crate::definitions::read_lf(&path, &rel)?;
+        let preview = SendAfterPreview {
+            file: rel.clone(),
+            diff: String::new(),
+            hash: crate::tune::sha(&original),
+            audit: None,
+        };
+        self.edit_definition(
+            &path,
+            |t| {
+                let now = core::entry_in(t, &act);
+                let out = match (off, new_delay) {
+                    // It was turned off: the entry must still be absent; it comes back as it was.
+                    (true, _) if now.is_none() => core::add_entry(t, &act, &old).map_err(EngineError::Invalid)?,
+                    // Its delay was changed: the entry must still have that delay and nothing else different.
+                    (false, Some(d)) if now.as_ref().is_some_and(|n| n.delay_secs == d) => {
+                        core::set_delay(t, &act, old.delay_secs).map_err(EngineError::Invalid)?
+                    }
+                    _ => return Err(stale()),
+                };
+                if core::entry_in(&out, &act).as_ref() != Some(&old) {
+                    return Err(EngineError::Invalid("it could not be put back exactly as it was; change the file by hand".into()));
+                }
+                Ok(out)
+            },
+            "undoing a change of send unless you stop it",
+        )
+        .await?;
+        let entry = AuditEntry::new(
+            "me",
+            "send_after.undone",
+            subject,
+            json!({ "automation": automation_id, "action": action, "file": rel, "undid": audit_id, "off": off, "delay_secs": was.delay_secs }),
+        );
+        let audit_id = entry.id.clone();
+        if let Err(e) = self.inner.store.audit(entry).await {
+            tracing::warn!("could not write the audit log: {e}");
+        }
+        if off {
+            if let Some(sid) = text("suggestion") {
+                if self.inner.store.transition_suggestion(&sid, SuggestionStatus::Undone, SuggestionStatus::Applied, None).await.unwrap_or(false) {
+                    self.inner.bus.publish("suggestion", Some(&sid));
+                }
+            }
+        }
+        self.inner.bus.publish("automation", Some(automation_id));
+        Ok(SendAfterPreview { audit: Some(audit_id), ..preview })
     }
 
     /// An Undo of a draft a countdown sent: the draft is the owner's again, never counts down again, and the step is

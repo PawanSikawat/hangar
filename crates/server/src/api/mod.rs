@@ -163,6 +163,7 @@ pub fn routes() -> Router<Engine> {
         .route("/suggestions/{id}/dismiss", post(suggestions::dismiss))
         .route("/suggestions/{id}/delay", post(suggestions::offer_delay))
         .route("/automations/{id}/send-after", post(suggestions::edit_send_after))
+        .route("/automations/{id}/send-after/undo", post(suggestions::undo_send_after))
         .route("/suggestions/{id}/undo", post(suggestions::undo))
         .route("/automations/{id}/spend", get(automations::spend))
         .route("/automations/{id}/evals", get(automations::evals))

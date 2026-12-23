@@ -65,6 +65,22 @@ pub async fn edit_send_after(
     Ok(Json(e.edit_send_after(&id, &b.action, change, b.hash.as_deref(), b.dry_run).await?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndoSendAfterBody {
+    /// The audit row `edit_send_after` answered with.
+    audit: String,
+}
+
+/// Put back one change of send unless you stop it (#85): the old delay, or the entry that was turned off.
+pub async fn undo_send_after(
+    State(e): State<Engine>,
+    Path(id): Path<String>,
+    Json(b): Json<UndoSendAfterBody>,
+) -> ApiResult<hangar_engine::send_after::SendAfterPreview> {
+    Ok(Json(e.undo_send_after(&id, &b.audit).await?))
+}
+
 /// The autopilots that are on, for the "auto since" note (#44).
 pub async fn autopilots(State(e): State<Engine>) -> ApiResult<Vec<hangar_engine::autopilot::OnNote>> {
     Ok(Json(e.autopilots().await?))

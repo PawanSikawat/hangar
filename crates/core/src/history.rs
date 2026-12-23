@@ -29,9 +29,13 @@ pub const SHOWN: &[&str] = &[
     "change.applied",
     "change.reverted",
     "change.rolled_back",
+    "send_after.changed",
+    "send_after.undone",
 ];
 /// The audit actions of Change… (#83), which a history shows beside the `definition.` ones.
 pub const CHANGE_PREFIX: &str = "change.";
+/// The audit actions of send unless you stop it (#75, #85), which a history shows too.
+pub const SEND_AFTER_PREFIX: &str = "send_after.";
 /// Rows per page.
 pub const PAGE: usize = 50;
 /// The longest text a row carries.
@@ -185,6 +189,22 @@ pub fn words(e: &AuditEntry) -> String {
             return format!("Change rolled back after a stop; kept because you had edited them: {kept}");
         }
         "change.reverted" => return format!("Change undone: “{}”; the files are as before", s("sentence")),
+        "send_after.changed" | "send_after.undone" => {
+            let undone = e.action == "send_after.undone";
+            let delay = |k: &str| d.get(k).and_then(Value::as_u64).map(crate::limits::duration_words);
+            let was = text(d, "was").and_then(crate::send_after::SendAfterSpec::from_json).map(|w| crate::limits::duration_words(w.delay_secs));
+            let (action, off) = (s("action"), d.get("off").and_then(Value::as_bool) == Some(true));
+            return match (undone, off) {
+                (false, true) => format!("Send unless you stop it turned off for {action}: its drafts wait for you again"),
+                (true, true) => format!("Send unless you stop it turned back on for {action}, after {}", delay("delay_secs").unwrap_or_default()),
+                (false, false) => format!(
+                    "Send unless you stop it, delay of {action}: {} → {}",
+                    was.unwrap_or_else(|| "?".into()),
+                    delay("delay_secs").unwrap_or_else(|| "?".into())
+                ),
+                (true, false) => format!("Send unless you stop it, delay of {action} put back to {}", delay("delay_secs").unwrap_or_default()),
+            };
+        }
         _ => {}
     }
     let base = match e.action.trim_start_matches(ACTION_PREFIX) {

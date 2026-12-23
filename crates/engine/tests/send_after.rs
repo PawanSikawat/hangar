@@ -1391,3 +1391,55 @@ async fn opening_a_chat_started_countdown_here_makes_the_inbox_its_stop_so_it_ne
     assert_eq!(state(&h, &d).await, "running");
     assert_eq!(run_for(&h, 1800).await, 1);
 }
+
+/// A change of delay, and a turn-off, have a History row and an Undo (#85): the undo puts back exactly the old delay
+/// or the entry, once, and only while nothing changed it since.
+#[tokio::test]
+async fn a_changed_delay_or_a_turn_off_is_in_history_and_can_be_undone_once() {
+    use hangar_engine::send_after::SendAfterChange::{Delay, Off};
+    let h = harness();
+    write(h.home.path(), "automations/digest/automation.yaml", FILE);
+    h.e.reload();
+    let file = |h: &H| std::fs::read_to_string(h.home.path().join("automations/digest/automation.yaml")).expect("file");
+    let before = file(&h);
+    let write_change = |change| {
+        let h = &h;
+        async move {
+            let p = h.e.edit_send_after("digest", "solo", change, None, true).await.expect("preview");
+            assert!(p.audit.is_none(), "a preview wrote nothing");
+            h.e.edit_send_after("digest", "solo", change, Some(&p.hash), false).await.expect("written").audit.expect("names its row")
+        }
+    };
+    // A delay change, undone: the file is as it was.
+    let first = write_change(Delay(600)).await;
+    assert_ne!(file(&h), before);
+    h.e.undo_send_after("digest", &first).await.expect("undone");
+    assert_eq!(file(&h), before);
+    assert!(matches!(h.e.undo_send_after("digest", &first).await, Err(EngineError::Conflict(m)) if m.contains("already undone")));
+    assert!(matches!(h.e.undo_send_after("digest", "nope").await, Err(EngineError::NotFound(_))));
+    // A turn-off, undone: the entry is back as it was.
+    let off = write_change(Off).await;
+    assert!(!file(&h).contains("solo:"));
+    // Another change of the same action in between: this one can no longer be undone.
+    h.e.undo_send_after("digest", &off).await.expect("entry back");
+    let spec = hangar_core::send_after::entry_in(&file(&h), "solo").expect("back");
+    assert_eq!(spec, hangar_core::send_after::entry_in(&before, "solo").expect("was"));
+    let a = write_change(Delay(600)).await;
+    let b = write_change(Delay(1800)).await;
+    assert!(matches!(h.e.undo_send_after("digest", &a).await, Err(EngineError::Conflict(m)) if m.contains("changed again")));
+    // The file changed by hand since: nothing is undone.
+    std::fs::write(h.home.path().join("automations/digest/automation.yaml"), file(&h).replace("delay: 30m", "delay: 1h")).expect("hand edit");
+    h.e.reload();
+    assert!(matches!(h.e.undo_send_after("digest", &b).await, Err(EngineError::Conflict(m)) if m.contains("as that change left it")));
+    // All of it is in History, in words.
+    let rows = h.e.history("automation:digest", None).await.expect("history").rows;
+    let words: Vec<&str> = rows.iter().map(|r| r.what.as_str()).collect();
+    for want in [
+        "Send unless you stop it, delay of solo: 30 min → 10 min",
+        "Send unless you stop it, delay of solo put back to 30 min",
+        "Send unless you stop it turned off for solo: its drafts wait for you again",
+        "Send unless you stop it turned back on for solo, after 30 min",
+    ] {
+        assert!(words.contains(&want), "{want} in {words:?}");
+    }
+}

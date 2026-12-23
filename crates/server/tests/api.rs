@@ -2316,10 +2316,19 @@ async fn a_draft_shows_its_countdown_outside_its_seen_and_stop_is_one_safe_route
     let (st, _) = a.send("POST", "/api/automations/vote/send-after", Some(json!({ "action": "log", "off": true, "delay_secs": 60 }))).await;
     assert!(st.is_client_error(), "a delay and off together say nothing");
     let (_, p) = a.send("POST", "/api/automations/vote/send-after", Some(json!({ "action": "log", "off": true, "dry_run": true }))).await;
-    let (st, _) =
+    let (st, off) =
         a.send("POST", "/api/automations/vote/send-after", Some(json!({ "action": "log", "off": true, "hash": p["hash"] }))).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(a.get("/api/send-afters").await, json!([]));
+    // The turn-off names its audit row, and Undo (#85) puts the entry back, once.
+    let undo = |audit: serde_json::Value| json!({ "audit": audit });
+    let (st, back) = a.send("POST", "/api/automations/vote/send-after/undo", Some(undo(off["audit"].clone()))).await;
+    assert_eq!(st, StatusCode::OK, "{back}");
+    assert_eq!(a.get("/api/send-afters").await[0]["delay"], "1 h");
+    let (st, _) = a.send("POST", "/api/automations/vote/send-after/undo", Some(undo(off["audit"].clone()))).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = a.send("POST", "/api/automations/vote/send-after/undo", Some(undo(json!("nope")))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
 // ---- deciding similar drafts as one batch (#45) ----------------------------------------------
