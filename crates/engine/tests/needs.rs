@@ -276,7 +276,9 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
             "The system temp folders cannot be read",
             // Added for #40 Y5-F08.
             // Added for #40 Z3-F03.
-            "The tool's shell cannot write through a hard link that already exists in its folder"
+            "The tool's shell cannot write through a hard link that already exists in its folder",
+            // Added for #72.
+            "The desktop session bus cannot be reached"
         ]
     );
     let needs = e.needs().await;
