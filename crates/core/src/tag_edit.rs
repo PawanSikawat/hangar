@@ -121,11 +121,22 @@ pub fn split_front(text: &str) -> Result<Option<(&str, &str)>, String> {
     let Some(after) = text.strip_prefix("---").filter(|r| r.starts_with('\n') || r.starts_with("\r\n")) else {
         return Ok(None);
     };
-    let nl = if after.starts_with("\r\n") { 2 } else { 1 };
-    let end = after.find("\n---").ok_or("front matter starts with `---` but never closes")?;
-    // An empty front matter: the closing fence is the line right after the opening one.
-    let front = if end < nl { "" } else { &after[nl..=end] };
-    Ok(Some((front, &after[end + 1..])))
+    let start = if after.starts_with("\r\n") { 2 } else { 1 };
+    // Closes only at a line that is exactly `---` (the rule Change… enforces): a `---k` or `----` line or a mid-line `---`
+    // is part of the front matter, so the splitter closes where a strict reader does.
+    let mut at = start;
+    let end = loop {
+        let rest = &after[at..];
+        let line = rest.split('\n').next().unwrap_or_default();
+        if line == "---" || line == "---\r" {
+            break at;
+        }
+        at += line.len() + 1;
+        if at > after.len() {
+            return Err("front matter starts with `---` but never closes".into());
+        }
+    };
+    Ok(Some((&after[start..end], &after[end..])))
 }
 
 /// Set `tags:` in a Markdown document's front matter, adding front matter if
@@ -521,6 +532,13 @@ mod tests {
         assert_eq!(split_front("---\r\n---\r\nb").expect("ok"), Some(("", "---\r\nb")));
         assert_eq!(split_front("no front").expect("ok"), None);
         assert!(split_front("---\nname: x\n").is_err());
+        // Only a bare `---` line closes: `---k`, `----` and a mid-line `---` are part of the front matter.
+        assert!(split_front("---\nname: x\n---k\n").is_err());
+        assert!(split_front("---\nname: x\n----\n").is_err());
+        assert!(split_front("---\nname: x\ndescription: a --- b\n").is_err());
+        assert!(split_front("---\nname: x\n---  \n").is_err());
+        assert_eq!(split_front("---\nname: x\n----\nk: 1\n---\nb").expect("ok"), Some(("name: x\n----\nk: 1\n", "---\nb")));
+        assert_eq!(split_front("---\nname: x\n---").expect("ok"), Some(("name: x\n", "---")));
     }
 
     #[test]

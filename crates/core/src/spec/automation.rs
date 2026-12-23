@@ -705,6 +705,11 @@ impl CapabilitiesSpec {
             if !crate::names::is_program_name(name) {
                 p.push(format!("capabilities.tools: `{name}` is not a program name"));
             }
+            if matches!(tool, ToolSpec::Limited(l) if l.allow.is_empty()) {
+                p.push(format!(
+                    "capabilities.tools: `{name}` has an empty allow list, which allows everything; leave `allow` out or list the commands"
+                ));
+            }
             for a in tool.allow() {
                 if a.trim().is_empty() || a.contains(['*', '(', ')', '\n', '\r']) {
                     p.push(format!("capabilities.tools: `{name}` allows `{a}`, which is not a subcommand"));
@@ -1012,6 +1017,8 @@ inputs: [{ name: a }, { name: a }]
             ("{ tools: ['*'] }", "tools"),
             ("{ tools: [{ name: gh, allow: ['*'] }] }", "subcommand"),
             ("{ tools: [{ name: gh, allow: [''] }] }", "subcommand"),
+            ("{ tools: [{ name: gh, allow: [] }] }", "empty allow list"),
+            ("{ tools: [{ name: gh }] }", "empty allow list"),
         ] {
             let spec: AutomationSpec = yaml::from_str(&format!("name: x\ncapabilities: {caps}")).expect("parses");
             assert!(spec.validate().iter().any(|p| p.contains(why)), "{caps}: {:?}", spec.validate());
