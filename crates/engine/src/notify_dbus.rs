@@ -85,13 +85,15 @@ struct Session {
     /// The unique name that owned the service when this session read its capabilities (none: nobody did). What
     /// it said about itself is that owner's; when the name changes hands the session is opened again.
     owner: Option<String>,
+    /// When it was opened: a listener that ended soon after is the bus closing connections, one that lived long is not.
+    opened: Mono,
     /// The task that reads the service's signals, ended when the last copy of this session is dropped.
     _watch: Arc<Watch>,
 }
 
 /// Aborts its task when dropped.
 #[derive(Debug)]
-struct Watch(tokio::task::JoinHandle<()>);
+struct Watch(tokio::task::JoinHandle<()>, Arc<std::sync::Mutex<Option<Mono>>>);
 
 impl Drop for Watch {
     fn drop(&mut self) {
@@ -165,6 +167,17 @@ impl LinuxNotifier {
         (self.inner.clock.mono().since(*at) < RETRY_AFTER).then(|| why.clone())
     }
 
+    /// A session whose listener has ended is dropped. If the listener died soon after it was opened (it lived less than
+    /// [`RETRY_AFTER`]: the bus closing connections), the failure is remembered, so the bus is asked again only after that
+    /// wait and a loop of quick deaths does not reconnect on every look. One that lived long says nothing about the bus:
+    /// the next look reconnects at once. The end is the moment the listener's stream ended, else (aborted) the look.
+    fn note_ended(&self, session: &Session) {
+        let ended = session._watch.1.lock().ok().and_then(|at| *at).unwrap_or_else(|| self.inner.clock.mono());
+        if ended.since(session.opened) < RETRY_AFTER {
+            self.note(Some(&bus_closed()));
+        }
+    }
+
     /// Remember a failure (`None`: it works again).
     fn note(&self, failure: Option<&SendError>) {
         if let Ok(mut failed) = self.inner.failed.lock() {
@@ -193,9 +206,8 @@ impl LinuxNotifier {
         let mut slot = self.inner.session.lock().await;
         // A session whose listener has ended hears no presses: it is dropped, and the failure remembered so the bus is
         // asked again only after `RETRY_AFTER` (a listener that ends at once would otherwise be reopened by every look).
-        if slot.as_ref().is_some_and(|s| s._watch.0.is_finished()) {
-            *slot = None;
-            self.note(Some(&bus_closed()));
+        if let Some(old) = slot.take_if(|s| s._watch.0.is_finished()) {
+            self.note_ended(&old);
         }
         if let Some(s) = slot.as_ref() {
             return Ok(s.clone());
@@ -220,9 +232,10 @@ impl LinuxNotifier {
         let capabilities: Vec<String> = reply.body().deserialize().map_err(|e| SendError::Failed(e.to_string()))?;
         let has = |c: &str| capabilities.iter().any(|x| x == c);
         let owner = name_owner(&conn, self.inner.timeout, &self.inner.clock).await;
+        let opened = self.inner.clock.mono();
         // Listen before anything is shown, so no press can come before the listener is there.
         let watch = self.watch(&conn).await?;
-        Ok(Session { conn, markup: has("body-markup"), body: has("body"), actions: has("actions"), owner, _watch: watch })
+        Ok(Session { conn, markup: has("body-markup"), body: has("body"), actions: has("actions"), owner, opened, _watch: watch })
     }
 
     /// Start reading the notification service's signals: a task that passes on only what [`signal`] accepts.
@@ -233,6 +246,8 @@ impl LinuxNotifier {
         let subscribing = MessageStream::for_match_rule(rule, conn, None);
         let mut stream = self.inner.clock.timeout(self.inner.timeout, subscribing).await.map_err(|_| SendError::TimedOut)?.map_err(step)?;
         let (conn, events, timeout, clock) = (conn.clone(), self.inner.events.clone(), self.inner.timeout, self.inner.clock.clone());
+        let ended = Arc::new(std::sync::Mutex::new(None));
+        let said = ended.clone();
         let task = tokio::spawn(async move {
             // A message that fails to read is skipped, not the end of the listener.
             while let Some(msg) = stream.next().await {
@@ -241,8 +256,12 @@ impl LinuxNotifier {
                     let _ = events.send(event);
                 }
             }
+            // The stream ended: when, so a look long after is not mistaken for a quick death.
+            if let Ok(mut at) = said.lock() {
+                *at = Some(clock.mono());
+            }
         });
-        Ok(Arc::new(Watch(task)))
+        Ok(Arc::new(Watch(task, ended)))
     }
 
     /// Show one notification, waiting for the service's id for it.
@@ -370,10 +389,10 @@ impl LinuxNotifier {
             if !s._watch.0.is_finished() {
                 return Peek::Open(s.clone());
             }
-            // Its listener ended (the bus closed the connection under it): not open any more, and not tried again
-            // before `RETRY_AFTER`.
-            *slot = None;
-            self.note(Some(&bus_closed()));
+            // Its listener ended (the bus closed the connection under it): not open any more.
+            if let Some(old) = slot.take() {
+                self.note_ended(&old);
+            }
         }
         drop(slot);
         if let Some(why) = self.recent_failure() {
@@ -404,13 +423,15 @@ impl LinuxNotifier {
         if owner == session.owner && !ended {
             return Ok((session, owner));
         }
-        if ended {
-            self.note(Some(&bus_closed()));
-        }
         {
+            // Only the session the slot holds is dropped, and only that one's quick death is remembered: a copy that
+            // ended while the slot already holds a newer, healthy session throttles nothing.
             let mut slot = self.inner.session.lock().await;
             if slot.as_ref().is_some_and(|s| Arc::ptr_eq(&s._watch, &session._watch)) {
                 *slot = None;
+                if ended {
+                    self.note_ended(&session);
+                }
             }
         }
         let fresh = self.session().await?;
@@ -1215,6 +1236,148 @@ mod tests {
         assert_eq!(connections(), 2);
         s.action(OWNER, 42, "a.real").await;
         assert_eq!(next(&mut events).await, DesktopEvent::Action { id: 42, key: "a.real".into(), owner: OWNER.into() });
+        s.task.abort();
+    }
+
+    /// Stops a session's listener and waits until it has ended.
+    async fn end_listener(session: &Session) {
+        session._watch.0.abort();
+        for _ in 0..10_000 {
+            if session._watch.0.is_finished() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the listener did not end");
+    }
+
+    /// A listener that ended long after it was opened says nothing about the bus: the first look reconnects at once, and
+    /// a plain notification goes through (nothing is dropped for a minute because a healthy connection was closed once).
+    #[tokio::test]
+    async fn a_listener_that_ended_long_ago_is_reconnected_at_once_and_a_plain_notification_goes() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let clock = Clock::manual();
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), clock.clone());
+        let session = n.session().await.expect("session");
+        clock.advance(RETRY_AFTER * 3);
+        end_listener(&session).await;
+        drop(session);
+        // The first look after it: opened again (not "the bus closed the connection"), and a plain notification is sent.
+        let mut status = n.actions_status().await;
+        assert_ne!(status, ActionsStatus::Unavailable(bus_closed().to_string()), "a healthy bus is not throttled for a minute");
+        while status == ActionsStatus::Checking {
+            tokio::task::yield_now().await;
+            status = n.actions_status().await;
+        }
+        assert_eq!(status, ActionsStatus::Available { owner: OWNER.into() });
+        assert_eq!(s.conns.lock().expect("ok").len(), 2, "reconnected at once");
+        // Without a look first: a plain send after another long-ago end goes out on a fresh connection.
+        let again = n.session().await.expect("session");
+        clock.advance(RETRY_AFTER * 3);
+        end_listener(&again).await;
+        drop(again);
+        n.send("plain", "still goes").await.expect("a plain notification is not dropped");
+        assert_eq!(s.received.lock().expect("ok").len(), 1);
+        assert_eq!(s.conns.lock().expect("ok").len(), 3);
+        s.task.abort();
+    }
+
+    /// A listener that dies right after each open is the bus closing connections: reconnected at most once per `RETRY_AFTER`.
+    #[tokio::test]
+    async fn a_listener_that_dies_right_after_each_open_is_reconnected_at_most_once_per_wait() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let clock = Clock::manual();
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), clock.clone());
+        let connections = || s.conns.lock().expect("ok").len();
+        for round in 1..=3usize {
+            let session = n.session().await.expect("session");
+            assert_eq!(connections(), round);
+            end_listener(&session).await;
+            drop(session);
+            // Quick death: throttled, whatever looks at it.
+            for _ in 0..3 {
+                assert!(matches!(n.actions_status().await, ActionsStatus::Unavailable(_)));
+                assert!(n.send("t", "b").await.is_err());
+            }
+            for _ in 0..1_000 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(connections(), round, "not asked again within the wait");
+            clock.advance(RETRY_AFTER);
+        }
+        s.task.abort();
+    }
+
+    /// When the listener's stream really ends (the bus closes the connection), it is judged by when it ended, not by when
+    /// anyone looked: one that ended soon after it was opened is throttled even when seen later, one that lived long is not.
+    #[tokio::test]
+    async fn a_listener_whose_stream_ended_is_judged_by_when_it_ended() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let clock = Clock::manual();
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), clock.clone());
+        let connections = || s.conns.lock().expect("ok").len();
+        // Closed by the bus at once, looked at much later: a quick death all the same.
+        let quick = n.session().await.expect("session");
+        s.conns.lock().expect("ok").clear();
+        for _ in 0..100_000 {
+            if quick._watch.0.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(quick._watch.0.is_finished(), "the stream ended when the bus closed the connection");
+        clock.advance(RETRY_AFTER * 3);
+        drop(quick);
+        assert!(matches!(n.actions_status().await, ActionsStatus::Unavailable(w) if w.contains("the bus closed the connection")));
+        assert_eq!(connections(), 0);
+        clock.advance(RETRY_AFTER);
+        let mut status = n.actions_status().await;
+        while status == ActionsStatus::Checking {
+            tokio::task::yield_now().await;
+            status = n.actions_status().await;
+        }
+        assert_eq!(status, ActionsStatus::Available { owner: OWNER.into() });
+        // One that lived long, then was closed: the next look reconnects at once.
+        clock.advance(RETRY_AFTER * 3);
+        let old = n.session().await.expect("session");
+        clock.advance(RETRY_AFTER * 3);
+        s.conns.lock().expect("ok").clear();
+        for _ in 0..100_000 {
+            if old._watch.0.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(old._watch.0.is_finished());
+        drop(old);
+        let mut status = n.actions_status().await;
+        assert_ne!(status, ActionsStatus::Unavailable(bus_closed().to_string()));
+        while status == ActionsStatus::Checking {
+            tokio::task::yield_now().await;
+            status = n.actions_status().await;
+        }
+        assert_eq!(status, ActionsStatus::Available { owner: OWNER.into() });
+        s.task.abort();
+    }
+
+    /// `current` drops and throttles only the session that is in the slot: an old copy whose listener ended while the slot
+    /// holds a newer, healthy session throttles nothing, and is answered with the newer one.
+    #[tokio::test]
+    async fn an_old_sessions_end_does_not_throttle_a_newer_healthy_one() {
+        let s = serve_full(&["body", "actions"], false, false, Some(OWNER)).await;
+        let clock = Clock::manual();
+        let n = LinuxNotifier::with(Some(s.address.clone()), Duration::from_secs(10), clock.clone());
+        let old = n.session().await.expect("session");
+        end_listener(&old).await;
+        clock.advance(RETRY_AFTER * 3);
+        let newer = n.session().await.expect("a newer session");
+        assert!(!Arc::ptr_eq(&old._watch, &newer._watch) && !newer._watch.0.is_finished());
+        let (got, owner) = n.current(old.clone()).await.expect("answered with the newer session, not a throttled error");
+        assert!(Arc::ptr_eq(&got._watch, &newer._watch), "the healthy one in the slot is used");
+        assert_eq!(owner.as_deref(), Some(OWNER));
+        assert_eq!(n.recent_failure(), None, "nothing is throttled");
+        assert_eq!(s.conns.lock().expect("ok").len(), 2);
+        assert_eq!(n.actions_status().await, ActionsStatus::Available { owner: OWNER.into() });
         s.task.abort();
     }
 
