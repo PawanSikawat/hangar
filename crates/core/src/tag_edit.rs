@@ -388,7 +388,9 @@ pub fn set_entry_key(src: &str, entry: &str, key: &str, value: &str) -> Result<S
 /// be in block or one-line flow form, as [`set_entry_key`] edits it.
 pub fn set_nested_key(src: &str, entry: &str, block: &str, key: &str, value: &str) -> Result<String, String> {
     let e = Entry::of(src, entry)?;
-    let inner_src = e.inner.join("\n") + "\n";
+    // A bare `entry:` has no lines of its own (or only blank ones): nothing to keep, so no blank line is left
+    // above the new block.
+    let inner_src = if e.inner.iter().all(|l| l.trim().is_empty()) { String::new() } else { e.inner.join("\n") + "\n" };
     let edited = match set_entry_key(&inner_src, block, key, value) {
         Ok(e) => e,
         Err(_) if !e.inner.iter().any(|l| is_top_key(l, block)) => format!("{inner_src}{block}:\n  {key}: {value}\n"),

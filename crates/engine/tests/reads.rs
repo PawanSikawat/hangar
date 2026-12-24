@@ -249,9 +249,13 @@ async fn a_tool_that_has_not_shown_it_refuses_an_ungranted_file_is_blocked_on_gr
             .build()
             .expect("engine");
         common::verified_claude(&e, None).await;
-        let ready = e.agent_ready(Agent::Claude).await;
-        let reads = ready.iter().find(|c| c.id == "agent:reads");
-        assert_eq!(reads.is_some(), blocked, "{ready:?}");
+        // U8: a helper call (Talk, Fix, Derive: `agent_ready`) is never held back by it; a run (`agent_preflight`) is.
+        assert!(e.agent_ready(Agent::Claude).await.iter().all(|c| c.id != "agent:reads"), "helpers keep running");
+        let reg = e.registry();
+        let r = reg.resolve("a").expect("loads");
+        let pre = e.agent_preflight(&r, &r.executor).await;
+        let reads = pre.iter().find(|c| c.id == "agent:reads");
+        assert_eq!(reads.is_some(), blocked, "{pre:?}");
         if let Some(c) = reads {
             assert!(c.status == CheckStatus::Fail && c.detail.contains("has not run on this version"), "{c:?}");
         }
@@ -269,9 +273,56 @@ async fn a_tool_that_has_not_shown_it_refuses_an_ungranted_file_is_blocked_on_gr
             remedy: None,
         });
         e.save_agent_verification(&v).await.expect("saved");
-        assert!(e.agent_ready(Agent::Claude).await.iter().all(|c| c.id != "agent:reads"));
+        assert!(e.agent_preflight(&r, &r.executor).await.iter().all(|c| c.id != "agent:reads"));
         assert_eq!(e.agent_statuses(false).await.into_iter().find(|s| s.id == Agent::Claude).expect("claude").status, "ready");
         let report = e.reads_report().await.expect("report");
         assert!(report.tools.iter().any(|t| t.id == "claude" && t.verified), "{:?}", report.tools);
     }
+}
+
+/// U1 (the whole path): a tool whose calls and results carry no ids, one result of which is an error, still has
+/// its other calls counted.
+#[tokio::test]
+async fn one_error_result_without_ids_does_not_hide_what_the_other_calls_read() {
+    let h = harness("");
+    let notes = real(&h.outside.join("notes.txt")).display().to_string();
+    let missing = h.home.path().join("nowhere.txt").display().to_string();
+    let bare = |name: &str, input: serde_json::Value| {
+        json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": name, "input": input }] } }).to_string()
+    };
+    let result = |error: bool| {
+        json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "is_error": error, "content": "x" }] } }).to_string()
+    };
+    run(&h, vec![bare("Read", json!({ "path": notes })), result(false), bare("Read", json!({ "path": missing })), result(true)]).await;
+    let a = h.e.reads_report().await.expect("report").automations.remove(0);
+    assert_eq!(a.outside.len(), 1, "{a:?}");
+    assert_eq!(a.outside[0].path, notes);
+}
+
+/// U2: nothing too wide is offered after an `ls`, and nothing too wide can be granted by naming it.
+#[tokio::test]
+async fn a_listing_of_the_root_the_home_or_a_top_level_folder_offers_nothing_and_cannot_be_granted() {
+    let h = harness("");
+    let home = std::env::var("HOME").expect("HOME");
+    let top = if cfg!(target_os = "macos") { "/Users" } else { "/home" };
+    run(&h, vec![call("1", "Bash", json!({ "command": format!("ls / {home} ~ {top} /opt /etc /usr/bin") }))]).await;
+    let a = h.e.reads_report().await.expect("report").automations.remove(0);
+    assert!(a.outside.is_empty(), "nothing is offered: {a:?}");
+    for wide in ["/", "/opt", top, home.as_str(), "~", "/usr", "/etc", "/usr/bin", "relative/path"] {
+        let e = h.e.add_read_grants("digest", &[wide.to_string()], true, None).await.expect_err(wide);
+        assert!(matches!(e, EngineError::Invalid(_)), "{wide}: {e:?}");
+    }
+}
+
+/// U6: an automation with no run to look at is said to have none, and the switch names it.
+#[tokio::test]
+async fn an_automation_with_no_runs_is_reported_as_unknown_and_the_switch_names_it() {
+    let h = harness("");
+    let report = h.e.reads_report().await.expect("report");
+    assert_eq!(report.automations[0].runs_looked_at, 0);
+    let p = h.e.reads_switch_preview(Reads::Granted).await.expect("preview");
+    assert_eq!(p.no_runs, ["digest"]);
+    run(&h, vec![]).await;
+    assert!(h.e.reads_switch_preview(Reads::Granted).await.expect("preview").no_runs.is_empty(), "once it has a run");
+    assert!(h.e.reads_switch_preview(Reads::Open).await.expect("back").no_runs.is_empty(), "going back asks nothing");
 }

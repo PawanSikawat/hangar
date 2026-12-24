@@ -80,6 +80,7 @@ pub mod prompt;
 pub mod question;
 pub mod quiet;
 pub mod reads;
+pub mod reads_scan;
 pub mod recap;
 pub mod remote;
 pub mod resolve;

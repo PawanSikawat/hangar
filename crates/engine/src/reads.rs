@@ -58,76 +58,6 @@ pub fn plan_for(settings: &Settings, r: &Resolved<'_>) -> Option<ReadPlan> {
     Some(ReadPlan::here(extras(r, &path, &home)))
 }
 
-// ---- what a transcript names ------------------------------------------------------------------
-
-/// Words of a shell command: split on whitespace, quotes and the characters that end a path in a command line.
-fn words(cmd: &str) -> impl Iterator<Item = &str> {
-    cmd.split(|c: char| c.is_whitespace() || "\"'`;|&<>()=,:{}[]*?!#".contains(c)).filter(|w| !w.is_empty())
-}
-
-/// A word as an absolute path: `/x`, `~/x`, `$HOME/x`, `${HOME}/x`.
-fn absolute(word: &str, home: &Path) -> Option<PathBuf> {
-    let word = word.trim_end_matches(['.', '/']);
-    let rest = word
-        .strip_prefix("~/")
-        .or_else(|| word.strip_prefix("$HOME/"))
-        .or_else(|| word.strip_prefix("${HOME}/"))
-        .map(|r| home.join(r))
-        .or_else(|| (word.starts_with('/') && !word.starts_with("//") && word.len() > 1).then(|| PathBuf::from(word)))?;
-    Some(rest)
-}
-
-/// The strings a tool call's input holds, leaving out the text a write carries.
-fn input_strings(v: &Value, out: &mut Vec<String>) {
-    match v {
-        Value::String(s) => out.push(s.clone()),
-        Value::Array(a) => a.iter().for_each(|x| input_strings(x, out)),
-        Value::Object(o) => o
-            .iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "content" | "new_string" | "old_string" | "new_source"))
-            .for_each(|(_, x)| input_strings(x, out)),
-        _ => {}
-    }
-}
-
-/// The existing paths the successful calls of one transcript named (Claude Code's `stream-json` shape, which
-/// every executor writes): their real paths, sorted and without repeats.
-pub fn named_paths(transcript: &str, home: &Path, exists: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
-    let mut calls: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut failed: BTreeSet<String> = BTreeSet::new();
-    for line in transcript.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        for c in v.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
-            let id = c["id"].as_str().or(c["tool_use_id"].as_str()).unwrap_or_default().to_string();
-            match c["type"].as_str() {
-                Some("tool_use") => {
-                    let mut strings = Vec::new();
-                    input_strings(&c["input"], &mut strings);
-                    calls.entry(id).or_default().extend(strings);
-                }
-                Some("tool_result") if c["is_error"].as_bool() == Some(true) => {
-                    failed.insert(id);
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut out: BTreeSet<PathBuf> = BTreeSet::new();
-    for (id, strings) in &calls {
-        if failed.contains(id) {
-            continue;
-        }
-        for s in strings {
-            for w in words(&s.replace("${HOME}", "$HOME")) {
-                if let Some(p) = absolute(w, home).map(|p| real(&p)).filter(|p| exists(p)) {
-                    out.insert(p);
-                }
-            }
-        }
-    }
-    out.into_iter().collect()
-}
-
 // ---- the report -------------------------------------------------------------------------------
 
 /// One path some recent runs read that no grant covers.
@@ -193,11 +123,18 @@ pub fn grant_key(path: &str) -> String {
     if path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '~')) {
         path.to_string()
     } else {
-        serde_json::to_string(path).unwrap_or_default()
+        // JSON escapes the control characters, but not the line breaks YAML also ends a line at (U+0085, U+2028,
+        // U+2029): an unescaped one would end the key's line inside the quotes (U10).
+        serde_json::to_string(path)
+            .unwrap_or_default()
+            .replace('\u{85}', "\\u0085")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029")
     }
 }
 
 /// Whether `p` is something a granted run reads without any grant, or a place every run already refuses.
+#[derive(Debug)]
 struct Covered {
     allowed: Vec<PathBuf>,
     denied: Vec<hangar_confine::confinement::DenyRead>,
@@ -230,36 +167,72 @@ fn fixed_part(pattern: &str) -> PathBuf {
     }
     out
 }
+/// What may be offered as a grant (review U2) and what is already covered: a path a granted run reads anyway, one
+/// every run refuses, and never `/`, a top-level folder, the home, a folder that holds the home, Hangar's own home
+/// or a denial, or one the system list already covers (or holds).
+#[derive(Debug)]
+pub struct Offer {
+    home: PathBuf,
+    root: PathBuf,
+    cover: Covered,
+    system: Vec<PathBuf>,
+}
 
-/// What the recent runs of one automation read outside what it may read. Pure over its inputs.
+impl Offer {
+    /// The rules for one automation of `reg`.
+    pub fn of(reg: &Registry, r: &Resolved<'_>, home: &Path, path_var: &str) -> Self {
+        let grants = hangar_confine::confinement::grants(r, &reg.settings.baseline_tools);
+        let mut allowed: Vec<PathBuf> = grants.dirs.iter().map(|(p, _)| real(p)).collect();
+        allowed.extend(extras(r, path_var, home));
+        let system = system_reads();
+        allowed.extend(system.iter().cloned());
+        let root = real(reg.layout.root());
+        let cover = Covered {
+            allowed,
+            denied: hangar_confine::confinement::denials(&root, &reg.settings, &r.automation.spec.capabilities.secrets, None),
+            own: vec![root.join("runs"), root.join("live")],
+        };
+        Self { home: real(home), root, cover, system }
+    }
+
+    /// Whether `p` (real) is something to offer as a grant.
+    pub fn offerable(&self, p: &Path) -> bool {
+        use hangar_confine::confinement::DenyRead;
+        let named = p.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count();
+        named >= 2
+            && !self.home.starts_with(p)
+            && !self.root.starts_with(p)
+            && !self.system.iter().any(|s| s.starts_with(p))
+            && !self.cover.denied.iter().any(|d| match d {
+                DenyRead::Path(x) => x.starts_with(p),
+                DenyRead::Pattern(x) => fixed_part(x).starts_with(p),
+            })
+    }
+}
+
+/// What the recent runs of one automation read outside what it may read. Pure over its inputs: each run is the set
+/// of paths its calls named as written ([`crate::reads_scan::candidate_paths`]), made real and checked to exist here.
 pub fn outside_of(
     reg: &Registry,
     r: &Resolved<'_>,
-    transcripts: &[String],
+    runs: &[std::sync::Arc<BTreeSet<PathBuf>>],
     home: &Path,
     path_var: &str,
     exists: &dyn Fn(&Path) -> bool,
 ) -> AutomationReads {
-    let grants = hangar_confine::confinement::grants(r, &reg.settings.baseline_tools);
-    let mut allowed: Vec<PathBuf> = grants.dirs.iter().map(|(p, _)| real(p)).collect();
-    allowed.extend(extras(r, path_var, home));
-    allowed.extend(system_reads());
-    let root = real(reg.layout.root());
-    let cover = Covered {
-        allowed,
-        denied: hangar_confine::confinement::denials(&root, &reg.settings, &r.automation.spec.capabilities.secrets, None),
-        own: vec![root.join("runs"), root.join("live")],
-    };
+    let offer = Offer::of(reg, r, home, path_var);
+    let cover = &offer.cover;
     let mut counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
     let mut denied: BTreeSet<PathBuf> = BTreeSet::new();
-    for t in transcripts {
-        for p in named_paths(t, home, exists) {
+    for run in runs {
+        let named: BTreeSet<PathBuf> = run.iter().map(|p| real(p)).filter(|p| exists(p)).collect();
+        for p in named {
             if cover.allows(&p) {
                 continue;
             }
             if cover.refuses(&p) {
                 denied.insert(p);
-            } else if !p.starts_with("/dev") && !p.starts_with("/proc") {
+            } else if !p.starts_with("/dev") && !p.starts_with("/proc") && offer.offerable(&p) {
                 *counts.entry(p).or_default() += 1;
             }
         }
@@ -280,40 +253,76 @@ pub fn outside_of(
     AutomationReads {
         id: r.automation.id.clone(),
         name: r.automation.spec.name.clone(),
-        runs_looked_at: transcripts.len(),
+        runs_looked_at: runs.len(),
         outside,
         more,
         stays_denied: denied.iter().map(|p| grant_name(p, home)).collect(),
     }
 }
 
-/// Read what an automation's recent AI-tool runs named, from their transcripts.
-pub async fn recent_transcripts(reg: &Registry, store: &Store, id: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
-    let runs = store
-        .list_runs(RunFilter { automation_id: Some(id.to_string()), limit: Some(RUNS_LOOKED_AT), ..Default::default() })
-        .await
-        .unwrap_or_default();
-    let since = now - Duration::days(WINDOW_DAYS);
-    let mut out = Vec::new();
-    for run in runs.into_iter().filter(|r| r.agent.is_some() && r.created_at >= since) {
-        let path = reg.layout.run_dir(&run.id).join(crate::workspace::TRANSCRIPT_FILE);
-        let mut text = String::new();
-        use std::io::Read as _;
-        if std::fs::File::open(path).and_then(|f| f.take(MAX_TRANSCRIPT).read_to_string(&mut text)).is_ok() {
-            out.push(text);
+type Scanned = std::sync::Arc<BTreeSet<PathBuf>>;
+
+/// What was found in one transcript, by file and by when it last changed (review U3): a Health load, and each call of
+/// the switch, finds the same 20 transcripts unchanged, so they are scanned once.
+fn scanned(path: &Path) -> Option<Scanned> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, u64, Scanned)>>> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let key = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(c) = cache.lock() {
+        if let Some((m, l, found)) = c.get(path) {
+            if (*m, *l) == key {
+                return Some(found.clone());
+            }
         }
     }
-    out
+    let mut text = String::new();
+    use std::io::Read as _;
+    std::fs::File::open(path).and_then(|f| f.take(MAX_TRANSCRIPT).read_to_string(&mut text)).ok()?;
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let found: Scanned = std::sync::Arc::new(crate::reads_scan::candidate_paths(&text, &home));
+    if let Ok(mut c) = cache.lock() {
+        if c.len() > 4000 {
+            c.clear();
+        }
+        c.insert(path.to_path_buf(), (key.0, key.1, found.clone()));
+    }
+    Some(found)
 }
 
-/// One automation's report, read from the store and the run records.
-pub async fn automation_reads(reg: &Registry, store: &Store, id: &str, now: chrono::DateTime<chrono::Utc>) -> Option<AutomationReads> {
-    let r = reg.resolve(id)?;
-    r.executor.agent()?;
-    let transcripts = recent_transcripts(reg, store, id, now).await;
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let path = std::env::var("PATH").unwrap_or_default();
-    Some(outside_of(reg, &r, &transcripts, &home, &path, &Path::exists))
+/// One automation's report, read from the store and the run records. The scan reads files, so it runs off the
+/// async threads (review U3); a store that cannot be read is an error, never "nothing read".
+pub async fn automation_reads(
+    reg: &std::sync::Arc<Registry>,
+    store: &Store,
+    id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<AutomationReads>> {
+    let Some(r) = reg.resolve(id) else { return Ok(None) };
+    if r.executor.agent().is_none() {
+        return Ok(None);
+    }
+    let runs =
+        store.list_runs(RunFilter { automation_id: Some(id.to_string()), limit: Some(RUNS_LOOKED_AT), ..Default::default() }).await?;
+    let since = now - Duration::days(WINDOW_DAYS);
+    let files: Vec<PathBuf> = runs
+        .into_iter()
+        .filter(|r| r.agent.is_some() && r.created_at >= since)
+        .map(|run| reg.layout.run_dir(&run.id).join(crate::workspace::TRANSCRIPT_FILE))
+        .collect();
+    let (reg, id) = (reg.clone(), id.to_string());
+    tokio::task::spawn_blocking(move || {
+        let r = reg.resolve(&id)?;
+        let runs: Vec<Scanned> = files.iter().filter_map(|f| scanned(f)).collect();
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let path = std::env::var("PATH").unwrap_or_default();
+        Some(outside_of(&reg, &r, &runs, &home, &path, &Path::exists))
+    })
+    .await
+    .map_err(|e| EngineError::Io(format!("the read report could not be made: {e}")))
 }
 
 impl Engine {
@@ -324,7 +333,7 @@ impl Engine {
         let now = self.now();
         let mut automations = Vec::new();
         for id in reg.automations.keys() {
-            if let Some(a) = automation_reads(&reg, &self.inner.store, id, now).await {
+            if let Some(a) = automation_reads(&reg, &self.inner.store, id, now).await? {
                 automations.push(a);
             }
         }
@@ -365,11 +374,19 @@ impl Engine {
     ) -> Result<(String, String, Option<String>)> {
         let reg = self.registry();
         let a = reg.automations.get(id).ok_or_else(|| EngineError::NotFound(format!("automation {id}")))?;
-        let offered = automation_reads(&reg, &self.inner.store, id, self.now()).await.map(|r| r.outside).unwrap_or_default();
+        let offered = automation_reads(&reg, &self.inner.store, id, self.now()).await?.map(|r| r.outside).unwrap_or_default();
         if paths.is_empty() {
             return Err(EngineError::Invalid("no paths given".into()));
         }
+        // The same rule the report offers by, checked again on what was sent (U2): never `/`, a top-level folder,
+        // the home or what holds it, Hangar's home, a denial, or what the system list covers.
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let offer = reg.resolve(id).map(|r| Offer::of(&reg, &r, &home, &std::env::var("PATH").unwrap_or_default()));
         for p in paths {
+            let expanded = hangar_core::paths::expand_home(p);
+            if !expanded.is_absolute() || offer.as_ref().is_some_and(|o| !o.offerable(&real(&expanded))) {
+                return Err(EngineError::Invalid(format!("`{p}` is too wide or too sensitive to grant from what runs read")));
+            }
             if !offered.iter().any(|o| &o.path == p) {
                 return Err(EngineError::Invalid(format!(
                     "`{p}` is not something this automation's recent runs read outside their grants"
@@ -387,6 +404,9 @@ impl Engine {
         let wanted = paths.to_vec();
         let shown = seen.map(str::to_string);
         let file_rel = rel.clone();
+        // What the audit row holds (and Undo puts back) is what the edit wrote, taken inside it (U5), not a
+        // second computation from an earlier read of the file.
+        let mut written: Option<(String, String)> = None;
         self.edit_definition(
             &file,
             |t| {
@@ -394,11 +414,13 @@ impl Engine {
                 if shown.as_deref().is_some_and(|s| s != hangar_core::seen::change(&file_rel, &line_diff(t, &edited))) {
                     return Err(EngineError::Conflict(hangar_core::seen::CHANGED.into()));
                 }
+                written = Some((t.to_string(), edited.clone()));
                 Ok(edited)
             },
             "these read grants",
         )
         .await?;
+        let (original, edited) = written.unwrap_or((original, edited));
         let entry = AuditEntry::new(
             "me",
             "reads.granted",
@@ -502,6 +524,9 @@ pub struct SwitchPreview {
     pub would_lose: Vec<AutomationReads>,
     /// Tools a run could not start on until they pass Verify safety's `reads-granted` line.
     pub blocked_tools: Vec<ToolReads>,
+    /// AI-tool automations with no run to look at: nothing is known about what they read (U6), which is not the same
+    /// as "nothing outside its grants".
+    pub no_runs: Vec<String>,
     /// What the shown change hashes to, as for every confirmed change (#62).
     pub seen: String,
 }
@@ -518,12 +543,14 @@ impl Engine {
         let rel = self.layout().relative(&self.layout().settings());
         let original = std::fs::read_to_string(self.layout().settings()).unwrap_or_default();
         let diff = line_diff(&original, &set_reads_text(&original, to));
+        let unseen: Vec<String> = report.automations.iter().filter(|a| a.runs_looked_at == 0).map(|a| a.id.clone()).collect();
         let would_lose =
             if to == Reads::Granted { report.automations.into_iter().filter(|a| !a.outside.is_empty()).collect() } else { vec![] };
         let blocked_tools =
             if to == Reads::Granted { report.tools.into_iter().filter(|t| !t.verified && !t.used_by.is_empty()).collect() } else { vec![] };
+        let no_runs = if to == Reads::Granted { unseen } else { vec![] };
         let seen = hangar_core::seen::change(&rel, &diff);
-        Ok(SwitchPreview { from: report.reads, to, diff, file: rel, would_lose, blocked_tools, seen })
+        Ok(SwitchPreview { from: report.reads, to, diff, file: rel, would_lose, blocked_tools, no_runs, seen })
     }
 
     /// Move the home to `to`, on what the owner saw (`seen`, as every confirmed change).
@@ -550,32 +577,6 @@ impl Engine {
 mod tests {
     use super::*;
 
-    fn call(id: &str, input: Value) -> String {
-        json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": input }] } })
-            .to_string()
-    }
-
-    #[test]
-    fn a_command_names_the_paths_it_spells_in_any_of_the_forms_a_shell_takes() {
-        let home = Path::new("/h");
-        let line =
-            call("1", json!({ "command": "cat ~/a.txt $HOME/b.txt \"${HOME}/c.txt\" '/d/e f' /g/h.; ls //host/x / https://x.org/y" }));
-        let got = named_paths(&line, home, &|_| true);
-        let names: Vec<&str> = got.iter().filter_map(|p| p.to_str()).collect();
-        for want in ["/h/a.txt", "/h/b.txt", "/h/c.txt", "/d/e", "/g/h"] {
-            assert!(names.contains(&want), "{want} in {names:?}");
-        }
-        assert!(!names.iter().any(|n| n.contains("host") || *n == "/" || n.contains("x.org")), "{names:?}");
-        // A path that is not there, a failed call and a write's own text name nothing.
-        assert!(named_paths(&line, home, &|_| false).is_empty());
-        let failed =
-            format!("{line}\n{}", json!({ "message": { "content": [{ "type": "tool_result", "tool_use_id": "1", "is_error": true }] } }));
-        assert!(named_paths(&failed, home, &|_| true).is_empty());
-        let write = call("2", json!({ "file_path": "/w/x", "content": "see /private/text", "new_string": "/also/text" }));
-        assert_eq!(named_paths(&write, home, &|_| true), [PathBuf::from("/w/x")]);
-        assert!(named_paths("not json\n{}", home, &|_| true).is_empty());
-    }
-
     #[test]
     fn a_grant_is_named_under_the_home_and_quoted_only_when_it_has_to_be() {
         assert_eq!(grant_name(Path::new("/h/x"), Path::new("/h")), "~/x");
@@ -583,5 +584,62 @@ mod tests {
         assert_eq!(grant_key("/a b"), "\"/a b\"");
         assert_eq!(fixed_part("/h/runs/*/workspace/**"), PathBuf::from("/h/runs"));
         assert_eq!(fixed_part("/plain/file"), PathBuf::from("/plain/file"));
+    }
+
+    /// U10: no blank line under a bare `capabilities:`, and a path with a line-break character is one quoted key.
+    #[test]
+    fn a_bare_capabilities_entry_gets_its_grant_without_a_blank_line_and_odd_paths_stay_one_key() {
+        let out = with_grants("name: A\ncapabilities:\n", &["/a".into()], "a.yaml").expect("added");
+        assert_eq!(out, "name: A\ncapabilities:\n  paths:\n    /a: read\n");
+        for odd in ["\u{2028}", "\u{2029}", "\u{85}", "\n", "\r", "\u{b}", "\u{c}", "\t"] {
+            let path = format!("/a{odd}b");
+            let out = with_grants("name: A\n", std::slice::from_ref(&path), "a.yaml").expect("added");
+            let spec: hangar_core::spec::automation::AutomationSpec =
+                hangar_core::yaml::from_str(&out).unwrap_or_else(|e| panic!("{odd:?} does not load: {e}\n{out}"));
+            assert_eq!(spec.capabilities.paths.len(), 1, "{odd:?}: one key");
+            assert!(spec.capabilities.paths.contains_key(&path), "{odd:?}: the key is the path, exactly");
+        }
+    }
+
+    /// U3: a transcript is scanned once while it is unchanged, and again when it changes.
+    #[test]
+    fn a_transcript_is_scanned_again_only_when_it_changed() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let f = t.path().join("transcript.jsonl");
+        let line = |p: &str| {
+            json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "1", "name": "Read", "input": { "path": p } }] } }).to_string()
+        };
+        std::fs::write(&f, line("/a/one")).expect("w");
+        let first = scanned(&f).expect("scanned");
+        assert!(first.contains(Path::new("/a/one")));
+        assert!(std::sync::Arc::ptr_eq(&first, &scanned(&f).expect("again")), "unchanged: the same result, not a second scan");
+        std::fs::write(&f, format!("{}\n{}", line("/a/one"), line("/b/two"))).expect("w");
+        let next = scanned(&f).expect("scanned");
+        assert!(next.contains(Path::new("/b/two")), "a changed file is read again");
+        assert!(scanned(&t.path().join("missing.jsonl")).is_none());
+    }
+
+    /// U2: what is too wide or too sensitive to offer.
+    #[test]
+    fn nothing_too_wide_is_offered_as_a_grant() {
+        let offer = Offer {
+            home: PathBuf::from("/Users/me"),
+            root: PathBuf::from("/Users/me/Hangar"),
+            cover: Covered {
+                allowed: vec![],
+                denied: vec![
+                    hangar_confine::confinement::DenyRead::Path(PathBuf::from("/Users/me/.ssh")),
+                    hangar_confine::confinement::DenyRead::Pattern("/Users/me/Hangar/runs/*/workspace/**".into()),
+                ],
+                own: vec![],
+            },
+            system: vec![PathBuf::from("/usr/bin"), PathBuf::from("/opt/homebrew/bin")],
+        };
+        for no in ["/", "/Users", "/opt", "/Users/me", "/Users/me/Hangar", "/usr", "/opt/homebrew", "/usr/bin", "/Users/me/Hangar/runs"] {
+            assert!(!offer.offerable(Path::new(no)), "{no}");
+        }
+        for yes in ["/Users/me/work", "/Users/other", "/srv/data", "/Users/me/Hangar/automations"] {
+            assert!(offer.offerable(Path::new(yes)), "{yes}");
+        }
     }
 }
