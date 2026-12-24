@@ -781,7 +781,7 @@ const MIGRATIONS: &[&str] = &[
     r#"
     CREATE INDEX friction_by_kind ON friction (kind, at);
     "#,
-    // 53: Talk it through (#86). One row per half-finished conversation, kept so the owner can pick it up later; the engine's
+    // 52: Talk it through (#86). One row per half-finished conversation, kept so the owner can pick it up later; the engine's
     // own JSON in `state`. Deleted at Save, at Discard and after a week untouched.
     r#"
     CREATE TABLE conversations (
