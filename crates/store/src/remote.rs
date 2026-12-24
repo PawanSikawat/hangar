@@ -61,9 +61,6 @@ pub enum TokenUse {
     Unknown,
 }
 
-/// How long an offer may stay claimed without a message before it is taken to be abandoned.
-pub const CLAIM_GRACE_MINUTES: i64 = 5;
-
 const COLUMNS: &str = "id, draft_id, channel, text_hash, chat, message_ref, created_at, expires_at, state, decided_via, config, retiring";
 
 fn offer(r: &Row<'_>) -> rusqlite::Result<Offer> {
@@ -130,8 +127,8 @@ impl Store {
     /// Close the open offers of `draft_id` in `channel` that can no longer be answered, so a fresh claim can
     /// be made: past their expiry, made for another chat than `chat` or under another configuration of the
     /// channel than `config` (a changed bot with the same chat). Their tokens die. Returns them, to
-    /// edit their messages. A claim whose holder died before it posted is not retired here: it is taken
-    /// over, and its notification delivered, by [`Store::take_abandoned_claims`].
+    /// edit their messages. A claim whose holder died before it posted is not retired here: its row of the one
+    /// record is finished by [`Store::take_stale`].
     pub async fn retire_stale_offers(
         &self,
         draft_id: &str,
@@ -159,29 +156,28 @@ impl Store {
         .await
     }
 
-    /// Take over the claims whose holder died (or is stuck) between claiming and posting: open offers with
-    /// no message for longer than [`CLAIM_GRACE_MINUTES`]. Each is closed by a compare-and-set on its state
-    /// and message, so only one sweeper, in whatever process, gets it; the ones this call closed are
-    /// returned, and finishing their notification is the caller's. Their tokens die.
-    pub async fn take_abandoned_claims(&self, now: DateTime<Utc>) -> Result<Vec<Offer>> {
+    /// Close the open offers that were claimed before `cutoff` and never got a message: their poster died (the lease of
+    /// a first notification is the row's, [`Store::take_stale`]; this is the buttons' claim of a fresh message, which owes
+    /// no notification). Each by a compare-and-set on its state and message; their tokens die. The ones this call closed.
+    pub async fn close_unposted_offers(&self, cutoff: DateTime<Utc>) -> Result<Vec<Offer>> {
+        let now = self.now();
         self.call(move |c| {
             let tx = c.transaction()?;
             let open = {
                 let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE state = 'open' AND message_ref = ''"))?;
                 q.query_map([], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            let grace = chrono::Duration::minutes(CLAIM_GRACE_MINUTES);
-            let mut taken = vec![];
-            for o in open.into_iter().filter(|o| o.created_at + grace <= now) {
-                let won =
-                    tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1 AND state = 'open' AND message_ref = ''", [&o.id])?;
-                if won == 1 {
+            let mut closed = vec![];
+            for o in open.into_iter().filter(|o| o.created_at < cutoff) {
+                if tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1 AND state = 'open' AND message_ref = ''", [&o.id])?
+                    == 1
+                {
                     tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![now, o.id])?;
-                    taken.push(o);
+                    closed.push(o);
                 }
             }
             tx.commit()?;
-            Ok(taken)
+            Ok(closed)
         })
         .await
     }
@@ -321,7 +317,7 @@ impl Store {
 
     /// Close every open offer in a channel (it was turned off); the offers that were open. A claim with no
     /// message yet is left alone: it has nothing to edit, and its notification is finished by its holder or,
-    /// if that died, by [`Store::take_abandoned_claims`], never lost here.
+    /// if that died, by [`Store::take_stale`], never lost here.
     pub async fn close_channel_offers(&self, channel: ChannelKind) -> Result<Vec<Offer>> {
         let now = self.now();
         self.call(move |c| {

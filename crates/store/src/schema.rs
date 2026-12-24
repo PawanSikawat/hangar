@@ -812,6 +812,83 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX drafts_by_decided ON drafts (decided_at) WHERE decided_at IS NOT NULL;
     CREATE INDEX spend_by_at ON spend (at);
     "#,
+    // 54: One notification record per alert and channel (#68). `alert_deliveries` is the record: a row per alert and channel
+    // (`slot`, a unique index, the database's "once"), holding the alert's one notification in whatever form it takes: held
+    // (`digest`, `low`, `quiet`, `suppressed`), claimed (`pending` a plain send, `offering` a chat offer, `digesting` a
+    // folded message; each with its `holder` and `claimed_at`, and `was`, the state to return to), then `sent`, `offered`
+    // (the offer's `message_ref` and `offer_id`), `failed`, `dropped`, `folded` or `digested`. `remote_offers` keeps only
+    // what a posted message needs (its buttons' tokens, expiry and decision). Every path is a compare-and-set on the row.
+    // The tables as they were are kept as `*_pre68` for one release (a later migration drops them): the backfill changes
+    // states in place, and a copy is what lets a bad one be undone by hand.
+    r#"
+    CREATE TABLE IF NOT EXISTS alert_deliveries_pre68 AS SELECT * FROM alert_deliveries;
+    CREATE TABLE IF NOT EXISTS remote_offers_pre68 AS SELECT * FROM remote_offers;
+    ALTER TABLE alert_deliveries ADD COLUMN slot TEXT;
+    ALTER TABLE alert_deliveries ADD COLUMN holder TEXT;
+    ALTER TABLE alert_deliveries ADD COLUMN claimed_at TEXT;
+    ALTER TABLE alert_deliveries ADD COLUMN was TEXT;
+    ALTER TABLE alert_deliveries ADD COLUMN offer_id TEXT;
+    ALTER TABLE alert_deliveries ADD COLUMN message_ref TEXT;
+    -- A plain message given because no offer was tried (the draft was still being checked): the delivery check may upgrade it.
+    ALTER TABLE alert_deliveries ADD COLUMN unoffered INTEGER NOT NULL DEFAULT 0;
+    CREATE UNIQUE INDEX IF NOT EXISTS alert_deliveries_slot ON alert_deliveries (slot);
+    CREATE INDEX IF NOT EXISTS alert_deliveries_claimed ON alert_deliveries (claimed_at) WHERE state IN ('pending', 'offering', 'digesting');
+    CREATE INDEX IF NOT EXISTS alert_deliveries_offer ON alert_deliveries (offer_id) WHERE offer_id IS NOT NULL;
+    -- BACKFILL 54: the data half. It is written to be run again with no further effect: a copy is kept once, a statement
+    -- changes only what has not been changed, and an insert does nothing where its slot is taken.
+    -- A held row whose alert went out through a twin row (a promotion that stopped between the send and the settling
+    -- of the held one) is the twin's: it must not be released and sent again.
+    UPDATE alert_deliveries SET state = 'promoted'
+     WHERE state IN ('digest', 'low', 'quiet') AND EXISTS (
+        SELECT 1 FROM alert_deliveries t WHERE t.alert_id = alert_deliveries.alert_id AND t.channel = alert_deliveries.channel
+           AND t.id <> alert_deliveries.id AND t.state IN ('pending', 'sent', 'failed') AND t.at >= alert_deliveries.at);
+    -- One row per alert and channel takes the slot: the latest one that is not a superseded (promoted) row.
+    UPDATE alert_deliveries SET slot = alert_id || '|' || channel
+     WHERE slot IS NULL AND state <> 'promoted'
+       AND id IN (SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY alert_id, channel ORDER BY at DESC, rowid DESC) AS rn
+                                    FROM alert_deliveries WHERE state <> 'promoted') WHERE rn = 1)
+       AND NOT EXISTS (SELECT 1 FROM alert_deliveries s WHERE s.slot = alert_deliveries.alert_id || '|' || alert_deliveries.channel);
+    -- What a stopped process had claimed is old: the sweep (or the start) finishes it.
+    UPDATE alert_deliveries SET holder = 'before-68', claimed_at = at WHERE state IN ('pending', 'digesting') AND claimed_at IS NULL;
+    -- Each offer, with the approval alert it was made for (the latest before it, else the earliest after it; an offer
+    -- whose alert is gone keeps a stand-in id, so its claim is still finished).
+    DROP VIEW IF EXISTS offer_alert_68;
+    CREATE TEMP VIEW offer_alert_68 AS
+        SELECT o.id AS offer_id, o.draft_id, o.channel, o.message_ref, o.created_at,
+               COALESCE((SELECT a.id FROM alerts a WHERE a.kind = 'approval' AND a.link = 'inbox/' || o.draft_id
+                          ORDER BY (a.at <= o.created_at) DESC, a.at DESC LIMIT 1), 'draft:' || o.draft_id) AS alert_id
+          FROM remote_offers o WHERE o.channel <> 'desktop' AND o.draft_id NOT LIKE 'test-%';
+    -- A chat's offer is the alert's one notification when no row says so yet: posted is `offered`; claimed and not
+    -- posted is `offering`, finished by the sweep when its lease is out (what the old sweep did to it).
+    INSERT INTO alert_deliveries (id, alert_id, channel, kind, state, attempts, code, at, automation, slot, offer_id, message_ref, holder, claimed_at)
+        SELECT 'n68-' || v.offer_id, v.alert_id, v.channel, 'approval', CASE WHEN v.message_ref <> '' THEN 'offered' ELSE 'offering' END, 0, 0,
+               v.created_at, (SELECT a.automation FROM alerts a WHERE a.id = v.alert_id), v.alert_id || '|' || v.channel, v.offer_id, v.message_ref,
+               CASE WHEN v.message_ref = '' THEN 'before-68' END, CASE WHEN v.message_ref = '' THEN v.created_at END
+          FROM offer_alert_68 v
+         WHERE v.offer_id IN (SELECT o.id FROM remote_offers o WHERE o.state = 'open' OR o.message_ref <> '')
+           AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.offer_id = v.offer_id)
+         ORDER BY v.created_at
+        ON CONFLICT(slot) DO NOTHING;
+    -- A row that already existed for the alert (it was plain-sent, folded, held...) learns its posted offer: delivered
+    -- ones become `offered`, so a later check does not offer again; waiting ones stay waiting and are told by the offer.
+    UPDATE alert_deliveries SET
+        offer_id = (SELECT v.offer_id FROM offer_alert_68 v WHERE v.alert_id = alert_deliveries.alert_id AND v.channel = alert_deliveries.channel
+                       AND v.message_ref <> '' ORDER BY v.created_at DESC LIMIT 1),
+        message_ref = (SELECT v.message_ref FROM offer_alert_68 v WHERE v.alert_id = alert_deliveries.alert_id AND v.channel = alert_deliveries.channel
+                       AND v.message_ref <> '' ORDER BY v.created_at DESC LIMIT 1),
+        state = CASE WHEN state IN ('sent', 'failed', 'dropped', 'folded', 'digested', 'suppressed') THEN 'offered' ELSE state END
+     WHERE offer_id IS NULL AND slot IS NOT NULL AND EXISTS (
+        SELECT 1 FROM offer_alert_68 v WHERE v.alert_id = alert_deliveries.alert_id AND v.channel = alert_deliveries.channel AND v.message_ref <> '');
+    -- A claim with no message that no `offering` row owns (its row was there already) is closed: the row's own state
+    -- says what is still to be delivered, and its buttons were never posted.
+    UPDATE remote_tokens SET used_at = COALESCE(used_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+     WHERE offer_id IN (SELECT o.id FROM remote_offers o WHERE o.state = 'open' AND o.message_ref = ''
+                           AND o.id NOT IN (SELECT offer_id FROM alert_deliveries WHERE offer_id IS NOT NULL AND state = 'offering'));
+    UPDATE remote_offers SET state = 'closed'
+     WHERE state = 'open' AND message_ref = '' AND channel <> 'desktop' AND draft_id NOT LIKE 'test-%'
+       AND id NOT IN (SELECT offer_id FROM alert_deliveries WHERE offer_id IS NOT NULL AND state = 'offering');
+    DROP VIEW offer_alert_68;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -1088,5 +1165,129 @@ mod tests {
             [("r1".into(), "2026-11".into(), "done".into(), Some(1.25)), ("r2".into(), "2026-11".into(), "unknown".into(), None)],
             "a run that never started cost nothing"
         );
+    }
+
+    /// Migration 54 (#68) on a home that holds every state the two tables could be in: nothing held is dropped, nothing that
+    /// went is made to go again (no row becomes one that a pass would send), and running the data half again changes nothing.
+    #[test]
+    fn the_one_record_is_backfilled_from_every_old_state_without_losing_or_resending() {
+        let mut c = Connection::open_in_memory().expect("open");
+        for sql in &MIGRATIONS[..53] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", 53).expect("version");
+        let alert = |id: &str, draft: &str| {
+            c.execute(
+                "INSERT INTO alerts (id, at, kind, automation, link, text, sent_to) VALUES (?1, '2026-12-20T10:00:00.000+00:00', 'approval', 'x', ?2, 't', 'telegram')",
+                rusqlite::params![id, format!("inbox/{draft}")],
+            )
+            .expect("alert");
+        };
+        let delivery = |id: &str, alert_id: &str, state: &str, at: &str, batch: Option<&str>| {
+            c.execute(
+                "INSERT INTO alert_deliveries (id, alert_id, channel, kind, state, attempts, code, at, automation, batch, held_as)
+                 VALUES (?1, ?2, 'telegram', 'approval', ?3, 1, 200, ?4, 'x', ?5, CASE WHEN ?3 IN ('digest', 'quiet', 'low') THEN ?3 END)",
+                rusqlite::params![id, alert_id, state, at, batch],
+            )
+            .expect("delivery");
+        };
+        let offer = |id: &str, draft: &str, message: &str, state: &str, via: Option<&str>| {
+            c.execute(
+                "INSERT INTO remote_offers (id, draft_id, channel, text_hash, chat, message_ref, created_at, expires_at, state, decided_via)
+                 VALUES (?1, ?2, 'telegram', 'h', 'c', ?3, '2026-12-20T10:05:00.000+00:00', '2999-01-01T00:00:00Z', ?4, ?5)",
+                rusqlite::params![id, draft, message, state, via],
+            )
+            .expect("offer");
+            c.execute(
+                "INSERT INTO remote_tokens (token_hash, offer_id, verb) VALUES (?1, ?2, 'approve')",
+                rusqlite::params![format!("t-{id}"), id],
+            )
+            .expect("token");
+        };
+        let t = |m: i32| format!("2026-12-20T10:{m:02}:00.000+00:00");
+        for (a, d) in [
+            ("a1", "d1"),
+            ("a2", "d2"),
+            ("a3", "d3"),
+            ("a4", "d4"),
+            ("a5", "d5"),
+            ("a6", "d6"),
+            ("a7", "d7"),
+            ("a8", "d8"),
+            ("a9", "d9"),
+            ("a10", "d10"),
+            ("a11", "d11"),
+        ] {
+            alert(a, d);
+        }
+        delivery("r1", "a1", "pending", &t(1), None);
+        delivery("r2", "a2", "quiet", &t(1), None);
+        delivery("r3", "a3", "digest", &t(1), None);
+        delivery("r4", "a4", "digesting", &t(1), Some("day:b"));
+        delivery("r5a", "a5", "promoted", &t(1), None);
+        delivery("r5b", "a5", "sent", &t(2), None);
+        delivery("r6", "a6", "sent", &t(1), None);
+        delivery("r7", "a7", "dropped", &t(1), None);
+        delivery("r8a", "a8", "quiet", &t(1), None);
+        delivery("r8b", "a8", "pending", &t(2), None);
+        offer("o9", "d9", "m9", "open", None); // an open posted offer, no row
+        offer("o10", "d10", "", "open", None); // a claim whose holder never posted, no row
+        offer("o6", "d6", "m6", "closed", Some("telegram")); // decided in the chat, its row was sent
+        offer("o11", "d11", "m11", "closed", None); // expired
+        offer("o3", "d3", "m3", "open", None); // posted while its row waits in the digest
+        offer("o2", "d2", "", "open", None); // an unposted claim beside a held row
+        offer("otest", "test-1", "mt", "open", None); // the setup test: no alert, no row
+        let q = |c: &Connection, sql: &str| -> Vec<String> {
+            c.prepare(sql).expect("prepare").query_map([], |r| r.get(0)).expect("query").collect::<rusqlite::Result<_>>().expect("rows")
+        };
+        migrate(&mut c).expect("migrates");
+        let states = |c: &Connection| {
+            q(c, "SELECT alert_id || ' ' || id || ' ' || state || ' ' || ifnull(offer_id, '-') FROM alert_deliveries ORDER BY alert_id, id")
+        };
+        let got = states(&c);
+        assert_eq!(
+            got,
+            [
+                "a1 r1 pending -",          // an unsettled plain send: the start or the sweep sends it, as before
+                "a10 n68-o10 offering o10", // the claim whose holder never posted: the sweep finishes it
+                "a11 n68-o11 offered o11",  // an expired offer was delivered
+                "a2 r2 quiet -",            // held stays held (its unposted claim is closed, the row is what waits)
+                "a3 r3 digest o3",          // held stays held; its posted offer is recorded, and it is told by it
+                "a4 r4 digesting -",        // claimed by a stopped process: reset at start
+                "a5 r5a promoted -",        // superseded: the twin carries the notification
+                "a5 r5b sent -",
+                "a6 r6 offered o6", // sent, and the offer that came after it: never offered again
+                "a7 r7 dropped -",
+                "a8 r8a promoted -", // held, but its twin was already being sent: not released a second time
+                "a8 r8b pending -",
+                "a9 n68-o9 offered o9", // a posted open offer is the alert's notification
+            ]
+        );
+        // Nothing waiting was dropped and nothing already sent became sendable.
+        assert_eq!(q(&c, "SELECT id FROM alert_deliveries WHERE state IN ('pending', 'digesting') ORDER BY id"), ["r1", "r4", "r8b"]);
+        assert_eq!(q(&c, "SELECT id FROM alert_deliveries WHERE state IN ('digest', 'low', 'quiet') ORDER BY id"), ["r2", "r3"]);
+        assert_eq!(q(&c, "SELECT id FROM alert_deliveries WHERE slot IS NULL"), ["r5a", "r8a"], "one slot per alert and channel");
+        assert_eq!(q(&c, "SELECT id FROM alert_deliveries WHERE holder IS NOT NULL ORDER BY id"), ["n68-o10", "r1", "r4", "r8b"]);
+        assert_eq!(
+            q(&c, "SELECT id FROM remote_offers WHERE state = 'open' ORDER BY id"),
+            ["o10", "o3", "o9", "otest"],
+            "the unposted claim beside a held row is closed"
+        );
+        assert_eq!(
+            q(&c, "SELECT offer_id FROM remote_tokens WHERE used_at IS NOT NULL ORDER BY offer_id"),
+            ["o2"],
+            "only the closed claim's token died; an open or decided offer's tokens are as they were"
+        );
+        assert_eq!(q(&c, "SELECT CAST(count(*) AS TEXT) FROM alert_deliveries_pre68"), ["10"], "the copy is of the old table");
+        assert_eq!(q(&c, "SELECT CAST(count(*) AS TEXT) FROM remote_offers_pre68"), ["7"]);
+        // The data half again: no further effect.
+        let data = MIGRATIONS[53].split("-- BACKFILL 54").nth(1).expect("the data half is marked");
+        c.execute_batch(&format!("-- {data}")).expect("again");
+        assert_eq!(states(&c), got);
+        assert_eq!(q(&c, "SELECT CAST(count(*) AS TEXT) FROM alert_deliveries_pre68"), ["10"], "the copy is made once");
+        // And a second claim of a slot is refused by the database.
+        assert!(c
+            .execute("INSERT INTO alert_deliveries (id, alert_id, channel, kind, state, at, slot) VALUES ('z', 'a6', 'telegram', 'approval', 'pending', 'x', 'a6|telegram')", [])
+            .is_err());
     }
 }

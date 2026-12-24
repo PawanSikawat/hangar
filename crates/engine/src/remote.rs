@@ -23,14 +23,14 @@
 //! - **Nothing is decided by a timeout or a lost connection.** A connection that
 //!   fails is retried with backoff; the Inbox keeps working.
 //!
-//! - **One notification per draft and channel, and a lost one is worse than an extra one.** The offer
-//!   (a message with buttons) and the plain alert are two forms of one notification. The caller whose
-//!   insert takes the offer's claim (a unique index, #63) owns finishing it: it posts, or, when the post
-//!   fails, delivers the plain alert itself ([`Fallback`]). A caller that loses the claim delivers and
-//!   settles nothing it did not claim. A claim whose holder died before posting is taken over by
-//!   [`Engine::remote_upkeep`] (at start-up and on every tick) and delivered as a plain alert. Where two
-//!   "once" rules cannot be made one row, the leftover interleavings are settled the same way: an extra
-//!   notification is acceptable, a lost one is not.
+//! - **One notification per alert and channel, as one record (#68).** The offer (a message with buttons) and the plain
+//!   alert are two forms of one notification, and its record is one row of `alert_deliveries` (`hangar_store::delivery`
+//!   has the states and every transition). The caller that claims the row, by an insert on its unique slot or a
+//!   compare-and-set from the state it found, owns finishing it: it posts the offer, or, when the post fails, delivers the
+//!   plain alert under the same claim ([`Offering`]). A caller that loses the claim delivers and settles nothing. A claim whose
+//!   holder died is finished by [`Engine::remote_upkeep`] (at start-up and on every tick) once its lease is out, by
+//!   compare-and-set, whichever process sweeps. `remote_offers` keeps only what a posted message needs: its buttons'
+//!   tokens, expiry and decision, and the one live set of buttons per draft and channel.
 //!
 //! Connections are outbound only (`chat.rs`): Telegram `getUpdates` long
 //! polling and Slack Socket Mode.
@@ -46,7 +46,7 @@ use hangar_core::enums::DraftStatus;
 use hangar_core::model::Draft;
 use hangar_core::remote::{self, Refusal, Verb, Via};
 use hangar_core::spec::action::ActionKind;
-use hangar_store::{Offer, TokenUse};
+use hangar_store::{Delivery, Offer, TokenUse};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
@@ -187,15 +187,44 @@ enum Posted {
     Changed,
 }
 
-/// What a caller of [`Engine::offer_remote`] does when it holds the claim and its post fails.
+/// Who is offering a draft, and so which row of the one record the offer is made on and what the caller does when the
+/// offer cannot be made.
 #[derive(Clone, Copy)]
-pub(crate) enum Fallback<'a> {
-    /// The approval alert being raised: its plain message is delivered here, by its route.
+pub(crate) enum Offering<'a> {
+    /// The approval alert being raised: its row is made here, and its plain message is delivered here by its route when
+    /// the post fails.
     Alert { id: &'a str, alert: &'a hangar_core::alerts::Alert, route: hangar_core::alerts::Route },
-    /// No alert in hand (the delivery check): the draft's recorded approval alert is delivered.
-    Lookup,
-    /// A held alert being released: nothing is delivered, the caller keeps the row for its digest.
-    Held,
+    /// The delivery check (no alert in hand): the draft's recorded approval alert. Its row is made if it has none, or a
+    /// plain or folded message already given is upgraded to this offer (a failed upgrade gives the row back, delivering
+    /// nothing more).
+    Check,
+    /// A held row the digest pass has claimed (`digesting`), released as this offer; a failed post leaves it in the pass's
+    /// folded message.
+    Release { row: &'a str },
+    /// A fresh message for a draft with no first notification in question (buttons about to expire, a snooze coming back, a
+    /// reply that failed to snooze): only the buttons' claim is made.
+    Renewal,
+}
+
+/// The row of the one record an offer is made on, held by this call.
+struct Held {
+    id: String,
+    alert_id: String,
+    /// The state the row was claimed from, when it was one that gives back; `None` for a row made by this claim.
+    was: Option<String>,
+}
+
+/// What claiming the notification found.
+enum Found {
+    Mine(Held),
+    /// No row is involved: only the buttons.
+    Renewal,
+    /// Another caller holds the row, or a first notification is being made.
+    Lost,
+    /// The row says it is offered already.
+    Done,
+    /// There is no alert to make a notification of.
+    Not,
 }
 
 /// How many presses are handled at once; one more is told Hangar is busy.
@@ -447,23 +476,28 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Offer a waiting draft in `channel`: see [`Offered`].
     ///
-    /// Whoever holds the claim owns the outcome: a caller that loses the claim returns [`Offered::Lost`] and
-    /// delivers nothing, so the holder, the only one that knows its post failed, is the one that falls back.
-    /// One function does claim, post and fallback, so no caller can discard the failure.
+    /// Whoever claims the row owns the outcome: a caller that loses the claim returns [`Offered::Lost`] and
+    /// delivers nothing, so the holder, the only one that knows its post failed, is the one that falls back. One
+    /// function does claim, post and fallback, so no caller can discard the failure.
     pub(crate) async fn offer_remote(
         &self,
         draft_id: &str,
         channel: ChannelKind,
         at: chrono::DateTime<Utc>,
-        fallback: Fallback<'_>,
+        origin: Offering<'_>,
     ) -> Result<Offered> {
-        // A bot swapped while the post was made retires that message and makes the offer again, under the new bot;
-        // twice at most, then the caller falls back.
+        // A bot swapped while the post was made retires that message and makes the offer again, under the new bot,
+        // on the same claim; twice at most, then the claimer finishes what it claimed.
+        let mut held: Option<Held> = None;
         for _ in 0..2 {
-            match self.offer_remote_once(draft_id, channel, at, fallback).await? {
+            match self.offer_remote_once(draft_id, channel, at, origin, &mut held).await? {
                 Offered::Changed => continue,
                 found => return Ok(found),
             }
+        }
+        if let Some(h) = held.take() {
+            self.finish_unoffered(h, channel, origin).await;
+            return Ok(Offered::Handled);
         }
         Ok(Offered::Not)
     }
@@ -526,23 +560,35 @@ impl<S: crate::Scope> Engine<S> {
         draft_id: &str,
         channel: ChannelKind,
         at: chrono::DateTime<Utc>,
-        fallback: Fallback<'_>,
+        origin: Offering<'_>,
+        held: &mut Option<Held>,
     ) -> Result<Offered> {
         let Some(ch) = self.alert_settings()?.channels.get(&channel).cloned().filter(|c| c.interactive.is_some()) else {
             return Ok(Offered::Not);
         };
-        // The alert and the delivery check each offer a draft, whichever comes first, and may run at the
-        // same moment, in this process or another one on this home. The decision is the database's: the
-        // offer row is claimed (a unique index, `post_offer`) before anything is posted, and only the
-        // caller whose insert took the claim posts. If its post fails the claim is released, so the next
-        // caller tries again.
+        // The alert, the delivery check and the release of a held row each offer a draft, whichever comes first, and
+        // may run at the same moment, in this process or another one on this home. The decision is the database's: the
+        // row of the one record is claimed before anything is posted (an insert on its unique slot, or a compare-and-set
+        // from the state it is in), and only the claimer posts. If its post fails it finishes the notification itself.
         let store = &self.inner.store;
         let (chat, config) = (self.chat_target(&ch), self.chat_config(&ch));
         let d = match self.offer_gate(draft_id, channel, &ch.when, &ch.quiet, true, at, &chat, &config).await? {
             Gate::Not => return Ok(Offered::Not),
-            Gate::Already => return Ok(Offered::Handled),
+            Gate::Already => {
+                self.settle_as_offered(origin, channel, held.take()).await;
+                return Ok(Offered::Handled);
+            }
             Gate::Go(d) => *d,
         };
+        if held.is_none() {
+            match self.claim_notification(&d, channel, origin).await? {
+                Found::Mine(h) => *held = Some(h),
+                Found::Renewal => {}
+                Found::Lost => return Ok(Offered::Lost),
+                Found::Done => return Ok(Offered::Handled),
+                Found::Not => return Ok(Offered::Not),
+            }
+        }
         let reg = self.policy_now();
         let name = reg.action(&d.action).map_or(d.action.as_str(), |a| a.name.as_str()).to_string();
         let base = self.alert_base();
@@ -589,12 +635,20 @@ impl<S: crate::Scope> Engine<S> {
         let link = format!("{}/#/inbox/{}", base.trim_end_matches('/'), d.id);
         let chat = self.chat_target(&ch);
         let shown = self.draft_seen(&d).await;
-        let result = self.post_offer(&ch, channel, &d.id, shown.clone(), chat, &m, m.truncated, countdown.is_some(), &link).await;
+        let row = held.as_ref().map(|h| h.id.as_str());
+        let result = self.post_offer(&ch, channel, &d.id, shown.clone(), chat, &m, m.truncated, countdown.is_some(), &link, row).await;
         match result {
-            // Another caller holds the claim (it posts, or its own failure falls back to the alert).
-            Ok(Posted::Lost) => Ok(Offered::Lost),
+            // Another message holds the buttons' claim: this claimer finishes its own notification (never lost).
+            Ok(Posted::Lost) => match held.take() {
+                Some(h) => {
+                    self.finish_unoffered(h, channel, origin).await;
+                    Ok(if matches!(origin, Offering::Release { .. }) { Offered::Lost } else { Offered::Handled })
+                }
+                None => Ok(Offered::Lost),
+            },
             Ok(Posted::Changed) => Ok(Offered::Changed),
             Ok(Posted::Sent) => {
+                held.take();
                 // The chat accepted an offer that names the delay and carries Stop, as the draft was then: that is what was shown.
                 if countdown.is_some() {
                     self.note_delivered(draft_id, channel.as_str(), Some(&shown)).await;
@@ -612,35 +666,168 @@ impl<S: crate::Scope> Engine<S> {
             }
             Err(e) => {
                 tracing::warn!("could not offer a draft in {channel}: {e}");
-                // The claim, if this call held it, is released: the notification is this call's to deliver.
-                match fallback {
-                    Fallback::Held => Ok(Offered::Not),
-                    Fallback::Alert { id, alert, route } => {
-                        self.deliver_plain(id, alert, channel, &ch, route).await;
-                        Ok(Offered::Handled)
+                // The claim, if this call held it, is finished here: the notification is this call's to deliver.
+                let finished = match held.take() {
+                    Some(h) => {
+                        self.finish_unoffered(h, channel, origin).await;
+                        true
                     }
-                    Fallback::Lookup => {
-                        let _ = self.deliver_plain_for(&d, channel, &ch, at).await;
-                        Ok(Offered::Handled)
-                    }
-                }
+                    None => false,
+                };
+                Ok(if finished && matches!(origin, Offering::Alert { .. } | Offering::Check) { Offered::Handled } else { Offered::Not })
             }
         }
     }
 
-    /// The plain alert of a waiting draft, for a caller that has no alert in hand: the approval alert raised
-    /// for it is read back and delivered to this channel as its route says. With none recorded yet the alert
-    /// path has not got to this channel, and it makes (or falls back from) its own offer.
-    /// `true` when nothing more is owed to the channel: the alert was delivered (now or before) or held for
-    /// its summary; `false` when no approval alert was recorded to deliver.
-    pub(crate) async fn deliver_plain_for(&self, d: &Draft, channel: ChannelKind, ch: &Channel, at: chrono::DateTime<Utc>) -> bool {
-        let link = format!("inbox/{}", d.id);
-        let rows = self.inner.store.list_alerts(Some(AlertKind::Approval), Some(d.automation_id.clone()), 200).await.unwrap_or_default();
-        let Some(row) = rows.into_iter().find(|r| r.link.as_deref() == Some(link.as_str())) else { return false };
-        let alert = Self::alert_of(&row);
-        let route = self.route_for(hangar_core::alerts::urgency(&alert, at), &ch.when, &ch.quiet, at);
-        self.deliver_plain(&row.id, &alert, channel, ch, route).await;
-        true
+    /// Claim the row of the one record this offer is the notification of, as `origin` says (see [`Offering`]).
+    async fn claim_notification(&self, d: &Draft, channel: ChannelKind, origin: Offering<'_>) -> Result<Found> {
+        use hangar_store::Slot;
+        let store = &self.inner.store;
+        let me = self.inner.holder.as_str();
+        let fresh = |alert_id: &str, kind: AlertKind, automation: Option<String>| Delivery {
+            id: hangar_core::model::new_id(),
+            alert_id: alert_id.to_string(),
+            channel,
+            kind,
+            state: "offering".into(),
+            attempts: 0,
+            code: 0,
+            at: self.now(),
+            next_try: None,
+            automation,
+        };
+        let won = |r: &Delivery| Found::Mine(Held { id: r.id.clone(), alert_id: r.alert_id.clone(), was: None });
+        match origin {
+            Offering::Renewal => {
+                // Never beside a first notification that is still being made: its claimer finishes it.
+                if let Some(a) = store.approval_alert_of(&d.id).await?
+                    && let Some(n) = store.notification(&a.id, channel).await?
+                    && matches!(n.delivery.state.as_str(), "offering" | "pending")
+                {
+                    return Ok(Found::Lost);
+                }
+                Ok(Found::Renewal)
+            }
+            Offering::Alert { id, alert, .. } => {
+                Ok(match store.open_slot(fresh(id, alert.kind, alert.automation.clone()), me, false).await? {
+                    Slot::Won(r) => won(&r),
+                    Slot::Taken(n) if n.delivery.state == "offered" => Found::Done,
+                    Slot::Taken(_) => Found::Lost,
+                })
+            }
+            Offering::Check => {
+                let Some(a) = store.approval_alert_of(&d.id).await? else { return Ok(Found::Not) };
+                match store.notification(&a.id, channel).await? {
+                    None => Ok(match store.open_slot(fresh(&a.id, a.kind, a.automation.clone()), me, false).await? {
+                        Slot::Won(r) => won(&r),
+                        Slot::Taken(n) if n.delivery.state == "offered" => Found::Done,
+                        Slot::Taken(_) => Found::Lost,
+                    }),
+                    Some(n) => {
+                        let from = n.delivery.state.as_str();
+                        // A plain message given with no offer tried is upgraded by this one; one given after a refused post is not
+                        // (the owner was told), and neither is a folded one. A held row, or a plain one that failed, is offered.
+                        let upgradable = match from {
+                            "sent" => n.unoffered,
+                            // A dropped row was never told (a snoozed or lapsed one): a draft that waits again is offered.
+                            "failed" | "dropped" | "digest" | "low" | "quiet" => true,
+                            _ => false,
+                        };
+                        match from {
+                            // Offered, and no live message says so any more (the gate passed): the buttons are made again.
+                            "offered" => Ok(Found::Renewal),
+                            _ if upgradable => Ok(if store.take(&n.delivery.id, &[from], "offering", me, None).await? {
+                                Found::Mine(Held { id: n.delivery.id.clone(), alert_id: a.id, was: Some(from.to_string()) })
+                            } else {
+                                Found::Lost
+                            }),
+                            _ => Ok(Found::Lost),
+                        }
+                    }
+                }
+            }
+            Offering::Release { row } => Ok(if store.take(row, &["digesting"], "offering", me, Some(me)).await? {
+                Found::Mine(Held { id: row.to_string(), alert_id: String::new(), was: Some("digesting".into()) })
+            } else {
+                Found::Lost
+            }),
+        }
+    }
+
+    /// A live offer carries the draft already: the row it belongs to says so (made if there is none; a released row leaves the
+    /// pass's batch), and nothing is delivered.
+    async fn settle_as_offered(&self, origin: Offering<'_>, channel: ChannelKind, held: Option<Held>) {
+        let (store, me) = (&self.inner.store, self.inner.holder.as_str());
+        if let Some(h) = held {
+            let _ = store.step(&h.id, me, "offering", "offered", true).await;
+            return;
+        }
+        match origin {
+            Offering::Alert { id, alert, .. } => {
+                let d = Delivery {
+                    id: hangar_core::model::new_id(),
+                    alert_id: id.to_string(),
+                    channel,
+                    kind: alert.kind,
+                    state: "offered".into(),
+                    attempts: 0,
+                    code: 0,
+                    at: self.now(),
+                    next_try: None,
+                    automation: alert.automation.clone(),
+                };
+                let _ = store.open_slot(d, me, false).await;
+            }
+            Offering::Release { row } => {
+                let _ = store.step(row, me, "digesting", "offered", true).await;
+            }
+            Offering::Check | Offering::Renewal => {}
+        }
+    }
+
+    /// The claimer could not post: it finishes the notification under its claim. A row made by this claim is delivered as the
+    /// plain alert its route says (the alert's own, or the recorded one); a row it took from a state goes back to it, delivering
+    /// nothing; a released row stays in the pass's folded message.
+    async fn finish_unoffered(&self, h: Held, channel: ChannelKind, origin: Offering<'_>) {
+        let (store, me) = (&self.inner.store, self.inner.holder.as_str());
+        match (origin, &h.was) {
+            (Offering::Release { .. }, _) => {
+                let _ = store.step(&h.id, me, "offering", "digesting", false).await;
+            }
+            (_, Some(_)) => {
+                let _ = store.give_back(&h.id, me, "offering").await;
+            }
+            (Offering::Alert { alert, route, .. }, None) => {
+                if let Some(ch) = self.alert_settings().ok().and_then(|s| s.channels.get(&channel).cloned()) {
+                    self.finish_plain(&h.id, &h.alert_id, "offering", alert, channel, &ch, route).await;
+                } else {
+                    let _ = store.step(&h.id, me, "offering", "dropped", true).await;
+                }
+            }
+            (_, None) => self.finish_from_record(&h.id, &h.alert_id, "offering", channel).await,
+        }
+    }
+
+    /// Finish a claimed row from what is recorded of its alert, when no alert is in hand (the delivery check, the sweep):
+    /// its plain message by the route the channel gives it now. A channel that is gone, or an alert that was never
+    /// recorded, tells this Mac instead, so the owner is not left unaware.
+    pub(crate) async fn finish_from_record(&self, row: &str, alert_id: &str, from: &str, channel: ChannelKind) {
+        let (store, me) = (&self.inner.store, self.inner.holder.as_str());
+        let ch = self.alert_settings().ok().and_then(|s| s.channels.get(&channel).cloned());
+        let alert = store.get_alert(alert_id).await.ok().flatten();
+        match (ch, alert) {
+            (Some(ch), Some(rec)) => {
+                let a = Self::alert_of(&rec);
+                let route = self.route_for(hangar_core::alerts::urgency(&a, self.now()), &ch.when, &ch.quiet, self.now());
+                self.finish_plain(row, alert_id, from, &a, channel, &ch, route).await;
+            }
+            _ => {
+                let _ = store.step(row, me, from, "dropped", true).await;
+                self.inner
+                    .notifier
+                    .notify("A draft waits for you", "Open Hangar to decide it: the message that should have told you did not go out.");
+            }
+        }
     }
 
     /// A decision that landed while an offer was being posted closed the offers it found, not this
@@ -714,11 +901,22 @@ impl<S: crate::Scope> Engine<S> {
 
     /// A draft's delivery has been checked (a reply Hangar reads before it can be
     /// decided): offer it now in every chat set up to carry approvals, unless it
-    /// already is. Before that it was not offered, so the plain alert went.
+    /// already is. Before that it was not offered, so the plain alert went: this offer upgrades that
+    /// notification (one record, [`Offering::Check`]).
     pub async fn offer_checked(&self, draft_id: &str) {
+        self.offer_in_chats(draft_id, Offering::Check).await;
+    }
+
+    /// A fresh message for a draft that waits again (a countdown was stopped): its earlier messages were closed, so the
+    /// buttons are made anew; no first notification is in question ([`Offering::Renewal`]).
+    pub(crate) async fn offer_fresh(&self, draft_id: &str) {
+        self.offer_in_chats(draft_id, Offering::Renewal).await;
+    }
+
+    async fn offer_in_chats(&self, draft_id: &str, how: Offering<'_>) {
         for (channel, ch) in self.interactive_channels() {
             if ch.kinds.contains(&AlertKind::Approval) {
-                let _ = self.offer_remote(draft_id, channel, self.now(), Fallback::Lookup).await;
+                let _ = self.offer_remote(draft_id, channel, self.now(), how).await;
             }
         }
         // The desktop notification too, when the owner turned buttons on there (#72).
@@ -762,6 +960,7 @@ impl<S: crate::Scope> Engine<S> {
         no_approve: bool,
         stoppable: bool,
         link: &str,
+        row: Option<&str>,
     ) -> std::result::Result<Posted, String> {
         let now = self.now();
         // An offer that can no longer be answered would hold the claim: close it first, saying so.
@@ -792,6 +991,10 @@ impl<S: crate::Scope> Engine<S> {
         if !self.inner.store.add_offer(offer.clone(), tokens).await.map_err(|e| e.to_string())? {
             return Ok(Posted::Lost);
         }
+        // The row names the offer before anything is posted, so a sweeper that takes the row over closes it too.
+        if let Some(r) = row {
+            let _ = self.inner.store.bind_offer(r, &self.inner.holder, &offer.id).await;
+        }
         let a = remote::callback_data(Verb::Approve, &approve);
         let r = remote::callback_data(Verb::Reject, &reject);
         let s = remote::callback_data(Verb::Stop, &stop);
@@ -816,6 +1019,10 @@ impl<S: crate::Scope> Engine<S> {
                         .await;
                     }
                     return Ok(Posted::Changed);
+                }
+                // Posted, and still the channel's own: the message is the notification.
+                if let Some(r) = row {
+                    let _ = self.inner.store.offered(r, &self.inner.holder, &reference).await;
                 }
                 Ok(Posted::Sent)
             }
@@ -1116,12 +1323,12 @@ impl<S: crate::Scope> Engine<S> {
                     let _ = self.chat_edit(ch, &o, text).await;
                 }
                 if live {
-                    let _ = self.offer_remote(&o.draft_id, o.channel, now, Fallback::Held).await;
+                    let _ = self.offer_remote(&o.draft_id, o.channel, now, Offering::Renewal).await;
                 }
             }
         }
         self.desktop_upkeep().await;
-        self.sweep_abandoned_claims(now).await;
+        self.sweep_claims(now).await;
         let _ = self.inner.store.prune_offers(now - chrono::Duration::days(KEEP_OFFERS_DAYS)).await;
     }
 
@@ -1147,7 +1354,7 @@ impl<S: crate::Scope> Engine<S> {
             if !self.inner.store.retire_offer_for_replacement(&o.id).await.unwrap_or(false) {
                 continue;
             }
-            let posted = matches!(self.offer_remote(&o.draft_id, o.channel, now, Fallback::Held).await, Ok(Offered::Handled));
+            let posted = matches!(self.offer_remote(&o.draft_id, o.channel, now, Offering::Renewal).await, Ok(Offered::Handled));
             if posted && self.inner.store.finish_offer(&o.id).await.unwrap_or(false) {
                 if let Some(ch) = self.alert_settings().ok().and_then(|s| s.channels.get(&o.channel).cloned()) {
                     let _ = self.chat_edit(&ch, &o, "Hangar: these buttons are about to expire; a fresh message follows.").await;
@@ -1156,29 +1363,55 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
-    /// Finish the notifications of offers whose holder died between claiming and posting: the claim is taken
-    /// over by a compare-and-set (one sweeper wins, in whichever process), and a draft still waiting gets
-    /// its plain alert, unless one already went there.
+    /// Finish what a holder that died left claimed in the one record: every claim past its lease is taken over by a
+    /// compare-and-set on who held it and since when (one sweeper wins a row, in whichever process). A plain send is sent
+    /// again, an offer that was never posted is finished (its offer closed, then its plain message by the route it has now, or
+    /// the row given back to the state it was claimed from), a summary claimed and never settled waits again, and a recap or
+    /// a "you are back" message claimed and never settled is due again.
     ///
-    /// A claim that is taken is always finished somewhere. The channel is read from the settings whether or not
-    /// it still carries decisions, so a chat turned back to plain alerts still gets its plain alert; for a
-    /// channel that is gone, or an alert that was never recorded, this Mac is told instead.
-    pub(crate) async fn sweep_abandoned_claims(&self, now: chrono::DateTime<Utc>) {
-        for o in self.inner.store.take_abandoned_claims(now).await.unwrap_or_default() {
-            let Ok(d) = self.inner.store.get_draft(&o.draft_id).await else { continue };
-            if d.status != DraftStatus::Pending {
-                continue; // decided meanwhile: nothing is waiting for the owner
-            }
-            let channel = self.alert_settings().ok().and_then(|s| s.channels.get(&o.channel).cloned());
-            let told = match channel {
-                Some(ch) => self.deliver_plain_for(&d, o.channel, &ch, now).await,
-                None => false,
-            };
-            if !told {
-                self.inner
-                    .notifier
-                    .notify("A draft waits for you", "Open Hangar to decide it: the message that should have told you did not go out.");
-            }
+    /// A claim that is taken is always finished somewhere. The channel is read from the settings whether or not it still
+    /// carries decisions, so a chat turned back to plain alerts still gets its plain alert; for a channel that is gone, or an
+    /// alert that was never recorded, this Mac is told instead.
+    pub(crate) async fn sweep_claims(&self, now: chrono::DateTime<Utc>) {
+        let store = &self.inner.store;
+        let cutoff = hangar_store::Store::lease_cutoff(now);
+        for n in store.take_stale(&["offering"], cutoff, &self.inner.holder).await.unwrap_or_default() {
+            self.finish_abandoned_offer(n).await;
+        }
+        self.resend_pending(cutoff).await;
+        // The buttons of a fresh message whose poster died hold the draft's claim for nothing.
+        let _ = store.close_unposted_offers(cutoff).await;
+        let _ = store.reset_stale_digesting(cutoff).await;
+        let _ = store.reset_stale_recaps(cutoff).await;
+        let _ = store.reset_stale_away_back(cutoff).await;
+    }
+
+    /// The holder of an `offering` row died before it posted (or before it finished): this sweeper owns the row now.
+    async fn finish_abandoned_offer(&self, n: hangar_store::Notification) {
+        let (store, me) = (&self.inner.store, self.inner.holder.as_str());
+        let row = &n.delivery;
+        // Its buttons were never posted: closed, so they hold nothing and their tokens die.
+        if let Some(offer) = &n.offer_id {
+            let _ = store.finish_offer(offer).await;
+        }
+        let alert = store.get_alert(&row.alert_id).await.ok().flatten();
+        let draft = alert
+            .as_ref()
+            .and_then(|a| a.link.as_deref())
+            .and_then(|l| l.strip_prefix("inbox/"))
+            .or_else(|| row.alert_id.strip_prefix("draft:"))
+            .map(str::to_string);
+        let waiting = match &draft {
+            Some(d) => store.get_draft(d).await.is_ok_and(|d| d.status == DraftStatus::Pending),
+            None => false,
+        };
+        if !waiting {
+            // Decided meanwhile (or no draft at all): nothing is waiting for the owner.
+            let _ = store.step(&row.id, me, "offering", "dropped", true).await;
+        } else if n.was.is_some() {
+            let _ = store.give_back(&row.id, me, "offering").await;
+        } else {
+            self.finish_from_record(&row.id, &row.alert_id, "offering", row.channel).await;
         }
     }
 
@@ -1295,7 +1528,7 @@ impl<S: crate::Scope> Engine<S> {
             truncated: false,
         };
         let link = format!("{}/#/alerts", self.alert_base().trim_end_matches('/'));
-        let sent = self.post_offer(&ch, channel, &id, String::new(), self.chat_target(&ch), &m, false, false, &link).await;
+        let sent = self.post_offer(&ch, channel, &id, String::new(), self.chat_target(&ch), &m, false, false, &link, None).await;
         self.audit("me", "alert.remote.test", format!("alerts:{channel}"), json!({ "sent": sent.is_ok() })).await;
         sent.map(|_| ()).map_err(|e| EngineError::Conflict(format!("the test offer was not posted: {e}")))
     }
@@ -1904,7 +2137,7 @@ mod tests {
     #[tokio::test]
     async fn a_channel_without_decisions_is_not_offered_and_claims_nothing() {
         let (_t, e, d) = engine_with_decided(DraftStatus::Pending, "vote").await;
-        let found = e.offer_remote(&d.id, ChannelKind::Telegram, Utc::now(), Fallback::Held).await.expect("answers");
+        let found = e.offer_remote(&d.id, ChannelKind::Telegram, Utc::now(), Offering::Renewal).await.expect("answers");
         assert_eq!(found, Offered::Not);
         assert!(e.store().offers_for(&d.id).await.expect("offers").iter().all(|o| o.id == "o1"), "no claim was made");
     }

@@ -1820,14 +1820,15 @@ async fn a_failed_post_releases_the_claim_so_the_other_engine_can_offer() {
     until(|| !h.sender.requests().is_empty()).await;
     assert_eq!(h.sender.requests().len(), 1, "the alert's own failed offer fell back to the plain alert, once");
     h.fake.set_down(false);
+    // The owner was told by the plain alert: the one record says so, and a chat that recovers is not sent a second message.
     b.offer_checked(&d.id).await;
     b.offer_checked(&d.id).await;
-    offers_posted(&b, &d.id, 1).await;
-    assert_eq!(h.fake.calls("sendMessage").len(), 2, "the failed try and the one that worked");
+    assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty());
+    assert_eq!(h.fake.calls("sendMessage").len(), 1, "only the failed try: the notification was the plain alert");
 }
 
-/// An offer past its expiry that nobody swept yet, and one claimed by a process that died before it posted,
-/// do not hold the claim for ever: the next offer retires them and takes it.
+/// An offer past its expiry that nobody swept yet, and a fresh message claimed by a process that died before it posted,
+/// do not hold the draft's buttons for ever: the next offer retires the one, and the sweep closes the other.
 #[tokio::test]
 async fn an_expired_or_abandoned_claim_does_not_block_a_new_offer() {
     let (h, b) = two_engines().await;
@@ -1848,16 +1849,14 @@ async fn an_expired_or_abandoned_claim_does_not_block_a_new_offer() {
     h.e.store().set_offer_message(&claim.id, "").await.expect("unposted");
     b.offer_checked(&d.id).await;
     assert_eq!(sends(), 2);
-    // Old enough, it was abandoned: another offer loses to it (nothing is lost, the sweep delivers), the sweep
-    // takes it over and sends the plain alert, once, and then the draft can be offered again.
+    // Old enough, its poster is gone: another offer still loses to it until the sweep closes it (a fresh message owes no
+    // notification: the alert's own row says it was offered), and then the draft can be offered again.
     h.e.store().age_offers(1).await.expect("aged");
     b.offer_checked(&d.id).await;
     assert_eq!(sends(), 2, "an abandoned claim still holds until it is swept");
     let plain = h.sender.requests().len();
     h.e.remote_upkeep().await;
-    assert_eq!(h.sender.requests().len(), plain + 1, "the sweep delivered the plain alert");
-    h.e.remote_upkeep().await;
-    assert_eq!(h.sender.requests().len(), plain + 1, "and only once");
+    assert_eq!(h.sender.requests().len(), plain, "nothing is delivered for a fresh message that never posted");
     b.offer_checked(&d.id).await;
     until(|| sends() == 3).await;
     let now_open = open().await;
@@ -1865,7 +1864,7 @@ async fn an_expired_or_abandoned_claim_does_not_block_a_new_offer() {
     assert_ne!(now_open[0].id, claim.id);
 }
 
-fn dead_holders_claim(draft_id: &str) -> hangar_store::Offer {
+fn an_unposted_offer(draft_id: &str) -> hangar_store::Offer {
     let long_ago = chrono::Utc::now() - chrono::Duration::minutes(10);
     hangar_store::Offer {
         id: "dead".into(),
@@ -1883,25 +1882,49 @@ fn dead_holders_claim(draft_id: &str) -> hangar_store::Offer {
     }
 }
 
+/// The holder died after it claimed the notification and before it posted: the row of the one record is `offering`, held by a
+/// process that is gone, since long ago. `alert_id` is the alert's, or `draft:<id>` for a draft whose alert was never recorded.
+async fn dead_holders_claim(h: &H, alert_id: &str) {
+    let row = hangar_store::Delivery {
+        id: "dead".into(),
+        alert_id: alert_id.to_string(),
+        channel: ChannelKind::Telegram,
+        kind: Kind::Approval,
+        state: "offering".into(),
+        attempts: 0,
+        code: 0,
+        at: chrono::Utc::now(),
+        next_try: None,
+        automation: None,
+    };
+    assert!(matches!(h.e.store().open_slot(row, "dead-holder", false).await.expect("claimed"), hangar_store::Slot::Won(_)));
+    h.e.store().age_claims(30).await.expect("aged");
+}
+
+async fn approval_alert_id(h: &H, draft_id: &str) -> String {
+    h.e.store().approval_alert_of(draft_id).await.expect("read").expect("an approval alert was recorded").id
+}
+
+async fn row_state(h: &H, alert_id: &str) -> String {
+    h.e.store().notification(alert_id, ChannelKind::Telegram).await.expect("read").map(|n| n.delivery.state).unwrap_or_default()
+}
+
 /// The holder died after it claimed and before it posted: the others lose to its claim and deliver nothing,
 /// and the sweep (start-up and every tick) takes the claim over and delivers the plain alert, once.
 #[tokio::test]
 async fn a_holder_that_died_after_claiming_is_finished_by_the_sweep_exactly_once() {
     let (h, b, d) = unoffered_draft_with_chat_set_up().await;
-    // The claim is made under this channel's configuration: one real offer shows what that is.
+    let alert = approval_alert_id(&h, &d.id).await;
+    dead_holders_claim(&h, &alert).await;
     b.offer_checked(&d.id).await;
-    let real = h.e.store().offers_for(&d.id).await.expect("offers").remove(0);
-    h.e.store().drop_offer(&real.id).await.expect("released");
-    let posted = h.fake.calls("sendMessage").len();
-    h.e.store().add_offer(hangar_store::Offer { config: real.config, ..dead_holders_claim(&d.id) }, vec![]).await.expect("claimed");
-    b.offer_checked(&d.id).await;
-    assert_eq!(h.fake.calls("sendMessage").len(), posted, "the claim is held: nothing posted");
+    assert!(h.fake.calls("sendMessage").is_empty(), "the claim is held: nothing posted");
     assert!(h.sender.requests().is_empty(), "and nothing delivered: that is the sweep's");
     // Two sweepers at once (two processes): one wins the claim.
     tokio::join!(h.e.remote_upkeep(), b.remote_upkeep());
     assert_eq!(h.sender.requests().len(), 1, "the plain alert went, once: {:?}", h.sender.requests());
     h.e.remote_upkeep().await;
     assert_eq!(h.sender.requests().len(), 1);
+    assert_eq!(row_state(&h, &alert).await, "sent");
 }
 
 /// Two failing posts in a row (either engine) give one plain alert, not two.
@@ -1911,12 +1934,17 @@ async fn two_failing_posts_give_one_plain_alert() {
     h.fake.set_down(true);
     b.offer_checked(&d.id).await;
     h.e.offer_checked(&d.id).await;
-    assert_eq!(h.fake.calls("sendMessage").len(), 2, "both tried");
+    assert_eq!(
+        h.fake.calls("sendMessage").len(),
+        1,
+        "the first claim tried, failed and delivered the plain alert; the second finds it told"
+    );
     assert_eq!(h.sender.requests().len(), 1, "{:?}", h.sender.requests());
 }
 
-/// A held row released while the delivery check holds the claim: the release keeps its row in the folded
-/// message (it is not its to drop), so the draft is told even though the check's post then fails. Nothing is lost.
+/// A held row released while the delivery check holds the claim: the release does not touch a row it did not claim, so the
+/// draft is told once the check lets go of it. The check's post then fails, it gives the row back to the hold it took it
+/// from, and the next pass offers it, once. Nothing is lost, and nothing goes twice.
 #[tokio::test]
 async fn a_hold_released_against_a_failing_delivery_check_loses_nothing() {
     use chrono::{Duration as Dur, Local};
@@ -1954,11 +1982,16 @@ async fn a_hold_released_against_a_failing_delivery_check_loses_nothing() {
         .await
         .expect("window back");
     let n = h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
-    assert_eq!(n, 1, "the release lost the claim and kept its row: the folded message carries it");
+    assert_eq!(n, 0, "the release lost the claim: the row is the check's, and nothing is sent for it");
+    assert!(h.sender.requests().is_empty());
     release.notify_one();
     holder.await.expect("holder");
-    let sent = h.sender.requests();
-    assert!(!sent.is_empty() && sent[0].body.contains("A draft waits"), "the draft was told, in the folded message at least: {sent:?}");
+    assert!(h.sender.requests().is_empty(), "the check gave the row back to its hold, delivering nothing");
+    let n = h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+    assert_eq!(n, 0, "the next pass offers it: the offer is the notification, so nothing folded is sent");
+    offers_posted(&h.e, &d.id, 1).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 2, "the check's refused post, and the one offer that told the owner");
+    assert!(h.sender.requests().is_empty(), "no plain message besides it");
 }
 
 /// A draft made while no chat carried approvals, so no offer was tried and its approval alert reached no
@@ -2122,21 +2155,24 @@ fn told_this_mac(h: &H) -> usize {
 #[tokio::test]
 async fn a_dead_claim_in_a_chat_turned_back_to_plain_alerts_is_finished_there() {
     let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
-    h.e.store().add_offer(dead_holders_claim(&d.id), vec![]).await.expect("claimed");
+    let alert = approval_alert_id(&h, &d.id).await;
+    dead_holders_claim(&h, &alert).await;
     h.e.remove_alert_interactive(ChannelKind::Telegram).await.expect("turned off");
-    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers")[0].state, "open", "an unposted claim is not retired by it");
+    assert_eq!(row_state(&h, &alert).await, "offering", "an unposted claim is not retired by it");
     h.e.remote_upkeep().await;
     assert_eq!(h.sender.requests().len(), 1, "{:?}", h.sender.requests());
     assert_eq!(told_this_mac(&h), 0);
-    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers")[0].state, "closed");
+    assert_eq!(row_state(&h, &alert).await, "sent");
 }
 
 /// The channel is gone altogether: this Mac is told instead, never nobody.
 #[tokio::test]
 async fn a_dead_claim_in_a_removed_channel_tells_this_mac() {
     let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
-    h.e.store().add_offer(dead_holders_claim(&d.id), vec![]).await.expect("claimed");
+    let alert = approval_alert_id(&h, &d.id).await;
+    dead_holders_claim(&h, &alert).await;
     h.e.remove_alert_channel(ChannelKind::Telegram).await.expect("removed");
+    // The removal leaves a claim alone (its holder or the sweep finishes it), so the owner is told even though the channel is gone.
     h.e.remote_upkeep().await;
     assert!(h.sender.requests().is_empty());
     assert_eq!(told_this_mac(&h), 1);
@@ -2151,10 +2187,11 @@ async fn a_dead_claim_whose_alert_was_never_recorded_tells_this_mac() {
     let mut lone = h.e.store().get_draft(&d.id).await.expect("draft");
     lone.id = "no-alert".into();
     h.e.store().save_draft(lone).await.expect("saved");
-    h.e.store().add_offer(dead_holders_claim("no-alert"), vec![]).await.expect("claimed");
+    dead_holders_claim(&h, "draft:no-alert").await;
     h.e.remote_upkeep().await;
     assert!(h.sender.requests().is_empty());
     assert_eq!(told_this_mac(&h), 1);
+    assert_eq!(row_state(&h, "draft:no-alert").await, "dropped");
 }
 
 /// A draft decided meanwhile is waiting for nobody: the sweep closes the claim and tells no one. An offer of a
@@ -2162,7 +2199,8 @@ async fn a_dead_claim_whose_alert_was_never_recorded_tells_this_mac() {
 #[tokio::test]
 async fn a_decided_draft_is_neither_swept_nor_offered() {
     let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
-    h.e.store().add_offer(dead_holders_claim(&d.id), vec![]).await.expect("claimed");
+    let alert = approval_alert_id(&h, &d.id).await;
+    dead_holders_claim(&h, &alert).await;
     // Decided in the store directly: a decision through the engine would close the claim first, and the
     // sweep's own check of the draft would never be reached.
     let mut decided = h.e.store().get_draft(&d.id).await.expect("draft");
@@ -2171,7 +2209,7 @@ async fn a_decided_draft_is_neither_swept_nor_offered() {
     h.e.remote_upkeep().await;
     assert!(h.sender.requests().is_empty(), "{:?}", h.sender.requests());
     assert_eq!(told_this_mac(&h), 0);
-    assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers")[0].state, "closed");
+    assert_eq!(row_state(&h, &alert).await, "dropped");
     h.e.offer_checked(&d.id).await;
     assert!(h.fake.calls("sendMessage").is_empty());
 }
@@ -2222,7 +2260,7 @@ async fn a_bot_changed_while_an_offer_is_in_flight_does_not_leave_a_live_looking
 async fn the_inbox_lists_only_live_offers_as_offered() {
     let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
     let view = || async { h.e.remote_view(&h.e.store().get_draft(&d.id).await.expect("draft")).await.offered_on };
-    h.e.store().add_offer(dead_holders_claim(&d.id), vec![]).await.expect("an offer of another configuration");
+    h.e.store().add_offer(an_unposted_offer(&d.id), vec![]).await.expect("an offer of another configuration");
     assert!(view().await.is_empty(), "made under a bot this channel is not set up with");
     h.e.store().drop_offer("dead").await.expect("released");
     h.e.offer_checked(&d.id).await;
@@ -3975,4 +4013,164 @@ async fn an_offer_is_not_made_twice_after_a_snooze_when_another_path_already_mad
     h.e.return_snoozes(h.clock.now()).await;
     assert_eq!(h.fake.calls("sendMessage").len(), posted);
     assert!(h.e.store().reoffer_state(&key).await.expect("state").settled_at.is_some());
+}
+
+// ---- one notification per alert and channel, whatever the interleaving (#68) ---------------------------------------
+
+/// What the chat was told about one alert: the posts it accepted (an offer), the plain alerts and the folded messages sent
+/// to it. `refused` is how many of the chat's posts were turned away, which are not notifications.
+fn told(h: &H, refused: usize) -> usize {
+    h.fake.calls("sendMessage").len() - refused + h.sender.requests().len()
+}
+
+/// A draft whose alert quiet hours held for Telegram (the row is `quiet`), the hours now lifted, so every path below can
+/// act on that one row. The window is lifted for the check; the digest pass runs at a time after any window.
+async fn held_row() -> (H, Draft, String) {
+    use chrono::{Duration as Dur, Local};
+    let h = harness().await;
+    telegram_on(&h).await;
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("kinds");
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+        .await
+        .expect("quiet");
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.store().quiet_waiting(ChannelKind::Telegram).await.unwrap_or(0) }) == 1
+    })
+    .await;
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), Default::default()).await.expect("lifted");
+    let alert = approval_alert_id(&h, &d.id).await;
+    (h, d, alert)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// The delivery check offers the draft.
+    Check,
+    /// The pass that releases what was held (the digest and quiet hours).
+    Release,
+    /// The sweep of abandoned claims (every tick).
+    Sweep,
+    /// A start: put back what a stopped process claimed, send what it left unsent.
+    Start,
+}
+
+async fn run(h: &H, p: Step, d: &Draft) {
+    use chrono::{Duration as Dur, Local};
+    match p {
+        Step::Check => h.e.offer_checked(&d.id).await,
+        Step::Release => {
+            h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+        }
+        Step::Sweep => h.e.remote_upkeep().await,
+        Step::Start => {
+            h.e.resume_alerts().await;
+        }
+    }
+}
+
+fn orders(of: &[Step]) -> Vec<Vec<Step>> {
+    if of.len() <= 1 {
+        return vec![of.to_vec()];
+    }
+    let mut out = vec![];
+    for i in 0..of.len() {
+        let mut rest = of.to_vec();
+        let first = rest.remove(i);
+        for mut tail in orders(&rest) {
+            tail.insert(0, first);
+            out.push(tail);
+        }
+    }
+    out
+}
+
+const ALL: [Step; 4] = [Step::Check, Step::Release, Step::Sweep, Step::Start];
+
+/// Every order of the four paths over one held row, with the chat taking the posts, and again with it refusing them: the
+/// channel is told once. Then the last pass of every kind runs after a lease: nothing more is sent.
+#[tokio::test]
+async fn no_order_of_the_paths_tells_a_channel_zero_or_two_times() {
+    for order in orders(&ALL) {
+        for down in [false, true] {
+            let (h, d, alert) = held_row().await;
+            h.fake.set_down(down);
+            for p in &order {
+                run(&h, *p, &d).await;
+            }
+            // A holder that stopped mid-way, if any, is finished once its lease is out.
+            h.e.store().age_claims(30).await.expect("aged");
+            for p in [Step::Sweep, Step::Release, Step::Sweep] {
+                run(&h, p, &d).await;
+            }
+            let refused = if down { h.fake.calls("sendMessage").len() } else { 0 };
+            assert_eq!(told(&h, refused), 1, "{order:?} down={down}: {:?}", h.sender.requests());
+            let state = row_state(&h, &alert).await;
+            assert!(matches!(state.as_str(), "offered" | "digested"), "{order:?} down={down}: the row ended `{state}`");
+        }
+    }
+}
+
+/// The holder of the claim is held inside its post (an offer made by the delivery check) while every other path runs: the
+/// losers deliver nothing, whether the holder's post then works or is refused. In the refused case the holder gives the row
+/// back and the next pass tells it, once.
+#[tokio::test]
+async fn a_holder_inside_its_post_is_never_overtaken_by_the_other_paths() {
+    for fails in [false, true] {
+        for order in orders(&[Step::Release, Step::Sweep, Step::Start]) {
+            let (h, d, alert) = held_row().await;
+            let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+            h.fake.set(|s| {
+                s.send_gate = Some((arrived.clone(), release.clone()));
+                s.fail_gated = fails;
+            });
+            let holder = {
+                let (e, id) = (h.e.clone(), d.id.clone());
+                tokio::spawn(async move { e.offer_checked(&id).await })
+            };
+            arrived.notified().await;
+            assert_eq!(row_state(&h, &alert).await, "offering");
+            for p in &order {
+                run(&h, *p, &d).await;
+            }
+            assert_eq!(told(&h, 1), 0, "{order:?}: the others delivered while the holder was posting: {:?}", h.sender.requests());
+            release.notify_one();
+            holder.await.expect("holder");
+            if fails {
+                run(&h, Step::Release, &d).await;
+            }
+            assert_eq!(told(&h, usize::from(fails)), 1, "{order:?} fails={fails}");
+            assert_eq!(row_state(&h, &alert).await, "offered");
+        }
+    }
+}
+
+/// The holder dies after it claimed (nothing posted, nothing settled): until its lease is out every path leaves the row alone,
+/// and after it the first sweep (any path that sweeps, in any order, twice) tells the channel, once.
+#[tokio::test]
+async fn an_abandoned_claim_is_finished_by_the_first_sweep_and_only_once() {
+    for order in orders(&[Step::Check, Step::Release, Step::Sweep, Step::Start]) {
+        let (h, d, alert) = held_row().await;
+        // The holder: the held row claimed as an offer, then nothing.
+        let row = h.e.store().notification(&alert, ChannelKind::Telegram).await.expect("read").expect("held").delivery;
+        assert!(h.e.store().take(&row.id, &["quiet"], "offering", "dead-holder", None).await.expect("claimed"));
+        for p in &order {
+            run(&h, *p, &d).await;
+        }
+        assert_eq!(told(&h, 0), 0, "{order:?}: nothing is delivered while the holder may still be posting");
+        h.e.store().age_claims(30).await.expect("lease out");
+        for p in &order {
+            run(&h, *p, &d).await;
+        }
+        run(&h, Step::Sweep, &d).await;
+        run(&h, Step::Release, &d).await;
+        assert_eq!(told(&h, 0), 1, "{order:?}: the sweep finished it once: {:?}", h.sender.requests());
+    }
 }

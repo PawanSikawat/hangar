@@ -207,7 +207,7 @@ impl Engine {
                 // takes its place, so the draft is not left with none.
                 let text = cut(&format!("Not snoozed: {}", why_not(&e)), 160);
                 let _ = self.chat_edit(ch, offer, &format!("Hangar: {text} A fresh message follows.")).await;
-                let _ = self.offer_remote(&offer.draft_id, channel, self.now(), super::Fallback::Held).await;
+                let _ = self.offer_remote(&offer.draft_id, channel, self.now(), super::Offering::Renewal).await;
                 format!("{text} A fresh message follows.")
             }
         }
@@ -330,7 +330,7 @@ impl<S: crate::Scope> Engine<S> {
                     }
                     Err(_) => continue,
                 }
-                match self.offer_remote(id, channel, now, super::Fallback::Held).await {
+                match self.offer_remote(id, channel, now, super::Offering::Renewal).await {
                     Ok(super::Offered::Handled) => settle().await,
                     // Another caller holds the claim: its post (or its failure) is its own; the next pass sees the offer.
                     Ok(super::Offered::Lost | super::Offered::Changed) | Err(_) => {}

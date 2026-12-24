@@ -241,6 +241,8 @@ pub struct Inner {
     pub(crate) chat_state: crate::remote::ChatState,
     /// Held while a delivery is counted against the hour's cap and recorded.
     pub(crate) alert_gate: tokio::sync::Mutex<()>,
+    /// Who this engine is in the one notification record (#68): the `holder` of every row it claims, new at each start.
+    pub(crate) holder: String,
     /// Drafts from Describe it (#32), kept for Save.
     pub(crate) described: Mutex<Vec<crate::compose::KeptDraft>>,
     /// Held for the length of one shadow run of a draft made from an example (#48), by the task
@@ -523,6 +525,7 @@ impl EngineBuilder {
                 chat,
                 chat_state: Default::default(),
                 alert_gate: tokio::sync::Mutex::new(()),
+                holder: hangar_core::model::new_id(),
                 digesting: std::sync::atomic::AtomicBool::new(false),
                 snoozing: std::sync::atomic::AtomicBool::new(false),
                 stopping: std::sync::atomic::AtomicBool::new(false),

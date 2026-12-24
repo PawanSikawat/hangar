@@ -83,6 +83,14 @@ impl Store {
         self.call(move |c| Ok(c.execute("UPDATE away_back SET state = 'due' WHERE state = 'sending'", [])?)).await
     }
 
+    /// A message claimed before `cutoff` whose sender never settled it (its process died) is due again: the lease (#68).
+    pub async fn reset_stale_away_back(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        self.call(move |c| {
+            Ok(c.execute("UPDATE away_back SET state = 'due' WHERE state = 'sending' AND julianday(at) < julianday(?1)", params![cutoff])?)
+        })
+        .await
+    }
+
     /// The state of `target`'s message for `episode`: `due`, `sending` or `sent`; none when it was never asked for.
     pub async fn away_back_state(&self, episode: &str, target: &str) -> Result<Option<String>> {
         let (episode, target) = (episode.to_string(), target.to_string());

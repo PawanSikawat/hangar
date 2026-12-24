@@ -160,6 +160,15 @@ impl Store {
         self.call(|c| Ok(c.execute("UPDATE recaps SET state = 'retry' WHERE state = 'sending'", [])?)).await
     }
 
+    /// A recap claimed before `cutoff` whose sender never settled it (its process died; the claim's time is `at`) is tried
+    /// again: the lease of the one record (#68), for a claim that is not at a start.
+    pub async fn reset_stale_recaps(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        self.call(move |c| {
+            Ok(c.execute("UPDATE recaps SET state = 'retry' WHERE state = 'sending' AND julianday(at) < julianday(?1)", params![cutoff])?)
+        })
+        .await
+    }
+
     /// The state of `target`'s recap for `week`; none when it was never claimed.
     pub async fn recap_state(&self, week: &str, target: &str) -> Result<Option<String>> {
         let (week, target) = (week.to_string(), target.to_string());

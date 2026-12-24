@@ -471,16 +471,19 @@ impl<S: crate::Scope> Engine<S> {
             }
             for (channel, ch, route) in routed {
                 if let (Some(d), true) = (&draft, offers(&ch, route)) {
-                    // Offered, or the offer is another caller's to make or to fall back from, or the
-                    // plain alert has gone out already (the claim holder delivers it when its post fails).
-                    let found = e.offer_remote(d, channel, now, crate::remote::Fallback::Alert { id: &id, alert: &a, route }).await;
+                    // Offered, or the offer is another caller's to make or to fall back from (the claimer of the
+                    // alert's row delivers its plain alert when its post fails).
+                    let found = e.offer_remote(d, channel, now, crate::remote::Offering::Alert { id: &id, alert: &a, route }).await;
                     if matches!(found, Ok(crate::remote::Offered::Handled | crate::remote::Offered::Lost)) {
                         continue;
                     }
-                    // Not offered at all: the plain alert is the notification.
-                    e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), route != core::Route::Now, critical);
+                    // Not offered at all: the plain alert is the notification, if this call takes the row for it.
+                    if e.deliver_route(&id, &a, channel, &ch.secret, route, true).await {
+                        e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), route != core::Route::Now, critical);
+                    }
+                    continue;
                 }
-                e.deliver_route(&id, &a, channel, &ch.secret, route).await;
+                e.deliver_route(&id, &a, channel, &ch.secret, route, false).await;
             }
             e.inner.bus.publish("alert", Some(&id));
         };
@@ -492,39 +495,29 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
-    /// Send or hold one alert for one channel as its route says.
-    pub(crate) async fn deliver_route(&self, id: &str, a: &Alert, channel: ChannelKind, secret: &Secret, route: core::Route) {
+    /// Send or hold one alert for one channel as its route says: by taking the one row of this alert and channel. True
+    /// when this call took it (and so delivers or holds it); false when it was taken already, and nothing is delivered.
+    /// `unoffered`: no offer was tried for it (the draft was still being checked), so the delivery check may upgrade it.
+    pub(crate) async fn deliver_route(
+        &self,
+        id: &str,
+        a: &Alert,
+        channel: ChannelKind,
+        secret: &Secret,
+        route: core::Route,
+        unoffered: bool,
+    ) -> bool {
         match route {
-            core::Route::Now => self.deliver_new(id, a, channel, secret).await,
+            core::Route::Now => self.deliver_new(id, a, channel, secret, unoffered).await,
             core::Route::Summary => self.hold(id, a, channel, "digest").await,
             core::Route::Digest => self.hold(id, a, channel, "low").await,
             core::Route::Quiet => self.hold(id, a, channel, "quiet").await,
         }
     }
 
-    /// An approval alert's plain message in `channel`, where an offer was to take its place and could not be
-    /// made: counted, then sent or held by the channel's route.
-    pub(crate) async fn deliver_plain(&self, id: &str, a: &Alert, channel: ChannelKind, ch: &Channel, route: core::Route) {
-        // Already delivered to this channel (a later offer failed after the alert path sent the plain one, or two
-        // failing posts met): once is enough. Held rows do not count; they are folded, and may be left out.
-        if self.inner.store.delivered_to(id, channel).await.unwrap_or(false) {
-            return;
-        }
-        self.friction_notification(
-            channel.as_str(),
-            a.kind.as_str(),
-            a.link.as_deref(),
-            route != core::Route::Now,
-            core::urgency(a, self.now()) == core::Urgency::Critical,
-        );
-        self.deliver_route(id, a, channel, &ch.secret, route).await;
-    }
-
-    /// A delivery that waits (#31, #50): for the channel's summary (`digest`), for the digest because it
-    /// is low urgency (`low`), or for quiet hours to end (`quiet`). No cap, nothing sent now, kept in the
-    /// database so a restart loses none.
-    async fn hold(&self, alert_id: &str, a: &Alert, channel: ChannelKind, state: &str) {
-        let d = Delivery {
+    /// The row of this alert and channel as a new delivery in `state`.
+    fn delivery_of(&self, alert_id: &str, a: &Alert, channel: ChannelKind, state: &str) -> Delivery {
+        Delivery {
             id: new_id(),
             alert_id: alert_id.to_string(),
             channel,
@@ -535,45 +528,90 @@ impl<S: crate::Scope> Engine<S> {
             at: self.now(),
             next_try: None,
             automation: a.automation.clone(),
-        };
-        let _ = self.inner.store.add_delivery(d).await;
+        }
     }
 
-    /// One delivery, within the hour's cap for its kind (critical kinds are
-    /// never held back); counting and recording happen under one lock, so a
-    /// burst cannot slip past the cap.
-    async fn deliver_new(&self, alert_id: &str, a: &Alert, channel: ChannelKind, secret: &Secret) {
+    /// A delivery that waits (#31, #50): for the channel's summary (`digest`), for the digest because it
+    /// is low urgency (`low`), or for quiet hours to end (`quiet`). No cap, nothing sent now, kept in the
+    /// database so a restart loses none. True when this call made the row.
+    async fn hold(&self, alert_id: &str, a: &Alert, channel: ChannelKind, state: &str) -> bool {
+        matches!(
+            self.inner.store.open_slot(self.delivery_of(alert_id, a, channel, state), &self.inner.holder, false).await,
+            Ok(hangar_store::Slot::Won(_))
+        )
+    }
+
+    /// Whether a non-critical delivery of this kind to this channel is held back by the hour's cap. Counting and recording
+    /// happen under one lock (the caller holds it), so a burst cannot slip past the cap.
+    async fn capped(&self, a: &Alert, channel: ChannelKind) -> bool {
+        let since = self.now() - chrono::Duration::hours(1);
+        let used = self.inner.store.capped_since(channel, a.kind, since).await.unwrap_or(0);
+        core::urgency(a, self.now()) != core::Urgency::Critical && used >= core::PER_KIND_HOUR
+    }
+
+    /// One delivery, within the hour's cap for its kind (critical kinds are never held back): the row is made as
+    /// `pending` (claimed by this engine) or `suppressed`, and only the call that made it sends. True when it did.
+    async fn deliver_new(&self, alert_id: &str, a: &Alert, channel: ChannelKind, secret: &Secret, unoffered: bool) -> bool {
         let store = &self.inner.store;
-        let mut d = Delivery {
-            id: new_id(),
-            alert_id: alert_id.to_string(),
-            channel,
-            kind: a.kind,
-            state: "pending".into(),
-            attempts: 0,
-            code: 0,
-            at: self.now(),
-            next_try: None,
-            automation: a.automation.clone(),
-        };
-        {
+        let d = {
             let _gate = self.inner.alert_gate.lock().await;
-            let since = self.now() - chrono::Duration::hours(1);
-            let used = store.capped_since(channel, a.kind, since).await.unwrap_or(0);
-            if core::urgency(a, self.now()) != core::Urgency::Critical && used >= core::PER_KIND_HOUR {
-                d.state = "suppressed".into();
-                let _ = store.add_delivery(d).await;
-                return;
+            let state = if self.capped(a, channel).await { "suppressed" } else { "pending" };
+            let d = self.delivery_of(alert_id, a, channel, state);
+            match store.open_slot(d.clone(), &self.inner.holder, unoffered).await {
+                Ok(hangar_store::Slot::Won(_)) if state == "pending" => d,
+                Ok(hangar_store::Slot::Won(_)) => return true,
+                _ => return false,
             }
-            let _ = store.add_delivery(d.clone()).await;
-        }
+        };
         let held = store.held_back(channel, a.kind).await.unwrap_or(0);
         self.attempt(d, a, secret, held).await;
+        true
+    }
+
+    /// The claimer of a row finishes its plain message (an offer that could not be posted, an abandoned claim): by the
+    /// route, as a first delivery would be, under the claim it holds, from `from`. Only the holder moves the row.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn finish_plain(
+        &self,
+        row: &str,
+        alert_id: &str,
+        from: &str,
+        a: &Alert,
+        channel: ChannelKind,
+        ch: &Channel,
+        route: core::Route,
+    ) {
+        let (store, me) = (&self.inner.store, self.inner.holder.as_str());
+        match route {
+            core::Route::Now => {
+                let _gate = self.inner.alert_gate.lock().await;
+                if self.capped(a, channel).await {
+                    let _ = store.step(row, me, from, "suppressed", true).await;
+                    return;
+                }
+                if !store.step(row, me, from, "pending", false).await.unwrap_or(false) {
+                    return;
+                }
+            }
+            core::Route::Summary | core::Route::Digest | core::Route::Quiet => {
+                let to = match route {
+                    core::Route::Summary => "digest",
+                    core::Route::Digest => "low",
+                    _ => "quiet",
+                };
+                let _ = store.step(row, me, from, to, true).await;
+                return;
+            }
+        };
+        let held = store.held_back(channel, a.kind).await.unwrap_or(0);
+        let mut d = self.delivery_of(alert_id, a, channel, "pending");
+        d.id = row.to_string();
+        self.attempt(d, a, &ch.secret, held).await;
     }
 
     /// Send one delivery, with retries; record the outcome and the channel's
     /// status. `held`: the alerts of this kind the cap held back, told here
-    /// and marked told only once this one is sent.
+    /// and marked told only once this one is sent. The row is `pending` under this engine's claim: only this call settles it.
     async fn attempt(&self, mut d: Delivery, a: &Alert, secret: &Secret, held: usize) {
         let (url, body) = secret.request(a, &self.alert_base(), &self.now().to_rfc3339(), held);
         let req = SendRequest { host: secret.host(), url, body };
@@ -610,7 +648,7 @@ impl<S: crate::Scope> Engine<S> {
         } else {
             "failed"
         };
-        let _ = self.inner.store.update_delivery(&d.id, state, d.attempts, u32::from(code), None).await;
+        let _ = self.inner.store.settle(&d.id, &self.inner.holder, state, d.attempts, u32::from(code)).await;
         if gone {
             return;
         }
@@ -732,7 +770,7 @@ impl<S: crate::Scope> Engine<S> {
             let batch = format!("{}:{}", if claim_day { "day" } else { "nod" }, new_id());
             let rows = {
                 let _gate = self.inner.alert_gate.lock().await;
-                store.claim_held(ch, &batch, &states, claim_day.then(|| now.date_naive())).await.unwrap_or_default()
+                store.claim_held_by(ch, &batch, &states, claim_day.then(|| now.date_naive()), &self.inner.holder).await.unwrap_or_default()
             };
             if rows.is_empty() && back.is_none() {
                 continue; // nothing that day: nothing is sent
@@ -743,11 +781,13 @@ impl<S: crate::Scope> Engine<S> {
                 if let Some(row) = &row
                     && !self.held_applies(row).await
                 {
+                    // Not said any more (decided, expired, snoozed): settled as dropped by its claimer, not as told.
+                    let _ = store.step(&r.id, &self.inner.holder, "digesting", "dropped", true).await;
                     continue;
                 }
                 // A draft that still waits is offered fresh in a chat that can decide, once (`offer_remote` keeps one
                 // live offer per draft): that message is its notification, so it is left out of the folded one.
-                if r.kind == AlertKind::Approval && c.interactive.is_some() && self.reoffer(row.as_ref(), ch, now_utc).await {
+                if r.kind == AlertKind::Approval && c.interactive.is_some() && self.reoffer(row.as_ref(), &r.id, ch, now_utc).await {
                     continue;
                 }
                 keep.push(r.clone());
@@ -785,6 +825,8 @@ impl<S: crate::Scope> Engine<S> {
                 if digest { all.values().cloned().collect() } else { cl.rows.iter().map(|r| (r.kind, r.automation.clone())).collect() };
             let counts = core::digest_counts(&rows);
             let nothing = cl.rows.is_empty() && cl.back.is_none();
+            // Each channel's send starts its claim's lease again: a pass over several channels may outlast one lease.
+            let _ = store.touch_batch(&cl.batch, &self.inner.holder).await;
             let mut code = 200;
             if !nothing {
                 let since = cl.st.at.map(|t| hangar_core::why::since_text(&t.with_timezone(&chrono::Local), &now));
@@ -890,20 +932,28 @@ impl<S: crate::Scope> Engine<S> {
             {
                 continue;
             }
-            // The send is recorded (pending) before it is made, then the held record is settled: a stop between the
-            // two sends it a second time, never not at all.
-            self.deliver_new(&alert_id, &alert, ch, &c.secret).await;
-            let _ = store.update_delivery(&delivery, "promoted", 0, 0, None).await;
+            // The held row itself is claimed and sent: one record, one send (a stop in between leaves it `pending`, which the
+            // start or the sweep sends again; never a second row that the release would send as well).
+            if !store.take(&delivery, &["digest", "low", "quiet"], "pending", &self.inner.holder, None).await.unwrap_or(false) {
+                continue;
+            }
+            let mut d = self.delivery_of(&alert_id, &alert, ch, "pending");
+            d.id = delivery;
+            let held = store.held_back(ch, alert.kind).await.unwrap_or(0);
+            self.attempt(d, &alert, &c.secret, held).await;
         }
     }
 
     /// Offer a draft whose alert quiet hours held, fresh, in the chat (it is still pending, is not snoozed and the
-    /// chat can carry the decision); true when it is offered now or already was.
-    async fn reoffer(&self, row: Option<&AlertRow>, channel: ChannelKind, at: chrono::DateTime<Utc>) -> bool {
+    /// chat can carry the decision), on the row this pass claimed; true when it is offered now or already was.
+    async fn reoffer(&self, row: Option<&AlertRow>, delivery: &str, channel: ChannelKind, at: chrono::DateTime<Utc>) -> bool {
         let Some(draft) = row.and_then(|r| r.link.as_deref()).and_then(|l| l.strip_prefix("inbox/")) else { return false };
-        // A failed post is not delivered from here: the held row stays in the digest (`false`).
-        // Lost: another caller holds the claim and answers for it, but this row is not its to settle, so it stays.
-        matches!(self.offer_remote(draft, channel, at, crate::remote::Fallback::Held).await, Ok(crate::remote::Offered::Handled))
+        // A failed post leaves the row in the pass (`false`): the folded message carries it. Lost: the row was not this
+        // pass's any more, and stays where it is.
+        matches!(
+            self.offer_remote(draft, channel, at, crate::remote::Offering::Release { row: delivery }).await,
+            Ok(crate::remote::Offered::Handled)
+        )
     }
 
     /// This Mac's side of [`Self::promote_critical`]: a held alert whose urgency rule now says critical is shown at once,
@@ -1111,8 +1161,15 @@ impl<S: crate::Scope> Engine<S> {
         self.send_pending_alerts().await
     }
 
-    /// Send what a stopped Hangar left waiting for a channel. Touches no claim: [`Self::prepare_alerts`] has run first.
+    /// Send what a stopped Hangar left waiting for a channel. Touches no claim of a live holder: [`Self::prepare_alerts`]
+    /// has run first, and a claim is taken over by compare-and-set.
     pub async fn send_pending_alerts(&self) -> usize {
+        self.resend_pending(self.now() + chrono::Duration::hours(1)).await
+    }
+
+    /// Send again the plain messages claimed before `cutoff` and never settled: each row is taken over by a compare-and-set
+    /// on its holder and claim time, so of two senders only one sends it.
+    pub(crate) async fn resend_pending(&self, cutoff: chrono::DateTime<Utc>) -> usize {
         // A settings file that cannot be read says nothing about the channels:
         // what waits stays waiting for the next start, instead of being
         // dropped as if its channel were gone (#40 Y3-F10).
@@ -1123,12 +1180,14 @@ impl<S: crate::Scope> Engine<S> {
                 return 0;
             }
         };
-        let pending = self.inner.store.pending_deliveries().await.unwrap_or_default();
+        let store = &self.inner.store;
+        let pending = store.take_stale(&["pending"], cutoff, &self.inner.holder).await.unwrap_or_default();
         let mut n = 0;
-        for d in pending {
-            let row = self.inner.store.get_alert(&d.alert_id).await.ok().flatten();
+        for taken in pending {
+            let d = taken.delivery;
+            let row = store.get_alert(&d.alert_id).await.ok().flatten();
             let (Some(ch), Some(row)) = (settings.channels.get(&d.channel), row) else {
-                let _ = self.inner.store.update_delivery(&d.id, "dropped", d.attempts, d.code, None).await;
+                let _ = store.settle(&d.id, &self.inner.holder, "dropped", d.attempts, d.code).await;
                 continue;
             };
             let a = Alert { kind: row.kind, automation: row.automation, link: row.link, count: row.count, usd: None, rules: row.rules };

@@ -79,7 +79,7 @@ fn parse<T: std::str::FromStr>(s: String) -> rusqlite::Result<T> {
     s.parse().map_err(|_| rusqlite::Error::InvalidColumnType(0, s, rusqlite::types::Type::Text))
 }
 
-fn alert_from(r: &Row<'_>) -> rusqlite::Result<AlertRow> {
+pub(crate) fn alert_from(r: &Row<'_>) -> rusqlite::Result<AlertRow> {
     let to: String = r.get("sent_to")?;
     Ok(AlertRow {
         id: r.get("id")?,
@@ -94,7 +94,7 @@ fn alert_from(r: &Row<'_>) -> rusqlite::Result<AlertRow> {
     })
 }
 
-fn delivery_from(r: &Row<'_>) -> rusqlite::Result<Delivery> {
+pub(crate) fn delivery_from(r: &Row<'_>) -> rusqlite::Result<Delivery> {
     Ok(Delivery {
         id: r.get("id")?,
         alert_id: r.get("alert_id")?,
@@ -122,7 +122,7 @@ impl Store {
             tx.execute("DELETE FROM alerts WHERE at < ?1", params![now - Duration::days(KEEP_DAYS)])?;
             // Finished deliveries go with them; waiting ones stay until sent or dropped.
             tx.execute(
-                "DELETE FROM alert_deliveries WHERE at < ?1 AND state NOT IN ('pending', 'digest', 'low', 'quiet', 'digesting')",
+                "DELETE FROM alert_deliveries WHERE at < ?1 AND state NOT IN ('pending', 'offering', 'digest', 'low', 'quiet', 'digesting')",
                 params![now - Duration::days(KEEP_DAYS)],
             )?;
             tx.execute(
@@ -147,12 +147,28 @@ impl Store {
         .await
     }
 
+    /// A delivery row as given (a fixture, a legacy shape). The first row of an alert and channel takes the slot; a second one
+    /// is written without it, so it is no claim: the engine makes its rows with [`Store::open_slot`], which refuses a second.
     pub async fn add_delivery(&self, d: Delivery) -> Result<()> {
         self.call(move |c| {
+            let slot = format!("{}|{}", d.alert_id, d.channel.as_str());
             c.execute(
-                "INSERT INTO alert_deliveries (id, alert_id, channel, kind, state, attempts, code, at, next_try, automation, held_as)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?5 IN ('digest', 'low', 'quiet') THEN ?5 END)",
-                params![d.id, d.alert_id, d.channel.as_str(), d.kind.as_str(), d.state, d.attempts, d.code, d.at, d.next_try, d.automation],
+                "INSERT INTO alert_deliveries (id, alert_id, channel, kind, state, attempts, code, at, next_try, automation, held_as, slot)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?5 IN ('digest', 'low', 'quiet') THEN ?5 END,
+                         CASE WHEN EXISTS (SELECT 1 FROM alert_deliveries WHERE slot = ?11) THEN NULL ELSE ?11 END)",
+                params![
+                    d.id,
+                    d.alert_id,
+                    d.channel.as_str(),
+                    d.kind.as_str(),
+                    d.state,
+                    d.attempts,
+                    d.code,
+                    d.at,
+                    d.next_try,
+                    d.automation,
+                    slot
+                ],
             )?;
             Ok(())
         })
@@ -291,22 +307,6 @@ impl Store {
         .await
     }
 
-    /// Whether this alert has been delivered to this channel: a delivery that is sent, being retried or
-    /// promoted. A row still held for a summary, the digest or quiet hours is not (the folded message that
-    /// will carry it may leave it out), nor is one that was dropped.
-    pub async fn delivered_to(&self, alert_id: &str, channel: ChannelKind) -> Result<bool> {
-        let id = alert_id.to_string();
-        self.call(move |c| {
-            Ok(c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM alert_deliveries WHERE alert_id = ?1 AND channel = ?2
-                   AND state NOT IN ('digest', 'low', 'quiet', 'digesting', 'dropped'))",
-                params![id, channel.as_str()],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-    }
-
     /// Take the one telling of a failing spell: `true` for the caller that turned `told` on. The insert
     /// or update decides, so two processes failing at once tell once.
     pub async fn claim_channel_told(&self, channel: ChannelKind) -> Result<bool> {
@@ -380,9 +380,7 @@ impl Store {
         Ok(rows.into_iter().map(|r| (r.kind, r.automation)).collect())
     }
 
-    /// Claim a channel's held deliveries in `states` under `batch` (one transaction): `digest`
-    /// and `low` are the summary's, `quiet` is what quiet hours held (#50). `today`, when given, is
-    /// recorded as the day a summary was claimed; quiet hours' release never records one.
+    /// [`Self::claim_held_by`], for a caller that is nobody in particular (tests).
     pub async fn claim_held(
         &self,
         channel: ChannelKind,
@@ -390,27 +388,45 @@ impl Store {
         states: &[&str],
         today: Option<chrono::NaiveDate>,
     ) -> Result<Vec<HeldRow>> {
-        let batch = batch.to_string();
+        self.claim_held_by(channel, batch, states, today, "").await
+    }
+
+    /// Claim a channel's held deliveries in `states` under `batch` (one transaction) for `holder`: `digest`
+    /// and `low` are the summary's, `quiet` is what quiet hours held (#50). `today`, when given, is
+    /// recorded as the day a summary was claimed; quiet hours' release never records one. Each row moves by its own
+    /// compare-and-set on the state it was read in, keeping that state as `was`, and a lease starts.
+    pub async fn claim_held_by(
+        &self,
+        channel: ChannelKind,
+        batch: &str,
+        states: &[&str],
+        today: Option<chrono::NaiveDate>,
+        holder: &str,
+    ) -> Result<Vec<HeldRow>> {
+        let (batch, holder) = (batch.to_string(), holder.to_string());
         let states: Vec<String> = states.iter().map(|s| (*s).to_string()).collect();
+        let now = self.now();
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for st in &states {
                 tx.execute(
-                    "UPDATE alert_deliveries SET state = 'digesting', batch = ?2 WHERE channel = ?1 AND state = ?3",
-                    params![channel.as_str(), batch, st],
+                    "UPDATE alert_deliveries SET was = state, state = 'digesting', batch = ?2, holder = ?4, claimed_at = ?5
+                      WHERE channel = ?1 AND state = ?3",
+                    params![channel.as_str(), batch, st, holder, now],
                 )?;
             }
             if let Some(today) = today {
                 mark_day(&tx, channel.as_str(), today)?;
             }
             let rows = {
-                let mut q = tx.prepare("SELECT alert_id, kind, automation, coalesce(held_as, 'digest') FROM alert_deliveries WHERE batch = ?1 AND state = 'digesting' ORDER BY at")?;
+                let mut q = tx.prepare("SELECT id, alert_id, kind, automation, coalesce(held_as, 'digest') FROM alert_deliveries WHERE batch = ?1 AND state = 'digesting' ORDER BY at")?;
                 let rows = q.query_map(params![batch], |r| {
                     Ok(HeldRow {
-                        alert_id: r.get(0)?,
-                        kind: parse::<Kind>(r.get(1)?)?,
-                        automation: r.get::<_, Option<String>>(2)?,
-                        held_as: r.get(3)?,
+                        id: r.get(0)?,
+                        alert_id: r.get(1)?,
+                        kind: parse::<Kind>(r.get(2)?)?,
+                        automation: r.get::<_, Option<String>>(3)?,
+                        held_as: r.get(4)?,
                     })
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -488,7 +504,7 @@ impl Store {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             match outcome {
                 DigestOutcome::Sent => {
-                    tx.execute("UPDATE alert_deliveries SET state = 'digested' WHERE batch = ?1 AND state = 'digesting'", params![batch])?;
+                    tx.execute("UPDATE alert_deliveries SET state = 'digested', claimed_at = NULL WHERE batch = ?1 AND state = 'digesting'", params![batch])?;
                     if digest {
                         tx.execute(
                             "UPDATE alert_channels SET digest_at = ?2, digest_retry = NULL WHERE channel = ?1",
@@ -500,7 +516,7 @@ impl Store {
                 }
                 DigestOutcome::Retry(retry) => {
                     tx.execute(
-                        "UPDATE alert_deliveries SET state = coalesce(held_as, 'digest'), batch = NULL WHERE batch = ?1 AND state = 'digesting'",
+                        "UPDATE alert_deliveries SET state = coalesce(held_as, 'digest'), batch = NULL, holder = NULL, claimed_at = NULL WHERE batch = ?1 AND state = 'digesting'",
                         params![batch],
                     )?;
                     tx.execute(
@@ -511,7 +527,7 @@ impl Store {
                 // Refused for good (a revoked webhook): these are not sent,
                 // and today's summary is done; tomorrow's tries again.
                 DigestOutcome::Refused => {
-                    tx.execute("UPDATE alert_deliveries SET state = 'failed' WHERE batch = ?1 AND state = 'digesting'", params![batch])?;
+                    tx.execute("UPDATE alert_deliveries SET state = 'failed', claimed_at = NULL WHERE batch = ?1 AND state = 'digesting'", params![batch])?;
                 }
             }
             tx.commit()?;
@@ -531,7 +547,7 @@ impl Store {
                 [],
             )?;
             let n =
-                tx.execute("UPDATE alert_deliveries SET state = coalesce(held_as, 'digest'), batch = NULL WHERE state = 'digesting'", [])?;
+                tx.execute("UPDATE alert_deliveries SET state = coalesce(held_as, 'digest'), batch = NULL, holder = NULL, claimed_at = NULL WHERE state = 'digesting'", [])?;
             tx.commit()?;
             Ok(n)
         })
@@ -626,6 +642,8 @@ impl Store {
 /// One held delivery as claimed: which alert, of what kind, for which automation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeldRow {
+    /// The delivery's id: the row this one is, for a transition that is only its own.
+    pub id: String,
     pub alert_id: String,
     pub kind: Kind,
     pub automation: Option<String>,
