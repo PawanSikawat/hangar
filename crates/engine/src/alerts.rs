@@ -1188,11 +1188,11 @@ impl<S: crate::Scope> Engine<S> {
     /// moment `serve` starts has that send taken over and made again (at-least-once, never lost); every later sweep takes only
     /// claims past their lease.
     pub async fn send_pending_alerts(&self) -> usize {
-        self.resend_pending(self.now() + chrono::Duration::hours(1), Some(&self.inner.holder)).await
+        self.resend_pending(self.now() + chrono::Duration::hours(1), Some(&format!("{}:", self.inner.holder))).await
     }
 
     /// Send again the plain messages claimed before `cutoff` and never settled, except claims whose token starts with
-    /// `not_held_by`: each row is taken over by a compare-and-set on its holder and claim time, so of two senders only one sends it.
+    /// `not_held_by` (the engine's id and the colon that ends it, so one id is never taken for the start of another): each row is taken over by a compare-and-set on its holder and claim time, so of two senders only one sends it.
     pub(crate) async fn resend_pending(&self, cutoff: chrono::DateTime<Utc>, not_held_by: Option<&str>) -> usize {
         // A settings file that cannot be read says nothing about the channels:
         // what waits stays waiting for the next start, instead of being

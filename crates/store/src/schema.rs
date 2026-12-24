@@ -927,6 +927,12 @@ mod tests {
         migrate(&mut c).expect("migrate");
         for (sql, index) in [
             ("SELECT count(*) FROM drafts WHERE run_id = 'r'", "drafts_by_run"),
+            ("SELECT id FROM alert_deliveries WHERE slot = 'a|slack'", "alert_deliveries_slot"),
+            ("SELECT id FROM alert_deliveries WHERE state = 'offering'", "alert_deliveries_pending"),
+            (
+                "SELECT id FROM alerts WHERE kind = 'approval' AND link = 'inbox/d' ORDER BY at DESC, rowid DESC LIMIT 1",
+                "alerts_by_approval_link",
+            ),
             ("SELECT id FROM drafts WHERE action = 'a' AND created_at >= '2026'", "drafts_by_action"),
             ("SELECT action FROM drafts WHERE automation_id = 'a' AND created_at >= '2026'", "drafts_by_automation"),
             ("SELECT subject FROM audit WHERE action IN ('run.tripped', 'run.flagged') AND at >= '2026'", "audit_by_action"),
@@ -1232,6 +1238,9 @@ mod tests {
             ("a9", "d9"),
             ("a10", "d10"),
             ("a11", "d11"),
+            ("a12", "d12"),
+            ("a13", "d13"),
+            ("a14", "d14"),
         ] {
             alert(a, d);
         }
@@ -1245,6 +1254,10 @@ mod tests {
         delivery("r7", "a7", "dropped", &t(1), None);
         delivery("r8a", "a8", "quiet", &t(1), None);
         delivery("r8b", "a8", "pending", &t(2), None);
+        delivery("r12", "a12", "dropped", &t(1), None); // its channel was removed, then an unposted claim was left on it
+        delivery("r13a", "a13", "dropped", &t(1), None); // an older dropped twin of a plain message that went
+        delivery("r13b", "a13", "sent", &t(2), None);
+        delivery("r14", "a14", "dropped", &t(1), None); // dropped, but its offer was posted (and has closed)
         offer("o9", "d9", "m9", "open", None); // an open posted offer, no row
         offer("o10", "d10", "", "open", None); // a claim whose holder never posted, no row
         offer("o6", "d6", "m6", "closed", Some("telegram")); // decided in the chat, its row was sent
@@ -1252,6 +1265,12 @@ mod tests {
         offer("o3", "d3", "m3", "open", None); // posted while its row waits in the digest
         offer("o2", "d2", "", "open", None); // an unposted claim beside a held row
         offer("otest", "test-1", "mt", "open", None); // the setup test: no alert, no row
+        offer("otest2", "test-2", "", "open", None); // an unposted test offer: not a claim of anything
+        offer("odesk", "d15", "", "open", None); // an unposted desktop offer: its own buttons, not a row
+        c.execute("UPDATE remote_offers SET channel = 'desktop' WHERE id = 'odesk'", []).expect("desktop");
+        offer("o12", "d12", "", "open", None); // a claim left over a dropped row: the plain message it owed is still owed
+        offer("o13", "d13", "", "open", None); // a claim over a row that went: nothing was owed
+        offer("o14", "d14", "m14", "closed", None); // a posted offer over a dropped row: it was told
         let q = |c: &Connection, sql: &str| -> Vec<String> {
             c.prepare(sql).expect("prepare").query_map([], |r| r.get(0)).expect("query").collect::<rusqlite::Result<_>>().expect("rows")
         };
@@ -1266,10 +1285,14 @@ mod tests {
                 "a1 r1 pending -",          // an unsettled plain send: the start or the sweep sends it, as before
                 "a10 n68-o10 offering o10", // the claim whose holder never posted: the sweep finishes it
                 "a11 n68-o11 offered o11",  // an expired offer was delivered
-                "a2 r2 quiet -",            // held stays held (its unposted claim is closed, the row is what waits)
-                "a3 r3 digest o3",          // held stays held; its posted offer is recorded, and it is told by it
-                "a4 r4 digesting -",        // claimed by a stopped process: reset at start
-                "a5 r5a promoted -",        // superseded: the twin carries the notification
+                "a12 r12 offering o12",     // dropped, with a claim that never posted: the sweep sends what the old one would have
+                "a13 r13a dropped -",       // two non-promoted rows: the slot is the newer, sent one; the dropped twin stays dropped
+                "a13 r13b sent -",
+                "a14 r14 offered o14", // a dropped row whose offer was posted was told by it
+                "a2 r2 quiet -",       // held stays held (its unposted claim is closed, the row is what waits)
+                "a3 r3 digest o3",     // held stays held; its posted offer is recorded, and it is told by it
+                "a4 r4 digesting -",   // claimed by a stopped process: reset at start
+                "a5 r5a promoted -",   // superseded: the twin carries the notification
                 "a5 r5b sent -",
                 "a6 r6 offered o6", // sent, and the offer that came after it: never offered again
                 "a7 r7 dropped -",
@@ -1281,25 +1304,34 @@ mod tests {
         // Nothing waiting was dropped and nothing already sent became sendable.
         assert_eq!(q(&c, "SELECT id FROM alert_deliveries WHERE state IN ('pending', 'digesting') ORDER BY id"), ["r1", "r4", "r8b"]);
         assert_eq!(q(&c, "SELECT id FROM alert_deliveries WHERE state IN ('digest', 'low', 'quiet') ORDER BY id"), ["r2", "r3"]);
-        assert_eq!(q(&c, "SELECT id FROM alert_deliveries WHERE slot IS NULL"), ["r5a", "r8a"], "one slot per alert and channel");
-        assert_eq!(q(&c, "SELECT id FROM alert_deliveries WHERE holder IS NOT NULL ORDER BY id"), ["n68-o10", "r1", "r4", "r8b"]);
+        assert_eq!(
+            q(&c, "SELECT id FROM alert_deliveries WHERE slot IS NULL ORDER BY id"),
+            ["r13a", "r5a", "r8a"],
+            "one slot per alert and channel"
+        );
+        assert_eq!(q(&c, "SELECT id FROM alert_deliveries WHERE holder IS NOT NULL ORDER BY id"), ["n68-o10", "r1", "r12", "r4", "r8b"]);
+        assert_eq!(
+            q(&c, "SELECT id FROM alert_deliveries WHERE state = 'offering' ORDER BY id"),
+            ["n68-o10", "r12"],
+            "only a dropped row with an open unposted offer became a claim"
+        );
         assert_eq!(
             q(&c, "SELECT id FROM remote_offers WHERE state = 'open' ORDER BY id"),
-            ["o10", "o3", "o9", "otest"],
-            "the unposted claim beside a held row is closed"
+            ["o10", "o12", "o3", "o9", "odesk", "otest", "otest2"],
+            "the unposted claim beside a held row (and over a row that went) is closed; a desktop or test offer is left as it was"
         );
         assert_eq!(
             q(&c, "SELECT offer_id FROM remote_tokens WHERE used_at IS NOT NULL ORDER BY offer_id"),
-            ["o2"],
-            "only the closed claim's token died; an open or decided offer's tokens are as they were"
+            ["o13", "o2"],
+            "only the closed claims' tokens died; an open or decided offer's tokens are as they were"
         );
-        assert_eq!(q(&c, "SELECT CAST(count(*) AS TEXT) FROM alert_deliveries_pre68"), ["10"], "the copy is of the old table");
-        assert_eq!(q(&c, "SELECT CAST(count(*) AS TEXT) FROM remote_offers_pre68"), ["7"]);
+        assert_eq!(q(&c, "SELECT CAST(count(*) AS TEXT) FROM alert_deliveries_pre68"), ["14"], "the copy is of the old table");
+        assert_eq!(q(&c, "SELECT CAST(count(*) AS TEXT) FROM remote_offers_pre68"), ["12"]);
         // The data half again: no further effect.
         let data = MIGRATIONS[53].split("-- BACKFILL 54").nth(1).expect("the data half is marked");
         c.execute_batch(&format!("-- {data}")).expect("again");
         assert_eq!(states(&c), got);
-        assert_eq!(q(&c, "SELECT CAST(count(*) AS TEXT) FROM alert_deliveries_pre68"), ["10"], "the copy is made once");
+        assert_eq!(q(&c, "SELECT CAST(count(*) AS TEXT) FROM alert_deliveries_pre68"), ["14"], "the copy is made once");
         // And a second claim of a slot is refused by the database.
         assert!(c
             .execute("INSERT INTO alert_deliveries (id, alert_id, channel, kind, state, at, slot) VALUES ('z', 'a6', 'telegram', 'approval', 'pending', 'x', 'a6|telegram')", [])

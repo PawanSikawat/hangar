@@ -522,15 +522,28 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
+    /// Whether nothing waits for the owner on this draft any more: it is decided, or gone. A read that failed says nothing about it,
+    /// so it counts as waiting (and is logged): a notification is dropped only on what the record says, never on an error.
+    pub(crate) async fn draft_settled(&self, draft_id: &str) -> bool {
+        match self.inner.store.get_draft(draft_id).await {
+            Ok(d) => d.status != DraftStatus::Pending,
+            Err(hangar_store::StoreError::NotFound(_)) => true,
+            Err(e) => {
+                tracing::warn!("could not read draft {draft_id} to see whether it waits; it is taken to: {e}");
+                false
+            }
+        }
+    }
+
     /// The claimer of a row that no offer was made on: a row it made (a first notification) is `dropped` when the draft is
     /// decided or snoozed (nothing is owed), and otherwise finished as for a refused post; a row it took gives back.
     async fn finish_leftover(&self, h: Held, draft_id: &str, channel: ChannelKind, origin: Offering<'_>) {
-        if h.was.is_none() && !matches!(origin, Offering::Release { .. }) {
-            let pending = self.inner.store.get_draft(draft_id).await.is_ok_and(|d| d.status == DraftStatus::Pending);
-            if !pending || self.is_snoozed("draft", draft_id).await {
-                warn_if_lost(self.inner.store.step(&h.id, &h.token, "offering", "dropped", true).await, "drop", &h, channel);
-                return;
-            }
+        if h.was.is_none()
+            && !matches!(origin, Offering::Release { .. })
+            && (self.draft_settled(draft_id).await || self.is_snoozed("draft", draft_id).await)
+        {
+            warn_if_lost(self.inner.store.step(&h.id, &h.token, "offering", "dropped", true).await, "drop", &h, channel);
+            return;
         }
         self.finish_unoffered(h, channel, origin).await;
     }
@@ -1415,7 +1428,7 @@ impl<S: crate::Scope> Engine<S> {
         // The buttons of a fresh message whose poster died hold the draft's claim for nothing. It owes no notification (the
         // first one was told), but a draft that still waits is offered again, so it is not left without live buttons.
         for o in store.close_unposted_offers(cutoff).await.unwrap_or_default() {
-            if o.channel != ChannelKind::Desktop && store.get_draft(&o.draft_id).await.is_ok_and(|d| d.status == DraftStatus::Pending) {
+            if o.channel != ChannelKind::Desktop && !self.draft_settled(&o.draft_id).await {
                 let _ = self.offer_remote(&o.draft_id, o.channel, now, Offering::Renewal).await;
             }
         }
@@ -1442,7 +1455,7 @@ impl<S: crate::Scope> Engine<S> {
             .or_else(|| row.alert_id.strip_prefix("draft:"))
             .map(str::to_string);
         let waiting = match &draft {
-            Some(d) => store.get_draft(d).await.is_ok_and(|d| d.status == DraftStatus::Pending),
+            Some(d) => !self.draft_settled(d).await,
             None => false,
         };
         if !waiting {

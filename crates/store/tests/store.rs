@@ -1337,3 +1337,24 @@ async fn the_recap_and_away_messages_a_dead_sender_left_are_due_again_past_the_l
     assert_eq!(s.recap_state("2026-W50", "macos").await.expect("state").as_deref(), Some("retry"));
     assert_eq!(s.reset_stale_away_back(now).await.expect("nothing claimed"), 0);
 }
+
+#[tokio::test]
+async fn a_start_takes_every_claim_but_this_engines_and_an_engine_id_is_not_taken_for_the_start_of_another() {
+    use hangar_core::alerts::ChannelKind;
+    let s = Store::in_memory().expect("store");
+    s.open_slot(delivery("old", "a1", "pending"), "before-68", false).await.expect("migrated");
+    s.open_slot(delivery("foreign", "a2", "pending"), "other:abc", false).await.expect("another engine's");
+    s.add_delivery(delivery("none", "a3", "pending")).await.expect("no holder at all");
+    s.open_slot(delivery("mine", "a4", "pending"), "e1:live", false).await.expect("this engine's");
+    s.open_slot(delivery("sibling", "a5", "pending"), "e10:other", false).await.expect("an engine whose id starts like this one's");
+    let later = Utc::now() + chrono::Duration::hours(1);
+    let got = s.take_stale(&["pending"], later, "e1:new", Some("e1:")).await.expect("start");
+    let mut ids: Vec<&str> = got.iter().map(|n| n.delivery.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["foreign", "none", "old", "sibling"], "everything but the claim this engine is making");
+    assert_eq!(
+        s.notification("a4", ChannelKind::Slack).await.expect("row").and_then(|n| n.holder).as_deref(),
+        Some("e1:live"),
+        "untouched"
+    );
+}

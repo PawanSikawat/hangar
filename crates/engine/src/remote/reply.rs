@@ -208,11 +208,18 @@ impl Engine {
                 let text = cut(&format!("Not snoozed: {}", why_not(&e)), 160);
                 // The fresh message is made first, so what is promised is what happened: a post that could not be made says to
                 // open Hangar instead of promising one that is not coming.
-                let fresh = matches!(
+                let before = self.inner.store.offers_for(&offer.draft_id).await.map_or(0, |o| o.len());
+                let handled = matches!(
                     self.offer_remote(&offer.draft_id, channel, self.now(), super::Offering::Renewal).await,
                     Ok(super::Offered::Handled)
                 );
-                let tail = if fresh { "A fresh message follows." } else { "Open Hangar to decide it." };
+                let after = self.inner.store.offers_for(&offer.draft_id).await.map_or(0, |o| o.len());
+                let tail = match (handled, after > before) {
+                    (true, true) => "A fresh message follows.",
+                    // Another message of the draft still has its buttons: nothing new was made, and it is not promised.
+                    (true, false) => "Its buttons are still live in another message.",
+                    (false, _) => "Open Hangar to decide it.",
+                };
                 let _ = self.chat_edit(ch, offer, &format!("Hangar: {text} {tail}")).await;
                 format!("{text} {tail}")
             }
@@ -292,7 +299,7 @@ impl<S: crate::Scope> Engine<S> {
             if state.settled_at.is_some() || state.after.is_some_and(|t| t > now) {
                 continue;
             }
-            let waiting = store.get_draft(id).await.is_ok_and(|d| d.status == DraftStatus::Pending);
+            let waiting = !self.draft_settled(id).await;
             if state.on.is_empty() || !waiting || now - s.until > chrono::Duration::days(hangar_store::KEEP_RETURNED_DAYS) {
                 let _ = store.settle_reoffer(&s, now).await;
                 continue;

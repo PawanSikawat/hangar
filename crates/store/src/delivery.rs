@@ -339,6 +339,27 @@ impl Store {
         now - Duration::minutes(CLAIM_LEASE_MINUTES)
     }
 
+    /// Make a draft unreadable (tests): its status is a word no status is, so reading it is an error and not "not found".
+    #[cfg(feature = "test-support")]
+    pub async fn corrupt_draft(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.call(move |c| {
+            c.execute("UPDATE drafts SET status = 'bogus' WHERE id = ?1", params![id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Make snoozes unwritable (tests): the table is renamed, so a snooze fails after every read that comes before it has passed.
+    #[cfg(feature = "test-support")]
+    pub async fn break_snoozes(&self) -> Result<()> {
+        self.call(|c| {
+            c.execute("ALTER TABLE snoozes RENAME TO snoozes_broken", [])?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Make every claim `minutes` older (tests): a holder that died that long ago.
     #[cfg(feature = "test-support")]
     pub async fn age_claims(&self, minutes: i64) -> Result<()> {
@@ -353,5 +374,52 @@ impl Store {
             Ok(())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn copies(s: &Store) -> Vec<String> {
+        s.call(|c| {
+            let mut q = c.prepare("SELECT name FROM sqlite_master WHERE name LIKE '%_pre68' OR name = 'precious' ORDER BY name")?;
+            Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?)
+        })
+        .await
+        .expect("names")
+    }
+
+    #[tokio::test]
+    async fn the_pre_68_copies_are_dropped_by_hangar_once_they_are_thirty_days_old() {
+        let s = Store::in_memory().expect("store");
+        assert_eq!(copies(&s).await, ["alert_deliveries_pre68", "remote_offers_pre68"], "kept at first");
+        assert_eq!(s.drop_expired_copies().await.expect("young"), 0, "not yet due");
+        assert_eq!(copies(&s).await.len(), 2);
+        // Only the two Hangar made can be dropped: a row naming any other table is left alone, and so is the table.
+        s.call(|c| {
+            c.execute_batch(
+                "CREATE TABLE precious (x); INSERT INTO kept_copies (name, drop_after) VALUES ('precious', '2000-01-01T00:00:00+00:00');
+                 UPDATE kept_copies SET drop_after = '2000-01-01T00:00:00+00:00' WHERE name = 'alert_deliveries_pre68';",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("due");
+        assert_eq!(s.drop_expired_copies().await.expect("one due"), 1);
+        assert_eq!(copies(&s).await, ["precious", "remote_offers_pre68"]);
+        let rows: Vec<String> = s
+            .call(|c| {
+                Ok(c.prepare("SELECT name FROM kept_copies ORDER BY name")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+            .expect("rows");
+        assert_eq!(rows, ["precious", "remote_offers_pre68"], "its row went with it");
+        s.call(|c| Ok(c.execute("UPDATE kept_copies SET drop_after = '2000-01-01T00:00:00+00:00'", [])?)).await.expect("all due");
+        assert_eq!(s.drop_expired_copies().await.expect("rest"), 1, "the other copy; the unknown name is never dropped");
+        assert_eq!(copies(&s).await, ["precious"]);
+        assert_eq!(s.drop_expired_copies().await.expect("again"), 0, "a second run does nothing");
     }
 }

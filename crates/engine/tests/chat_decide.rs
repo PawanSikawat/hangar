@@ -4524,3 +4524,113 @@ async fn a_snooze_reply_that_fails_does_not_promise_a_message_that_is_not_coming
     assert!(!said.contains("fresh message follows"), "{said}");
     assert!(said.contains("Not snoozed") || said.contains("Already decided"), "{said}");
 }
+
+/// F1: a draft that cannot be read (an error, not "not found") is taken to wait, so a first notification is never dropped on it.
+#[tokio::test]
+async fn a_claim_left_over_a_draft_that_cannot_be_read_is_delivered_not_dropped() {
+    let (h, d, alert, holder, release) = swapped_while_offering().await;
+    h.e.store().corrupt_draft(&d.id).await.expect("unreadable");
+    h.e.remove_alert_interactive(ChannelKind::Telegram).await.expect("turned off");
+    release.notify_one();
+    holder.await.expect("holder");
+    assert_eq!(h.sender.requests().len(), 1, "told: a read error is no reason to lose it: {:?}", h.sender.requests());
+    assert_eq!(row_state(&h, &alert).await, "sent");
+}
+
+/// F1: the sweep of an abandoned claim does the same.
+#[tokio::test]
+async fn a_swept_claim_over_a_draft_that_cannot_be_read_is_delivered_not_dropped() {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    let alert = approval_alert_id(&h, &d.id).await;
+    dead_holders_claim(&h, &alert).await;
+    h.e.store().corrupt_draft(&d.id).await.expect("unreadable");
+    h.e.remote_upkeep().await;
+    assert_eq!(h.sender.requests().len(), 1, "{:?}", h.sender.requests());
+    assert_eq!(row_state(&h, &alert).await, "sent");
+}
+
+/// Two bot swaps during one offer: the second try is itself swapped under, so the claimer finishes its row: the plain alert, once.
+#[tokio::test]
+async fn two_bot_swaps_during_one_offer_end_in_one_plain_alert() {
+    let (h, _d, alert, holder, release1) = swapped_while_offering().await;
+    let (arrived2, release2) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    h.fake.set(|s| s.send_gate = Some((arrived2.clone(), release2.clone())));
+    release1.notify_one();
+    arrived2.notified().await;
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.replace("AAEabc", "AAEyyy"), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("a third bot");
+    release2.notify_one();
+    holder.await.expect("holder");
+    assert_eq!(h.sender.requests().len(), 1, "{:?}", h.sender.requests());
+    assert_eq!(row_state(&h, &alert).await, "sent");
+    h.e.remote_upkeep().await;
+    assert_eq!(h.sender.requests().len(), 1, "nothing left for the sweep");
+}
+
+/// The same, with the draft decided before the second try ends: nothing is owed, so the row is dropped and nothing is sent.
+#[tokio::test]
+async fn two_bot_swaps_during_one_offer_over_a_draft_decided_meanwhile_drop_the_row() {
+    let (h, d, alert, holder, release1) = swapped_while_offering().await;
+    let (arrived2, release2) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    h.fake.set(|s| s.send_gate = Some((arrived2.clone(), release2.clone())));
+    release1.notify_one();
+    arrived2.notified().await;
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.replace("AAEabc", "AAEyyy"), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("a third bot");
+    let mut decided = h.e.store().get_draft(&d.id).await.expect("draft");
+    decided.status = hangar_core::enums::DraftStatus::Rejected;
+    h.e.store().save_draft(decided).await.expect("rejected");
+    release2.notify_one();
+    holder.await.expect("holder");
+    assert!(h.sender.requests().is_empty(), "{:?}", h.sender.requests());
+    assert_eq!(row_state(&h, &alert).await, "dropped");
+}
+
+/// F4/E3a: a snooze reply whose snooze could not be recorded, while the draft still waits, gets a fresh message with live buttons,
+/// and says so.
+#[tokio::test]
+async fn a_refused_snooze_reply_brings_a_fresh_message_and_says_so() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let _ = offered(&h, "Re: snooze me").await;
+    // The precheck passes and the write then fails: the one way a snooze reply reaches its fallback.
+    h.e.store().break_snoozes().await.expect("snoozes cannot be written");
+    tg_say(&h, 1, OWNER, OWNER, Some(1), "snooze until monday");
+    until(|| tg_answers(&h).len() == 1).await;
+    let said = text_of(&tg_answers(&h).remove(0));
+    assert!(said.contains("Not snoozed") && said.contains("A fresh message follows."), "{said}");
+    until(|| h.fake.calls("sendMessage").iter().filter(|c| c.body.get("reply_markup").is_some()).count() == 2).await;
+}
+
+/// F4: when another message of the draft still has its buttons, nothing new is made and the reply does not promise it.
+#[tokio::test]
+async fn a_refused_snooze_reply_beside_a_live_message_does_not_promise_a_new_one() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = offered(&h, "Re: snooze me").await;
+    let first = h.e.store().offers_for(&d.id).await.expect("offers").remove(0);
+    assert!(h.e.store().retire_offer_for_replacement(&first.id).await.expect("retiring"));
+    let mut live = first.clone();
+    live.id = "live".into();
+    live.message_ref = "777".into();
+    live.retiring = false;
+    assert!(h.e.store().add_offer(live, vec![("tl".into(), hangar_core::remote::Verb::Approve)]).await.expect("another message"));
+    // The precheck passes and the write then fails: the one way a snooze reply reaches its fallback.
+    h.e.store().break_snoozes().await.expect("snoozes cannot be written");
+    tg_say(&h, 1, OWNER, OWNER, Some(1), "snooze until monday");
+    until(|| tg_answers(&h).len() == 1).await;
+    let said = text_of(&tg_answers(&h).remove(0));
+    assert!(said.contains("Not snoozed") && !said.contains("fresh message follows"), "{said}");
+    assert!(said.contains("still live in another message"), "{said}");
+    assert_eq!(h.fake.calls("sendMessage").iter().filter(|c| c.body.get("reply_markup").is_some()).count(), 1, "no new offer");
+}
