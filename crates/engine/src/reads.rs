@@ -268,7 +268,8 @@ fn scanned(path: &Path) -> Option<Scanned> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use std::time::SystemTime;
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, u64, Scanned)>>> = OnceLock::new();
+    type Entry = (SystemTime, u64, Scanned);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Entry>>> = OnceLock::new();
     let meta = std::fs::metadata(path).ok()?;
     let key = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
     let cache = CACHE.get_or_init(Default::default);

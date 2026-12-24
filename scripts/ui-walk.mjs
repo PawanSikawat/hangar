@@ -2195,7 +2195,10 @@ await step("health-reads", async () => {
     writeFileSync(join(auto, "automation.yaml"), "name: Reads walk\ncapabilities:\n  tools: [cat]\nlifecycle: single\n");
     await api("POST", "/reload");
     const started = await api("POST", "/automations/reads-walk/runs", { inputs: {} });
-    for (let i = 0; i < 100 && ["queued", "running"].includes((await api("GET", `/runs/${started.id}`)).status); i++) await sleep(200);
+    // The run must have ended before its transcript is added to: waiting out the clock is a failure, not a pass.
+    let ended = false;
+    for (let i = 0; i < 150 && !ended; i++) { ended = !["queued", "running"].includes((await api("GET", `/runs/${started.id}`)).status); if (!ended) await sleep(200); }
+    if (!ended) throw new Error("the run for the reads step did not end within 30 s");
     const real = realpathSync(notes);
     appendFileSync(join(home, "runs", started.id, "transcript.jsonl"), `${JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "walk-reads", name: "Bash", input: { command: `cat ${real}` } }] } })}\n`);
     await go("#/health");
@@ -2207,11 +2210,13 @@ await step("health-reads", async () => {
     await b.until("document.querySelector('.dialog')?.textContent.includes('Add these read grants to reads-walk')");
     await expect(() => b.eval(`document.querySelector('.dialog').textContent.includes(${JSON.stringify(`${real}: read`)})`), "the exact line");
     await shoot("health-reads-offer");
+    await b.eval("document.querySelectorAll('.toast').forEach((t) => t.setAttribute('data-walk-old', '1')); true");
     await b.click('.dialog [data-act="yes"]');
     await expect(async () => readFileSync(join(auto, "automation.yaml"), "utf8").includes(`${real}: read`), "the line is written");
-    await expect(() => b.eval("[...document.querySelectorAll('.toast a')].some((a) => a.textContent === 'Undo')"), "the toast offers Undo");
+    await expect(() => b.eval("[...document.querySelectorAll('.toast:not([data-walk-old]) a')].some((a) => a.textContent === 'Undo')"), "the toast offers Undo");
     await shoot("health-reads-offer-done");
-    await b.eval("[...document.querySelectorAll('.toast a')].find((a) => a.textContent === 'Undo').click(); true");
+    // The Undo of this change's toast, found and clicked in one go, so an older toast's link is never the one pressed.
+    if (!await b.eval("(() => { const a = [...document.querySelectorAll('.toast:not([data-walk-old]) a')].find((x) => x.textContent === 'Undo'); if (!a) return false; a.click(); return true; })()")) throw new Error("no fresh Undo to press");
     await expect(async () => !readFileSync(join(auto, "automation.yaml"), "utf8").includes("notes.txt"), "Undo puts the file back");
     await expect(() => b.eval("!!document.querySelector('[data-read-grants=\"reads-walk\"]')"), "the offer is back after Undo");
     // The switch names who would lose access, and writes nothing until confirmed.

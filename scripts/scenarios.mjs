@@ -888,6 +888,13 @@ await scenario(69, "Reads: what recent runs read outside their grants is listed,
   const yaml = join(demoDir, "hangar.yaml");
   const yamlBefore = readFileSync(yaml, "utf8");
   try {
+    // The fixtures this relies on, checked first so a change to the demo says so here: both of the demo's tools are ready on an
+    // open home, and its Antigravity record predates the reads line (so it is blocked on granted, while Claude Code's has it).
+    const known = await s.get("/agents");
+    const cc = known.find((a) => a.id === "claude");
+    const ag = known.find((a) => a.id === "antigravity");
+    check(cc?.status === "ready" && ag?.status === "ready", "precondition: the demo's Claude Code and Antigravity are ready on an open home (the demo's records changed?)", JSON.stringify([cc?.status, ag?.status]));
+    check((ag?.unchecked || []).some((l) => /reads: granted/.test(l)) && !(cc?.unchecked || []).some((l) => /reads: granted/.test(l)), "precondition: only the demo's Antigravity record predates the reads line (the demo's records changed?)", JSON.stringify([cc?.unchecked, ag?.unchecked]));
     mkdirSync(dir, { recursive: true });
     writeFileSync(notes, "notes\n");
     mkdirSync(auto, { recursive: true });
@@ -917,7 +924,6 @@ await scenario(69, "Reads: what recent runs read outside their grants is listed,
     check((await s.api("POST", "/settings/reads", { to: "granted" }, "not-what-was-shown")).status === 409, "a change that is not the one shown is refused");
     check(readFileSync(yaml, "utf8") === yamlBefore, "nothing is written until it is confirmed");
     check((await s.api("POST", "/settings/reads", { to: "granted" }, p.json.seen)).status === 200 && /^reads: granted$/m.test(readFileSync(yaml, "utf8")), "granted is one line in hangar.yaml");
-    // The demo's Claude Code record has the reads line; its Antigravity record predates it, so on granted it is not run.
     const ok = await s.api("POST", "/automations/reads-scn/runs", { inputs: {} });
     check(ok.status === 200 && (await runDone(s, ok.json.id)).status === "succeeded", "a tool whose record shows the line still runs on granted", JSON.stringify(ok.json).slice(0, 200));
     const agents = await s.get("/agents");
