@@ -312,6 +312,12 @@ const NOT_WORDING: &[&str] = &[
     "Avoid honest replies.",
     "Address Mark by name, keep it short.",
     "Greet Will first, keep it short.",
+    "Keep every reply short.",
+    "Sign off with the owner, keep it short.",
+    "Greet people, keep it short.",
+    "Keep the point short.",
+    "Keep it short, never.",
+    "Keep it short, avoid the.",
 ];
 
 /// Real rules about wording: shared.
