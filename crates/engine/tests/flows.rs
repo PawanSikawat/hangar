@@ -3801,3 +3801,41 @@ async fn a_runs_tool_calls_are_audited_up_to_a_cap() {
     assert_eq!(more.len(), 1);
     assert_eq!(more[0].detail["calls"], 5);
 }
+
+#[tokio::test]
+async fn a_description_is_never_written_over_a_file_that_changed_while_the_tool_was_asked() {
+    use hangar_engine::definitions::TagTarget;
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(r, "skills/sign/SKILL.md", "---\nname: Sign\n---\nHow to check a signature.\n");
+    let exec = ScriptedExecutor::holding();
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    exec.push_json(json!({ "description": "Checks signatures, said by the tool." }));
+    let pass = {
+        let e = e.clone();
+        tokio::spawn(async move { e.describe_pending().await })
+    };
+    for _ in 0..1000 {
+        if !exec.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!exec.requests().is_empty(), "the tool is being asked");
+    // While it is asked, the file changes (an Undo, an edit of yours): it now has a description of its own.
+    let mine = "---\nname: Sign\ndescription: Mine, written meanwhile.\n---\nHow to check a signature.\n";
+    write(r, "skills/sign/SKILL.md", mine);
+    e.reload();
+    exec.release();
+    assert_eq!(pass.await.expect("the pass ends"), 0, "nothing was written");
+    assert_eq!(std::fs::read_to_string(r.join("skills/sign/SKILL.md")).expect("read"), mine, "the file is as it was changed");
+    let st = e.description_statuses().await;
+    let skill = TagTarget::Skill { id: "sign".into(), automation: None };
+    assert!(st.get(&skill.key()).is_some_and(|s| s.error.is_none()), "a file that changed under the pass is no failure to show");
+}

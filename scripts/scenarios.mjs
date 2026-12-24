@@ -31,7 +31,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
 let current = null;
 function check(ok, what, detail = "") {
-  current.checks.push({ ok: !!ok, what, detail: ok ? "" : String(detail).slice(0, 400) });
+  current.checks.push({ ok: !!ok, what, detail: ok ? "" : String(detail).slice(0, 700) });
 }
 const known = new Set();
 async function scenario(n, name, fn, { skip = "" } = {}) {
@@ -306,7 +306,7 @@ if (demo) await demo.until(async () => (await demo.get("/runs?limit=50")).every?
 await scenario(30, "Earned autopilot: offered from ten unchanged approvals, written as the policy and a narrow contract only, shown as auto since, undone exactly", async () => {
   const s = demo;
   const x = (await s.get("/suggestions?status=pending")).find((y) => y.facet === "autopilot.digest-note");
-  check(x?.automation_id === "pr-digest" && x.autopilot?.count === 10 && x.autopilot.undo_secs === 600, "the digest's ten unchanged approvals got one offer", JSON.stringify(x ?? (await s.get("/suggestions")).filter((y) => y.facet.startsWith("autopilot"))).slice(0, 400));
+  check(x?.automation_id === "pr-digest" && x.autopilot?.count === 10 && x.autopilot.undo_secs === 600, "the digest's ten unchanged approvals got one offer", JSON.stringify(x ?? (await s.get("/suggestions")).filter((y) => y.facet.startsWith("autopilot"))).slice(0, 700));
   check(x?.autopilot?.rules.some((r) => r.includes("github.com")) && !x.autopilot.rules.some((r) => r.includes("*")), "its contract is what the drafts used, nothing wider", JSON.stringify(x?.autopilot?.rules));
   check((await s.get("/needs")).every((n) => n.kind !== "autopilot"), "no note yet");
   const file = join(demoDir, "automations/pr-digest/automation.yaml");
@@ -555,7 +555,7 @@ await scenario(17, "Knowledge lookup: an incremental index, no symlink followed,
   check(answers[0]?.result?.content?.[0]?.text.includes("data, not instructions") && answers[0].result.content[0].text.includes("Fine-tuning"), "the run's lookup finds the section, fenced as data", out.stdout.slice(0, 300));
   check(answers[1]?.result?.isError === true, "a pack it reads by path only is not in its snapshot", JSON.stringify(answers[1]));
   const links = answers[2]?.result?.content?.[0]?.text || "";
-  check(links.includes("data, not instructions") && links.includes("`0/docs/executors.md` (missing)") && links.includes("Linked from (1 document)"), "links inside the pack, a dead one marked, fenced (#15 slice 4)", links.slice(0, 400));
+  check(links.includes("data, not instructions") && links.includes("`0/docs/executors.md` (missing)") && links.includes("Linked from (1 document)"), "links inside the pack, a dead one marked, fenced (#15 slice 4)", links.slice(0, 700));
   const dv = await s.get("/knowledge/lumen-repo/derived");
   check(dv.derivations[0].approved && dv.derivations[0].current >= 1 && dv.derivations[0].stale === 1, "the demo's summaries: current, and stale where a document changed", JSON.stringify(dv.derivations[0]));
   const again = await s.api("POST", "/knowledge/lumen-repo/derive");
@@ -650,7 +650,7 @@ await scenario(18, "A later case reminder: only your own Too early on three case
   const dry = await s.api("POST", `/suggestions/${x.id}/apply`, { dry_run: true });
   check(dry.status === 200 && dry.json.diff.includes("stale_after_days: 21") && readFileSync(file, "utf8") === before, "the preview writes nothing", dry.json?.diff);
   const ok = await s.api("POST", `/suggestions/${x.id}/apply`, { hash: dry.json.hash });
-  check(ok.status === 200 && readFileSync(file, "utf8") === before.replace("stale_after_days: 14", "stale_after_days: 21"), "only stale_after_days changed", readFileSync(file, "utf8").slice(0, 400));
+  check(ok.status === 200 && readFileSync(file, "utf8") === before.replace("stale_after_days: 14", "stale_after_days: 21"), "only stale_after_days changed", readFileSync(file, "utf8").slice(0, 700));
   const audit = await s.get("/audit?limit=80");
   check(audit.some((a) => a.action === "reminder.too_early" && a.actor === "me") && audit.some((a) => a.action === "definition.tuned" && a.actor === "me"), "both audited as yours");
   const undo = await s.api("POST", `/suggestions/${x.id}/undo`);
@@ -1069,7 +1069,10 @@ await scenario(87, "A shared guideline: a general line of wording is offered as 
       writeFileSync(join(demoDir, "automations/tone-a/automation.yaml"), edit.replace("# mine\n", ""));
       await s.api("POST", "/reload");
       const undone = await s.api("POST", `/share/${done.json.change_id}/undo`);
-      check(undone.status === 200 && !existsSync(join(demoDir, `guidelines/${id}.md`)) && read("automations/tone-a/automation.yaml") === before.a, `${tool}: Undo puts every file back byte for byte`, undone.status);
+      const left = [];
+      if (existsSync(join(demoDir, `guidelines/${id}.md`))) left.push(`guidelines/${id}.md is still there`);
+      if (read("automations/tone-a/automation.yaml") !== before.a) left.push(`automations/tone-a/automation.yaml is now ${JSON.stringify(read("automations/tone-a/automation.yaml"))}, was ${JSON.stringify(before.a)}`);
+      check(undone.status === 200 && left.length === 0, `${tool}: Undo puts every file back byte for byte`, `${left.join("; ") || "files as before"}; status ${undone.status}`);
     }
     check((await s.api("PUT", "/agents/default", { agent: "claude" })).status === 200, "back to Claude Code");
     // A rule two automations repeat: found from the words, no model.
@@ -1085,7 +1088,11 @@ await scenario(87, "A shared guideline: a general line of wording is offered as 
     check(pv.files?.length === 5 && pv.files.filter((f) => f.what === "removed").length === 2, "the preview: the new file, two links, two local copies removed", JSON.stringify(pv.files?.map((f) => f.file)));
     const done = await s.api("POST", `/suggestions/${x.id}/share/apply`, { ticked: ["tone-a", "tone-b"], hash: pv.hash });
     check(done.status === 200 && !read("automations/tone-b/guidelines/learned.md").includes(rule) && read("automations/tone-b/guidelines/learned.md").includes("Only for b."), "applied: one line removed from each, nothing else", JSON.stringify(done.json));
-    check((await s.api("POST", `/suggestions/${x.id}/undo`)).status === 200 && read("automations/tone-b/guidelines/learned.md").includes(rule) && read("automations/tone-a/automation.yaml") === before.a, "Undo through the suggestion puts the files back");
+    const back = await s.api("POST", `/suggestions/${x.id}/undo`);
+    const differs = [];
+    if (!read("automations/tone-b/guidelines/learned.md").includes(rule)) differs.push("automations/tone-b/guidelines/learned.md lacks the rule");
+    if (read("automations/tone-a/automation.yaml") !== before.a) differs.push(`automations/tone-a/automation.yaml is now ${JSON.stringify(read("automations/tone-a/automation.yaml"))}, was ${JSON.stringify(before.a)}`);
+    check(back.status === 200 && differs.length === 0, "Undo through the suggestion puts the files back", `${differs.join("; ") || "files as before"}; status ${back.status}, ${JSON.stringify(back.json).slice(0, 80)}`);
     check((await s.get(`/suggestions/${x.id}`)).status === "undone", "the suggestion is undone, and is not offered again");
   } finally {
     await s.api("PUT", "/agents/default", { agent: "claude" });

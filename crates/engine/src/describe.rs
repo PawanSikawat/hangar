@@ -99,6 +99,9 @@ fn raw_hash(text: &str, front_matter: bool) -> String {
     fnv(without.trim_end())
 }
 
+/// Why a description was not written: the file is not what it was when the tool was asked.
+const CHANGED_WHILE_DESCRIBED: &str = "the file changed while its description was being written, so it was left as it is";
+
 /// The description written in the file itself (a Markdown document's first
 /// paragraph does not count).
 pub fn written_description(text: &str, front_matter: bool) -> Option<String> {
@@ -382,7 +385,14 @@ impl Engine {
         let outcome = match described {
             Ok(d) => {
                 let entry = scalar_entry("description", &d);
+                let read = hangar_core::endings::normalized(&text);
                 let edit = |t: &str| -> Result<String> {
+                    // The description fits the file as it was read for it. A file changed since (an Undo, an edit of yours,
+                    // a share) gets none from this pass: it is looked at again from what it is now, never overwritten from
+                    // what it was.
+                    if t != read {
+                        return Err(EngineError::Conflict(CHANGED_WHILE_DESCRIBED.into()));
+                    }
                     if fm {
                         set_front_matter_entry(t, "description", Some(&entry), &["name"]).map_err(EngineError::Invalid)
                     } else {
@@ -414,7 +424,10 @@ impl Engine {
             }
             Err(e) => Err(e),
         };
-        if let Err(e) = &outcome {
+        // A file that changed under the pass is no failure to record: the change itself starts another pass.
+        if let Err(e) = &outcome
+            && !e.contains(CHANGED_WHILE_DESCRIBED)
+        {
             self.describe_failed(&key, &text, fm, e).await;
         }
         if let Ok(mut w) = self.inner.describing.lock() {
