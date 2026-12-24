@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
+use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::change::{self as change_core, Files};
 use hangar_core::endings::Shape;
 use hangar_core::friction::Kind;
@@ -1394,11 +1395,7 @@ impl<S: crate::Scope> Engine<S> {
             .await;
             self.friction_suggestion(Kind::SuggestionOffered, &s.facet);
             self.alert(
-                hangar_core::alerts::Alert::new(
-                    hangar_core::alerts::Kind::Learning,
-                    hangar_core::alerts::Rules::learning_suggestion(&s.id),
-                )
-                .at(format!("inbox/{}", s.id)),
+                Alert::new(AlertKind::Learning, Rules::learning_suggestion(&s.id)).at(format!("inbox/{}", s.id)),
                 "Share one rule across your automations?",
                 &format!(
                     "{} of your automations say the same thing in their own guidelines. Hangar suggests writing it once: {}",
