@@ -21,6 +21,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("kremote.rs", 1, "the DNS lookup of a remote source's host runs on a real thread: its deadline is real I/O"),
     ("manifest.rs", 2, "the racy-timestamp rule compares against the filesystem's clock, and the retry waits for a real file to settle"),
     ("remote.rs", 1, "the silence deadline of a real chat socket"),
+    ("windows.rs", 1, "the deadline of Hangar's own start of `cmd.exe` for Verify safety's Windows line: a real program's I/O"),
     ("runner.rs", 3, "Stop waits on its own tasks leaving the table: a real poll, bounded by the caller's `wait`"),
 ];
 
