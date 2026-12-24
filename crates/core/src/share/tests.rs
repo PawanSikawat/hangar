@@ -279,6 +279,10 @@ fn a_guideline_that_forbids_what_the_rule_asks_for_is_not_close_even_when_the_de
     let rule = "Keep replies short, with no emoji, and sign off with the owner's first name.";
     assert_eq!(closest(rule, std::slice::from_ref(&voice)), None, "it says no sign-offs, the rule asks for one");
     // The same words about something it does not forbid stay close.
-    let ok = shared("public-voice", "How anything written in my name reads: plain, specific, replies and messages.", "- Lead with the point.\n- No AI disclaimers.\n");
+    let ok = shared(
+        "public-voice",
+        "How anything written in my name reads: plain, specific, replies and messages.",
+        "- Lead with the point.\n- No AI disclaimers.\n",
+    );
     assert_eq!(closest(rule, &[ok]).map(|c| c.kind), Some(CloseKind::Close));
 }
