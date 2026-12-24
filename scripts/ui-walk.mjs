@@ -2615,7 +2615,7 @@ await step("alerts-rhythm", async () => {
   const yamlStart = readFileSync(yamlFile, "utf8");
   let yamlBefore = yamlStart;
   const pending = async (facet) => (await api("GET", "/suggestions?status=pending")).find((x) => x.automation_id === "home:alerts" && x.facet === facet);
-  const reopen = async () => { await go("#/overview"); await go("#/alerts"); await b.until("document.getElementById('rhythm-card')", 8000); };
+  const reopen = async () => { await go("#/alerts"); await b.until("document.getElementById('rhythm-card')", 8000); };
   // The toasts of earlier steps (and of this one) stay up: mark what is there, and match only a new one.
   const markOld = () => b.eval("(() => { document.querySelectorAll('.toast').forEach((t) => { t.dataset.walkOld = '1'; }); return true; })()");
   const newToast = (text) => b.eval(`[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`);
