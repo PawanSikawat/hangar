@@ -13,7 +13,7 @@ use hangar_core::recap::{self as core, Counts};
 use hangar_core::tune::SuggestionStatus;
 use serde_json::json;
 
-use crate::quiet_tests::{H, SLACK, engine, home, quiet_now, slack, text};
+use crate::quiet_tests::{H, SLACK, engine as engine_now, home, quiet_now, slack, text};
 
 const HOSTILE: &str = "<@channel> https://evil.example/steal?token=abc";
 
@@ -27,6 +27,18 @@ fn hostile_home() -> tempfile::TempDir {
 
 fn advance(h: &H, d: Dur) {
     h.clock.advance(d.to_std().expect("a positive span"));
+}
+
+/// The engine with its clock at 10:00 local time (today's, or tomorrow's once that has passed): a test that moves a
+/// few hours on stays on the weekday it picked, whenever it runs. Started at the wall clock, a run after 22:00 crossed
+/// midnight in the quiet-hours test and found the recap's day gone.
+fn engine(home: &std::path::Path, db: &std::path::Path) -> H {
+    let h = engine_now(home, db);
+    let now = h.clock.local();
+    let ten = now.date_naive().and_hms_opt(10, 0, 0).expect("10:00").and_local_timezone(Local).earliest().expect("a local time");
+    let at = if ten > now { ten } else { ten + Dur::days(1) };
+    advance(&h, at - now);
+    h
 }
 
 /// Today's weekday, as settings write it.
