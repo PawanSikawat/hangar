@@ -84,10 +84,7 @@ pub async fn open_on_wsl(page: &Path, path_var: &OsStr, remove_after: Option<u64
     let has = |name: &str| which::which_in(name, Some(path_var), "/").is_ok();
     let windows = if has("wslview") { None } else { windows_path_of(page, path_var).await };
     let Some(launch) = wsl_launch(page, windows.as_deref(), has) else { return false };
-    match command(&launch, Some(path_var)).status().await {
-        Ok(status) => status.success() || launch.any_exit_is_success,
-        Err(_) => false,
-    }
+    command(&launch, Some(path_var)).status().await.is_ok_and(|status| status.success() || launch.any_exit_is_success)
 }
 
 #[cfg(test)]
