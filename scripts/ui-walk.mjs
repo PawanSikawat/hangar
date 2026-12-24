@@ -2538,6 +2538,9 @@ await step("automations-drops", async () => {
     if (readFileSync(learned, "utf8").includes("Do not raise missing changelog entries")) throw new Error("Revert removes the line from learned.md");
   } finally {
     for (const id of made) await api("DELETE", `/items/${id}`).catch(() => {});
+    // Leave its page first: a page still showing the automation keeps asking for it, and the 404 that follows its removal
+    // would be counted against the next step.
+    await go("#/automations").catch(() => {});
     rmSync(dir, { recursive: true, force: true });
     await waitUntil(async () => !(await api("GET", "/automations")).some((x) => x.id === "findings-review"), "the seeded automation is gone").catch(() => {});
   }
