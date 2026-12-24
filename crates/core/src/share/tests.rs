@@ -259,3 +259,12 @@ fn a_rule_turned_round_is_not_a_close_one() {
     assert_eq!(key("Keep it SHORT, please!"), key("please keep it short"));
     assert_eq!(copies_of("- Keep it short, plain.\n- Other.\n", &normalise("keep it short plain")), ["Keep it short, plain."]);
 }
+
+#[test]
+fn a_turning_word_in_what_a_job_says_is_no_part_of_what_it_is_about() {
+    // "default: never" and "no broken links" are in many definitions: a rule with "no" or "never" is not about them.
+    let j = job(&["Docs link check", "Finds pages with no broken links", "default: never"]);
+    assert!(general(RULE, &j).is_ok(), "{:?}", general(RULE, &j));
+    assert!(general("Never use emoji.", &j).is_ok());
+    assert!(general("Keep replies short and clear.", &job(&["Writes release notes"])).is_ok());
+}

@@ -1576,6 +1576,8 @@ await step("change-step-shadow-failed", async () => {
 // Share a general instruction (#87): the offer inside Change…, the preview that names every file, the write and its exact Undo,
 // a close guideline extended, and a rule two automations repeat, offered in the Inbox and on the automation. Each step seeds
 // its own automations and guidelines, and removes them in `finally`.
+/** Reload the home, then let the live redraw it causes finish before a box is opened (a redraw empties the Change… slot). */
+const reloadAndSettle = async () => { await api("POST", "/reload"); await sleep(1500); };
 const SHARE_RULE = "Keep replies short, with no emoji, and sign off with the owner's first name.";
 const SHARE_ID = "replies-short-emoji-sign";
 const SHARE_SENTENCE = "[share] Keep replies short, no emoji, sign off with my first name.";
@@ -1601,13 +1603,22 @@ const forgetTone = async (team = null) => {
 const newToast = (text) => b.eval(`[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`);
 const oldToasts = () => b.eval("(() => { document.querySelectorAll('.toast').forEach((t) => { t.dataset.walkOld = '1'; }); return true; })()");
 const sharePicked = (what) => b.eval(`(() => { const d = document.querySelector('.dialog'); return ${what}; })()`);
+/** Propose, and wait for the offer to share; when it is not there, say what the proposal said instead. */
+const proposeOffer = async () => {
+  try {
+    await propose(dialogHas("This sounds like how you want every reply written"));
+  } catch (e) {
+    const why = await b.eval("document.querySelector('.dialog #share-note')?.textContent || document.querySelector('.dialog')?.textContent.slice(0, 240) || ('no dialog; toasts: ' + [...document.querySelectorAll('.toast')].map((t) => t.textContent).join(' / ') + '; slot: ' + document.querySelector('#change-slot')?.textContent.slice(0, 300))");
+    throw new Error(`${e.message} (the proposal said: ${why})`);
+  }
+};
 await step("share-offer", async () => {
   const team = keepTeam();
   try {
     seedTone();
-    await api("POST", "/reload");
+    await reloadAndSettle();
     await openChange(SHARE_SENTENCE);
-    await propose(dialogHas("This sounds like how you want every reply written"));
+    await proposeOffer();
     await expect(() => sharePicked("d.querySelector('input[name=\"share-mode\"][value=\"local\"]').checked && d.querySelector('#share-offer .share-body').hidden && !d.querySelector('#try-btn').hidden && d.querySelector('#share-btn').hidden"), "just this automation is the default, and Try is the way forward");
     await shoot("share-offer-local");
     await b.click('.dialog input[name="share-mode"][value="shared"]');
@@ -1669,9 +1680,9 @@ await step("share-extend", async () => {
     seedTone();
     writeFileSync(join(home, "guidelines/short-voice.md"), "---\nname: Short voice\ndescription: Short friendly replies without emoji.\ntags: [writing]\n---\n\n- Replies are short and friendly; no emoji.\n- Sign off with a first name.\n");
     writeFileSync(join(home, "automations/tone-a/automation.yaml"), toneYaml("Tone check A", "Reads incoming letters.", "guidelines: [short-voice]\n"));
-    await api("POST", "/reload");
+    await reloadAndSettle();
     await openChange(SHARE_SENTENCE);
-    await propose(dialogHas("This sounds like how you want every reply written"));
+    await proposeOffer();
     await b.click('.dialog input[name="share-mode"][value="shared"]');
     await expect(() => sharePicked("d.querySelector('[data-extend]')?.textContent.includes('Short voice') && d.querySelector('[data-extend]').textContent.includes('Tone check A') && !d.querySelector('input[name=\"share-tone-a\"]')"), "the close guideline is offered, who uses it is named, and they are not listed to tick again");
     await b.eval("(() => { const d = document.querySelector('.dialog .db'); if (d) d.scrollTop = 0; return true; })()");

@@ -359,7 +359,8 @@ fn stems_of(list: &[&str]) -> BTreeSet<String> {
 /// What an automation is about, as stems: every word of the parts given (its id, name, description, tags, trigger, inputs,
 /// steps, connectors and actions). The words a rule about wording may share with any job are not counted.
 pub fn job_terms<'a>(parts: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
-    let skip: BTreeSet<String> = stems_of(GENERIC).union(&stems_of(CUES)).cloned().collect();
+    // Words that turn a rule round are no part of what a job is about ("default: never", "no broken links").
+    let skip: BTreeSet<String> = [GENERIC, CUES, NEGATIONS].iter().flat_map(|l| l.iter().map(|w| stem(w))).collect();
     let mut out = BTreeSet::new();
     for p in parts {
         out.extend(content(p).into_iter().filter(|s| !skip.contains(s)));

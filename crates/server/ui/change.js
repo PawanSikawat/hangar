@@ -181,7 +181,7 @@ const suggestionRow = (s) => s.by_hand
   ? html`<div class="sugg by-hand"><div><b>${s.text}</b> ${pill("by hand", "warn")}</div><div class="sub2 muted">${s.why} <span class="warn">· edit this in the file yourself: Change… never writes a program Hangar runs (${s.by_hand_what})</span></div></div>`
   : html`<div class="sugg">${check(s.text, false, { name: `sugg-${s.index}`, a: { "data-sugg": String(s.index) } })}<div class="sub2 muted">${s.why}${s.run_text_only ? html` <span class="warn">· from run text only: never in the diff</span>` : ""}</div></div>`;
 
-function proposalBody(p, ticked) {
+function proposalBody(p, ticked, keep = null) {
   const sel = select(p.changes, ticked);
   const leftOf = (id) => sel.left_out.find((l) => l.id === id);
   const anyWiden = p.changes.some((c) => c.widening.length);
@@ -211,7 +211,7 @@ async function review(a, p, ticked, flow, done, stillHere, keep = null) {
   const sel0 = select(p.changes, ticked);
   // What the owner chose in the offer to share (#87): kept here because a radio group is not a value of the dialog.
   const pick = { mode: keep?.mode || "local", extend: keep?.extend !== false };
-  const r = await dialog(`Change: ${p.name}`, proposalBody(p, ticked),
+  const r = await dialog(`Change: ${p.name}`, proposalBody(p, ticked, keep),
     html`${p.changes.length ? html`<a class="lnk apply-link" href="#" id="widen-link">${wideningLink(sel0)}</a>` : ""}${cancel()}${btn("Propose again", { icon: "refresh", data: { act: "again" }, id: "again-btn" })}${p.changes.length ? btn(p.check.kind === "evals" ? "Run the evals, then apply" : "Try it, then apply", { kind: "primary", icon: "check", data: { act: "try" }, id: "try-btn" }) : ""}${p.share ? btn("Preview the shared change", { kind: "primary", icon: "check", data: { act: "share" }, id: "share-btn" }) : ""}`,
     { icon: "sparkle", wide: true, onOpen: (dlg) => {
       const sync = () => {
