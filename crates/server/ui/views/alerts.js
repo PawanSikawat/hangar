@@ -337,11 +337,6 @@ export async function renderAlerts(host, params) {
         if (await undoSetting(mine.find((x) => x.id === b.dataset.undo))) decided(); else b.disabled = false;
       }));
     }
-    if (rhythm) {
-      const slot = detail.querySelector("#alerts-history");
-      await showHistory(slot, "/alerts/history", { aside: "changes Hangar's suggestions made to the alert settings", open: historyOpen });
-      slot.querySelector("details")?.addEventListener("toggle", (e) => { historyOpen = e.target.open; });
-    }
     detail.querySelectorAll("[data-setup]").forEach((b) => (b.onclick = () => setUp(b.dataset.setup, view, draw)));
     detail.querySelectorAll("[data-chat]").forEach((b) => (b.onclick = () => approveFromChat(b.dataset.chat, view, draw)));
     detail.querySelectorAll("[data-offer]").forEach((b) => (b.onclick = async () => {
@@ -372,6 +367,13 @@ export async function renderAlerts(host, params) {
     detail.querySelectorAll("[data-remove]").forEach((b) => (b.onclick = async () => {
       try { await del(`/alerts/channels/${b.dataset.remove}`); toast(`${NAMES[b.dataset.remove]} removed`, "ok"); draw(); } catch (e) { toast(e.message, "bad"); }
     }));
+    // Last, and not waited for: every button above works while the History is still being read.
+    if (rhythm) {
+      const slot = detail.querySelector("#alerts-history");
+      showHistory(slot, "/alerts/history", { aside: "changes Hangar's suggestions made to the alert settings", open: historyOpen }).then(() => {
+        slot?.querySelector("details")?.addEventListener("toggle", (e) => { historyOpen = e.target.open; });
+      });
+    }
   };
   await draw();
   return onChange(["alert", "suggestion"], draw, 1000);
