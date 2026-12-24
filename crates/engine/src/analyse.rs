@@ -241,7 +241,7 @@ impl<S: crate::Scope> Engine<S> {
             as_written,
             edited,
             rejected,
-            rate: (decisions >= RATE_MIN).then(|| as_written as f64 / decisions as f64),
+            rate: (decisions >= RATE_MIN).then_some(as_written as f64 / decisions as f64),
             unused: self.inner.store.unused_signals(&el, EVIDENCE).await?.len(),
             needed: self.registry().automations.get(automation_id).map_or(MIN_SIGNALS, |a| a.spec.analyse.min_signals()),
             paused: rejected_in_a_row(&proposals) >= MAX_REJECTED_IN_A_ROW,

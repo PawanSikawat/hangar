@@ -381,7 +381,7 @@ where
         .iter()
         .map(|n| Line {
             need: Some(n.clone()),
-            ..line("need", &n.title, n.detail.clone(), n.automation.as_deref(), n.since, n.since.map(&past), format!("#/inbox/{}", n.key))
+            ..line("need", &n.title, n.detail.clone(), n.automation.as_deref(), n.since, n.since.map(past), format!("#/inbox/{}", n.key))
         })
         .collect();
     match &src.drafts {
@@ -439,7 +439,7 @@ where
     if let Some(deadlines) = &src.deadlines {
         for r in &mut rows {
             r.deadline = deadlines.iter().find(|(h, _)| *h == r.href).map(|(_, at)| *at);
-            r.deadline_when = r.deadline.map(&phrase);
+            r.deadline_when = r.deadline.map(phrase);
         }
         rows.sort_by_key(|r| (r.deadline.is_none(), r.deadline, !r.need.as_ref().is_some_and(|n| n.critical)));
     }

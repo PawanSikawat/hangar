@@ -55,23 +55,6 @@ pub(crate) fn made_a_tool_call(transcript: &str) -> bool {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::made_a_tool_call;
-
-    #[test]
-    fn a_tool_call_is_a_block_of_that_type_and_anything_unreadable_counts_as_one() {
-        let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"tool_use"}]}}"#;
-        assert!(!made_a_tool_call(""), "no transcript, no call");
-        assert!(!made_a_tool_call(&format!("{text}\n\n{{\"type\":\"system\"}}")), "words are not a call");
-        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{}}]}}"#;
-        assert!(made_a_tool_call(&format!("{text}\n{call}")));
-        // A user line (a tool's output) that spells one is not the agent calling.
-        assert!(!made_a_tool_call(r#"{"type":"user","message":{"content":[{"type":"tool_use"}]}}"#));
-        assert!(made_a_tool_call("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_u"), "a cut line could hide one");
-    }
-}
-
 /// One attempt of a chain, as the run page lists it.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Attempt {
@@ -493,5 +476,22 @@ impl Engine {
             next,
             why_not: own_row.and_then(|r| r.why.clone()).or_else(|| mine.and_then(|a| a.not_retried.clone())),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::made_a_tool_call;
+
+    #[test]
+    fn a_tool_call_is_a_block_of_that_type_and_anything_unreadable_counts_as_one() {
+        let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"tool_use"}]}}"#;
+        assert!(!made_a_tool_call(""), "no transcript, no call");
+        assert!(!made_a_tool_call(&format!("{text}\n\n{{\"type\":\"system\"}}")), "words are not a call");
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{}}]}}"#;
+        assert!(made_a_tool_call(&format!("{text}\n{call}")));
+        // A user line (a tool's output) that spells one is not the agent calling.
+        assert!(!made_a_tool_call(r#"{"type":"user","message":{"content":[{"type":"tool_use"}]}}"#));
+        assert!(made_a_tool_call("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_u"), "a cut line could hide one");
     }
 }
