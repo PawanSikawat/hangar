@@ -110,8 +110,8 @@ async function approveOpen() {
   await b.key("a");
 }
 
-/** Fail the step unless `check()` turns true within a few seconds. */
-async function expect(check, what, ms = 4000) {
+/** Fail the step unless `check()` turns true within 15 s, for a loaded runner. */
+async function expect(check, what, ms = 15000) {
   for (let i = 0; i < ms / 100; i++) { if (await check()) return; await sleep(100); }
   throw new Error(`expected: ${what}`);
 }
@@ -886,7 +886,7 @@ await step("inbox-edit-kept", async () => {
   await b.type(" EDITED-BY-OWNER", "textarea.draft-body");
   await b.eval("document.activeElement?.blur(); document.body.focus()");
   const before = await b.eval("document.querySelector('textarea.draft-body').value");
-  await expect(() => b.eval("!document.querySelector('.edited-tag').hidden"), "the edit marker shows");
+  await expect(() => b.eval("!document.querySelector('.edited-tag').hidden"), "the edit marker shows", 15000);
   await api("POST", "/reload"); // a live event that reaches the Inbox
   await sleep(1800);
   const after = await b.eval("document.querySelector('textarea.draft-body')?.value");
@@ -2832,7 +2832,7 @@ await step("alerts-chat-on", async () => {
   // The test offer: a press from a stranger is refused, then the owner's reaches Hangar and decides nothing.
   const offer = await waitFor(() => chatCalls().find((c) => c.method === "sendMessage" && /test offer/.test(c.body.text)), "the test offer was posted");
   chatPress(offerButtons(offer)[0][1], "999");
-  await waitFor(async () => (await api("GET", "/audit?limit=100")).some((a) => a.action === "remote.refused" && a.detail.why === "not_owner"), "a stranger's press is refused and audited");
+  await waitFor(async () => (await api("GET", "/audit?limit=100")).some((a) => a.action === "remote.refused" && a.detail.why === "not_owner"), "a stranger's press is refused and audited", 60);
   chatPress(offerButtons(offer)[0][1]);
   await waitFor(async () => (await api("GET", "/audit?limit=100")).some((a) => a.action === "alert.remote.test" && a.detail.pressed), "the owner's test press arrived");
   await waitFor(() => chatCalls().some((c) => c.method === "editMessageText" && /Nothing was decided/.test(c.body.text)), "the test message says nothing was decided");

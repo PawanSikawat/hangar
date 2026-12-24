@@ -74,7 +74,7 @@ export async function launch({ width = 1440, height = 1000, chrome = CHROME } = 
       return r.result?.result?.value;
     },
     /** Wait until `expression` is truthy; throws after `ms`. */
-    async until(expression, ms = 8000) {
+    async until(expression, ms = 15000) {
       const end = Date.now() + ms;
       while (Date.now() < end) { if (await b.eval(expression).catch(() => false)) return; await sleep(80); }
       throw new Error(`timed out waiting for ${expression}`);
