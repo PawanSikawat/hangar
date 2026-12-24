@@ -368,3 +368,7 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .summary p { margin: 0; }
 .resume { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
 @media (max-width: 760px) { .talk { grid-template-columns: 1fr; } }
+.talk-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; width: 100%; }
+.talk-actions .btn { min-width: 0; }
+.record { font-size: var(--fs-sm); padding-left: 12px; border-left: 2px solid var(--line-soft); }
+.bubble .ask input { width: 100%; }

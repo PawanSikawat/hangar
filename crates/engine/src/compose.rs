@@ -113,6 +113,13 @@ pub(crate) fn answer_schema() -> Value {
             } })
 }
 
+/// [`shown`] of a draft with the lines a conversation (#86) adds to what was left out.
+pub(crate) fn shown_with(d: &Draft, extra: &[String]) -> String {
+    let mut d = d.clone();
+    d.dropped.extend(extra.iter().cloned());
+    shown(&d)
+}
+
 /// What the owner was shown: the file, what was left out, what was offered.
 fn shown(d: &Draft) -> String {
     let actions: Vec<String> = d.actions.iter().map(|a| format!("{}|{}|{}", a.id, a.name, a.has_contract)).collect();
@@ -170,37 +177,42 @@ impl<S: crate::Scope> Engine<S> {
         Ok(DescribeView { draft_id: id, draft: a.draft, problem: a.problem, tool: a.tool, cost_usd: a.cost_usd })
     }
 
-    /// Whether a draft is still kept for Save.
-    pub(crate) fn draft_is_kept(&self, id: &str) -> bool {
+    /// How many drafts are kept for Save right now (a test's way to see that reading changes nothing).
+    #[doc(hidden)]
+    pub fn drafts_kept(&self) -> usize {
         let mono = self.inner.clock.mono();
-        self.inner.described.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|k| k.id == id && mono.since(k.at) < KEEP)
+        self.inner.described.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|k| mono.since(k.at) < KEEP).count()
     }
 
     /// Keep a draft for Save (and, for an example, its redraft). Returns its id.
     pub(crate) fn keep_draft(&self, a: &Asked, example: Option<crate::example::KeptExample>) -> String {
-        self.keep_draft_with(a, example, Vec::new(), None)
+        let id = hangar_core::model::new_id();
+        self.keep_draft_inner(&id, a, example, Vec::new(), None);
+        id
     }
 
-    /// [`Engine::keep_draft`] for the end of a conversation (#86): `extra` is what it left open or assumed, listed with what
-    /// Hangar left out, and `talk` the conversation Save forgets.
-    pub(crate) fn keep_draft_with(
+    /// Keep the draft a conversation (#86) ended in, under the conversation's own id (a draft of the same id is replaced):
+    /// `extra` is what it left open or assumed, listed with what Hangar left out, and `talk` the conversation Save forgets.
+    pub(crate) fn keep_draft_as(&self, id: &str, a: &Asked, extra: Vec<String>, talk: Option<String>) {
+        self.keep_draft_inner(id, a, None, extra, talk);
+    }
+
+    fn keep_draft_inner(
         &self,
+        id: &str,
         a: &Asked,
         example: Option<crate::example::KeptExample>,
         extra: Vec<String>,
         talk: Option<String>,
-    ) -> String {
-        let id = hangar_core::model::new_id();
+    ) {
         let mut kept = self.inner.described.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mono = self.inner.clock.mono();
-        kept.retain(|k| mono.since(k.at) < KEEP);
+        kept.retain(|k| mono.since(k.at) < KEEP && k.id != id);
         if kept.len() >= KEPT {
             kept.remove(0);
         }
-        let mut draft = a.draft.clone();
-        draft.dropped.extend(extra.iter().cloned());
-        kept.push(KeptDraft { id: id.clone(), at: mono, answer: a.answer.clone(), shown: shown(&draft), example, extra, talk });
-        id
+        let shown = shown_with(&a.draft, &extra);
+        kept.push(KeptDraft { id: id.to_string(), at: mono, answer: a.answer.clone(), shown, example, extra, talk });
     }
 
     /// One draft from the default AI tool, composed and clamped: the one path Describe it and "From
@@ -314,13 +326,20 @@ impl Engine {
     /// and everything else still loads. Returns its id.
     pub async fn save_described(&self, draft_id: &str, ticked: Vec<String>) -> Result<String> {
         let _one = self.inner.edits.lock().await;
-        let kept = {
+        let find = || {
             let mut kept = self.inner.described.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mono = self.inner.clock.mono();
             kept.retain(|k| mono.since(k.at) < KEEP);
             kept.iter().find(|k| k.id == draft_id).cloned()
+        };
+        let mut found = find();
+        if found.is_none() && self.rekeep_talk(draft_id).await? {
+            // A conversation's draft (#86): kept again from its stored answer, if the home still composes it as shown.
+            found = find();
         }
-        .ok_or_else(|| EngineError::Conflict("this draft is no longer kept (30 minutes, or Hangar restarted): draft it again".into()))?;
+        let kept = found.ok_or_else(|| {
+            EngineError::Conflict("this draft is no longer kept (30 minutes, or Hangar restarted): draft it again".into())
+        })?;
         let cat = self.compose_catalog();
         let item = kept.example.is_some();
         let again = compose_kept(&kept, &cat, &[]);

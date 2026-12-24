@@ -143,9 +143,10 @@ Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not lo
 
 `hangar_core::talk` is the typed turn (`Turn`) and what Hangar makes of it (`check_turn`): the seven parts, the bounded questions, the plain-talk check (`internal_terms`), the grounding of what the job needs against the catalog, and the offer to extend. `Engine::talk_start`, `talk_reply`, `talk_draft_now`, `talk_get`, `talk_list` and `talk_discard` (`engine/src/talk.rs`) run it:
 - every turn is a no-tools call to the default AI tool, metered as Analyse, with the transcript and the home fenced as data;
-- the conversation is one JSON row in `conversations` (`store/src/conversations.rs`); `claim_conversation` is the compare-and-set that refuses a second answer in flight, and rows older than a week are pruned;
+- the conversation is one JSON row in `conversations` (`store/src/conversations.rs`); a step claims it with `swap_conversation`, a compare-and-set on the whole state (an UPDATE only, so a discarded conversation is never brought back and a second answer in flight is refused), every call counts toward the cap, and rows older than a week are pruned;
 - one cap: 5 turn calls, $0.30 (Claude Code) or 12 minutes of the tool's time (the others), each call capped by what is left, then the draft call (`ask_draft`, Describe it's own cap) which is always allowed;
 - the end is `ask_draft` over a description of what was settled (or the draft the first turn carried when Hangar's checklist has nothing open), kept with `keep_draft_with`: the open parts and assumptions are `extra` lines, composed again at Save with the rest, and Save forgets the conversation;
+- the draft's id is the conversation's: reading a conversation changes nothing, and `save_described` keeps the draft again from the stored answer (`rekeep_talk`) only if the home still composes it as it was shown;
 - nothing is written to the home before Save, which is Describe it's `save_described`.
 
 ## Fix all safe (#74)

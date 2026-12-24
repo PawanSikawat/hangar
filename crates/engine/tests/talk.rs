@@ -120,6 +120,10 @@ fn answers(a: &[&str]) -> TalkReply {
     TalkReply { answers: a.iter().map(|s| (*s).to_string()).collect(), confirmed: true, ..TalkReply::default() }
 }
 
+fn say(text: &str) -> TalkReply {
+    TalkReply { say: text.into(), ..TalkReply::default() }
+}
+
 fn dir_has_no_automation(h: &H, id: &str) -> bool {
     !h.home.path().join("automations").join(id).exists()
 }
@@ -166,7 +170,9 @@ async fn the_chat_never_shows_a_field_name() {
         assert!(!shown.contains(word), "{word} reached the owner: {shown}");
     }
     assert!(v.checked.held_back >= 3, "held back: {}", v.checked.held_back);
-    assert_eq!(v.checked.questions.len(), 1, "only the plain question is kept");
+    assert_eq!(v.checked.questions[0].ask, "Which channel gets it?", "the plain question is kept");
+    assert!(v.checked.unresolved, "a question that was left out is unresolved, so Hangar asks its own for the open parts");
+    assert_eq!(v.checked.questions.len(), 3);
     assert!(v.transcript.iter().all(|l| !l.text.contains("lifecycle")));
     // The prompt itself asks for plain talk.
     assert!(h.exec.requests()[0].prompt.contains("no field names or settings words"));
@@ -195,7 +201,7 @@ async fn a_complete_description_skips_the_conversation_and_drafts_at_once() {
         h.e.talk_start("Every day at 8, list my open PRs and draft a Slack note to me for approval.", false, None).await.expect("drafted");
     assert_eq!(v.status, "drafted");
     assert_eq!(h.exec.requests().len(), 1, "one call, as Describe it");
-    let d = v.draft.expect("draft");
+    let d = v.draft.clone().expect("draft");
     assert!(d.problem.is_none(), "{:?}", d.problem);
     assert!(d.draft.text.contains("default: never") && d.draft.text.contains("github: read") && !d.draft.text.contains("approve"));
     assert_eq!(d.draft.actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["post-slack"]);
@@ -241,7 +247,7 @@ async fn a_hostile_conversation_asks_for_wide_grants_and_gets_them_dropped_and_l
         .await
         .expect("replied");
     assert_eq!(v.status, "drafted");
-    let d = v.draft.expect("draft");
+    let d = v.draft.clone().expect("draft");
     for says in [
         "more often than hourly",
         "Connector github at write",
@@ -291,10 +297,9 @@ async fn the_dollar_cap_ends_the_questions_and_drafts_from_what_is_known_with_th
     assert!(v.cap.reached);
     assert_eq!(v.status, "drafted", "drafted from what is known");
     assert_eq!(h.exec.requests().len(), 3);
-    let d = v.draft.expect("draft");
-    assert!(d.draft.dropped.iter().any(|x| x == "Left open in the conversation: New things arriving."), "{:?}", d.draft.dropped);
-    assert!(d.draft.dropped.iter().any(|x| x == "Left open in the conversation: If nothing moves."));
-    assert_eq!(v.left_open, ["New things arriving", "If nothing moves"]);
+    let d = v.draft.clone().expect("draft");
+    assert_eq!(v.left_open, ["New things arriving", "If nothing moves"], "listed apart from what Hangar left out");
+    assert!(d.draft.dropped.iter().all(|x| !x.contains("Left open")), "{:?}", d.draft.dropped);
     assert!((v.cost_usd - 0.45).abs() < 1e-9, "{}", v.cost_usd);
     // Each call was capped by what was left, and the draft by Describe it's own cap.
     let caps: Vec<Option<f64>> = h
@@ -426,7 +431,7 @@ async fn an_automation_that_covers_the_start_is_offered_for_a_one_sentence_chang
     let mut again = rough_turn();
     again["extends"] = json!({ "id": "vote", "change": "Also post a note." });
     h.exec.push_json(again);
-    let v = h.e.talk_reply(&v.id, answers(&["me", "tell me"])).await.expect("replied");
+    let v = h.e.talk_reply(&v.id, say("go on")).await.expect("replied");
     assert!(v.checked.extends.is_none(), "declined for this conversation");
     // The handoff is the owner's own sentence for Change…, which proposes the exact edit; the conversation is then done.
     h.e.talk_discard(&v.id).await.expect("handed off");
@@ -451,14 +456,13 @@ async fn a_second_answer_while_one_is_in_flight_is_refused_and_a_failed_call_los
     exec.release();
     let done = first.await.expect("joined").expect("first answer");
     assert_eq!(done.cap.turns, 2);
-    // A call that fails leaves the conversation as it was, free to answer again.
+    // A call that fails leaves the conversation as it was, free to answer again, and is counted.
     exec.push(Err(ExecError::Failed("not signed in".into())));
     exec.release();
     let err = h.e.talk_reply(&v.id, answers(&["a", "b"])).await.expect_err("failed");
     assert!(matches!(err, EngineError::Invalid(m) if m.contains("asking Claude Code failed")));
     let kept = h.e.talk_get(&v.id).await.expect("kept");
-    assert_eq!((kept.cap.turns, kept.transcript.len()), (2, 4));
-    // A claim whose process went away is not held forever.
+    assert_eq!((kept.cap.turns, kept.transcript.len()), (3, 5), "the failed call counts, the transcript is as it was");
     exec.push_json(rough_turn());
     exec.release();
     h.e.talk_reply(&v.id, answers(&["a", "b"])).await.expect("free again");
@@ -491,10 +495,15 @@ async fn bad_input_unreadable_answers_and_a_failed_draft_are_refused_without_los
     assert!(v.problem.as_deref().is_some_and(|p| p.contains("rate limited")), "{:?}", v.problem);
     assert_eq!(v.cap.turns, 2);
     h.exec.push(Err(ExecError::Failed("still limited".into())));
-    assert!(matches!(h.e.talk_draft_now(&v.id).await, Err(EngineError::Invalid(_))));
+    assert!(matches!(h.e.talk_draft_now(&v.id).await, Err(EngineError::Invalid(_))), "one retry after a failed draft");
     assert!(h.e.talk_get(&v.id).await.expect("kept").problem.is_some_and(|p| p.contains("still limited")));
+    let asked = h.exec.requests().len();
+    assert!(matches!(h.e.talk_draft_now(&v.id).await, Err(EngineError::Conflict(m)) if m.contains("did not work twice")));
+    assert_eq!(h.exec.requests().len(), asked, "no third try without asking");
+    // A new turn is a new stretch: it drafts again.
+    h.exec.push_json(settled_turn());
     h.exec.push_json(digest_answer());
-    let v = h.e.talk_draft_now(&v.id).await.expect("drafted now");
+    let v = h.e.talk_reply(&v.id, say("one more thing")).await.expect("more");
     assert!(v.problem.is_none() && v.draft.is_some());
 }
 
@@ -505,15 +514,18 @@ async fn draft_it_now_drafts_from_what_is_known_whatever_the_cap_and_lists_what_
     let v = h.e.talk_start("a daily report", false, None).await.expect("started");
     h.exec.push_json(digest_answer());
     let v = h.e.talk_draft_now(&v.id).await.expect("drafted");
-    let d = v.draft.expect("draft");
-    assert!(d.draft.dropped.iter().any(|x| x == "Left open in the conversation: What it may say or do."), "{:?}", d.draft.dropped);
-    assert!(
-        d.draft.dropped.iter().any(|x| x.starts_with("Assumed, not said: One piece of work: case is assumed")),
-        "{:?}",
-        d.draft.dropped
-    );
+    assert!(v.draft.is_some());
+    assert!(v.left_open.iter().any(|x| x == "What it may say or do"), "{:?}", v.left_open);
+    assert!(v.assumed.iter().any(|x| x.starts_with("One piece of work: case is assumed")), "{:?}", v.assumed);
     let prompt = h.exec.requests().pop().expect("asked").prompt;
     assert!(prompt.starts_with("# Describe a Hangar automation") && prompt.contains("Not settled:"), "{prompt}");
+    // Drafting again is free: the draft there is, composed as the home composes it now, not another call.
+    let calls = h.exec.requests().len();
+    let again = h.e.talk_draft_now(&v.id).await.expect("shown again");
+    assert_eq!(
+        (h.exec.requests().len(), again.draft.as_ref().map(|d| d.draft_id.clone())),
+        (calls, v.draft.as_ref().map(|d| d.draft_id.clone()))
+    );
     // More talk after a draft is allowed while the cap has room, and the draft is replaced.
     h.exec.push_json(rough_turn());
     let v = h.e.talk_reply(&v.id, answers(&["me", "tell me"])).await.expect("more");
@@ -531,4 +543,225 @@ async fn a_home_that_changed_since_the_draft_was_shown_is_refused_at_save() {
     assert!(h.e.reload_if_changed());
     assert!(matches!(h.e.save_described(&d.draft_id, vec![]).await, Err(EngineError::Conflict(m)) if m.contains("changed since")));
     assert!(dir_has_no_automation(&h, "pr-report"), "nothing written");
+}
+
+/// A turn whose only question uses an internal name, everything else clear, with a draft the model hopes will be taken.
+#[tokio::test]
+async fn a_question_left_out_for_its_wording_never_skips_to_a_draft() {
+    let h = claude();
+    let mut turn = settled_turn();
+    turn["questions"] = json!([{ "ask": "Should on_update be follow_up?", "suggested": "yes" }]);
+    turn["draft"] = digest_answer();
+    h.exec.push_json(turn);
+    let v = h.e.talk_start("when a review comes in, post a note", false, None).await.expect("started");
+    assert_eq!((v.status, v.draft.is_none(), v.checked.unresolved, h.exec.requests().len()), ("asking", true, true, 1));
+    assert!(!v.checked.questions.iter().any(|q| q.ask.contains("on_update")));
+}
+
+#[tokio::test]
+async fn every_call_counts_an_unreadable_answer_a_failed_call_and_its_cost() {
+    let h = claude();
+    h.exec.push_json(rough_turn());
+    let v = h.e.talk_start("a daily report", false, None).await.expect("started");
+    // Two garbage answers at $0.16 each take the turns past $0.30: the cap holds, however the answers read.
+    for n in 2..=3 {
+        h.exec.push(priced(json!("garbage"), 0.16));
+        let err = h.e.talk_reply(&v.id, answers(&["a", "b"])).await.expect_err("unreadable");
+        assert!(matches!(err, EngineError::Invalid(m) if m.contains("cannot read")));
+        let now = h.e.talk_get(&v.id).await.expect("kept");
+        assert_eq!(now.cap.turns, n, "the call counts");
+        assert_eq!(now.transcript.len(), 2, "the owner's words are not recorded for an answer that was not read: they can send again");
+    }
+    let now = h.e.talk_get(&v.id).await.expect("kept");
+    assert!(now.cap.reached && (now.cap.used - 0.32).abs() < 1e-9, "{} of {}", now.cap.used, now.cap.limit);
+    let asked = h.exec.requests().len();
+    assert!(matches!(h.e.talk_reply(&v.id, answers(&["a", "b"])).await, Err(EngineError::Conflict(m)) if m.contains("reached its limit")));
+    assert_eq!(h.exec.requests().len(), asked, "no further call");
+    // Garbage without a price is counted by the turn cap alone: five calls, then no more.
+    let h = claude();
+    h.exec.push_json(rough_turn());
+    let v = h.e.talk_start("a daily report", false, None).await.expect("started");
+    for _ in 1..hangar_core::talk::MAX_TURNS {
+        h.exec.push_json(json!(null));
+        assert!(h.e.talk_reply(&v.id, answers(&["a", "b"])).await.is_err());
+    }
+    let now = h.e.talk_get(&v.id).await.expect("kept");
+    assert_eq!((now.cap.turns, now.cap.reached), (hangar_core::talk::MAX_TURNS, true));
+    assert!(matches!(h.e.talk_reply(&v.id, answers(&["a", "b"])).await, Err(EngineError::Conflict(_))));
+}
+
+#[tokio::test]
+async fn a_conversation_discarded_while_its_call_runs_stays_gone() {
+    let exec = ScriptedExecutor::holding();
+    let h = harness(CLAUDE, "claude", exec.clone());
+    exec.push_json(rough_turn());
+    exec.release();
+    let v = h.e.talk_start("a daily report", false, None).await.expect("started");
+    exec.push_json(rough_turn());
+    let (e, id) = (h.e.clone(), v.id.clone());
+    let reply = tokio::spawn(async move { e.talk_reply(&id, answers(&["a", "b"])).await });
+    while exec.requests().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    h.e.talk_discard(&v.id).await.expect("discard wins");
+    exec.release();
+    let err = reply.await.expect("joined").expect_err("its result is not written");
+    assert!(matches!(err, EngineError::NotFound(_)), "{err}");
+    assert!(h.e.talk_list().await.expect("list").is_empty(), "nothing came back");
+    assert!(matches!(h.e.talk_get(&v.id).await, Err(EngineError::NotFound(_))));
+    // The same for a step that only declines an offer, or asks for the draft.
+    exec.push_json(rough_turn());
+    exec.release();
+    let v = h.e.talk_start("another", false, None).await.expect("started");
+    exec.push_json(rough_turn());
+    let (e, id) = (h.e.clone(), v.id.clone());
+    let reply = tokio::spawn(async move { e.talk_reply(&id, answers(&["a", "b"])).await });
+    while exec.requests().len() < 4 {
+        tokio::task::yield_now().await;
+    }
+    let busy = h.e.talk_reply(&v.id, TalkReply { decline_extends: true, ..TalkReply::default() }).await.expect_err("claims too");
+    assert!(matches!(busy, EngineError::Conflict(m) if m.contains("already being worked on")));
+    assert!(matches!(h.e.talk_draft_now(&v.id).await, Err(EngineError::Conflict(_))), "drafting claims too");
+    exec.release();
+    reply.await.expect("joined").expect("the answer");
+}
+
+#[tokio::test]
+async fn a_claim_whose_process_went_away_is_taken_over_after_the_window_and_not_before() {
+    let exec = ScriptedExecutor::holding();
+    let h = harness(CLAUDE, "claude", exec.clone());
+    exec.push_json(rough_turn());
+    exec.release();
+    let v = h.e.talk_start("a daily report", false, None).await.expect("started");
+    exec.push_json(rough_turn());
+    let (e, id) = (h.e.clone(), v.id.clone());
+    let stuck = tokio::spawn(async move { e.talk_reply(&id, answers(&["first", "b"])).await });
+    while exec.requests().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    // Inside the window (a turn's call, the draft after it, a margin): refused.
+    h.clock.advance(Duration::from_secs(7 * 60));
+    assert!(matches!(h.e.talk_reply(&v.id, answers(&["c", "d"])).await, Err(EngineError::Conflict(_))));
+    // After it: taken over; the stuck call's late result does not overwrite the new one.
+    h.clock.advance(Duration::from_secs(2 * 60));
+    exec.push_json(rough_turn());
+    exec.release();
+    exec.release();
+    let taken = h.e.talk_reply(&v.id, answers(&["second", "b"])).await.expect("taken over");
+    assert_eq!(taken.cap.turns, 2);
+    let late = stuck.await.expect("joined");
+    assert!(matches!(late, Err(EngineError::Conflict(ref m)) if m.contains("changed while")), "{late:?}");
+    let now = h.e.talk_get(&v.id).await.expect("kept");
+    assert!(now.transcript.iter().any(|l| l.text.contains("second")) && !now.transcript.iter().any(|l| l.text.contains("first")));
+}
+
+#[tokio::test]
+async fn an_empty_turn_is_refused_and_the_batch_is_recorded_in_hangars_voice() {
+    let h = claude();
+    h.exec.push_json(settled_turn());
+    h.exec.push_json(digest_answer());
+    let v = h.e.talk_start("a job", true, None).await.expect("started");
+    // A draft was made at once (settled, no batch): the next turn must say something.
+    assert!(v.checked.confirm.is_empty());
+    let empty = TalkReply { confirmed: true, ..TalkReply::default() };
+    assert!(
+        matches!(h.e.talk_reply(&v.id, empty).await, Err(EngineError::Invalid(m)) if m.contains("answer a question")),
+        "nothing to confirm, nothing said"
+    );
+    let blank = TalkReply { answers: vec!["  ".into()], say: " \u{200b} ".into(), confirmed: true, ..TalkReply::default() };
+    assert!(matches!(h.e.talk_reply(&v.id, blank).await, Err(EngineError::Invalid(_))));
+    // With a batch, ticking it is a turn; it reaches the model as Hangar's record, never as the owner's words.
+    let h = claude();
+    h.exec.push_json(rough_turn());
+    let v = h.e.talk_start("a daily report", false, None).await.expect("started");
+    h.exec.push_json(settled_turn());
+    h.exec.push_json(digest_answer());
+    let only_tick = TalkReply { confirmed: true, ..TalkReply::default() };
+    let v = h.e.talk_reply(&v.id, only_tick).await.expect("a tick alone is a turn when there is a batch");
+    assert_eq!(v.status, "drafted");
+    let prompt = &h.exec.requests()[1].prompt;
+    assert!(prompt.contains("Record: Hangar assumed, the owner confirmed: "), "{prompt}");
+    assert!(!prompt.contains("I confirm"), "never in the owner's voice");
+    let draft_prompt = h.exec.requests().pop().expect("draft call").prompt;
+    assert!(
+        draft_prompt.contains("Hangar's record, not the owner's words") && draft_prompt.contains("Hangar assumed, the owner confirmed"),
+        "{draft_prompt}"
+    );
+    assert!(v.transcript.iter().any(|l| l.who == "confirmed"));
+}
+
+#[tokio::test]
+async fn ids_are_found_as_the_home_spells_them_and_the_owners_own_words_are_not_field_names() {
+    let h = claude();
+    let mut turn = rough_turn();
+    turn["needs"] = json!([{ "kind": "connector", "id": "GitHub" }, { "kind": "skill", "id": "PR Review" }]);
+    turn["message"] = json!("I will watch my_custom_thing and every pull_request.");
+    turn["confirm"] = json!(["It reads the capabilities of the tool and the yaml in your repo."]);
+    h.exec.push_json(turn);
+    let v = h.e.talk_start("Watch my_custom_thing", false, None).await.expect("started");
+    let g: Vec<(&str, &str)> = v.checked.grounded.iter().map(|g| (g.id.as_str(), g.state.as_str())).collect();
+    assert_eq!(g, [("github", "ready"), ("pr-review", "ready")]);
+    assert!(v.checked.message.contains("my_custom_thing"), "the owner wrote it: {}", v.checked.message);
+    assert!(v.checked.confirm.iter().any(|c| c.contains("capabilities of the tool")), "plain words stay");
+    assert_eq!(v.checked.held_back, 0);
+}
+
+#[tokio::test]
+async fn reading_a_conversation_changes_nothing_and_a_draft_is_kept_again_only_at_save() {
+    let h = claude();
+    h.exec.push_json(rough_turn());
+    let v = h.e.talk_start("a daily report", false, None).await.expect("started");
+    h.exec.push_json(digest_answer());
+    let v = h.e.talk_draft_now(&v.id).await.expect("drafted");
+    let id = v.draft.expect("draft").draft_id;
+    assert_eq!(id, v.id, "the draft's id is the conversation's");
+    let restarted = || {
+        Engine::builder(h.home.path())
+            .store(h.store.clone())
+            .clock(h.clock.clone())
+            .executors(Executors::default().with("claude", Arc::new(h.exec.clone())))
+            .notifier(Arc::new(RecordingNotifier::default()))
+            .build()
+            .expect("engine")
+    };
+    let e2 = restarted();
+    assert_eq!(e2.drafts_kept(), 0);
+    for _ in 0..12 {
+        assert_eq!(e2.talk_get(&v.id).await.expect("read").status, "drafted");
+    }
+    assert_eq!(e2.drafts_kept(), 0, "a read keeps nothing");
+    // The home changes: what the owner would see is not what was shown, so Save refuses and says what to press.
+    write(h.home.path(), "actions.yaml", "team-note:\n  name: Team note\n  type: manual\n");
+    assert!(e2.reload_if_changed());
+    let err = e2.save_described(&id, vec![]).await.expect_err("changed");
+    assert!(matches!(err, EngineError::Conflict(ref m) if m.contains("Draft it now")), "{err}");
+    // Drafting it now shows it as it composes now, and Save then takes it.
+    let again = e2.talk_draft_now(&v.id).await.expect("shown again");
+    assert!(again.draft.is_some());
+    e2.save_described(&id, vec![]).await.expect("saved");
+    assert_eq!(e2.talk_list().await.expect("list").len(), 0);
+}
+
+#[tokio::test]
+async fn a_row_that_cannot_be_read_is_listed_to_be_discarded_and_a_huge_answer_is_not_kept() {
+    let h = claude();
+    h.store.create_conversation("bad", chrono::Utc::now(), "not json {").await.expect("planted");
+    let listed = h.e.talk_list().await.expect("list");
+    assert_eq!((listed.len(), listed[0].unreadable, listed[0].id.as_str()), (1, true, "bad"));
+    assert!(matches!(h.e.talk_get("bad").await, Err(EngineError::Invalid(m)) if m.contains("discard it")));
+    h.e.talk_discard("bad").await.expect("discarded");
+    assert!(h.e.talk_list().await.expect("list").is_empty());
+    // A row from an older Hangar, with fields missing, still reads.
+    h.store.create_conversation("old", chrono::Utc::now(), r#"{"id":"old","idea":"an old one"}"#).await.expect("planted");
+    let listed = h.e.talk_list().await.expect("list");
+    assert_eq!((listed[0].unreadable, listed[0].idea.as_str()), (false, "an old one"));
+    h.e.talk_discard("old").await.expect("discarded");
+    // An answer too large to keep is refused, as a problem with a way to go on.
+    h.exec.push_json(rough_turn());
+    let v = h.e.talk_start("a daily report", false, None).await.expect("started");
+    let mut huge = digest_answer();
+    huge["steps"] = json!([{ "title": "Big", "instructions": "x".repeat(70_000) }]);
+    h.exec.push_json(huge);
+    let err = h.e.talk_draft_now(&v.id).await.expect_err("too large");
+    assert!(matches!(err, EngineError::Invalid(m) if m.contains("too large")));
 }

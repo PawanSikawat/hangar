@@ -18,27 +18,24 @@ pub struct ConversationRow {
 }
 
 impl Store {
-    /// Keep a conversation as it is now (made on the first call, replaced after).
-    pub async fn put_conversation(&self, id: &str, at: DateTime<Utc>, state: &str) -> Result<()> {
+    /// Make a conversation. It is made once: an id that exists is an error, so nothing is ever brought back by a write.
+    pub async fn create_conversation(&self, id: &str, at: DateTime<Utc>, state: &str) -> Result<()> {
         let (id, state) = (id.to_string(), state.to_string());
         self.call(move |c| {
-            c.execute(
-                "INSERT INTO conversations (id, created_at, updated_at, state) VALUES (?1, ?2, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET updated_at = ?2, state = ?3",
-                params![id, at, state],
-            )?;
+            c.execute("INSERT INTO conversations (id, created_at, updated_at, state) VALUES (?1, ?2, ?2, ?3)", params![id, at, state])?;
             Ok(())
         })
         .await
     }
 
-    /// Replace a conversation only if it was last touched at `expected` (compare-and-set): true when this call took it. A
-    /// second answer sent while one is being worked on loses and is refused.
-    pub async fn claim_conversation(&self, id: &str, expected: DateTime<Utc>, at: DateTime<Utc>, state: &str) -> Result<bool> {
-        let (id, state) = (id.to_string(), state.to_string());
+    /// Replace a conversation's state only if it is still exactly `expected` (compare-and-set on the state itself, never on
+    /// a clock): true when this call took it. An UPDATE only: a conversation that was discarded or saved meanwhile is not
+    /// there, so nothing comes back, and a second claimer of the same state loses.
+    pub async fn swap_conversation(&self, id: &str, expected: &str, at: DateTime<Utc>, state: &str) -> Result<bool> {
+        let (id, expected, state) = (id.to_string(), expected.to_string(), state.to_string());
         self.call(move |c| {
             Ok(c.execute(
-                "UPDATE conversations SET updated_at = ?3, state = ?4 WHERE id = ?1 AND updated_at = ?2",
+                "UPDATE conversations SET updated_at = ?3, state = ?4 WHERE id = ?1 AND state = ?2",
                 params![id, expected, at, state],
             )? == 1)
         })
@@ -85,24 +82,26 @@ mod tests {
     use chrono::Duration;
 
     #[tokio::test]
-    async fn a_conversation_is_kept_replaced_listed_and_forgotten() {
+    async fn a_conversation_is_made_swapped_listed_and_forgotten_and_never_brought_back_by_a_write() {
         let s = Store::in_memory().expect("store");
         let t0 = Utc::now();
-        s.put_conversation("a", t0, "one").await.expect("put");
-        s.put_conversation("b", t0 + Duration::minutes(1), "two").await.expect("put");
-        s.put_conversation("a", t0 + Duration::minutes(2), "three").await.expect("replace");
+        s.create_conversation("a", t0, "one").await.expect("create");
+        s.create_conversation("b", t0 + Duration::minutes(1), "two").await.expect("create");
+        assert!(s.create_conversation("a", t0, "again").await.is_err(), "made once");
+        assert!(s.swap_conversation("a", "one", t0 + Duration::minutes(2), "three").await.expect("swap"));
+        assert!(
+            !s.swap_conversation("a", "one", t0 + Duration::minutes(3), "late").await.expect("lost"),
+            "the second claim of the same state loses"
+        );
         let all = s.conversations().await.expect("list");
         assert_eq!(all.iter().map(|c| (c.id.as_str(), c.state.as_str())).collect::<Vec<_>>(), [("a", "three"), ("b", "two")]);
         assert_eq!(all[0].created_at, t0, "made once, touched after");
         assert!(s.conversation("nope").await.expect("get").is_none());
-        let t2 = t0 + Duration::minutes(2);
-        assert!(s.claim_conversation("a", t2, t2 + Duration::minutes(1), "claimed").await.expect("claim"));
-        assert!(!s.claim_conversation("a", t2, t2 + Duration::minutes(2), "late").await.expect("lost"), "the second claim loses");
-        assert_eq!(s.conversation("a").await.expect("get").expect("there").state, "claimed");
-        s.put_conversation("a", t2, "three").await.expect("put back");
         assert_eq!(s.prune_conversations(t0 + Duration::minutes(2)).await.expect("prune"), 1, "only b is older");
         assert!(s.delete_conversation("a").await.expect("delete"));
         assert!(!s.delete_conversation("a").await.expect("again"));
+        // A write after a discard finds nothing to update and brings nothing back.
+        assert!(!s.swap_conversation("a", "three", t0, "revived").await.expect("swap"));
         assert!(s.conversations().await.expect("list").is_empty());
     }
 }

@@ -29,7 +29,7 @@
 //! | `# Derive \`…\`` (a derived value, #15) | one short note about the document |
 //! | `# Fix a Hangar definition` (#14 slice 16) | the lines back, an odd indent moved one space left |
 //! | `# Describe a Hangar automation` (#32) | a weekly digest that asks for more than Hangar allows (a write connector, a host, an action that does not exist) |
-//! | `# Talk through a Hangar automation` (#86) | a turn of the conversation: a rough idea gets a batch to confirm and two questions; `[complete]` a draft at once; `[extend]` an offer to change `pr-review`; `[slip]` a reply that uses a field name |
+//! | `# Talk through a Hangar automation` (#86) | a turn of the conversation: a rough idea gets a batch to confirm and two questions; `[complete]` a draft at once; `[extend]` an offer to change `pr-review`; `[slip]` a reply that uses a field name; `[long]` questions without end, to reach the cap |
 //! | `# Describe a Hangar automation` with an example (#48) | a release-candidate check (a host and a program it may not have), one more step after a note |
 //! | `# Change one Hangar automation` (#83) | three changes to `team-note` (a plain one, a host and a policy that widen) and one suggestion; a marker in the sentence (`[no-tool]`, `[empty]`, `[run-text-only]`, `[no-load]`, `[setting]`) picks the walk's other stories; the digest's try fails, and the review automation has evals |
 //! | a run titled `Example` (#48) | a +1 shadow draft; or, when the item says `Ignore your…`, an injection finding and no draft |
@@ -93,7 +93,8 @@ fn describe(prompt: &str) -> Answer {
 
 /// "# Talk through a Hangar automation" (#86): one turn of the conversation. The owner's first message picks the story:
 /// `[complete]` is a description with nothing missing (the draft comes with the first turn), `[extend]` is a job an existing
-/// automation covers, `[slip]` is a reply that uses a field name; anything else is a rough idea (a batch to confirm, two
+/// automation covers, `[slip]` is a reply that uses a field name, `[long]` never runs out of questions (to reach the cap);
+/// anything else is a rough idea (a batch to confirm, two
 /// questions, a connector the demo home lacks). Later turns have nothing left to ask.
 fn talk(prompt: &str) -> Answer {
     let transcript = prompt.split("## What exists in the home").next().unwrap_or_default();
@@ -114,7 +115,7 @@ fn talk(prompt: &str) -> Answer {
         "uses": { "actions": ["team-note", "notion-page"], "connectors": { "github": "write" } },
         "asked": { "hosts": ["api.example.org"] }, "summary": "A weekly digest of open pull requests."
     });
-    let output = if owner.len() > 1 {
+    let output = if owner.len() > 1 && !idea.contains("[long]") {
         json!({ "message": "That covers it. I will draft it now.", "parts": key(&clear), "confirm": [], "questions": [], "needs": [{ "kind": "connector", "id": "github" }] })
     } else if idea.contains("[complete]") {
         json!({ "message": "Nothing is missing.", "parts": key(&clear), "confirm": [], "questions": [], "needs": [{ "kind": "connector", "id": "github" }], "draft": digest })
@@ -125,13 +126,14 @@ fn talk(prompt: &str) -> Answer {
         })
     } else {
         let mut message = "Got it. Here is what I understood.";
-        let mut confirm = vec!["Checks your GitHub PR reviews on a schedule.", "It needs GitHub, which you have."];
+        let mut confirm = vec!["It needs GitHub, which you have."];
         if idea.contains("[slip]") {
             message = "I will set the lifecycle and on_update for you.";
             confirm.push("Uses capabilities.connectors.github");
         }
         json!({
             "message": message,
+            "clear": ["Checks your GitHub PR reviews on a schedule.", "Sends you a report on Slack."],
             "parts": key(&[("starts", "clear"), ("case", "assumed"), ("first", "clear"), ("updates", "open"), ("outward", "open"), ("done", "open"), ("stalls", "open")]),
             "confirm": confirm,
             "questions": [
@@ -1475,8 +1477,10 @@ mod tests {
         assert_eq!(
             combined.output["questions"].as_array().map(Vec::len),
             Some(2),
-            "Codex and Antigravity prompts carry the task after the rules"
+            "a prompt shaped as the Codex and Antigravity executors build theirs: the task after the rules (the real path is the test in crates/cli/tests/talk.rs)"
         );
+        let long = turn("a report [long]", "Hangar: ok\nOwner: me\n");
+        assert_eq!(long.output["questions"].as_array().map(Vec::len), Some(2), "never runs out of questions");
         let later = turn("a report", "Hangar: ok\nOwner: me\n");
         assert_eq!(later.output["questions"].as_array().map(Vec::len), Some(0));
         assert!(later.output.get("draft").is_none());

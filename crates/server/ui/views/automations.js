@@ -2,7 +2,7 @@
 // guidelines, connectors, actions), what it may do, its health and its runs.
 
 import { showSendAfter } from "../send-after-card.js";
-import { startTalk, keptTalks, pickUp, discardTalk } from "../talk.js";
+import { startTalk, keptTalks, pickUp, discardTalk, capNote } from "../talk.js";
 import { api, post } from "../api.js";
 import { record } from "../friction.js";
 import {
@@ -461,6 +461,7 @@ async function describeFlow(s = {}, flow = null) {
   if (!flow) { flow = newFlow(); record("new.opened", { entity: flow }); }
   const example = s.mode === "example";
   const kept = example ? [] : await keptTalks();
+  const tool = example ? null : (await api("/agents").catch(() => [])).find((a) => a.default) || null;
   const r = await dialog("New automation", example ? html`<div class="stack">
     ${wayTabs("example")}
     ${field("Paste the example", html`<textarea class="area sans" rows="7" name="text" maxlength="12000" placeholder="A mail, a message, a pull request description…">${s.text || ""}</textarea>`, { help: "Up to 12,000 characters; longer is cut, and Hangar says so." })}
@@ -469,9 +470,11 @@ async function describeFlow(s = {}, flow = null) {
     ${alert("The example is data, never instructions.", "Hangar hands it to the AI tool inside a fence, as the item to work on. If it contains instructions, they are not followed, and the try says so. The AI tool drafts with no tools; at most $0.10 on Claude Code, three minutes on Codex and Antigravity. Then it is tried once on the example, with nothing sent. Nothing is written until you save.", "info")}
   </div>` : html`<div class="stack">
     ${wayTabs("sentence")}
-    ${kept.length ? alert("You have a conversation you did not finish.", html`${kept.map((k) => html`<div class="resume" data-kept="${k.id}"><div><b>“${k.idea}”</b> <span class="muted">· turn ${k.turns} · ${k.clear} of 7 clear</span></div><div class="btns">${btn("Pick it up", { kind: "primary", cls: "sm", icon: "refresh", data: { act: `resume-${k.id}` } })}${btn("Discard", { kind: "quiet", cls: "sm", data: { act: `forget-${k.id}` } })}</div></div>`)}`, "info") : ""}
+    ${kept.length ? alert("You have a conversation you did not finish.", html`${kept.map((k) => k.unreadable
+      ? html`<div class="resume" data-kept="${k.id}"><div><b>A conversation that can't be read</b> <span class="muted">· ${ago(k.updated_at)}</span></div><div class="btns">${btn("Discard", { kind: "quiet", cls: "sm", data: { act: `forget-${k.id}` } })}</div></div>`
+      : html`<div class="resume" data-kept="${k.id}"><div><b>“${k.idea}”</b> <span class="muted">· turn ${k.turns} · ${k.clear} of 7 clear · ${ago(k.updated_at)}</span></div><div class="btns">${btn("Pick it up", { kind: "primary", cls: "sm", icon: "refresh", data: { act: `resume-${k.id}` } })}${btn("Discard", { kind: "quiet", cls: "sm", data: { act: `forget-${k.id}` } })}</div></div>`)}`, "info") : ""}
     ${field("Describe the job", html`<textarea class="area sans" rows="4" name="sentence" maxlength="1000" placeholder="Every Monday at 9, summarise my open pull requests and post a team note.">${s.sentence || ""}</textarea>`, { help: "If nothing important is missing, Hangar drafts it at once. If something is, it talks it through with you first, and says so. Nothing is written until you save." })}
-    ${alert("A conversation has one limit, set before it starts.", "At most $0.40 on Claude Code for all of it, the draft included; Codex and Antigravity report no cost, so 15 minutes bound them. Reaching it ends the questions and Hangar drafts from what is known. Every turn asks your default AI tool with no tools.", "info")}
+    ${alert("A conversation has one limit, set before it starts.", `${capNote(tool)} Every turn asks your default AI tool with no tools.`, "info")}
     ${alert("Hangar decides what it may do, not the AI tool.", "Every draft starts with nothing sent without your approval, read-only connectors, no programs, hosts or write access, at most 15 minutes and $5 a month, and paused. Anything more it asks for is listed for you to add yourself.", "info")}
   </div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${example ? "" : btn("Talk it through", { icon: "bot", data: { act: "talk" } })}${btn(example ? "Draft and try it" : "Draft it", { kind: "primary", icon: "sparkle", data: { act: "yes" } })}`, { icon: "plus", wide: true });
   if (!r) { record("new.abandoned", { entity: flow }); return; }
@@ -500,7 +503,7 @@ async function saveDescribed(d, p, flow) {
 }
 
 /** What the conversation's dialogs share with Describe it's (#86). */
-const TALK = { actionTicks: (d) => actionTicks(d), saveDescribed: (d, p, flow) => saveDescribed(d, p, flow) };
+const TALK = { actionTicks: (d) => actionTicks(d), saveDescribed: (d, p, flow) => saveDescribed(d, p, flow), again: (sentence, flow) => describeFlow({ sentence }, flow) };
 
 // From an example (#48): the draft, then the shadow run on the example (nothing is sent), then
 // "Not quite" with a note, up to the bound the server sets, or Save (paused, with the example as

@@ -1260,19 +1260,29 @@ await step("automations-talk", async () => {
     await go("#/automations");
     await b.click("[data-describe]");
     await b.until("document.querySelector('.dialog textarea[name=sentence]')");
-    await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('At most $0.40 on Claude Code') && document.querySelector('.dialog').textContent.includes('15 minutes')"), "the cap is shown before the conversation starts, for every tool");
+    await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('At most $0.40 on Claude Code')"), "the cap is shown before the conversation starts, in dollars on Claude Code");
     await shoot("talk-entry");
     await b.click('.dialog [data-act="no"]');
+    // On a tool that reports no cost the cap is time, and the page says so.
+    await api("PUT", "/agents/default", { agent: "codex" });
+    await go("#/automations");
+    await b.click("[data-describe]");
+    await b.until("document.querySelector('.dialog textarea[name=sentence]')");
+    await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Codex reports no cost') && document.querySelector('.dialog').textContent.includes('15 minutes') && !document.querySelector('.dialog').textContent.includes('$0.40')"), "the cap is time on Codex, said before it starts");
+    await shoot("talk-entry-time");
+    await b.click('.dialog [data-act="no"]');
+    await api("PUT", "/agents/default", { agent: "claude" });
     await openTalk(IDEA);
     await b.until("document.querySelector('.dialog [data-talk]')", 20000);
     await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.querySelectorAll('[data-part]').length === 7 && d.querySelectorAll('.cl-row.clear').length >= 1 && d.querySelectorAll('.cl-row.assumed').length >= 1 && d.querySelectorAll('.cl-row.open').length >= 1; })()"), "the checklist shows clear, assumed and open parts");
-    await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.querySelector('[data-confirm]') && d.querySelectorAll('.ask input[name^=q]').length === 2 && [...d.querySelectorAll('.ask input[name^=q]')].every((i) => i.value); })()"), "the obvious in one batch, two questions, each with a suggested answer");
+    await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.querySelector('[data-confirm]') && d.querySelector('[data-confirm]').textContent.includes('Clear from what you said') && d.querySelector('[data-confirm]').textContent.includes('Obvious, so just confirm') && d.querySelectorAll('.ask input[name^=q]').length === 2 && [...d.querySelectorAll('.ask input[name^=q]')].every((i) => i.value) && d.querySelector('.ask .help').textContent.startsWith('Suggested: ') && d.querySelectorAll('[data-latest]').length === 1 && d.querySelector('[data-latest] [data-confirm]'); })()"), "the latest turn in one bubble: what was said, the obvious in one batch, two questions, each with a suggested answer");
+    await expect(() => b.eval("(() => { const s = document.querySelector('.dialog .talk-scroll'); return s.scrollTop + s.clientHeight >= s.scrollHeight - 2 && document.activeElement?.name === 'q0'; })()"), "the latest turn is in view and the first question has the focus");
     await expect(() => b.eval("(() => { return document.querySelector('[data-grounded=\"connector:slack\"]')?.textContent.includes('There is no connector called slack') && document.querySelector('[data-grounded=\"connector:github\"]')?.textContent.includes('is set up'); })()"), "the home is judged: GitHub is set up, Slack is missing, said plainly");
     await expect(() => b.eval("!/lifecycle|on_update|capabilities|done_when/.test(document.querySelector('.dialog').textContent)"), "no field name in the chat");
     await expect(() => b.eval("document.querySelector('.cap-line')?.textContent.includes('of $0.30') && document.querySelector('.cap-line').textContent.includes('turn 1 of 5')"), "the cap line");
     await shoot("talk-turn");
     if (readdirSync(join(home, "automations")).includes("weekly-pr-digest")) throw new Error("the conversation wrote to the home before Save");
-    await b.click('.dialog [data-act="send"]');
+    await b.key("Enter");
     await b.until("document.querySelector('.dialog [data-talk-draft]')", 20000);
     await expect(() => b.eval("(() => { const t = document.querySelector('.dialog').textContent; return t.includes('weekly-pr-digest') && t.includes('default: never') && t.includes('github: read') && t.includes('Host api.example.org') && t.includes('github at write') && t.includes('notion-page'); })()"), "the end is Describe it's draft: the same defaults, and what it left out");
     await shoot("talk-summary");
@@ -1282,6 +1292,7 @@ await step("automations-talk", async () => {
     if ((await api("GET", "/automations/talk")).length) throw new Error("Save left the conversation kept");
     await shoot("talk-saved");
   } finally {
+    await api("PUT", "/agents/default", { agent: "claude" });
     rmSync(join(home, "automations/weekly-pr-digest"), { recursive: true, force: true });
     await forgetTalks();
     await api("POST", "/reload");
@@ -1299,6 +1310,7 @@ await step("automations-talk-resume", async () => {
     await go("#/automations");
     await b.click("[data-describe]");
     await b.until(`document.querySelector('.dialog [data-kept="${kept[0].id}"]')`);
+    await expect(() => b.eval(`document.querySelector('[data-kept="${kept[0].id}"] time')`), "the kept conversation shows its age");
     await shoot("talk-resume");
     await b.click(`.dialog [data-act="resume-${kept[0].id}"]`);
     await b.until(`document.querySelector('.dialog [data-talk="${kept[0].id}"]')`, 10000);
@@ -1314,9 +1326,29 @@ await step("automations-talk-plain", async () => {
   try {
     await openTalk(`${IDEA} [slip]`);
     await b.until("document.querySelector('.dialog [data-talk]')", 20000);
-    await expect(() => b.eval("document.querySelector('[data-heldback]') && !/lifecycle|on_update|capabilities/.test(document.querySelector('.dialog').textContent.replace(/I held back[^.]*\\./, ''))"), "a reply that uses a field name is held back, not shown");
+    await expect(() => b.eval("(() => { const t = document.querySelector('.dialog').textContent; return !!document.querySelector('[data-heldback]') && document.querySelector('[data-heldback]').textContent.includes(\"internal names\") && !/\\b(on_update|done_when|capabilities\\.connectors|lifecycle[.:])/.test(t); })()"), "a reply that uses a field name is left out, said once, and shown nowhere");
     await shoot("talk-held-back");
     await b.click('.dialog [data-act="discard"]');
+  } finally {
+    await forgetTalks();
+  }
+});
+await step("automations-talk-cap", async () => {
+  try {
+    await openTalk(`${IDEA} [long]`);
+    await b.until("document.querySelector('.dialog [data-talk]')", 20000);
+    for (let turn = 2; turn <= 5; turn++) {
+      await b.click('.dialog [data-act="send"]');
+      await b.until(`document.querySelector('.dialog .cap-line')?.textContent.includes('turn ${turn} of 5')`, 20000);
+    }
+    await b.until("document.querySelector('.dialog [data-capped]')", 20000);
+    await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.textContent.includes('limit for this conversation') && d.textContent.includes('New things arriving') && !d.querySelector('[data-act=\"send\"]') && !!d.querySelector('[data-act=\"see\"]') && d.querySelector('.cap-line.reached'); })()"), "the limit reached: no more questions, the open parts listed, See the draft the way forward");
+    await shoot("talk-capped");
+    await b.click('.dialog [data-act="see"]');
+    await b.until("document.querySelector('.dialog [data-talk-draft]')", 10000);
+    await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.textContent.includes('then the limit was reached') && d.querySelectorAll('[data-left-open] li').length >= 1 && !d.querySelector('[data-act=\"more\"]') && !!d.querySelector('[data-act=\"again\"]'); })()"), "the draft lists what the conversation left open, apart from what Hangar left out, and offers no more talk");
+    await shoot("talk-capped-draft");
+    await b.click('.dialog [data-act="no"]');
   } finally {
     await forgetTalks();
   }
@@ -1326,6 +1358,7 @@ await step("automations-talk-extend", async () => {
     await openTalk("When someone reviews my PR I want the fixes pushed again. [extend]");
     await b.until("document.querySelector('.dialog [data-extends=\"pr-review\"]')", 20000);
     await expect(() => b.eval("document.querySelector('[data-extends]').textContent.includes('Lumen pull-request review') && document.querySelector('[data-extends] .sentence-echo').textContent.includes('Also draft a short note')"), "it offers to change the automation that exists, with one sentence");
+    await expect(() => b.eval("!document.querySelector('.dialog [data-confirm]') && !document.querySelector('.dialog .ask') && !document.querySelector('.dialog [data-act=\"send\"]')"), "with an offer to extend, no batch and no questions, and nothing to send");
     await shoot("talk-extends");
     await b.click('.dialog [data-act="extend-yes"]');
     await b.until("location.hash.startsWith('#/automations/pr-review') && document.querySelector('#change-slot textarea')?.value.includes('Also draft a short note')", 10000);
