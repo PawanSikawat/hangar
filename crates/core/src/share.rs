@@ -96,6 +96,156 @@ const CUES: &[&str] = &[
     "kind",
     "neutral",
     "calm",
+    "person",
+    "tense",
+    "voice",
+    "heading",
+    "list",
+    "format",
+    "title",
+    "line",
+    "comma",
+    "dash",
+    "hyphen",
+    "bold",
+    "italic",
+    "quote",
+    "humor",
+    "humour",
+    "slang",
+    "idiom",
+    "filler",
+    "hedge",
+    "vague",
+    "readable",
+    "scannable",
+    "emphasis",
+    "address",
+    "mark",
+];
+
+/// The words of a rule about wording, besides the function words and the cues: a rule is shared only when every word of it is
+/// one of these (a closed list, so a rule that asks for anything else, such as to ask, confirm, refuse, skip, include a key or
+/// act automatically, is local whatever else it says).
+const WORDING: &[&str] = &[
+    "emoji",
+    "mark",
+    "marks",
+    "list",
+    "lists",
+    "heading",
+    "headings",
+    "title",
+    "titles",
+    "line",
+    "lines",
+    "paragraph",
+    "paragraphs",
+    "person",
+    "tense",
+    "present",
+    "past",
+    "voice",
+    "active",
+    "passive",
+    "case",
+    "bold",
+    "italic",
+    "comma",
+    "commas",
+    "period",
+    "dash",
+    "hyphen",
+    "quote",
+    "quotes",
+    "format",
+    "greeting",
+    "hello",
+    "hi",
+    "regards",
+    "cheers",
+    "intro",
+    "introduction",
+    "end",
+    "ending",
+    "start",
+    "begin",
+    "open",
+    "close",
+    "owner",
+    "address",
+    "people",
+    "point",
+    "points",
+    "first",
+    "second",
+    "third",
+    "last",
+    "next",
+    "again",
+    "before",
+    "after",
+    "between",
+    "without",
+    "within",
+    "using",
+    "exactly",
+    "few",
+    "many",
+    "much",
+    "little",
+    "fewer",
+    "less",
+    "enough",
+    "longer",
+    "shorter",
+    "name",
+    "names",
+    "surname",
+    "thanks",
+    "readable",
+    "scannable",
+    "humor",
+    "humour",
+    "slang",
+    "idiom",
+    "filler",
+    "hedge",
+    "hedging",
+    "vague",
+    "specific",
+    "lead",
+    "sarcasm",
+    "polite",
+    "politely",
+    "kindly",
+    "gentle",
+    "gently",
+    "honest",
+    "honestly",
+    "personal",
+    "impersonal",
+    "subject",
+    "signed",
+    "sentence",
+    "sentences",
+    "character",
+    "characters",
+    "letter",
+    "letters",
+    "number",
+    "numbers",
+    "bullet",
+    "bullets",
+    "emphasis",
+    "address",
+    "emphasise",
+    "emphasize",
+    "stop",
+    "using",
+    "wording",
+    "words",
+    "word",
 ];
 
 /// Words every kind of automation uses about its output, so sharing a rule about them says nothing about one job.
@@ -144,17 +294,19 @@ const DENY: &[&str] = &[
     "root",
 ];
 
-/// A word without its ending, so "replies" and "reply" are one.
+/// A word without its ending, so "replies" and "reply", or "approve" and "approved", are one.
 pub fn stem(w: &str) -> String {
     let w = w.to_lowercase();
     let n = w.chars().count();
-    if n > 4 && w.ends_with("ies") {
-        return format!("{}y", &w[..w.len() - 3]);
-    }
-    if n > 3 && w.ends_with('s') && !w.ends_with("ss") {
-        return stem_ing(&w[..w.len() - 1]);
-    }
-    stem_ing(&w)
+    let base = if n > 4 && w.ends_with("ies") {
+        format!("{}y", &w[..w.len() - 3])
+    } else if n > 3 && w.ends_with('s') && !w.ends_with("ss") {
+        stem_ing(&w[..w.len() - 1])
+    } else {
+        stem_ing(&w)
+    };
+    // A silent `e` is no part of the word: "approve", "approved" and "approving" are one.
+    if base.chars().count() > 3 && base.ends_with('e') { base[..base.len() - 1].to_string() } else { base }
 }
 
 fn stem_ing(w: &str) -> String {
@@ -179,7 +331,25 @@ pub fn normalise(rule: &str) -> String {
 
 /// The meaningful words of a text, as stems.
 fn content(text: &str) -> BTreeSet<String> {
-    words(text).into_iter().filter(|w| w.chars().count() > 1 && !STOP.contains(&w.as_str())).map(|w| stem(&w)).collect()
+    words(text)
+        .into_iter()
+        .filter(|w| NEGATIONS.contains(&w.as_str()) || (w.chars().count() > 1 && !STOP.contains(&w.as_str())))
+        .map(|w| stem(&w))
+        .collect()
+}
+
+/// Words that turn a rule round: "never use emoji" is not close to "use emoji".
+const NEGATIONS: &[&str] = &["no", "not", "never", "always", "don", "without", "avoid", "stop"];
+
+/// Which of the turning words a text holds.
+fn negations(text: &str) -> BTreeSet<String> {
+    words(text).into_iter().filter(|w| NEGATIONS.contains(&w.as_str())).collect()
+}
+
+/// What two rules of the same meaning share however they are worded: their content stems, sorted. A rule held back (turned
+/// down, applied, stale) holds back every rule with these words.
+pub fn key(rule: &str) -> String {
+    content(rule).into_iter().collect::<Vec<_>>().join(" ")
 }
 
 fn stems_of(list: &[&str]) -> BTreeSet<String> {
@@ -242,18 +412,25 @@ pub fn general(rule: &str, job: &BTreeSet<String>) -> Result<String, String> {
     if let Some(c) = r.chars().find(|c| !(c.is_alphabetic() || c.is_whitespace() || ",.;:'’!?-()".contains(*c))) {
         return Err(format!("it holds `{c}`: a number, a name or a symbol belongs to one job"));
     }
+    let allowed: BTreeSet<String> = [STOP, WORDING, CUES, GENERIC].iter().flat_map(|l| l.iter().map(|w| stem(w))).collect();
     // A capitalised word inside a sentence is a name (a repository, a person, a product).
     let mut start = true;
     for w in r.split_whitespace() {
         let plain = w.trim_matches(|c: char| !c.is_alphabetic());
-        if !start && plain != "I" && plain.chars().next().is_some_and(char::is_uppercase) {
+        if !start && plain != "I" && plain.chars().next().is_some_and(char::is_uppercase) && !allowed.contains(&stem(plain)) {
             return Err(format!("it names `{plain}`, which may be one job's"));
         }
         start = w.ends_with(['.', '!', '?']);
     }
     let stems: Vec<String> = words(&r).iter().map(|w| stem(w)).collect();
-    if let Some(d) = stems.iter().find(|s| stems_of(DENY).contains(*s)) {
+    // Never a word about permission, sending or running, said first so the refusal says so.
+    let deny = stems_of(DENY);
+    if let Some(d) = stems.iter().find(|s| deny.contains(*s)) {
         return Err(format!("it speaks about `{d}`, which is never a matter of wording"));
+    }
+    // And the closed list: every word must be one that is about how something is written.
+    if let Some(w) = words(&r).into_iter().find(|w| !allowed.contains(&stem(w))) {
+        return Err(format!("it uses `{w}`, which is not a word about how something is written, so it is not shared"));
     }
     let cues = stems_of(CUES);
     if !stems.iter().any(|s| cues.contains(s)) {
@@ -337,6 +514,7 @@ fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
 pub fn closest(rule: &str, shared: &[Shared]) -> Option<Close> {
     let norm = normalise(rule);
     let mine = content(rule);
+    let mine_neg = negations(rule);
     let mut best: Option<(f64, Close)> = None;
     for g in shared {
         if rules_of(&g.text).iter().any(|r| normalise(r) == norm) {
@@ -348,11 +526,18 @@ pub fn closest(rule: &str, shared: &[Shared]) -> Option<Close> {
                 let theirs = content(&l);
                 (jaccard(&mine, &theirs).max(0.0), mine.intersection(&theirs).count(), l)
             })
-            .filter(|(j, n, _)| *j >= CLOSE_JACCARD && *n >= 2)
+            .filter(|(j, n, l)| *j >= CLOSE_JACCARD && *n >= 2 && negations(l) == mine_neg)
             .max_by(|a, b| a.0.total_cmp(&b.0));
         let about = content(&format!("{} {} {} {}", g.name, g.description, g.tags.join(" "), lines_of(&g.text).join(" ")));
         let shared_words = mine.intersection(&about).count();
-        let topical = shared_words >= 3 && shared_words as f64 / mine.len().max(1) as f64 >= 0.4;
+        // A line that says the opposite (the same words, turned round) makes it no match at all.
+        let contradicts = lines_of(&g.text).iter().any(|l| {
+            let theirs = content(l);
+            jaccard(&mine, &theirs) >= CLOSE_JACCARD && mine.intersection(&theirs).count() >= 2 && negations(l) != mine_neg
+        });
+        let neg_stems: BTreeSet<String> = NEGATIONS.iter().map(|w| stem(w)).collect();
+        let topic = mine.difference(&neg_stems).count().max(1);
+        let topical = shared_words >= 3 && shared_words as f64 / topic as f64 >= 0.4 && !contradicts;
         let (score, line) = match (line_score, topical) {
             (Some((j, _, l)), _) => (j, l),
             (None, true) => (shared_words as f64 / mine.len().max(1) as f64 * 0.9, String::new()),
@@ -393,6 +578,11 @@ pub fn repeats(files: &[(String, String, String)]) -> Vec<Repeat> {
         }
     }
     by.into_values().filter(|r| r.at.iter().map(|(a, ..)| a).collect::<BTreeSet<_>>().len() >= 2).collect()
+}
+
+/// The rule lines of `text` that say `norm`, each as written.
+pub fn copies_of(text: &str, norm: &str) -> Vec<String> {
+    rules_of(text).into_iter().filter(|r| normalise(r) == norm).collect()
 }
 
 /// `text` without the one line that holds `norm`, byte for byte otherwise. Refused unless exactly one rule line says it.

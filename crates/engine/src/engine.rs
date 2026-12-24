@@ -338,6 +338,8 @@ pub struct Inner {
     pub(crate) fix_asking: Mutex<HashSet<String>>,
     /// Proposed changes (#83) waiting for the owner's tick and Apply.
     pub(crate) changes: Mutex<Vec<crate::change::Kept>>,
+    /// What a pass over the home reads for shared guidelines (#87), kept while no definition file changes.
+    pub(crate) share_scan: Mutex<Option<((u64, u64), Arc<crate::share::Scan>)>>,
     /// The last `analyse.md` problem the owner was told about (told once).
     pub(crate) rules_told: Mutex<Option<String>>,
     /// Packs' declared names, per pack generation (#15 slice 6).
@@ -568,6 +570,7 @@ impl EngineBuilder {
                 fixes: Mutex::new(Vec::new()),
                 fix_asking: Mutex::new(HashSet::new()),
                 changes: Mutex::new(Vec::new()),
+                share_scan: Mutex::new(None),
                 rules_told: Mutex::new(None),
                 entity_maps: Mutex::new(HashMap::new()),
                 friction_session: hangar_core::friction::Tag::fresh("engine"),
