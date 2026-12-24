@@ -19,6 +19,8 @@ pub mod approver;
 pub mod confinement;
 pub mod executor;
 pub mod links;
+#[cfg(test)]
+mod open_pin;
 pub mod probe;
 pub mod process;
 pub mod survivors;
