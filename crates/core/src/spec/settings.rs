@@ -64,6 +64,11 @@ pub struct Settings {
     /// What Hangar may not suggest for the whole home (#76): `analyse: { skip: [alerts.digest, alerts.quiet] }`.
     #[serde(skip_serializing_if = "crate::analyse::AnalyseSpec::is_empty")]
     pub analyse: crate::analyse::AnalyseSpec,
+    /// What a run may read (#69): `open` (anything not denied, the default) or `granted` (its workspace, its
+    /// grants and what its tool needs). Left out of the file and of the print's settings hash while it is `open`,
+    /// so a home that never sets it is byte-for-byte what it was.
+    #[serde(skip_serializing_if = "crate::enums::Reads::is_open")]
+    pub reads: crate::enums::Reads,
 }
 
 /// What the whole home may spend. Caps are in USD: tokens are not
@@ -121,6 +126,7 @@ impl Default for Settings {
             friction_log: true,
             auto_retry_waits_secs: vec![5 * 60, 30 * 60],
             analyse: crate::analyse::AnalyseSpec::default(),
+            reads: crate::enums::Reads::Open,
         }
     }
 }

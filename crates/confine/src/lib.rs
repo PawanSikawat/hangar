@@ -23,6 +23,7 @@ pub mod links;
 mod open_pin;
 pub mod probe;
 pub mod process;
+pub mod reads;
 pub mod survivors;
 pub mod tools;
 pub mod tree;

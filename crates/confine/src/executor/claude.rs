@@ -30,6 +30,22 @@ use crate::process;
 /// included, because those tools run outside the sandbox (checked 2026-12-16).
 pub const ALWAYS_ALLOWED: &[&str] = &["Read", "Glob", "Grep", "TodoWrite", "Skill"];
 
+/// The tools of [`ALWAYS_ALLOWED`] that read files. Under `reads: granted` (#69) none is allowed bare: each
+/// is allowed only for the folders the run may read (`Read(//path/**)`, which Claude Code applies to `Glob`
+/// and `Grep` as well), and anything else is refused by `dontAsk`.
+pub const READING_TOOLS: &[&str] = &["Read", "Glob", "Grep"];
+
+/// The folder Claude Code keeps its temporary files in, inside the run's workspace, under `reads: granted`:
+/// its default, `/tmp/claude-<uid>`, is the owner's own sessions' scratch space, which a run must not read,
+/// and a sandbox that denies `/` cannot write its output file there (checked 2026-12-24, 2.1.332: every
+/// command failed with `stdout: Operation not permitted`). Set with `CLAUDE_CODE_TMPDIR`.
+pub const TMP_ENV: &str = "CLAUDE_CODE_TMPDIR";
+
+/// Where [`TMP_ENV`] points for a run in `workdir`.
+pub fn tmp_dir(workdir: &Path) -> std::path::PathBuf {
+    workdir.join(".tmp").join("claude")
+}
+
 /// Programs Claude Code allows by itself in their read-only forms, refusing the
 /// flags that start other programs (`find -exec`, `rg --pre`,
 /// `sort --compress-program`). An explicit `Bash(rg *)` rule would skip that
@@ -62,7 +78,8 @@ fn path_pattern(path: &Path) -> String {
 /// The `--settings` JSON: permission rules and the sandbox. `workdir` is the
 /// run's own folder, the only place (with write grants) it may write files.
 pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
-    let mut allow: std::collections::BTreeSet<String> = ALWAYS_ALLOWED.iter().map(|t| (*t).to_string()).collect();
+    let mut allow: std::collections::BTreeSet<String> =
+        ALWAYS_ALLOWED.iter().filter(|t| g.reads.is_none() || !READING_TOOLS.contains(t)).map(|t| (*t).to_string()).collect();
     allow.insert(format!("Edit({})", path_pattern(workdir)));
     for p in g.writable() {
         allow.insert(format!("Edit({})", path_pattern(p)));
@@ -124,7 +141,7 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
             deny.insert(format!("Bash({c} *)"));
         }
     }
-    json!({
+    let mut settings = json!({
         "permissions": { "allow": allow, "deny": deny },
         "sandbox": {
             "enabled": true,
@@ -132,7 +149,29 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
             "allowUnsandboxedCommands": false,
             "network": { "allowedDomains": domains },
         },
-    })
+    });
+    if let Some(plan) = &g.reads {
+        granted_reads(&mut settings, plan, g, workdir);
+    }
+    settings
+}
+
+/// `reads: granted` (#69): the file tools may read only the folders the run is given, and the sandbox denies
+/// `/` for every command and allows those folders back, with the system paths a program needs and the links
+/// through which they are reached. Hangar's own `Read` denials still win over an allow (checked 2026-12-24:
+/// a denied folder inside an allowed grant stayed unreadable to the shell and to the `Read` tool).
+fn granted_reads(settings: &mut Value, plan: &crate::reads::ReadPlan, g: &Grants, workdir: &Path) {
+    let granted = plan.granted(workdir, g.dirs.iter().map(|(p, _)| p.clone()));
+    let mut rules: Vec<String> =
+        settings["permissions"]["allow"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+    for p in &granted {
+        rules.push(format!("Read(/{})", p.display()));
+        rules.push(format!("Read(/{}/**)", p.display()));
+    }
+    rules.sort();
+    settings["permissions"]["allow"] = json!(rules);
+    let readable: Vec<String> = granted.iter().chain(&plan.system).chain(&plan.links()).map(|p| p.display().to_string()).collect();
+    settings["sandbox"]["filesystem"] = json!({ "denyRead": ["/"], "allowRead": readable });
 }
 
 /// The file the system prompt is read from, in the run's records: the same
@@ -303,7 +342,16 @@ impl Executor for ClaudeExecutor {
             args: build_args(&req, &system_file),
             cwd: Some(req.workdir.clone()),
             clear_env: Some(req.grants.env.for_tool(hangar_core::enums::Agent::Claude)),
-            env: req.env.clone(),
+            env: {
+                let mut env = req.env.clone();
+                if req.grants.reads.is_some() && !req.no_tools {
+                    let tmp = tmp_dir(&req.workdir);
+                    crate::private_dir(&tmp)
+                        .map_err(|e| ExecError::Spawn(format!("cannot prepare the run's Claude Code temp folder: {e}")))?;
+                    env.insert(TMP_ENV.into(), tmp.display().to_string());
+                }
+                env
+            },
             stdin: Some(req.prompt.clone()),
             timeout: req.timeout,
         };
@@ -639,5 +687,87 @@ mod tests {
         let r = ClaudeExecutor.execute(make(true, false), cancel, Box::new(|_| {})).await;
         assert!(matches!(r, Err(ExecError::Cancelled | ExecError::LinkedOut { .. })), "{r:?}");
         assert_eq!(std::fs::read_to_string(&out).expect("r"), "owner's");
+    }
+}
+
+#[cfg(test)]
+mod granted_tests {
+    use super::*;
+    use crate::reads::ReadPlan;
+    use hangar_core::enums::PathAccess;
+
+    fn granted_grants() -> Grants {
+        let mut g = Grants::default();
+        g.dirs.push(("/work".into(), PathAccess::Write));
+        g.dirs.push(("/ref".into(), PathAccess::Read));
+        g.reads = Some(ReadPlan { extra: vec!["/h/automations/a".into()], system: vec!["/usr".into(), "/etc".into()] });
+        g
+    }
+
+    /// #69: the file tools are allowed only for the run's folders, and the sandbox denies `/` and allows them back.
+    #[test]
+    fn under_granted_the_reading_tools_and_the_sandbox_are_scoped_to_what_the_run_is_given() {
+        let s = settings_json(&granted_grants(), Path::new("/runs/r/workspace"));
+        let allow: Vec<&str> = s["permissions"]["allow"].as_array().expect("allow").iter().filter_map(Value::as_str).collect();
+        for bare in READING_TOOLS {
+            assert!(!allow.contains(bare), "{bare} is never allowed for every path");
+        }
+        for want in [
+            "TodoWrite",
+            "Skill",
+            "Read(//ref/**)",
+            "Read(//ref)",
+            "Read(//h/automations/a/**)",
+            "Read(//runs/r/workspace/**)",
+            "Read(//work/**)",
+        ] {
+            assert!(allow.contains(&want), "{want} in {allow:?}");
+        }
+        assert_eq!(s["sandbox"]["filesystem"]["denyRead"], json!(["/"]));
+        let readable: Vec<&str> =
+            s["sandbox"]["filesystem"]["allowRead"].as_array().expect("allowRead").iter().filter_map(Value::as_str).collect();
+        for want in ["/ref", "/work", "/h/automations/a", "/runs/r/workspace", "/usr", "/etc"] {
+            assert!(readable.contains(&want), "{want} in {readable:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_plan_the_settings_name_no_read_scope_at_all() {
+        let mut g = granted_grants();
+        g.reads = None;
+        let s = settings_json(&g, Path::new("/runs/r/workspace"));
+        assert!(s["sandbox"].get("filesystem").is_none());
+        let allow: Vec<&str> = s["permissions"]["allow"].as_array().expect("allow").iter().filter_map(Value::as_str).collect();
+        assert!(["Read", "Glob", "Grep"].iter().all(|t| allow.contains(t)));
+    }
+
+    /// The run's temp folder for Claude Code is made, private, and inside its workspace.
+    #[tokio::test]
+    async fn a_granted_run_gets_its_own_private_claude_code_temp_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        let mut r = ExecRequest {
+            run_id: "r".into(),
+            workdir: ws.clone(),
+            run_dir: d.path().to_path_buf(),
+            prompt: "p".into(),
+            system_prompt: "s".into(),
+            grants: granted_grants(),
+            schema: json!({"type": "object"}),
+            timeout: std::time::Duration::from_secs(5),
+            spec: ExecutorSpec::Claude { model: None, effort: None, max_budget_usd: None },
+            binary: "true".into(),
+            env: Default::default(),
+            no_tools: false,
+            approver: None,
+        };
+        r.grants.programs.clear();
+        // `true` ignores its arguments and ends without a result: the folder is what is looked at.
+        let _ = ClaudeExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await;
+        let tmp = tmp_dir(&ws);
+        assert_eq!(std::fs::metadata(&tmp).expect("made").permissions().mode() & 0o777, 0o700);
+        assert!(tmp.starts_with(&ws), "inside the workspace, never the owner's own /tmp/claude-<uid>");
     }
 }

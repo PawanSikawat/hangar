@@ -116,6 +116,16 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
         }
         fs.push(format!("{} = \"read\"", toml_str(&real(&req.workdir))));
     } else {
+        // `reads: granted` (#69): `"/" = "deny"` stops Codex starting its sandbox helper (aborts, 2026-12-24,
+        // 0.179.0), so every top-level region that is not a system path is denied whole instead, and the
+        // run's own folders are re-allowed inside them below (a nested entry beats the deny around it).
+        let granted = req.grants.reads.as_ref().map(|plan| {
+            let granted = plan.granted(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone()));
+            for region in crate::reads::regions_here(&plan.system, &[]) {
+                fs.push(format!("{} = \"deny\"", toml_str(&real(&region))));
+            }
+            granted
+        });
         fs.push(format!("{} = \"write\"", toml_str(&real(&req.workdir))));
         for d in req.grants.writable() {
             fs.push(format!("{} = \"write\"", toml_str(&real(d))));
@@ -132,6 +142,14 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
         for dir in std::iter::once(req.workdir.as_path()).chain(req.grants.writable().map(PathBuf::as_path)) {
             for (name, _) in crate::confinement::TOOL_CONFIG {
                 fs.push(format!("{} = \"deny\"", toml_str(&format!("{}/**/{name}", real(dir)))));
+            }
+        }
+        // The rest of what the run may read (its automation folder, its knowledge packs, the folders its
+        // programs and its own binary are in), unless an entry above already names it.
+        for p in granted.iter().flatten() {
+            let key = toml_str(&real(p));
+            if !fs.iter().any(|e| e.starts_with(&format!("{key} = "))) {
+                fs.push(format!("{key} = \"read\""));
             }
         }
     }
@@ -370,6 +388,13 @@ impl Executor for CodexExecutor {
         let program = process::locate(Path::new(&req.binary))
             .ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Codex", req.binary)))?;
         super::refuse_linked_out(&req, AGENT, &cancel).await?;
+        let mut req = req;
+        // Codex starts its sandbox helper from its own binary inside the sandbox it is making (the helper's
+        // `execvp` was refused when `/` was denied, 2026-12-19), so a run on `reads: granted` may read the
+        // folder that binary is in, wherever it was installed.
+        if let (Some(plan), Some(dir)) = (req.grants.reads.as_mut(), hangar_core::paths::real(&program).parent()) {
+            plan.extra.push(dir.to_path_buf());
+        }
         let schema_file = req.run_dir.join(SCHEMA_FILE);
         let last_file = req.run_dir.join(LAST_FILE);
         std::fs::write(&schema_file, strict_schema(&req.schema).to_string())
@@ -764,5 +789,131 @@ mod tests {
         cancel.cancel();
         let r = CodexExecutor.execute(linked_req(d.path(), None), cancel, Box::new(|_| {})).await;
         assert!(matches!(r, Err(ExecError::Cancelled)), "{r:?}");
+    }
+}
+
+#[cfg(test)]
+mod granted_tests {
+    use super::*;
+    use crate::confinement::Grants;
+    use crate::reads::ReadPlan;
+    use hangar_core::enums::PathAccess;
+    use hangar_core::spec::automation::ExecutorSpec;
+    use std::time::Duration;
+
+    fn req(workdir: &Path, g: Grants) -> ExecRequest {
+        ExecRequest {
+            run_id: "r".into(),
+            workdir: workdir.to_path_buf(),
+            run_dir: "/runs/r".into(),
+            prompt: "task".into(),
+            system_prompt: "rules".into(),
+            grants: g,
+            schema: serde_json::json!({"type": "object"}),
+            timeout: Duration::from_secs(60),
+            spec: ExecutorSpec::Codex { model: None, effort: None },
+            binary: "codex".into(),
+            env: Default::default(),
+            no_tools: false,
+            approver: None,
+        }
+    }
+
+    fn profile(args: &[String]) -> String {
+        args.iter().find(|a| a.starts_with("permissions.hangar.filesystem=")).cloned().expect("a filesystem profile")
+    }
+
+    /// #69: `"/"` stays readable (denying it aborts Codex), every region outside the system is denied whole, and the
+    /// run's own folders are named after it.
+    #[test]
+    fn under_granted_the_regions_outside_the_system_are_denied_and_the_runs_folders_named_inside_them() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = t.path().join("ws");
+        let refd = t.path().join("ref");
+        let auto = t.path().join("auto");
+        for d in [&ws, &refd, &auto] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let mut g = Grants::default();
+        g.dirs.push((refd.clone(), PathAccess::Read));
+        g.reads = Some(ReadPlan { extra: vec![auto.clone(), refd.clone()], system: vec!["/usr".into()] });
+        let a = build_args(&req(&ws, g), Path::new("/runs/r/s.json"), Path::new("/runs/r/l.json"));
+        let fs = profile(&a);
+        assert!(fs.starts_with("permissions.hangar.filesystem={ \"/\" = \"read\", "), "{fs}");
+        let at = |needle: &str| fs.find(needle).unwrap_or_else(|| panic!("missing {needle} in {fs}"));
+        assert!(
+            fs.contains("\"/System\" = \"deny\"") || fs.contains("\"/home\" = \"deny\"") || fs.contains("\"/Users\" = \"deny\""),
+            "{fs}"
+        );
+        assert!(!fs.contains("\"/usr\" = \"deny\""), "a system path is never denied: {fs}");
+        let real = |p: &Path| hangar_core::paths::real(p).display().to_string();
+        assert!(at(&format!("\"{}\" = \"write\"", real(&ws))) > at("\"/\" = \"read\""));
+        assert!(fs.contains(&format!("\"{}\" = \"read\"", real(&auto))), "its automation folder: {fs}");
+        assert_eq!(fs.matches(&format!("\"{}\" = ", real(&refd))).count(), 1, "one entry per path: {fs}");
+        // The first denied region comes before the run's own folders, which re-allow what is inside one.
+        let first_deny = fs.find("= \"deny\"").expect("a deny");
+        assert!(first_deny < at(&format!("\"{}\" = \"write\"", real(&ws))));
+    }
+
+    #[test]
+    fn without_a_plan_the_profile_denies_no_region() {
+        let a = build_args(&req(Path::new("/runs/r/workspace"), Grants::default()), Path::new("s"), Path::new("l"));
+        assert_eq!(
+            profile(&a),
+            "permissions.hangar.filesystem={ \"/\" = \"read\", \"/runs/r/workspace\" = \"write\", \"/runs/r/workspace/**/.claude\" = \"deny\", \"/runs/r/workspace/**/.codex\" = \"deny\", \"/runs/r/workspace/**/.agents\" = \"deny\", \"/runs/r/workspace/**/_agents\" = \"deny\", \"/runs/r/workspace/**/.agent\" = \"deny\", \"/runs/r/workspace/**/_agent\" = \"deny\", \"/runs/r/workspace/**/.antigravity-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini\" = \"deny\", \"/runs/r/workspace/**/.mcp.json\" = \"deny\" }"
+        );
+    }
+
+    /// The binary's folder joins the plan before the profile is made, so a Codex installed anywhere can start its helper.
+    #[tokio::test]
+    async fn the_folder_of_the_codex_binary_is_readable_to_a_granted_run() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        let mut g = Grants::default();
+        g.reads = Some(ReadPlan::default());
+        let mut r = req(&ws, g);
+        r.run_dir = d.path().to_path_buf();
+        r.binary = "true".into();
+        // `true` ends at once with no events: what is looked at is the error it makes, not a result.
+        let out = CodexExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await;
+        assert!(out.is_err(), "{out:?}");
+    }
+
+    /// A real Codex sandbox, no model: what the profile built for a granted run lets a command read (macOS, with Codex installed).
+    #[test]
+    fn a_real_codex_sandbox_reads_the_runs_folders_and_not_a_file_beside_them() {
+        let Some(codex) = process::locate(Path::new("codex")).filter(|_| cfg!(target_os = "macos")) else { return };
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = t.path().join("ws");
+        let grant = t.path().join("grant");
+        let beside = t.path().join("beside");
+        for (d, text) in [(&ws, "in-workspace"), (&grant, "in-grant"), (&beside, "ungranted")] {
+            std::fs::create_dir_all(d).expect("mkdir");
+            std::fs::write(d.join("f.txt"), text).expect("write");
+        }
+        let mut g = Grants::default();
+        g.dirs.push((grant.clone(), PathAccess::Read));
+        g.reads = Some(ReadPlan::here(vec![]));
+        let a = build_args(&req(&ws, g), Path::new("s"), Path::new("l"));
+        let cfg: Vec<String> = a
+            .windows(2)
+            .filter(|w| w[0] == "-c" && (w[1].starts_with("default_permissions=") || w[1].starts_with("permissions.hangar.")))
+            .flat_map(|w| ["-c".to_string(), w[1].clone()])
+            .collect();
+        let read = |file: &Path| {
+            let out = std::process::Command::new(&codex)
+                .arg("sandbox")
+                .args(&cfg)
+                .args(["--", "cat"])
+                .arg(file)
+                .current_dir(&ws)
+                .output()
+                .expect("codex sandbox runs");
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string())
+        };
+        assert_eq!(read(&ws.join("f.txt")), (true, "in-workspace".into()));
+        assert_eq!(read(&grant.join("f.txt")), (true, "in-grant".into()));
+        assert!(!read(&beside.join("f.txt")).0, "a file beside the run's folders, in no grant, is refused");
     }
 }

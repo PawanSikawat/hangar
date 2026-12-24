@@ -172,6 +172,26 @@ str_enum! {
 }
 
 str_enum! {
+    /// What a run may read (#69, `reads:` in `hangar.yaml`, per home).
+    #[derive(Default)]
+    pub enum Reads {
+        /// Anything the denials do not name: the deny-list model every home had before #69.
+        #[default]
+        Open => "open",
+        /// Only the run's workspace, its grants, the knowledge packs it links, its automation folder and
+        /// what its tool needs to start: an allow-list, so the autopilot print covers all a run can see.
+        Granted => "granted",
+    }
+}
+
+impl Reads {
+    /// Whether this is the default (kept out of `hangar.yaml` and the print's settings hash).
+    pub fn is_open(&self) -> bool {
+        *self == Reads::Open
+    }
+}
+
+str_enum! {
     /// Who wrote a definition's description, as Hangar last saw it.
     pub enum DescSource {
         /// Hangar, with the default AI tool, from the file.

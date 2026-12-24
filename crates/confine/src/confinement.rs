@@ -446,6 +446,10 @@ pub struct Grants {
     pub tools_server: Option<crate::tools::ToolsServer>,
     /// Knowledge lookup (#15): the read-only server over the run's snapshot.
     pub knowledge_server: Option<crate::tools::ToolsServer>,
+    /// `reads: granted` (#69): the run reads only its workspace, `dirs`, these extras and the system paths its
+    /// programs need. `None` is `open`: every executor then sends what it sent before #69, byte for byte
+    /// (`open_pin`).
+    pub reads: Option<crate::reads::ReadPlan>,
 }
 
 impl Grants {

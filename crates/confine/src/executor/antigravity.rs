@@ -115,6 +115,9 @@ pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
     for r in super::codex::nested_read_only(g, workdir).into_iter().filter(|_| !no_tools) {
         deny.push(format!("write_file({})", hangar_core::paths::real(r).display()));
     }
+    if let (Some(plan), false) = (&g.reads, no_tools) {
+        granted_reads(plan, g, workdir, &mut allow, &mut deny);
+    }
     // A prefix may repeat another rule; one rule is enough.
     let mut seen = std::collections::BTreeSet::new();
     deny.retain(|r| seen.insert(r.clone()));
@@ -131,6 +134,26 @@ pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
         "toolPermission": "proceed-in-sandbox",
         "allowNonWorkspaceAccess": false,
     })
+}
+
+/// `reads: granted` (#69). Antigravity's terminal sandbox refuses the owner's home by itself and opens what an
+/// allow rule names (checked 2026-12-18 and again 2026-12-24, 1.5.25), but it reads everything else, temp folders,
+/// `/Library` and other drives included, and a `read_file(/)` deny stopped nothing; and a deny beats an allow. So:
+/// an allow rule for each folder the run may read that is not already one, and an exact-path deny for every
+/// top-level region (and, inside a folder that holds something allowed, every entry) that is not the system's
+/// ([`crate::reads::regions`]). The owner's home is left to the tool when a grant is inside it: denying it would
+/// refuse the grant too. Not verified on Linux (2026-12-24): Verify safety's `reads-granted` line decides there.
+fn granted_reads(plan: &crate::reads::ReadPlan, g: &Grants, workdir: &Path, allow: &mut Vec<String>, deny: &mut Vec<String>) {
+    use hangar_core::paths::real;
+    let granted = plan.granted(workdir, g.dirs.iter().map(|(p, _)| p.clone()));
+    let named: Vec<PathBuf> = g.dirs.iter().map(|(p, _)| real(p)).chain([real(workdir)]).collect();
+    for p in granted.iter().filter(|p| !named.contains(p)) {
+        allow.push(format!("read_file({})", p.display()));
+    }
+    let keep: Vec<PathBuf> = plan.system.iter().chain(&granted).cloned().collect();
+    let home = std::env::var_os("HOME").map(|h| real(Path::new(&h)));
+    let skip: Vec<PathBuf> = home.into_iter().filter(|h| granted.iter().any(|p| p.starts_with(h))).collect();
+    deny.extend(crate::reads::regions_here(&keep, &skip).iter().map(|r| format!("read_file({})", r.display())));
 }
 
 /// The prompt as `agy` reads it on stdin (`--input-format stream-json`): one
@@ -755,5 +778,76 @@ mod tests {
         assert!(matches!(&e, ExecError::LinkedOut { names, .. } if names.len() == 1), "{e:?}");
         assert!(e.to_string().starts_with("Antigravity was not started") && e.to_string().contains("linked.txt"), "{e}");
         assert_eq!(std::fs::read_to_string(&out).expect("r"), "owner's");
+    }
+}
+
+#[cfg(test)]
+mod granted_tests {
+    use super::*;
+    use crate::reads::ReadPlan;
+    use hangar_core::enums::PathAccess;
+
+    fn w() -> &'static Path {
+        Path::new("/runs/r/workspace")
+    }
+
+    /// #69: an allow rule for each folder the run may read that is not a grant already, an exact-path deny for every
+    /// region that holds nothing it may read, and no deny over a folder that holds a grant.
+    #[test]
+    fn under_granted_each_extra_folder_is_allowed_and_each_other_region_denied() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let real = |p: &Path| hangar_core::paths::real(p);
+        let (ws, refd, auto, beside) = (t.path().join("ws"), t.path().join("ref"), t.path().join("auto"), t.path().join("beside"));
+        for d in [&ws, &refd, &auto, &beside] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let mut g = Grants::default();
+        g.dirs.push((refd.clone(), PathAccess::Read));
+        g.reads = Some(ReadPlan { extra: vec![auto.clone()], system: vec!["/usr".into()] });
+        let s = settings_json(&g, &ws, false);
+        let list = |k: &str| -> Vec<String> { serde_json::from_value(s["permissions"][k].clone()).expect("list") };
+        let (allow, deny) = (list("allow"), list("deny"));
+        assert_eq!(allow, [format!("read_file({})", refd.display()), format!("read_file({})", real(&auto).display())]);
+        assert!(deny.contains(&format!("read_file({})", real(&beside).display())), "a folder beside the run's, in no grant: {deny:?}");
+        for held in [&ws, &refd, &auto, &real(t.path())] {
+            assert!(!deny.contains(&format!("read_file({})", real(held).display())), "{} is the run's or holds it", held.display());
+        }
+        assert!(!deny.contains(&"read_file(/usr)".to_string()), "a system path is never denied");
+        assert!(deny.iter().any(|r| r == "mcp(*)"), "the fixed denials stay");
+    }
+
+    #[test]
+    fn without_a_plan_and_for_a_call_with_no_tools_no_region_is_denied() {
+        let mut g = Grants::default();
+        g.dirs.push(("/ref".into(), PathAccess::Read));
+        let plain = settings_json(&g, w(), false);
+        g.reads = Some(ReadPlan { extra: vec!["/auto".into()], system: vec![] });
+        assert_eq!(settings_json(&g, w(), true)["permissions"]["allow"], json!([]), "a call with no tools reads nothing, plan or not");
+        let none: Vec<String> = serde_json::from_value(settings_json(&g, w(), true)["permissions"]["deny"].clone()).expect("list");
+        assert_eq!(none.iter().filter(|r| r.starts_with("read_file(") && *r != "read_file(*)").count(), 0, "{none:?}");
+        g.reads = None;
+        assert_eq!(settings_json(&g, w(), false), plain);
+    }
+
+    #[test]
+    fn the_owners_home_is_left_to_the_tool_when_a_grant_is_inside_it_and_denied_when_none_is() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = t.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        let mut g = Grants::default();
+        g.reads = Some(ReadPlan::default());
+        let deny = |g: &Grants| -> Vec<String> {
+            serde_json::from_value(settings_json(g, &ws, false)["permissions"]["deny"].clone()).expect("list")
+        };
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from).filter(|h| h.is_dir()) else { return };
+        let home = hangar_core::paths::real(&home);
+        // Denied itself, or inside a region that is (`/Users`, `/home`): a deny covers everything below it.
+        let covered =
+            |deny: &[String]| deny.iter().filter_map(|r| r.strip_prefix("read_file(")?.strip_suffix(')')).any(|d| home.starts_with(d));
+        // The workspace is a temp folder, not in the home: the home is denied like any other region.
+        assert!(covered(&deny(&g)), "the home, when no grant is inside it: {:?}", deny(&g));
+        // A grant inside the home keeps it, and what holds it, from being denied (a deny beats the allow rule).
+        g.dirs.push((home.clone(), PathAccess::Read));
+        assert!(!covered(&deny(&g)), "{:?}", deny(&g));
     }
 }
