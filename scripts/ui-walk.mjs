@@ -2016,6 +2016,8 @@ await step("agents-foreign-cpu", () => withForeignAgy(async () => {
 const agyState = (await api("GET", "/agents?fresh=true")).find((a) => a.id === "antigravity");
 if (agyState?.status === "ready") {
   await step("agents-unchecked", async () => {
+    // A version probe that timed out on a loaded machine is cached for two minutes: ask the tool again until it answers, then draw the page from that.
+    await expect(async () => { const a = (await api("GET", "/agents?fresh=true")).find((x) => x.id === "antigravity"); return a?.status === "ready" && a.unchecked?.length === 8; }, "Antigravity reads as ready, with the 8 checks it has not run", 60000);
     await go("#/agents");
     await expect(() => b.eval("document.body.textContent.includes('Verify safety has 8 checks this version has not run.')"), "the card names what it has not run");
     await b.eval("[...document.querySelectorAll('#view .card')].find((c) => c.textContent.includes('this version has not run')).scrollIntoView({ block: 'center' })");
