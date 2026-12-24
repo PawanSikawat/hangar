@@ -3,6 +3,7 @@ import { awayBanner, awayForm } from "../away.js";
 import { RUNS } from "../data.js";
 import { questionBlock } from "../question.js";
 import { todayBlock } from "../today.js";
+import { recapCard } from "../recap.js";
 
 const tile = (label, value, sub = "", tone = "") => html`<a class="tile" href="#"><small>${label}</small><b class="${tone}">${value}</b><span>${sub}</span></a>`;
 
@@ -119,7 +120,20 @@ function awayDialog({ critical = true, preset = "tomorrow", at = "", error = "",
 const cant = (what) => `couldn't read ${what}: database is locked`;
 const q = (n) => questionBlock(n.question, null, { compact: true });
 
-function overview({ calm = false, problems = 0, first = false, spend = "ok", today = TODAY(), banner = null, dlg = null } = {}) {
+// ---- The weekly recap (#79): what GET /recap says, in each state ----
+const FIG = (runs, sent_by_you, sent_on_own, closed, spend_usd, owner_secs) => ({ runs, sent_by_you, sent_on_own, closed, spend_usd, owner_secs });
+const RECAP = (o = {}) => ({
+  on: true, day: "monday", channel: "slack", channel_name: "Slack", channel_ready: true, send_time: "09:00", send_time_from: "the digest time", next_send: "Mon 28 Dec 09:00",
+  this_week: { from_when: "Mon 14 Dec", to_when: "Sun 20 Dec", figures: FIG(143, 21, 31, 6, 18.4, 5160), owner_words: "1 hour 26 minutes" },
+  last_week: { from_when: "Mon 7 Dec", to_when: "Sun 13 Dec", figures: FIG(131, 34, 12, 4, 21.15, 7920), owner_words: "2 hours 12 minutes" },
+  first_week: false, owner_time_note: null,
+  next: { suggestion: { id: "s-0194" }, headline: "Let Team note drafts from pr-digest send on their own", reason: "You approved 14 Team note drafts unchanged over 6 days.", effect_n: 14, effect_unit: "decisions" },
+  others: 2, ...o,
+});
+const LOG_PARTIAL = "The friction log was turned on after a week began, so your time for that week is left out: it would be only a part of it.";
+const LOG_OFF = "The friction log is off, so your own time on Hangar is not counted. Turn it on in Settings to see it here.";
+
+function overview({ calm = false, problems = 0, first = false, spend = "ok", today = TODAY(), banner = null, dlg = null, recap = null } = {}) {
   top(["Work", "Today"]);
   const { detail } = layout("canvas");
   const runs = first ? [] : calm ? RUNS.filter((r) => r.status === "succeeded" && r.closure === "closed") : RUNS.slice(0, 6);
@@ -128,6 +142,7 @@ function overview({ calm = false, problems = 0, first = false, spend = "ok", tod
     ${problems ? alert(`${problems} problems in your definitions.`, lnk("See them on the Health page", "#"), "warn") : ""}
     ${first ? alert("Welcome to Hangar.", html`Your home is <span class="mono">~/Hangar</span>. Add a folder under <span class="mono">automations/</span> with an <span class="mono">automation.yaml</span>, or run <span class="mono">hangar init</span> for two examples.`, "", btn("Open Settings", { cls: "sm", icon: "settings" })) : ""}
     ${todayBlock(today, { question: q })}
+    ${recapCard(recap)}
     <div class="tiles">
       ${tile("Waiting on you", calm || first ? 0 : 9, calm || first ? "nothing in the inbox" : "1 held · 3 drafts · 2 suggestions · 3 problems", calm || first ? "" : "bad")}
       ${tile("My action items", calm || first ? 0 : 5, calm || first ? "0 required · 0 overdue" : "3 required · 1 overdue", calm || first ? "" : "bad")}
@@ -163,6 +178,15 @@ view("overview", {
     "away-return-early": { label: "Back now: ended from the banner", covers: ["DELETE /away", "says you ended it"], tall: true, badges: { inbox: 9 }, render: () => overview({ today: RETURN({ away: { ...AWAY_BACK, over_when: "Wed 14:20", ended_early: true } }) }) },
     "away-return-quiet": { label: "Back, and nothing waits", covers: ["the quiet state still says it only when every source was read"], tall: true, badges: { inbox: 0 }, render: () => overview({ calm: true, today: RETURN({ now: { lines: [], more: 0, unreadable: [] }, quiet: "Nothing needs you. Next run: ci-watch at today 09:30.", next: { lines: NEXT.slice(0, 2), more: 0, unreadable: [] } }) }) },
     "away-return-long": { label: "Back from a long absence: counts by kind, then what waits", covers: ["more than 20 lines is a summary", "a capped query says at least"], tall: true, badges: { inbox: 9 }, render: () => overview({ today: RETURN({ since_when: "Mon 14 Dec", news: { lines: [], counts, capped: counts.filter((c) => c.at_least), total: 186, unreadable: [] } }) }) },
+    recap: { label: "The weekly recap: last week and the week before, and the one change that could need you less (#79)", covers: ["GET /recap", "figures counted from Hangar's own records", "the largest measured count: decisions, then runs", "Accept… goes through the suggestion's own flow"], tall: true, render: () => overview({ recap: RECAP() }) },
+    "recap-first-week": { label: "The first week: nothing from the week before to compare with (#79)", covers: ["first_week: no run before the recap's week", "the week before is a dash, not zeros"], tall: true, render: () => overview({ recap: RECAP({ first_week: true, last_week: null }) }) },
+    "recap-log-off": { label: "The friction log is off: your time is left out, and the card says why (#79)", covers: ["friction_log: off", "owner_secs is none, never zero", "every other figure stays"], tall: true, render: () => overview({ recap: RECAP({ owner_time_note: LOG_OFF, this_week: { ...RECAP().this_week, owner_words: null, figures: { ...RECAP().this_week.figures, owner_secs: null } }, last_week: { ...RECAP().last_week, owner_words: null, figures: { ...RECAP().last_week.figures, owner_secs: null } } }) }) },
+    "recap-partial-log": { label: "The log was turned on during the week: that week's time is left out, not shown as a part (#79)", covers: ["the audit entry says when it was turned on", "only the weeks it covers all of keep their time"], tall: true, render: () => overview({ recap: RECAP({ owner_time_note: LOG_PARTIAL, last_week: { ...RECAP().last_week, owner_words: null, figures: { ...RECAP().last_week.figures, owner_secs: null } } }) }) },
+    "recap-at-least": { label: "The log is at its size cap: the week's time reads at least (#79)", covers: ["the oldest events were dropped"], tall: true, render: () => overview({ recap: RECAP({ this_week: { ...RECAP().this_week, owner_words: "at least 1 hour 26 minutes" } }) }) },
+    "recap-no-step": { label: "No suggestion has a measured count: no next step, and it says so (#79)", covers: ["no suggestion is invented", "other suggestions wait in the Inbox"], tall: true, render: () => overview({ recap: RECAP({ next: null, others: 1 }) }) },
+    "recap-card-only": { label: "A day picked, no channel: the card only, and where to pick one (#79)", covers: ["channel: none", "nothing is sent"], tall: true, render: () => overview({ recap: RECAP({ channel: null, channel_name: null, next_send: null }) }) },
+    "recap-channel-gone": { label: "The picked channel is no longer set up: the card says nothing is sent (#79)", covers: ["channel_ready: false", "the choice is kept, never cleared by itself"], tall: true, render: () => overview({ recap: RECAP({ channel_ready: false, next_send: null }) }) },
+    "recap-hostile": { label: "Text from a definition or a note that looks like markup is shown as text (#79)", covers: ["escaped by html``", "never reaches a channel"], tall: true, render: () => overview({ recap: RECAP({ owner_time_note: "<b>x</b> <img src=x onerror=alert(1)>", channel_name: "<i>Slack</i>", next: { ...RECAP().next, headline: "Let <img src=x onerror=alert(1)> drafts from <b>pr-digest</b> send on their own", reason: "You approved 14 <script>alert(1)</script> drafts unchanged over 6 days." } }) }) },
     problems: { label: "Definition problems", covers: ["problems alert"], render: () => overview({ problems: 2 }) },
     "spend-near": { label: "Spend at 80% of the home's cap", covers: ["GET /costs", "notified once"], tall: true, render: () => overview({ spend: "near" }) },
     "spend-reached": { label: "The home's budget is reached", covers: ["what waits and what still runs", "where to raise it"], tall: true, render: () => overview({ spend: "reached" }) },

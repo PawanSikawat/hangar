@@ -5,6 +5,7 @@
 import { desktopWords, sentWord } from "../desktop.js";
 import { view, layout, top, html, head, card, tbl, tabs, empty, lnk, btn, pill, alert, field, input, check, toggle, select, dialog, dialogActions, toasts, skelDetail, checkPill, diff } from "../mock.js";
 import { questionBlock } from "../question.js";
+import { recapSettings, recapFallback } from "../recap.js";
 
 // #51: the desktop target is named by the platform the server runs on (`os` in GET /api/meta).
 let W = desktopWords("macos");
@@ -219,6 +220,23 @@ function desktopPreview({ long = false } = {}) {
   dialog("Approve from notifications", body, html`${btn("Close", { kind: "quiet" })}`, { icon: "bell", wide: true });
 }
 
+// #79: the weekly recap's day and channel, and the message a channel gets. `r` is what GET /recap says.
+const RECAP_THIS = { from_when: "Mon 14 Dec", to_when: "Sun 20 Dec", figures: { runs: 143, sent_by_you: 21, sent_on_own: 31, closed: 6, spend_usd: 18.4, owner_secs: 5160 }, owner_words: "1 hour 26 minutes" };
+const RECAP_MSG = "Hangar's weekly recap: 143 runs, 21 drafts sent by you, 31 drafts sent on their own, 6 cases closed. A change that could need you less is suggested. Open: http://127.0.0.1:7878/#/today";
+const RECAP_SET = (o = {}) => ({ on: true, day: "monday", channel: "slack", channel_name: "Slack", channel_ready: true, send_time: "09:00", send_time_from: "the digest time", next_send: "Mon 28 Dec 09:00", message: RECAP_MSG, message_title: "Hangar: your weekly recap", this_week: RECAP_THIS, last_week: null, first_week: false, owner_time_note: null, next: { suggestion: { id: "s-0194" } }, others: 0, ...o });
+const RECAP_TARGETS = [["macos", "This Mac"], ["slack", "Slack"], ["telegram", "Telegram"]];
+/** The page as the real one orders it: what interrupts you, the recap, quiet hours, then the channels. */
+function recapPage(r, { fallback = false } = {}) {
+  top(["Govern", "Alerts"]);
+  const { detail } = layout("canvas");
+  detail(html`
+    ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], `Everything Hangar tells you, and where it goes. What leaves ${W.lower} names the automation, what happened and a link back here; never a run's title, text or errors.`)}
+    ${urgencyCard({ held: 4 })}
+    ${fallback ? recapFallback(RECAP_TARGETS) : recapSettings(r, RECAP_TARGETS)}
+    ${quietCard({ held: 3 })}
+    ${channels({ daily: true })}`);
+}
+
 view("alerts", {
   label: "Alerts", icon: "bell", summary: "Every alert Hangar raised, and the channels it goes to.", shape: "canvas",
   states: {
@@ -234,6 +252,12 @@ view("alerts", {
     "rhythm-off": { label: "The friction log is off: nothing is suggested, and the page says why (#76)", covers: ["log_on: false", "no evidence, no suggestion"], render: () => rhythmPage("off") },
     "rhythm-stop": { label: "Three digest times turned down: Stop suggesting (#76)", covers: ["alerts.digest in the Stop streak", "analyse: skip in hangar.yaml"], render: () => rhythmPage("stop") },
     "rhythm-none": { label: "Your times fit what is set: nothing to suggest (#76)", covers: ["status: nothing to offer"], render: () => rhythmPage("none") },
+    "recap-off": { label: "The weekly recap is off until you pick a day (#79)", covers: ["PUT /alerts/recap", "off by default", "channel is disabled until a day is picked"], render: () => recapPage(RECAP_SET({ on: false, day: null, channel: null, channel_name: null, next_send: null, message: null, this_week: null, next: null })) },
+    "recap-settings": { label: "A day and a channel picked: the example message, counts and a link only (#79)", covers: ["PUT /alerts/recap", "never a title, a name or a draft's text", "after quiet hours and away mode", "the first message is next Monday, never at once", "which time it goes at, and whose it is"], render: () => recapPage(RECAP_SET()) },
+    "recap-settings-mac": { label: "To this Mac: the same words in a notification, with its title (#79)", covers: ["target macos", "this Mac's own quiet hours and its mute"], render: () => recapPage(RECAP_SET({ channel: "macos", channel_name: "This Mac" })) },
+    "recap-settings-gone": { label: "The picked channel is no longer set up: kept as a disabled choice, with a warning (#79)", covers: ["channel_ready: false", "changing the day never clears it silently"], render: () => recapPage(RECAP_SET({ channel: "teams", channel_name: "Teams", channel_ready: false, next_send: null })) },
+    "recap-settings-own-time": { label: "No digest set: it goes at the channel's own daily time, and says whose time that is (#79)", covers: ["send_time_from: the target's daily summary time"], render: () => recapPage(RECAP_SET({ send_time: "07:30", send_time_from: "Slack's daily summary time", next_send: "Mon 28 Dec 07:30" })) },
+    "recap-unreadable": { label: "The recap could not be read: a day and channel to pick, and Off is still there (#79)", covers: ["GET /recap failed", "the page is not lost"], render: () => recapPage(null, { fallback: true }) },
     default: { label: "History and channels", covers: ["GET /alerts", "typed alerts", "per-channel status"], render: () => page() },
     "filter-held": { label: "Filtered by kind", covers: ["?kind=held"], render: () => page({ kind: "held" }) },
     "setup-slack": { label: "Set up Slack: the webhook, its kinds, what it will see", covers: ["POST /alerts/channels/slack", "secret masked", "learning off by default"], render: () => { page({ slack: false }); setup("slack"); } },

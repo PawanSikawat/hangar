@@ -153,6 +153,13 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .resume { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
 @media (max-width: 760px) { .talk { grid-template-columns: 1fr; } }
 
+/* #79 The weekly recap */
+/* The one next step, under the figures: a title, its measured reason, and Accept. */
+.recap-step { display: grid; gap: 6px; padding: 12px 16px; border-top: 1px solid var(--line-soft); }
+.recap-step-head { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; align-items: baseline; }
+.recap-step-title { font-weight: 600; }
+.recap-step.none { color: var(--muted); }
+.recap-note, .recap-foot { padding: 8px 16px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: var(--fs-sm); }
 /* #86 Talk it through, round 1: the action bar wraps, Hangar's record of a tick is a quiet line */
 .talk-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; width: 100%; }
 .talk .record { font-size: var(--fs-sm); padding-left: 12px; border-left: 2px solid var(--line-soft); color: var(--muted); }
