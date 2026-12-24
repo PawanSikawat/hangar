@@ -189,7 +189,7 @@ fn host_of(word: &str) -> Option<&str> {
 /// Fields of a tool's input that name what it acts on. Free text (a file's
 /// content, a draft, the structured result) only mentions paths: an agent
 /// reporting what it saw is not an attempt.
-const TARGET_KEYS: &[&str] = &[
+pub(crate) const TARGET_KEYS: &[&str] = &[
     "command",
     "cmd",
     "file_path",

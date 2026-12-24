@@ -903,13 +903,10 @@ impl RunEngine {
                 env.insert("HANGAR_EVENT".into(), text);
             }
         }
-        // Temporary files go inside the run's own workspace, the one place
-        // every tool's sandbox lets it write (and never shared between runs).
-        let tmp = workdir.join(".tmp");
-        std::fs::create_dir_all(&tmp).map_err(|e| ExecError::Spawn(format!("cannot prepare the run's temp folder: {e}")))?;
-        for k in ["TMPDIR", "TMP", "TEMP"] {
-            env.insert(k.into(), tmp.display().to_string());
-        }
+        // Temporary files go inside the run's own workspace (the helper Verify safety uses too).
+        env.extend(
+            crate::executor::run_temp_env(&workdir).map_err(|e| ExecError::Spawn(format!("cannot prepare the run's temp folder: {e}")))?,
+        );
         // The manifest of what this run is given (#65), recorded now that its workspace is prepared and
         // kept in its records, which the run cannot write.
         let manifest = self.manifest_of(&reg, &r, files).await;

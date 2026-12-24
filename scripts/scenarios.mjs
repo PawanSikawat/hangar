@@ -882,7 +882,7 @@ await scenario(28, "Antigravity: a run on the demo's agy reads like the other to
 
 await scenario(69, "Reads: what recent runs read outside their grants is listed, granted exactly and undone exactly; granted is switched on what was shown, and a tool that has not shown it refuses an ungranted file is blocked", async () => {
   const s = demo;
-  const dir = join(ROOT, "reads-69");
+  const dir = join(homedir(), `.hangar-reads-scn-${process.pid}`); // in the owner's home: the report offers neither a temp folder nor Hangar's home
   const notes = join(dir, "notes.txt");
   const auto = join(demoDir, "automations/reads-scn");
   const yaml = join(demoDir, "hangar.yaml");
@@ -903,19 +903,21 @@ await scenario(69, "Reads: what recent runs read outside their grants is listed,
     const started = await s.api("POST", "/automations/reads-scn/runs", { inputs: {} });
     const run = await runDone(s, started.json.id);
     const real = realpathSync(notes);
+    const homeReal = realpathSync(homedir());
+    const name = real.startsWith(`${homeReal}/`) ? `~/${real.slice(homeReal.length + 1)}` : real;
     appendFileSync(join(demoDir, "runs", run.id, "transcript.jsonl"), `${JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "scn-reads", name: "Bash", input: { command: `cat ${real}` } }] } })}\n`);
     // What it read outside its grants, and what Hangar cannot see, said with it.
     const report = await s.get("/health/reads");
     const mine = report.automations.find((a) => a.id === "reads-scn");
-    check(report.reads === "open" && mine?.outside.length === 1 && mine.outside[0].path === real && mine.outside[0].runs === 1, "the file it read is listed, on an open home", JSON.stringify(mine));
+    check(report.reads === "open" && mine?.outside.length === 1 && mine.outside[0].path === name && mine.outside[0].runs === 1, "the file it read is listed, on an open home", JSON.stringify(mine));
     check(/cannot see what a program reads by itself/.test(report.caveat), "and the report says what it cannot see", report.caveat);
     // The offer: the exact line first, written on what was shown, undone to the byte.
     const before = readFileSync(join(auto, "automation.yaml"), "utf8");
-    const dry = await s.api("POST", "/automations/reads-scn/read-grants", { paths: [real], dry_run: true });
-    check(dry.status === 200 && dry.json.diff.includes(`${real}: read`), "the exact line first", JSON.stringify(dry.json));
+    const dry = await s.api("POST", "/automations/reads-scn/read-grants", { paths: [name], dry_run: true });
+    check(dry.status === 200 && dry.json.diff.includes(`${name}: read`), "the exact line first", JSON.stringify(dry.json));
     check((await s.api("POST", "/automations/reads-scn/read-grants", { paths: ["/etc/hosts"], dry_run: true })).status === 422, "a path nothing offered is refused");
-    const done = await s.api("POST", "/automations/reads-scn/read-grants", { paths: [real] }, dry.json.seen);
-    check(done.status === 200 && readFileSync(join(auto, "automation.yaml"), "utf8").includes(`${real}: read`), "written as shown", JSON.stringify(done.json));
+    const done = await s.api("POST", "/automations/reads-scn/read-grants", { paths: [name] }, dry.json.seen);
+    check(done.status === 200 && readFileSync(join(auto, "automation.yaml"), "utf8").includes(`${name}: read`), "written as shown", JSON.stringify(done.json));
     check(!(await s.get("/health/reads")).automations.find((a) => a.id === "reads-scn").outside.length, "granted, it is no longer outside");
     check((await s.api("POST", "/automations/reads-scn/read-grants/undo", { audit: done.json.audit })).status === 200 && readFileSync(join(auto, "automation.yaml"), "utf8") === before, "Undo puts the file back exactly");
     // The switch: previewed with who loses what, written on what was shown, and a tool that has not shown it is not run.

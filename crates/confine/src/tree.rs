@@ -243,6 +243,20 @@ impl Dir {
         Ok(File::from(fd))
     }
 
+    /// The folder `name` in this one, made with mode 0700 when it is missing and set to 0700 through the open
+    /// handle, never through a name: a link (or a file) there is refused, and a name swapped for a link after the
+    /// open changes nothing (`fchmod` is on the folder that was opened) (#69 review CF5).
+    pub fn sub_private(&self, name: &OsStr) -> io::Result<Dir> {
+        plain(name)?;
+        match rustix::fs::mkdirat(&self.fd, name, Mode::RWXU) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(io_err(e)),
+        }
+        let sub = self.sub(name)?;
+        rustix::fs::fchmod(&sub.fd, Mode::RWXU).map_err(io_err)?;
+        Ok(sub)
+    }
+
     /// Open the regular file `name` for reading. A link, pipe or device is refused, and opening
     /// never waits on one.
     pub fn open_file(&self, name: &OsStr) -> io::Result<File> {
@@ -285,6 +299,30 @@ impl Dir {
 
 #[cfg(test)]
 mod tests {
+    /// CF5: a private folder is made and kept 0700 through its handle; a link or a file in its place is refused,
+    /// and nothing behind the link is touched.
+    #[test]
+    fn a_private_sub_folder_is_made_through_the_handle_and_a_link_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().expect("tempdir");
+        let root = Dir::open_root(t.path()).expect("open");
+        let made = root.sub_private(OsStr::new("p")).expect("made");
+        assert_eq!(std::fs::metadata(t.path().join("p")).expect("meta").permissions().mode() & 0o777, 0o700);
+        std::fs::set_permissions(t.path().join("p"), std::fs::Permissions::from_mode(0o755)).expect("widen");
+        root.sub_private(OsStr::new("p")).expect("again");
+        assert_eq!(std::fs::metadata(t.path().join("p")).expect("meta").permissions().mode() & 0o777, 0o700, "set back");
+        drop(made);
+        let target = t.path().join("elsewhere");
+        std::fs::create_dir(&target).expect("mkdir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::os::unix::fs::symlink(&target, t.path().join("l")).expect("link");
+        assert!(root.sub_private(OsStr::new("l")).is_err(), "a link is refused");
+        assert_eq!(std::fs::metadata(&target).expect("meta").permissions().mode() & 0o777, 0o755, "untouched");
+        std::fs::write(t.path().join("f"), "x").expect("w");
+        assert!(root.sub_private(OsStr::new("f")).is_err());
+        assert!(root.sub_private(OsStr::new("a/b")).is_err(), "one plain name");
+    }
+
     use super::*;
     use std::os::unix::fs::symlink;
 

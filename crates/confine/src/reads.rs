@@ -114,7 +114,6 @@ pub const LINUX: &[&str] = &[
     "/dev/stdin",
     "/dev/stdout",
     "/dev/stderr",
-    "/dev/pts",
     "/nix",
     "/run/systemd/resolve",
 ];
@@ -155,13 +154,13 @@ impl ReadPlan {
         out
     }
 
-    /// Refuse a run whose readable paths cannot be matched literally (C7): a glob character in a granted folder,
-    /// the workspace or a program's folder changes what Claude Code's `Read(...)` rule and Codex's profile key
-    /// match, and neither was verified to escape it. Fails closed, naming the path.
+    /// Refuse a run whose readable paths cannot be matched literally (C7, CF3): see [`unmatchable`]. Fails closed,
+    /// naming the path and why.
     pub fn validate(&self, workdir: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Result<(), String> {
-        match first_glob(&self.granted(workdir, dirs)) {
-            Some(p) => Err(format!(
-                "`{p}` has a wildcard character (one of * ? [ ] {{ }}) in its name, which `reads: granted` cannot match literally for every AI tool; rename the folder, or set `reads: open`"
+        match self.granted(workdir, dirs).iter().find_map(|p| unmatchable(p).map(|why| (p, why))) {
+            Some((p, why)) => Err(format!(
+                "`{}` has {why} in its name, which `reads: granted` cannot match literally for every AI tool; rename the folder, or set `reads: open`",
+                p.display()
             )),
             None => Ok(()),
         }
@@ -193,6 +192,12 @@ pub fn program_dir_ok(dir: &Path, home: &Path) -> bool {
 /// The folder an AI tool's own binary is in, to be made readable for it (C5), or why it cannot be: the same rule
 /// as a `PATH` folder, so a binary at the top of the home folder or of `/` never opens either.
 pub fn binary_dir(program: &Path, home: &Path) -> Result<PathBuf, String> {
+    // Without a home folder to compare with the rule means nothing: refuse (review M5).
+    if home.as_os_str().is_empty() || !home.is_dir() {
+        return Err(
+            "HOME is not set to a folder, so Hangar cannot tell whether the tool's own folder holds it; set HOME, or `reads: open`".into(),
+        );
+    }
     let real = hangar_core::paths::real(program);
     let dir = real.parent().ok_or_else(|| format!("{} has no folder", real.display()))?;
     if program_dir_ok(dir, home) {
@@ -211,6 +216,30 @@ pub const GLOB_CHARS: &[char] = &['*', '?', '[', ']', '{', '}'];
 /// The first path with a glob character in it, as text.
 pub fn first_glob(paths: &[PathBuf]) -> Option<String> {
     paths.iter().map(|p| p.display().to_string()).find(|t| t.contains(GLOB_CHARS))
+}
+
+/// Why a path cannot be allowed for reading under `reads: granted`, or `None` when it can: a wildcard, a backslash
+/// (unreadable through Claude Code's and Codex's rules), a control character, or whitespace at either end of any of
+/// its names (Claude Code trims `Read(//x/dir )` to `/x/dir`, so the file tool read a sibling folder; checked
+/// 2026-12-24 on 2.1.332, review CF3). Fails closed with the reason in a phrase.
+pub fn unmatchable(path: &Path) -> Option<&'static str> {
+    let text = path.display().to_string();
+    if text.contains(GLOB_CHARS) {
+        return Some("a wildcard character (one of * ? [ ] { })");
+    }
+    if text.contains('\\') {
+        return Some("a backslash");
+    }
+    if text.chars().any(char::is_control) {
+        return Some("a control character");
+    }
+    if path.components().any(|c| {
+        let n = c.as_os_str().to_string_lossy();
+        n != n.trim()
+    }) {
+        return Some("a name that starts or ends with a space");
+    }
+    None
 }
 
 /// The folders on `path_var` a run's programs are found in: absolute, existing, real, [`program_dir_ok`], and with
@@ -524,5 +553,36 @@ mod tests {
         let path = std::env::join_paths([odd.as_path(), fine.as_path()]).expect("joined");
         let got = tool_dirs(path.to_str().expect("utf8"), Path::new("/nowhere-home"));
         assert_eq!(got, [hangar_core::paths::real(&fine)]);
+    }
+
+    /// CF3: a name that starts or ends with a space (Claude Code trims it, and the file tool read a sibling), a
+    /// backslash and a control character refuse like a wildcard.
+    #[test]
+    fn whitespace_backslashes_and_control_characters_in_a_granted_path_refuse_the_run() {
+        for (path, why) in [
+            ("/x/dir ", "starts or ends with a space"),
+            ("/x/ dir", "starts or ends with a space"),
+            ("/x/a\\b", "backslash"),
+            ("/x/a\nb", "control character"),
+            ("/x/a\tb", "control character"),
+            ("/x/a*b", "wildcard"),
+        ] {
+            let err = ReadPlan { extra: vec![p(path)], system: vec![] }.validate(Path::new("/w"), []).expect_err(path);
+            assert!(err.contains(why), "{path:?}: {err}");
+        }
+        // A space inside a name is fine.
+        assert!(ReadPlan { extra: vec![p("/x/my dir/sub folder")], system: vec![] }.validate(Path::new("/w"), []).is_ok());
+        assert!(ReadPlan { extra: vec![], system: vec![] }.validate(Path::new("/w "), []).is_err(), "the workspace too");
+    }
+
+    /// M5: with no home folder to compare against, the tool's own folder is refused.
+    #[test]
+    fn a_missing_home_refuses_the_tools_own_folder() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let tool = t.path().join("codex");
+        std::fs::write(&tool, "x").expect("w");
+        let err = binary_dir(&tool, Path::new("")).expect_err("no home");
+        assert!(err.contains("HOME"), "{err}");
+        assert!(binary_dir(&tool, &t.path().join("not-a-folder")).is_err());
     }
 }

@@ -14,7 +14,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2184,7 +2184,7 @@ await step("settings-default", async () => {
 });
 // What a run may read (#69). Seeds its own automation, run and file; leaves nothing behind, and never leaves the home on granted.
 await step("health-reads", async () => {
-  const dir = join(dirname(home), "reads-walk");
+  const dir = join(homedir(), `.hangar-reads-walk-${process.pid}`); // in the owner's home: the report offers neither a temp folder nor Hangar's home
   const notes = join(dir, "notes.txt");
   const auto = join(home, "automations/reads-walk");
   const hangarYaml = readFileSync(join(home, "hangar.yaml"), "utf8");
@@ -2200,19 +2200,21 @@ await step("health-reads", async () => {
     for (let i = 0; i < 150 && !ended; i++) { ended = !["queued", "running"].includes((await api("GET", `/runs/${started.id}`)).status); if (!ended) await sleep(200); }
     if (!ended) throw new Error("the run for the reads step did not end within 30 s");
     const real = realpathSync(notes);
+    const homeReal = realpathSync(homedir());
+    const name = real.startsWith(`${homeReal}/`) ? `~/${real.slice(homeReal.length + 1)}` : real;
     appendFileSync(join(home, "runs", started.id, "transcript.jsonl"), `${JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "walk-reads", name: "Bash", input: { command: `cat ${real}` } }] } })}\n`);
     await go("#/health");
     await expect(() => b.eval("!!document.querySelector('[data-read-grants=\"reads-walk\"]')"), "the offer for the automation that read outside its grants");
-    await expect(() => b.eval(`document.getElementById('reads-card').textContent.includes(${JSON.stringify(real)}) && document.getElementById('reads-card').textContent.includes('open')`), "the path it read, on an open home");
+    await expect(() => b.eval(`document.getElementById('reads-card').textContent.includes(${JSON.stringify(name)}) && document.getElementById('reads-card').textContent.includes('open')`), "the path it read, on an open home");
     await shoot("health-reads");
     // The exact lines first; confirming writes them; Undo takes them out again.
     await b.click('[data-read-grants="reads-walk"]');
     await b.until("document.querySelector('.dialog')?.textContent.includes('Add these read grants to reads-walk')");
-    await expect(() => b.eval(`document.querySelector('.dialog').textContent.includes(${JSON.stringify(`${real}: read`)})`), "the exact line");
+    await expect(() => b.eval(`document.querySelector('.dialog').textContent.includes(${JSON.stringify(`${name}: read`)})`), "the exact line");
     await shoot("health-reads-offer");
     await b.eval("document.querySelectorAll('.toast').forEach((t) => t.setAttribute('data-walk-old', '1')); true");
     await b.click('.dialog [data-act="yes"]');
-    await expect(async () => readFileSync(join(auto, "automation.yaml"), "utf8").includes(`${real}: read`), "the line is written");
+    await expect(async () => readFileSync(join(auto, "automation.yaml"), "utf8").includes(`${name}: read`), "the line is written");
     await expect(() => b.eval("[...document.querySelectorAll('.toast:not([data-walk-old]) a')].some((a) => a.textContent === 'Undo')"), "the toast offers Undo");
     await shoot("health-reads-offer-done");
     // The Undo of this change's toast, found and clicked in one go, so an older toast's link is never the one pressed.

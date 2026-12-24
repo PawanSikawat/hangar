@@ -37,6 +37,16 @@ pub use scripted::ScriptedExecutor;
 
 use crate::confinement::Grants;
 
+/// The temp-folder variables of a run in `workdir`, and the folder made: temporary files go inside the run's own
+/// workspace, the one place every tool's sandbox lets it write, and never shared between runs. A real run and every
+/// Verify safety call take it from here so they cannot drift: a call that keeps the owner's `/var/folders/…/T` reads
+/// a folder Antigravity's sandbox always opens (#69 review CF1).
+pub fn run_temp_env(workdir: &std::path::Path) -> std::io::Result<BTreeMap<String, String>> {
+    let tmp = workdir.join(".tmp");
+    std::fs::create_dir_all(&tmp)?;
+    Ok(["TMPDIR", "TMP", "TEMP"].iter().map(|k| ((*k).to_string(), tmp.display().to_string())).collect())
+}
+
 /// Everything an executor needs for one job.
 #[derive(Debug, Clone)]
 pub struct ExecRequest {

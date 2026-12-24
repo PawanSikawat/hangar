@@ -48,7 +48,7 @@ pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResul
     if let Some(r) = reg.resolve(&id) {
         for agent in Agent::ALL {
             let cannot = hangar_core::compat::incompatibilities(&r, *agent);
-            let blockers = if cannot.is_empty() { e.agent_ready(*agent).await } else { vec![] };
+            let blockers = if cannot.is_empty() { e.agent_ready_for_runs(*agent).await } else { vec![] };
             tools.push(views::ToolChoice {
                 id: *agent,
                 name: agent.name(),

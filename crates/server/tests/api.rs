@@ -1671,10 +1671,19 @@ async fn knowledge_gaps_through_the_api() {
 async fn reads_granted_is_reported_offered_undone_and_switched_through_the_api() {
     let a = app();
     let r = a._home.path();
-    let outside = r.join("elsewhere");
+    // In the owner's home, not a temp folder or Hangar's home: the report offers neither.
+    let outside_root = tempfile::Builder::new()
+        .prefix(".hangar-reads-test-")
+        .tempdir_in(std::env::var_os("HOME").expect("HOME"))
+        .expect("a folder in the home");
+    let outside = outside_root.path().join("elsewhere");
     write(&outside, "notes.txt", "n");
-    let notes = hangar_core::paths::real(&outside.join("notes.txt")).display().to_string();
-    let call = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "1", "name": "Bash", "input": { "command": format!("cat {notes}") } }] } });
+    let notes_abs = hangar_core::paths::real(&outside.join("notes.txt")).display().to_string();
+    // As a grant names it: `~/…` under the owner's home.
+    let home_real = hangar_core::paths::real(std::path::Path::new(&std::env::var("HOME").expect("HOME")));
+    let notes = hangar_engine::reads::grant_name(std::path::Path::new(&notes_abs), &home_real);
+    let grant_name = notes.clone();
+    let call = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "1", "name": "Bash", "input": { "command": format!("cat {notes_abs}") } }] } });
     a.exec.push_transcript(vec![call.to_string()]);
     a.exec.push_json(json!({ "summary": "s", "findings": [] }));
     let (s, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
@@ -1689,7 +1698,7 @@ async fn reads_granted_is_reported_offered_undone_and_switched_through_the_api()
     let report = a.get("/api/health/reads").await;
     assert_eq!(report["reads"], "open");
     let vote = report["automations"].as_array().and_then(|l| l.iter().find(|x| x["id"] == "vote")).expect("vote").clone();
-    assert_eq!(vote["outside"][0]["path"], json!(notes), "{report}");
+    assert_eq!(vote["outside"][0]["path"], json!(grant_name), "{report}");
     // The offer: exact lines first, then written on what was shown, and Undo takes them out.
     let uri = "/api/automations/vote/read-grants";
     // `vote` writes `capabilities` in one line, which Hangar does not edit: it says what to add by hand.

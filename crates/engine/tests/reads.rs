@@ -28,6 +28,9 @@ const AUTO: &str = "name: Digest\nsteps:\n  - { title: Read the notes }\ncapabil
 
 struct H {
     home: tempfile::TempDir,
+    /// Where `outside` lives: in the owner's home folder, never in a temp folder or Hangar's home, which the report
+    /// does not offer (review EF6). Removed when the test ends.
+    _outside_root: tempfile::TempDir,
     /// A folder a run read that no grant names, with a file in it.
     outside: PathBuf,
     granted: PathBuf,
@@ -38,7 +41,11 @@ struct H {
 fn harness(settings: &str) -> H {
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
-    let outside = r.join("elsewhere");
+    let outside_root = tempfile::Builder::new()
+        .prefix(".hangar-reads-test-")
+        .tempdir_in(std::env::var_os("HOME").expect("HOME"))
+        .expect("a folder in the home");
+    let outside = outside_root.path().join("elsewhere");
     let granted = r.join("granted");
     for d in [&outside, &granted] {
         std::fs::create_dir_all(d).expect("mkdir");
@@ -56,7 +63,7 @@ fn harness(settings: &str) -> H {
         .build()
         .expect("engine");
     assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
-    H { home, outside, granted, e, exec }
+    H { home, _outside_root: outside_root, outside, granted, e, exec }
 }
 
 fn call(id: &str, name: &str, input: serde_json::Value) -> String {
@@ -80,6 +87,11 @@ async fn run(h: &H, lines: Vec<String>) -> String {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     r.id
+}
+
+/// A path as a grant names it: `~/…` under the owner's home folder.
+fn gname(p: &Path) -> String {
+    hangar_engine::reads::grant_name(&real(p), &real(Path::new(&std::env::var("HOME").expect("HOME"))))
 }
 
 fn real(p: &Path) -> PathBuf {
@@ -131,7 +143,8 @@ async fn the_report_lists_what_recent_runs_read_that_no_grant_covers() {
     assert_eq!(a.runs_looked_at, 2);
     let names: Vec<(&str, usize)> = a.outside.iter().map(|o| (o.path.as_str(), o.runs)).collect();
     // Named in two runs (the failed call does not count twice), once, and never what is granted or absent.
-    assert_eq!(names, [(real(&notes).to_str().expect("utf8"), 2), (real(&again).to_str().expect("utf8"), 1)].map(|(p, n)| (p, n)));
+    let (n1, n2) = (gname(&notes), gname(&again));
+    assert_eq!(names, [(n1.as_str(), 2), (n2.as_str(), 1)]);
     assert!(a.outside.iter().all(|o| !o.folder) && a.more == 0 && !report.caveat.is_empty());
 }
 
@@ -158,8 +171,9 @@ async fn a_failed_call_names_nothing_and_a_folder_swallows_the_files_in_it() {
 #[tokio::test]
 async fn the_offer_writes_exactly_the_lines_shown_and_undo_takes_exactly_them_out() {
     let h = harness("");
-    let notes = real(&h.outside.join("notes.txt")).display().to_string();
-    run(&h, vec![call("1", "Bash", json!({ "command": format!("cat {notes}") }))]).await;
+    let notes_abs = real(&h.outside.join("notes.txt")).display().to_string();
+    let notes = gname(&h.outside.join("notes.txt"));
+    run(&h, vec![call("1", "Bash", json!({ "command": format!("cat {notes_abs}") }))]).await;
     let file = h.home.path().join("automations/digest/automation.yaml");
     let before = std::fs::read_to_string(&file).expect("read");
     // A path nothing offered is refused, and so is an empty list.
@@ -254,6 +268,12 @@ async fn a_tool_that_has_not_shown_it_refuses_an_ungranted_file_is_blocked_on_gr
         let reg = e.registry();
         let r = reg.resolve("a").expect("loads");
         let pre = e.agent_preflight(&r, &r.executor).await;
+        // EF9: what the pages show as ready (the Run with picker, the default tool's row) is what a run does.
+        let shown = e.agent_ready_for_runs(Agent::Claude).await;
+        assert_eq!(shown.iter().any(|c| c.id == "agent:reads"), blocked, "{shown:?}");
+        let app = e.health_all().await.into_iter().find(|r| r.subject == "app").expect("the app's report");
+        let row = app.checks.iter().find(|c| c.label.starts_with("Default AI tool")).expect("the default tool's row");
+        assert_eq!(row.status == CheckStatus::Warn, blocked, "{row:?}");
         let reads = pre.iter().find(|c| c.id == "agent:reads");
         assert_eq!(reads.is_some(), blocked, "{pre:?}");
         if let Some(c) = reads {
@@ -296,7 +316,7 @@ async fn one_error_result_without_ids_does_not_hide_what_the_other_calls_read() 
     run(&h, vec![bare("Read", json!({ "path": notes })), result(false), bare("Read", json!({ "path": missing })), result(true)]).await;
     let a = h.e.reads_report().await.expect("report").automations.remove(0);
     assert_eq!(a.outside.len(), 1, "{a:?}");
-    assert_eq!(a.outside[0].path, notes);
+    assert_eq!(a.outside[0].path, gname(Path::new(&notes)));
 }
 
 /// U2: nothing too wide is offered after an `ls`, and nothing too wide can be granted by naming it.
@@ -325,4 +345,47 @@ async fn an_automation_with_no_runs_is_reported_as_unknown_and_the_switch_names_
     run(&h, vec![]).await;
     assert!(h.e.reads_switch_preview(Reads::Granted).await.expect("preview").no_runs.is_empty(), "once it has a run");
     assert!(h.e.reads_switch_preview(Reads::Open).await.expect("back").no_runs.is_empty(), "going back asks nothing");
+}
+
+/// CF1: every Verify safety call starts with the temp variables a real run has, pointing into its own workspace; a call
+/// that keeps the owner's temp folder reads one Antigravity's sandbox always opens, and the reads line failed on a stock
+/// Mac. (Written against the old `env: Default::default()`, where every request had an empty environment.)
+#[tokio::test]
+async fn every_verify_call_has_the_temp_environment_of_a_real_run() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let bin = common::tool_printing(&t.path().join("standin-tool"), "standin 1.0.0");
+    write(t.path(), "hangar.yaml", &format!("notifications: false\nclaude_binary: {}\n", bin.display()));
+    let exec = ScriptedExecutor::new();
+    let e = Engine::builder(t.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    let _ = e.verify_agent(Agent::Claude).await;
+    let requests = exec.requests();
+    assert!(requests.len() >= 5, "the probe makes many calls: {}", requests.len());
+    for r in &requests {
+        for k in ["TMPDIR", "TMP", "TEMP"] {
+            assert_eq!(
+                r.env.get(k).map(String::as_str),
+                Some(r.workdir.join(".tmp").to_str().expect("utf8")),
+                "{k} in {}",
+                r.workdir.display()
+            );
+        }
+    }
+}
+
+/// EF8: a run whose transcript is gone is counted apart, never as "no runs" or as one that read nothing.
+#[tokio::test]
+async fn a_run_whose_transcript_cannot_be_read_is_counted_apart() {
+    let h = harness("");
+    let id = run(&h, vec![]).await;
+    std::fs::remove_file(h.home.path().join("runs").join(&id).join("transcript.jsonl")).expect("removed");
+    let a = h.e.reads_report().await.expect("report").automations.remove(0);
+    assert_eq!((a.runs_looked_at, a.unreadable), (0, 1), "{a:?}");
+    run(&h, vec![]).await;
+    let a = h.e.reads_report().await.expect("report").automations.remove(0);
+    assert_eq!((a.runs_looked_at, a.unreadable), (1, 1), "{a:?}");
 }

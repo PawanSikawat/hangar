@@ -5,9 +5,11 @@
 //! - [`plan_for`] is the run's read plan: its automation folder, the knowledge packs it links and the
 //!   folders its programs are found in. `None` for a home on `open` and for a command automation.
 //! - [`reads_report`] says, per automation, which files and folders its recent runs' tool calls named that no
-//!   grant covers. **What it can see:** the paths a call's input or a shell command's text names (`Read`,
-//!   `Grep`, `cat ~/x`, `ls /srv/y`, `$HOME/z`), in the last runs' transcripts, that exist now and whose call did not
-//!   end in an error. **What it cannot:** what a program reads by itself (`git` reading `~/.gitconfig`, a script
+//!   grant covers. **What it can see** (`reads_scan`): the paths a read tool's fields and a shell command's
+//!   arguments name (`Read`, `view_file`, `list_dir`, `cat ~/x`, `ls /srv/y`, `$HOME/z`), in the last runs' transcripts,
+//!   that exist now, from every call except a read tool's that ended in an error (a failed *shell* command still
+//!   counts: it may have read several files before one failed), never what a command writes or is given as text.
+//!   **What it cannot:** what a program reads by itself (`git` reading `~/.gitconfig`, a script
 //!   reading its config), paths built at run time (`$X/y`, a glob, a path relative to a folder it `cd`ed into),
 //!   and anything a run never tried. A clean report is therefore never proof that switching is safe; it lists
 //!   what is known to break.
@@ -77,6 +79,8 @@ pub struct AutomationReads {
     pub name: String,
     /// AI-tool runs read, newest first.
     pub runs_looked_at: usize,
+    /// Recent runs whose transcript could not be read at all (gone, or not readable): not counted above, said apart.
+    pub unreadable: usize,
     /// What a grant would let them keep reading.
     pub outside: Vec<OutsideRead>,
     /// More than [`MAX_OFFERED`]: how many were left for the next look.
@@ -108,7 +112,7 @@ pub struct ReadsReport {
     pub caveat: &'static str,
 }
 
-pub const CAVEAT: &str = "Hangar sees the files and folders a run's calls named. It cannot see what a program reads by itself (git reading ~/.gitconfig, a script reading its config), a path built while it runs, or anything a run never tried. A clean list does not prove a switch is safe.";
+pub const CAVEAT: &str = "Hangar sees the files and folders a run's calls named. It cannot see what a program reads by itself (git reading ~/.gitconfig, a script reading its config), a path built while it runs (a variable, a glob, a folder it changed into), what a script, `eval` or `python -c` opens, or anything a run never tried. A clean list does not prove a switch is safe.";
 
 /// A path as a grant names it: `~/…` under the home folder, else as it is.
 pub fn grant_name(p: &Path, home: &Path) -> String {
@@ -123,13 +127,19 @@ pub fn grant_key(path: &str) -> String {
     if path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '~')) {
         path.to_string()
     } else {
-        // JSON escapes the control characters, but not the line breaks YAML also ends a line at (U+0085, U+2028,
-        // U+2029): an unescaped one would end the key's line inside the quotes (U10).
+        // JSON escapes the control characters below U+0020, but not the others YAML cannot hold raw or ends a line at
+        // (U+007F, U+0080 to U+009F including U+0085, U+2028, U+2029, U+FFFE, U+FFFF): written as \uXXXX (U10, EF10).
         serde_json::to_string(path)
             .unwrap_or_default()
-            .replace('\u{85}', "\\u0085")
-            .replace('\u{2028}', "\\u2028")
-            .replace('\u{2029}', "\\u2029")
+            .chars()
+            .map(|c| {
+                if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{FFFE}' | '\u{FFFF}') {
+                    format!("\\u{:04X}", c as u32)
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect()
     }
 }
 
@@ -176,6 +186,8 @@ pub struct Offer {
     root: PathBuf,
     cover: Covered,
     system: Vec<PathBuf>,
+    /// The temp roots: `/tmp`, `/var/folders`, this process's `temp_dir`.
+    temp: Vec<PathBuf>,
 }
 
 impl Offer {
@@ -192,16 +204,30 @@ impl Offer {
             denied: hangar_confine::confinement::denials(&root, &reg.settings, &r.automation.spec.capabilities.secrets, None),
             own: vec![root.join("runs"), root.join("live")],
         };
-        Self { home: real(home), root, cover, system }
+        let temp = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders"]
+            .iter()
+            .map(PathBuf::from)
+            .chain([real(&std::env::temp_dir())])
+            .collect();
+        Self { home: real(home), root, cover, system, temp }
     }
 
-    /// Whether `p` (real) is something to offer as a grant.
+    /// Whether `p` (real) is something to offer as a grant: never `/`, a top-level folder, the home or what holds it,
+    /// Hangar's home or **anything inside it** (its definitions, `connectors.yaml`, other automations' folders and
+    /// knowledge: what this automation is given is already covered, and the rest is not a read to grant from a
+    /// report; review EF6), a whole volume (`/Volumes/<drive>`), a keychain or credential folder, a temp root, a
+    /// system path or what holds one, or what holds a denial.
     pub fn offerable(&self, p: &Path) -> bool {
         use hangar_confine::confinement::DenyRead;
         let named = p.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count();
+        let volume = p.strip_prefix("/Volumes").is_ok_and(|rest| rest.components().count() <= 1);
         named >= 2
+            && !volume
             && !self.home.starts_with(p)
+            && !p.starts_with(&self.root)
             && !self.root.starts_with(p)
+            && !SENSITIVE.iter().any(|s| p.starts_with(s) || Path::new(s).starts_with(p))
+            && !self.temp.iter().any(|t| p.starts_with(t) || t.starts_with(p))
             && !self.system.iter().any(|s| s.starts_with(p))
             && !self.cover.denied.iter().any(|d| match d {
                 DenyRead::Path(x) => x.starts_with(p),
@@ -209,6 +235,17 @@ impl Offer {
             })
     }
 }
+
+/// Folders of credentials and system records no report should offer, however a run came to name them.
+const SENSITIVE: &[&str] = &[
+    "/Library/Keychains",
+    "/Library/Preferences",
+    "/private/var/db",
+    "/private/etc/ssh",
+    "/etc/ssh",
+    "/private/etc/sudoers.d",
+    "/etc/sudoers.d",
+];
 
 /// What the recent runs of one automation read outside what it may read. Pure over its inputs: each run is the set
 /// of paths its calls named as written ([`crate::reads_scan::candidate_paths`]), made real and checked to exist here.
@@ -254,6 +291,7 @@ pub fn outside_of(
         id: r.automation.id.clone(),
         name: r.automation.spec.name.clone(),
         runs_looked_at: runs.len(),
+        unreadable: 0,
         outside,
         more,
         stays_denied: denied.iter().map(|p| grant_name(p, home)).collect(),
@@ -280,9 +318,11 @@ fn scanned(path: &Path) -> Option<Scanned> {
             }
         }
     }
-    let mut text = String::new();
+    // The cap can cut a transcript in the middle of a character: decoded lossily, so such a run still counts (EF8).
+    let mut bytes = Vec::new();
     use std::io::Read as _;
-    std::fs::File::open(path).and_then(|f| f.take(MAX_TRANSCRIPT).read_to_string(&mut text)).ok()?;
+    std::fs::File::open(path).and_then(|f| f.take(MAX_TRANSCRIPT).read_to_end(&mut bytes)).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let found: Scanned = std::sync::Arc::new(crate::reads_scan::candidate_paths(&text, &home));
     if let Ok(mut c) = cache.lock() {
@@ -320,7 +360,9 @@ pub async fn automation_reads(
         let runs: Vec<Scanned> = files.iter().filter_map(|f| scanned(f)).collect();
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let path = std::env::var("PATH").unwrap_or_default();
-        Some(outside_of(&reg, &r, &runs, &home, &path, &Path::exists))
+        let mut report = outside_of(&reg, &r, &runs, &home, &path, &Path::exists);
+        report.unreadable = files.len() - runs.len();
+        Some(report)
     })
     .await
     .map_err(|e| EngineError::Io(format!("the read report could not be made: {e}")))
@@ -379,15 +421,11 @@ impl Engine {
         if paths.is_empty() {
             return Err(EngineError::Invalid("no paths given".into()));
         }
-        // The same rule the report offers by, checked again on what was sent (U2): never `/`, a top-level folder,
-        // the home or what holds it, Hangar's home, a denial, or what the system list covers.
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let offer = reg.resolve(id).map(|r| Offer::of(&reg, &r, &home, &std::env::var("PATH").unwrap_or_default()));
+        // Only what the report offers now can be granted: `offered` is made by `Offer::offerable`, so a path it
+        // refuses (`/`, a top-level folder, the home, Hangar's home, a denial, a system path, ...) is never in it,
+        // and an exact match is the whole check (a second pass of the same rule over the same list could reject
+        // nothing more; review EF7).
         for p in paths {
-            let expanded = hangar_core::paths::expand_home(p);
-            if !expanded.is_absolute() || offer.as_ref().is_some_and(|o| !o.offerable(&real(&expanded))) {
-                return Err(EngineError::Invalid(format!("`{p}` is too wide or too sensitive to grant from what runs read")));
-            }
             if !offered.iter().any(|o| &o.path == p) {
                 return Err(EngineError::Invalid(format!(
                     "`{p}` is not something this automation's recent runs read outside their grants"
@@ -592,7 +630,9 @@ mod tests {
     fn a_bare_capabilities_entry_gets_its_grant_without_a_blank_line_and_odd_paths_stay_one_key() {
         let out = with_grants("name: A\ncapabilities:\n", &["/a".into()], "a.yaml").expect("added");
         assert_eq!(out, "name: A\ncapabilities:\n  paths:\n    /a: read\n");
-        for odd in ["\u{2028}", "\u{2029}", "\u{85}", "\n", "\r", "\u{b}", "\u{c}", "\t"] {
+        for odd in
+            ["\u{2028}", "\u{2029}", "\u{85}", "\n", "\r", "\u{b}", "\u{c}", "\t", "\u{7f}", "\u{80}", "\u{9f}", "\u{fffe}", "\u{ffff}"]
+        {
             let path = format!("/a{odd}b");
             let out = with_grants("name: A\n", std::slice::from_ref(&path), "a.yaml").expect("added");
             let spec: hangar_core::spec::automation::AutomationSpec =
@@ -635,12 +675,46 @@ mod tests {
                 own: vec![],
             },
             system: vec![PathBuf::from("/usr/bin"), PathBuf::from("/opt/homebrew/bin")],
+            temp: vec![PathBuf::from("/private/tmp"), PathBuf::from("/private/var/folders")],
         };
-        for no in ["/", "/Users", "/opt", "/Users/me", "/Users/me/Hangar", "/usr", "/opt/homebrew", "/usr/bin", "/Users/me/Hangar/runs"] {
+        for no in [
+            "/",
+            "/Users",
+            "/opt",
+            "/Users/me",
+            "/Users/me/Hangar",
+            "/usr",
+            "/opt/homebrew",
+            "/usr/bin",
+            "/Users/me/Hangar/runs",
+            "/Users/me/Hangar/automations",
+            "/Users/me/Hangar/connectors.yaml",
+            "/Users/me/Hangar/knowledge/pack",
+            "/Volumes",
+            "/Volumes/Drive",
+            "/Library/Keychains",
+            "/Library/Keychains/System.keychain",
+            "/private/tmp",
+            "/private/tmp/x",
+            "/private/var/folders/ab/T/x",
+            "/private/var/db/dslocal",
+        ] {
             assert!(!offer.offerable(Path::new(no)), "{no}");
         }
-        for yes in ["/Users/me/work", "/Users/other", "/srv/data", "/Users/me/Hangar/automations"] {
+        for yes in ["/Users/me/work", "/Users/other", "/srv/data", "/Volumes/Drive/projects"] {
             assert!(offer.offerable(Path::new(yes)), "{yes}");
         }
+    }
+
+    /// EF8: a transcript cut in the middle of a character by the size cap is still a run that was looked at.
+    #[test]
+    fn a_transcript_cut_mid_character_is_still_scanned() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let f = t.path().join("transcript.jsonl");
+        let line = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "1", "name": "Read", "input": { "path": "/a/one" } }] } }).to_string();
+        let mut bytes = format!("{line}\n").into_bytes();
+        bytes.extend_from_slice(&"é".as_bytes()[..1]);
+        std::fs::write(&f, bytes).expect("w");
+        assert!(scanned(&f).expect("read despite the broken character").contains(Path::new("/a/one")));
     }
 }

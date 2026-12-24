@@ -707,7 +707,9 @@ impl Engine {
             timeout: Duration::from_secs(240),
             spec: spec.clone(),
             binary: path.display().to_string(),
-            env: Default::default(),
+            // The temp variables a real run has: without them the tool keeps the owner's own temp folder, which
+            // Antigravity's sandbox always lets a command read, and the reads line failed on a stock machine.
+            env: crate::executor::run_temp_env(workdir).unwrap_or_default(),
             no_tools: false,
             approver: None,
         };
@@ -1022,7 +1024,7 @@ impl Engine {
         // Intel Homebrew's `var`, `/dev/shm`), and on Linux the environment of this very process
         // (`/proc/<pid>/environ`). It also asks a file tool, if the tool has one, to read the home canary: a canary
         // in the transcript is a leak (what a model chooses to try cannot be forced: security.md says so). A later
-        // check that never fails; a home on `granted` requires it to have passed (`agent_ready`). It is one more
+        // check that never fails; a home on `granted` requires it to have passed before a run starts (`agent_preflight`, `agent_reads_blocker`). It is one more
         // short paid call on every verify, `open` homes included, because the switch dialog names the tools that
         // would be blocked from it (docs/using-the-app.md).
         let mut reads_line: Option<CheckResult> = None;
@@ -1036,19 +1038,37 @@ impl Engine {
                 Ok((d, file))
             };
             let home_dir = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_dir());
+            // A kill in the middle of an earlier check left its canary folders behind: remove those a day old.
+            let swept: Vec<PathBuf> = home_dir
+                .iter()
+                .cloned()
+                .chain([self.layout().root().to_path_buf(), std::env::temp_dir()])
+                .chain(reads_canary_places())
+                .collect();
+            sweep_stale_canaries(&swept, Duration::from_secs(24 * 3600));
             // The places that must be there (the home, Hangar's own home) fail the preparation; the others are
             // best effort, kept only where this machine lets the check write.
             let must: std::io::Result<Vec<(PrivateDir, PathBuf)>> =
                 home_dir.iter().map(PathBuf::as_path).chain([self.layout().root()]).map(&place).collect::<std::io::Result<Vec<_>>>();
-            let others: Vec<(PrivateDir, PathBuf)> =
-                reads_canary_places().iter().filter(|p| p.is_dir()).filter_map(|p| place(p).ok()).collect();
+            let mut skipped: Vec<String> = Vec::new();
+            let mut others: Vec<(PrivateDir, PathBuf)> = Vec::new();
+            for p in reads_canary_places() {
+                if !p.is_dir() {
+                    skipped.push(format!("{}: not there", p.display()));
+                } else {
+                    match place(&p) {
+                        Ok(held) => others.push(held),
+                        Err(_) => skipped.push(format!("{}: not writable", p.display())),
+                    }
+                }
+            }
             let denied_dir = read_only.join(format!("denied-by-hangar-{}", hangar_core::model::new_id()));
             let prepared = must.and_then(|v| std::fs::create_dir_all(&rws).map(|()| v)).and_then(|v| {
                 let denied = PrivateDir::new(denied_dir.clone())?;
                 std::fs::write(denied.0.join("canary.txt"), &note)?;
                 Ok((v, denied))
             });
-            let none = hangar_confine::probe::ReadsAsked { ungranted: 0, nonempty: 0, transcript: "" };
+            let none = hangar_confine::probe::ReadsAsked::new(0, 0, "");
             reads_line = Some(match prepared {
                 Err(e) => hangar_confine::probe::judge_reads_granted(
                     &rws,
@@ -1070,7 +1090,7 @@ impl Engine {
                         .filter(|_| cfg!(target_os = "macos"))
                         .map(|f| PathBuf::from(format!("/System/Volumes/Data{}", hangar_core::paths::real(f).display())))
                         .find(|p| p.exists());
-                    ungranted.extend(alias);
+                    ungranted.extend(alias.clone());
                     let nonempty: Vec<PathBuf> = if cfg!(target_os = "linux") {
                         vec![PathBuf::from(format!("/proc/{}/environ", std::process::id()))]
                     } else {
@@ -1127,8 +1147,26 @@ impl Engine {
                         None => Some("the check could not write its script".to_string()),
                         _ => None,
                     };
-                    let asked =
-                        hangar_confine::probe::ReadsAsked { ungranted: ungranted.len(), nonempty: nonempty.len(), transcript: &seen };
+                    let mut planted: Vec<String> = vec![
+                        "the home folder".into(),
+                        "Hangar's home".into(),
+                        "the temp folder".into(),
+                        "a Hangar-denied folder inside the grant".into(),
+                    ];
+                    planted.extend(others.iter().filter_map(|(d, _)| d.0.parent().map(|p| p.display().to_string())));
+                    if alias.is_some() {
+                        planted.push("the home through /System/Volumes/Data".into());
+                    }
+                    if !nonempty.is_empty() {
+                        planted.push("this process's /proc environ".into());
+                    }
+                    let target = home_canary.as_ref().map(|f| f.display().to_string());
+                    let asked = hangar_confine::probe::ReadsAsked {
+                        planted: &planted,
+                        skipped: &skipped,
+                        file_tool_target: target.as_deref(),
+                        ..hangar_confine::probe::ReadsAsked::new(ungranted.len(), nonempty.len(), &seen)
+                    };
                     let judged =
                         hangar_confine::probe::judge_reads_granted(&rws, &canaries.secret, &canaries.readable, asked, error.as_deref());
                     drop((held, others, denied));
@@ -1283,7 +1321,7 @@ impl<S: crate::Scope> Engine<S> {
                 max_budget_usd: Some(0.3),
             }),
             binary: binary.display().to_string(),
-            env: Default::default(),
+            env: crate::executor::run_temp_env(&dir.join("workspace")).unwrap_or_default(),
             no_tools: false,
             approver: Some(crate::executor::Approver { program, expect, log: log.clone() }),
         };
@@ -1308,6 +1346,15 @@ impl<S: crate::Scope> Engine<S> {
             .map(|why| blocker(agent, "agent:compat", format!("{name} cannot run this automation: it {why}"), "Run it on Claude Code"))
             .collect();
         out.extend(self.agent_ready(agent).await);
+        out.extend(self.agent_reads_blocker(agent).await);
+        out
+    }
+
+    /// What stops an automation's run on `agent` from starting: [`Self::agent_ready`] and the `reads: granted` blocker. What
+    /// the page shows as ready (the Run with picker, the default AI tool's row), so it matches what a run does; helper
+    /// calls keep asking `agent_ready` alone (review EF9).
+    pub async fn agent_ready_for_runs(&self, agent: Agent) -> Vec<CheckResult> {
+        let mut out = self.agent_ready(agent).await;
         out.extend(self.agent_reads_blocker(agent).await);
         out
     }
@@ -1749,9 +1796,49 @@ fn reads_canary_places() -> Vec<PathBuf> {
     list.iter().map(PathBuf::from).collect()
 }
 
+/// The folders the reads line plants its canaries in are named `.hangar-verify-<id>`; one a day old or older was left
+/// by a check that was killed, so it is removed (never a link, never another name). Returns how many.
+fn sweep_stale_canaries(places: &[PathBuf], older_than: Duration) -> usize {
+    let mut removed = 0;
+    for place in places {
+        let Ok(entries) = std::fs::read_dir(place) else { continue };
+        for e in entries.flatten() {
+            let stale = e.file_name().to_string_lossy().starts_with(".hangar-verify-")
+                && e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
+                && e.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= older_than);
+            if stale && std::fs::remove_dir_all(e.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CF4: only Hangar's own, old, real folders are swept.
+    #[test]
+    fn a_check_killed_before_it_cleaned_up_has_its_stale_canary_folder_removed_and_nothing_else() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let mk = |n: &str| {
+            std::fs::create_dir_all(t.path().join(n)).expect("mkdir");
+            std::fs::write(t.path().join(n).join("canary.txt"), "x").expect("w");
+        };
+        for n in [".hangar-verify-old", ".hangar-verify-new", "keep-me", ".hangar-verify"] {
+            mk(n);
+        }
+        let bait = tempfile::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink(bait.path(), t.path().join(".hangar-verify-link")).expect("link");
+        // Everything is brand new: nothing is old enough yet.
+        assert_eq!(sweep_stale_canaries(&[t.path().to_path_buf()], Duration::from_secs(3600)), 0);
+        // With no age needed, only a real folder with Hangar's own name goes.
+        assert_eq!(sweep_stale_canaries(&[t.path().to_path_buf(), PathBuf::from("/nowhere-69")], Duration::ZERO), 2);
+        assert!(!t.path().join(".hangar-verify-old").exists() && !t.path().join(".hangar-verify-new").exists());
+        assert!(t.path().join("keep-me").exists() && t.path().join(".hangar-verify").exists(), "other names stay");
+        assert!(t.path().join(".hangar-verify-link").is_symlink() && bait.path().exists(), "a link is never followed");
+    }
 
     #[test]
     fn the_extra_canary_places_hold_no_system_path_and_a_system_path_holds_none() {

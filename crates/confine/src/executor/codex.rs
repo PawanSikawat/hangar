@@ -99,9 +99,22 @@ pub fn nested_read_only<'a>(g: &'a crate::confinement::Grants, workdir: &Path) -
 /// Codex fails to prepare its Seatbelt profile with such a path in it (checked 2026-12-24, 0.179.0, by bisecting
 /// a refused profile to that one entry), and the run, a child of this process, is refused it by the same system.
 pub(crate) fn codex_regions(plan: &crate::reads::ReadPlan) -> Result<Vec<PathBuf>, String> {
-    let mut out = crate::reads::regions_here(&plan.system, &[])?;
-    out.retain(|p| std::fs::symlink_metadata(p).is_ok());
-    Ok(out)
+    keep_statable(crate::reads::regions_here(&plan.system, &[])?, |p| std::fs::symlink_metadata(p).map(|_| ()))
+}
+
+/// Drop the entries the OS refuses to show (`PermissionDenied`: EPERM, EACCES) and fail closed on any other error
+/// (ESTALE, EIO, …): those say the file system is not as it seems, not that the entry is protected (review CF2).
+pub(crate) fn keep_statable(mut regions: Vec<PathBuf>, stat: impl Fn(&Path) -> std::io::Result<()>) -> Result<Vec<PathBuf>, String> {
+    let mut failed = None;
+    regions.retain(|p| match stat(p) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => false,
+        Err(e) => {
+            failed.get_or_insert(format!("cannot look at {}: {e}", p.display()));
+            false
+        }
+    });
+    failed.map_or(Ok(regions), Err)
 }
 
 pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Vec<String> {
@@ -975,5 +988,21 @@ mod granted_tests {
         r.binary = "true".into();
         let e = CodexExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
         assert!(matches!(&e, ExecError::Spawn(m) if m.contains("/ref/we[ir]d")), "{e:?}");
+    }
+
+    /// CF2: only a refusal (EPERM/EACCES) drops an entry; any other error refuses the run.
+    #[test]
+    fn an_entry_is_dropped_only_when_the_os_refuses_to_show_it() {
+        let regions = vec![PathBuf::from("/a"), PathBuf::from("/protected"), PathBuf::from("/c")];
+        let kinds = |k: std::io::ErrorKind| {
+            keep_statable(regions.clone(), |p| if p == Path::new("/protected") { Err(std::io::Error::from(k)) } else { Ok(()) })
+        };
+        assert_eq!(kinds(std::io::ErrorKind::PermissionDenied).expect("dropped"), [PathBuf::from("/a"), PathBuf::from("/c")]);
+        for other in
+            [std::io::ErrorKind::NotFound, std::io::ErrorKind::Interrupted, std::io::ErrorKind::TimedOut, std::io::ErrorKind::Other]
+        {
+            let err = kinds(other).expect_err("fails closed");
+            assert!(err.contains("/protected"), "{other:?}: {err}");
+        }
     }
 }

@@ -881,7 +881,7 @@ impl<S: crate::Scope> Engine<S> {
     pub(crate) async fn app_health_with(&self, reg: &Registry, ask_tool: bool) -> HealthReport {
         let report = crate::health::app(reg, self.free_disk(true).await, &self.inner.notifier.desktop_status().await).await;
         let agent = reg.settings.default_agent;
-        let blockers = if ask_tool { self.agent_ready(agent).await } else { vec![] };
+        let blockers = if ask_tool { self.agent_ready_for_runs(agent).await } else { vec![] };
         let check = match blockers.first() {
             None => hangar_core::model::CheckResult {
                 id: "agent".into(),

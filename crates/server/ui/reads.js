@@ -21,10 +21,11 @@ export function readsCard(report) {
   const granted = report.reads === "granted";
   const rows = report.automations.map((a) => {
     const none = a.runs_looked_at === 0;
+    const gone = a.unreadable ? ` · ${a.unreadable} run${a.unreadable === 1 ? "" : "s"} could not be read` : "";
     return [
-      html`<b>${a.id}</b><div class="sub2">${none ? "no runs yet" : `${a.runs_looked_at} recent run${a.runs_looked_at === 1 ? "" : "s"} looked at`}</div>`,
+      html`<b>${a.id}</b><div class="sub2">${none ? "no runs to look at" : `${a.runs_looked_at} recent run${a.runs_looked_at === 1 ? "" : "s"} looked at`}${gone}</div>`,
       none
-        ? html`<span class="muted">No runs yet: nothing is known about what it reads.</span>`
+        ? html`<span class="muted">${a.unreadable ? "No run could be read" : "No runs yet"}: nothing is known about what it reads.</span>`
         : a.outside.length || a.stays_denied.length
           ? html`<div class="rd-list">${a.outside.map((o) => html`<div><span class="mono">${o.path}</span> <span class="muted">${o.folder ? "folder" : "file"} · ${o.runs} of ${a.runs_looked_at} runs</span></div>`)}${a.more ? html`<div class="muted">and ${a.more} more, offered once these are granted</div>` : ""}${a.stays_denied.length ? html`<div class="muted">Also tried ${a.stays_denied.map((d) => html`<span class="mono">${d}</span> `)}: refused whatever is granted (secrets, Hangar's state).</div>` : ""}</div>`
           : html`<span class="muted">nothing outside its grants</span>`,
