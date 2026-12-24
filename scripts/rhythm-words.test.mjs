@@ -65,3 +65,19 @@ test("titles, lines, what Undo puts back and whether it is offered read from the
   assert.ok(!m.canUndo({ ...digest, status: "undone" }));
   assert.ok(m.isRhythm(quiet) && !m.isRhythm({ facet: "trigger.routine" }));
 });
+
+test("the History fold stays open once the owner opened it or decided something, and a page without storage forgets", () => {
+  assert.equal(m.historyWanted(), false, "no storage: closed");
+  m.wantHistory(true);
+  const mem = new Map();
+  globalThis.sessionStorage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  assert.equal(m.historyWanted(), false);
+  m.wantHistory(true);
+  assert.equal(m.historyWanted(), true);
+  m.wantHistory(false);
+  assert.equal(m.historyWanted(), false);
+  globalThis.sessionStorage = { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); } };
+  m.wantHistory(true);
+  assert.equal(m.historyWanted(), false, "storage that throws is no storage");
+  delete globalThis.sessionStorage;
+});

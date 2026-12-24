@@ -7,7 +7,7 @@ import { html, btn, diff } from "./components.js";
 import { dialog, toast } from "./page.js";
 import { questionOf } from "./question.js";
 import { bindQuestion } from "./question-bind.js";
-import { isRhythm, rhythmTitle, rhythmBack } from "./rhythm.js";
+import { isRhythm, rhythmTitle, rhythmBack, wantHistory } from "./rhythm.js";
 
 /** #14 slice 6: a later case reminder, rather than a slower schedule. */
 export const isReminder = (x) => x.facet === "lifecycle.stale_after_days";
@@ -107,6 +107,7 @@ export async function changeSetting(x) {
   if (d?.act !== "yes") return false;
   try {
     const done = await post(`/suggestions/${x.id}/apply`, { hash: dry.hash }, x.seen);
+    if (isRhythm(x)) wantHistory(true);
     toast(isRhythm(x) ? `${x.rhythm?.kind === "quiet" ? `Quiet hours for ${x.rhythm.target_name}: ${x.to_words}` : `Digest moved to ${x.to}`} · saved to ${done.file}` : isRoutine(x) ? `Scheduled ${x.to_words} · saved to ${done.file}` : isSendAfter(x) ? `Send unless you stop it is on: ${x.send_after.action_name} drafts wait ${x.send_after.delay} after a notification reached you · saved to ${done.file}` : isAutopilot(x) ? `Autopilot on: ${x.autopilot.action_name} drafts go on their own after ${x.autopilot.window} · saved to ${done.file}` : isLimit(x) ? `Soft ${limitWord(x)} limit now ${x.to_words} · saved to ${done.file}` : isGrant(x) ? `Now ${x.to_words} · saved to ${done.file}` : isContract(x) ? `Contract tightened: ${x.to_words} · saved to ${done.file}` : isReminder(x) ? `Reminders now ${x.to_words} · saved to ${done.file}` : isModel(x) ? `Now on ${x.to} · saved to ${done.file}` : `Schedule changed to ${x.to_words} · saved to ${done.file}`, "ok");
     return true;
   } catch (e) { toast(`Not changed: ${e.message}`, "bad"); return false; }

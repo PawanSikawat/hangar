@@ -66,3 +66,12 @@ export const canUndo = (x) => x.status === "applied" && x.rhythm?.holds !== fals
 
 /** The line an applied row shows when there is nothing to undo any more. */
 export const NOTHING_TO_UNDO = "changed since, so there is nothing to undo";
+
+const KEY = "hangar.alerts.history-open";
+/** Whether the owner wants the History fold on the Alerts page open: asked for by opening it, or by a decision (kept for the tab, so a reload or a visit from the Inbox keeps it). */
+export function historyWanted() {
+  try { return typeof sessionStorage !== "undefined" && sessionStorage.getItem(KEY) === "1"; } catch { return false; }
+}
+export function wantHistory(open) {
+  try { if (typeof sessionStorage !== "undefined") sessionStorage.setItem(KEY, open ? "1" : "0"); } catch { /* a page without storage forgets, which is fine */ }
+}

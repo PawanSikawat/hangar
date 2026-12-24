@@ -6,7 +6,7 @@
 import { api, post, put, del } from "../api.js";
 import { html, v, head, card, tbl, tabs, empty, skelDetail, lnk, btn, pill, alert, field, input, check, toggle, select, checkPill, diff } from "../components.js";
 import { settingQuestion, bindSettings, undoSetting } from "../suggest.js";
-import { rhythmStatus, rhythmTitle, rhythmLines, rhythmDone, covered, canUndo, NOTHING_TO_UNDO } from "../rhythm.js";
+import { rhythmStatus, rhythmTitle, rhythmLines, rhythmDone, covered, canUndo, NOTHING_TO_UNDO, historyWanted, wantHistory } from "../rhythm.js";
 import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
 import { showHistory } from "../history.js";
 import { layout, load, hashFor, ago, dialog, toast } from "../page.js";
@@ -300,7 +300,6 @@ function rhythmCard(r, mine, offers, problem) {
     body: html`${offersBlock(offers)}${notes.map((n) => (n[0] === "ok" ? html`<div class="pad"><div class="empty-line">${n[1]} ${n[2]}</div></div>` : html`<div class="pad">${alert(n[1], n[2], n[0])}${r.log_on ? "" : html`<div class="sub2">${lnk("Turn the friction log on in Settings", "#/settings/friction")}</div>`}</div>`))}${rows.length ? tbl(["Status", "Setting", ""], rows) : ""}`, note: NOTE });
 }
 
-let historyOpen = false;
 
 export async function renderAlerts(host, params) {
   const { detail } = layout(host, "canvas");
@@ -333,7 +332,7 @@ export async function renderAlerts(host, params) {
       ])), note: `The links in an alert open this app, so they work on ${W.lower} only.` }) : empty("No alerts yet.", "When Hangar has something to tell you, it is kept here, and sent to the channels you set up.", { icon: "bell" })}`);
     if (rhythm && !problem) {
       // A decision made here is what the History shows next, so it opens.
-      const decided = () => { historyOpen = true; draw(); };
+      const decided = () => { wantHistory(true); draw(); };
       bindSettings(detail, (id) => mine.find((x) => x.id === id), decided);
       wireOffers(detail, offers, draw);
       detail.querySelectorAll("[data-undo]").forEach((b) => (b.onclick = async () => {
@@ -375,8 +374,8 @@ export async function renderAlerts(host, params) {
     // Last, and not waited for: every button above works while the History is still being read.
     if (rhythm) {
       const slot = detail.querySelector("#alerts-history");
-      showHistory(slot, "/alerts/history", { aside: "changes Hangar's suggestions made to the alert settings", open: historyOpen }).then(() => {
-        slot?.querySelector("details")?.addEventListener("toggle", (e) => { historyOpen = e.target.open; });
+      showHistory(slot, "/alerts/history", { aside: "changes Hangar's suggestions made to the alert settings", open: historyWanted() }).then(() => {
+        slot?.querySelector("details")?.addEventListener("toggle", (e) => wantHistory(e.target.open));
       });
     }
   };
