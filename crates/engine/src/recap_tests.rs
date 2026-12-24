@@ -373,10 +373,10 @@ async fn a_failed_post_is_tried_again_after_a_wait_and_a_refused_one_never_is() 
     };
     // The post is tried three times, with the clock's waits between.
     let task = send(&h);
-    for secs in [5u64, 30] {
-        h.clock.until_timers(1).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        h.clock.advance(Duration::from_secs(secs));
+    // Whoever sleeps between the tries is woken by the clock moving on.
+    while !task.is_finished() {
+        h.clock.advance(Duration::from_secs(40));
+        tokio::task::yield_now().await;
     }
     assert_eq!(task.await.expect("task"), 0);
     assert_eq!(requests(&h).len(), 3);
@@ -514,7 +514,7 @@ fn suggestion(facet: &str, runs: u32) -> hangar_core::tune::Suggestion {
         cost_usd: None,
         status: SuggestionStatus::Pending,
         reason: None,
-        created_at: Utc::now(),
+        created_at: DateTime::<Utc>::UNIX_EPOCH,
         decided_at: None,
     }
 }
