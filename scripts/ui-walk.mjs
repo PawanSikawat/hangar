@@ -75,7 +75,18 @@ const api = async (method, path, body, seen) => {
 const b = await launch({ width: 1440, height: 900 });
 const failures = [];
 const id = async (path, pred) => (await api("GET", path)).find(pred)?.id;
-const go = (hash) => b.open(`${base}/${hash}`);
+// Going to the hash the page is already at would keep its old draw (and its old data); a loaded machine then shows a step the page
+// as an earlier step left it. The same hash is loaded again from the server instead.
+const go = async (hash) => {
+  const target = hash.startsWith("#") ? hash : `#${hash.split("#")[1] ?? ""}`;
+  if (await b.eval("location.hash").catch(() => "") === target) {
+    await b.send("Page.reload");
+    await b.until("document.readyState === 'complete'");
+    await b.settle();
+    return;
+  }
+  await b.open(`${base}/${hash}`);
+};
 const runId = (re) => id("/runs?limit=100", (r) => re.test(r.title));
 const itemId = (re) => id("/items?limit=500", (i) => re.test(i.title));
 const draftId = (re) => id("/drafts?limit=100", (d) => re.test(d.subject || ""));
