@@ -72,6 +72,7 @@ pub mod needs;
 pub mod notify;
 #[cfg(target_os = "linux")]
 mod notify_dbus;
+pub mod opener;
 pub mod overview;
 pub mod overview_run;
 pub mod profile;

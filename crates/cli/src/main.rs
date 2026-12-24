@@ -351,9 +351,14 @@ async fn profile(home: &std::path::Path, command: Option<ProfileCommand>) -> Res
 /// other local users can read with `ps` (#40 Z2-F02): the browser is given a private page that
 /// forwards to it, removed once the code is spent or replaced. On macOS the page is opened in
 /// the default browser by its bundle id, since the system would hand an `.html` file to whatever
-/// opens those. Says whether a browser was started.
+/// opens those. Under WSL the page goes to the Windows browser (`hangar_engine::opener`), by the page's path only,
+/// and is removed after 30 seconds (#81). Says whether a browser was started.
 async fn open_signin(home: &std::path::Path, url: &str) -> Result<bool> {
     let page = hangar_engine::authority::redirect_page(home, url).context("cannot write the sign-in page")?;
+    if hangar_core::wsl::detect().is_wsl() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        return Ok(hangar_engine::opener::open_on_wsl(&page, &path, Some(hangar_engine::opener::PAGE_LIFETIME_SECS)).await);
+    }
     let status = if cfg!(target_os = "macos") {
         let browser = default_browser().await;
         tokio::process::Command::new("open").arg("-b").arg(&browser).arg(&page).status().await
