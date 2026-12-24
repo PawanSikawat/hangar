@@ -3051,7 +3051,13 @@ const recapDay = () => ["sunday", "monday", "tuesday", "wednesday", "thursday", 
 const recapOffYaml = "name: \"<img src=x onerror=window.__recapXss=1> Recap walk\"\ntrigger: { type: schedule, cron: \"*/30 * * * *\" }\nlifecycle: single\n";
 const recapMark = () => b.eval("(() => { document.querySelectorAll('.toast').forEach((t) => { t.dataset.walkOld = '1'; }); return true; })()");
 const recapToast = (text) => b.eval(`[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`);
-const recapPick = (name, value) => b.eval(`(() => { const el = document.querySelector('[name="${name}"]'); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('change', { bubbles: true })); return el.value; })()`);
+// Found and changed in one go, and tried again if a redraw had the select away at that moment (an alert landing
+// redraws the page).
+const recapPick = (name, value) =>
+  expect(
+    () => b.eval(`(() => { const el = document.querySelector('[name="${name}"]'); if (!el || el.disabled) return false; el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('change', { bubbles: true })); return el.value === ${JSON.stringify(value)}; })()`),
+    `the ${name} select takes ${value}`,
+  );
 await step("alerts-recap", async () => {
   const recapFile = () => JSON.parse(readFileSync(join(home, "state/alerts.json"), "utf8")).recap;
   try {
