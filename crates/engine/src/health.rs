@@ -98,6 +98,25 @@ fn result(
     CheckResult { id, category: category.into(), label: label.into(), status, detail: detail.into(), remedy }
 }
 
+/// A writable folder Hangar could not look through before the last run, so that run never started
+/// (the pre-start look for hard links, `NOT_LOOKED_THROUGH`). A warning that names the folder and the
+/// limit, from that run's own error; the next run (any status but a failure of the same kind) clears it.
+async fn not_looked_through(store: &Store, id: &str) -> Option<CheckResult> {
+    let filter = hangar_store::RunFilter { automation_id: Some(id.to_string()), limit: Some(1), ..Default::default() };
+    let run = store.list_runs(filter).await.ok()?.pop()?;
+    let error = run
+        .error
+        .filter(|e| run.status == hangar_core::enums::RunStatus::Failed && e.contains(hangar_confine::links::NOT_LOOKED_THROUGH))?;
+    Some(result(
+        "start:scan".into(),
+        "workspace",
+        "Writable folder too large to look through",
+        CheckStatus::Warn,
+        format!("its last run did not start: {error}"),
+        Some("Give the automation a smaller writable folder, or clear out old content in it".into()),
+    ))
+}
+
 /// Drafts only for its own actions (#23): a default of `approve` or `auto`
 /// lets a run draft for every action in `actions.yaml`. A warning, never a
 /// failure: a failing check would block runs the owner set up on purpose.
@@ -271,6 +290,7 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str, now: chrono::Da
     checks.extend(target_scope_check(&spec.permissions, reg));
     // Soft limits passed again and again (#25): warnings only.
     checks.extend(crate::limits::checks(store, reg, id, now).await);
+    checks.extend(not_looked_through(store, id).await);
     checks.push(match &spec.lifecycle {
         None => result(
             "lifecycle".into(),
@@ -806,5 +826,53 @@ mod tests {
         let report = automation(&reg, &Store::in_memory().expect("store"), "x", chrono::Utc::now()).await;
         assert_eq!(report.status, CheckStatus::Fail);
         assert!(report.checks[0].remedy.as_deref().is_some_and(|r| r.contains("automation.yaml")));
+    }
+
+    fn run(id: &str, at: i64, status: hangar_core::enums::RunStatus, error: &str) -> hangar_core::model::Run {
+        hangar_core::model::Run {
+            id: id.into(),
+            automation_id: "a".into(),
+            case_id: None,
+            trigger: hangar_core::enums::TriggerKind::Manual,
+            title: "A run".into(),
+            status,
+            closure: hangar_core::enums::Closure::Open,
+            summary: None,
+            error: Some(error.into()),
+            inputs: serde_json::json!({}),
+            event: None,
+            findings: vec![],
+            cost_usd: None,
+            agent: None,
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            kind: hangar_core::model::RunKind::Real,
+            eval: None,
+            stop: None,
+            created_at: chrono::DateTime::from_timestamp(1_700_000_000 + at, 0).expect("time"),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_too_large_to_look_through_is_a_warning_until_the_next_run_starts() {
+        use hangar_core::enums::RunStatus::{Failed, Running};
+        let store = Store::in_memory().expect("store");
+        let error = "Claude Code was not started: Hangar could not look through /work/release-check for hard links: it holds more than 5000000 entries.";
+        store.save_run(run("r1", 0, Failed, error)).await.expect("run");
+        let check = not_looked_through(&store, "a").await.expect("a warning");
+        assert_eq!(check.status, CheckStatus::Warn, "a warning never blocks a run");
+        assert!(check.detail.contains("/work/release-check") && check.detail.contains("5000000 entries"), "{}", check.detail);
+        assert!(check.remedy.as_deref().is_some_and(|r| r.contains("smaller writable folder")));
+        assert!(not_looked_through(&store, "other").await.is_none(), "another automation is not affected");
+        // The next run clears it; an unrelated failure is not this problem.
+        store.save_run(run("r2", 1, Running, "")).await.expect("run");
+        assert!(not_looked_through(&store, "a").await.is_none());
+        store.save_run(run("r3", 2, Failed, "the tool crashed")).await.expect("run");
+        assert!(not_looked_through(&store, "a").await.is_none());
     }
 }
