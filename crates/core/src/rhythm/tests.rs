@@ -189,3 +189,13 @@ fn values_are_in_words_and_a_target_is_read_from_its_facet() {
     assert_eq!((target_of("alerts.quiet"), target_of("alerts.digest")), (None, None));
     assert_eq!(clock(7 * 60 + 5), "07:05");
 }
+
+#[test]
+fn nothing_acted_in_on_most_days_and_too_few_nights_seen_per_weekday_give_no_window() {
+    // Thirty acts on ten days, each day in another half-hour, none in the days between: every half-hour is "quiet",
+    // so there is no window to speak of.
+    let spread: Vec<_> = (0..10).flat_map(|i| (0..3).map(move |k| at(2 * i + 3, (i as u32) + 8, 15 * k as u32))).collect();
+    assert!(judge_quiet(&spread, &notes(25, 23, 0), today(), &utc).is_none());
+    // Fourteen days of use leave at most two nights of any weekday: not enough to say a weekday holds.
+    assert!(judge_quiet(&busy_days(14), &notes(25, 23, 0), today(), &utc).is_none());
+}

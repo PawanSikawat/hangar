@@ -275,9 +275,7 @@ fn value_in(s: &Suggestion, text: &str) -> Option<String> {
 
 /// A value in words: a schedule, a reminder or a model.
 fn words(facet: &str, value: &str) -> String {
-    if facet.starts_with("alerts.") {
-        hangar_core::rhythm::value_words(facet, value)
-    } else if facet.starts_with(crate::contract_tune::FACET) {
+    if facet.starts_with(crate::contract_tune::FACET) {
         crate::contract_tune::words(facet, value)
     } else if facet.starts_with(hangar_core::send_after::FACET) {
         crate::send_after::words(value)

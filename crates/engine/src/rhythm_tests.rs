@@ -177,6 +177,8 @@ async fn nothing_is_suggested_without_the_log_without_enough_days_or_a_digest_th
         log(&other, Kind::NotificationSent, Some("macos.approval"), at(&other, d, 7, 20)).await;
     }
     assert!(other.e.suggest_rhythm().await.expect("judged").is_empty());
+    log(&other, Kind::NotificationSent, None, at(&other, 1, 7, 0)).await;
+    assert!(other.e.rhythm_status().await.expect("status").have.is_some_and(|h| h.actions == 0), "a notification is no act of yours");
 }
 
 #[tokio::test]
@@ -189,6 +191,9 @@ async fn a_pending_offer_goes_stale_when_the_log_goes_off_the_setting_changes_or
     h.e.set_digest_at(Some("08:00".into())).await.expect("by hand");
     let v = h.e.suggestion(&id).await.expect("suggestion");
     assert_eq!((v.suggestion.status, v.suggestion.reason.as_deref()), (SuggestionStatus::Stale, Some("it was changed since")));
+    // A stale offer is not a turned-down one: back at 09:00 the same habit is offered again.
+    h.e.set_digest_at(Some("09:00".into())).await.expect("back");
+    assert_eq!(h.e.suggest_rhythm().await.expect("judged").len(), 1);
 
     // The log turned off.
     let h = engine("");
@@ -306,6 +311,7 @@ async fn quiet_hours_are_offered_per_channel_written_with_critical_alerts_throug
     assert_eq!(settings(&h), before, "exact");
     let history = h.e.history(hangar_core::rhythm::HOME, None).await.expect("history");
     assert_eq!(history.rows[0].what, "Quiet hours: slack undone: 21:30 to 08:00 every night → off");
+    assert!(h.e.suggest_rhythm().await.expect("judged").is_empty(), "an undone window is not offered again");
 }
 
 #[tokio::test]
@@ -453,4 +459,89 @@ async fn hangar_writes_only_a_window_that_lets_critical_alerts_through_and_a_sto
     h.clock.advance(std::time::Duration::from_secs(3600));
     assert_eq!(h.e.settle_applying_suggestions_older_than(std::time::Duration::from_secs(60)).await, 1);
     assert_eq!(h.e.store().get_suggestion("q2").await.expect("s").status, SuggestionStatus::Applied);
+}
+
+/// An offer for quiet hours of Slack, made and pending.
+async fn quiet_offer(h: &H) -> hangar_core::tune::Suggestion {
+    let probe =
+        crate::quiet_tests::H { e: h.e.clone(), clock: h.clock.clone(), notes: RecordingNotifier::default(), sender: h.sender.clone() };
+    slack(&probe, vec![AlertKind::RunFailed]).await;
+    work_days(h, 25).await;
+    notify(h, "slack", 25).await;
+    h.e.suggest_rhythm().await.expect("judged").remove(0)
+}
+
+#[tokio::test]
+async fn a_pending_quiet_offer_goes_stale_when_the_channel_goes_the_settings_break_or_the_habit_goes() {
+    // Judged again after a day: the habit still shows.
+    let h = engine("");
+    let s = quiet_offer(&h).await;
+    h.clock.advance(std::time::Duration::from_secs(25 * 3600));
+    assert_eq!(h.e.suggestion(&s.id).await.expect("s").suggestion.status, SuggestionStatus::Pending);
+    // And when it no longer does, it goes stale.
+    h.e.store().delete_friction().await.expect("deleted");
+    let v = h.e.suggestion(&s.id).await.expect("s");
+    assert_eq!(v.suggestion.reason.as_deref(), Some("your own times no longer show it"));
+
+    // The channel was removed meanwhile: nothing to write, and Apply says so.
+    let h = engine("");
+    let s = quiet_offer(&h).await;
+    h.e.remove_alert_channel(ChannelKind::Slack).await.expect("removed");
+    // (Asked through the page it is stale by now; the write itself refuses too.)
+    assert!(matches!(h.e.apply_rhythm(s.clone(), None, true).await, Err(EngineError::Conflict(m)) if m.contains("no longer there")));
+    assert_eq!(h.e.suggestion(&s.id).await.expect("s").suggestion.reason.as_deref(), Some("that channel is no longer set up"));
+
+    // The owner set a window of their own meanwhile.
+    let h = engine("");
+    let s = quiet_offer(&h).await;
+    let own = Quiet { days: vec![0], start: "23:00".into(), end: "06:00".into(), critical_through: true };
+    h.e.set_alert_quiet(Some(ChannelKind::Slack), own).await.expect("own");
+    assert!(matches!(h.e.apply_rhythm(s.clone(), None, true).await, Err(EngineError::Conflict(m)) if m.contains("changed since")));
+
+    // The alert settings cannot be read: fail closed.
+    let h = engine("");
+    h.e.set_digest_at(Some("09:00".into())).await.expect("digest");
+    decide(&h, 12, 8).await;
+    let id = h.e.suggest_rhythm().await.expect("judged")[0].id.clone();
+    std::fs::write(h.home.path().join("state/alerts.json"), "not json").expect("broken");
+    let v = h.e.suggestion(&id).await.expect("s");
+    assert!(v.suggestion.reason.as_deref().is_some_and(|r| r.contains("could not be read")), "{:?}", v.suggestion.reason);
+    assert!(h.e.suggest_rhythm().await.expect("judged").is_empty(), "nothing is judged over settings that cannot be read");
+}
+
+#[tokio::test]
+async fn a_decision_made_between_the_check_and_the_claim_changes_nothing() {
+    let h = engine("");
+    h.e.set_digest_at(Some("09:00".into())).await.expect("digest");
+    decide(&h, 12, 8).await;
+    let s = h.e.suggest_rhythm().await.expect("judged").remove(0);
+    let seal = h.e.apply_suggestion(&s.id, None, true).await.expect("preview").hash;
+    // Decided by someone else between the check and the claim: refused, nothing written.
+    h.e.dismiss_suggestion(&s.id).await.expect("kept");
+    let raced = h.e.apply_rhythm(s.clone(), Some(&seal), false).await;
+    assert!(matches!(raced, Err(EngineError::Conflict(ref m)) if m.contains("just decided")), "{raced:?}");
+    assert_eq!(settings(&h).digest_at.as_deref(), Some("09:00"));
+
+    // Applied once the claim is the click's own.
+    let h = engine("");
+    h.e.set_digest_at(Some("09:00".into())).await.expect("digest");
+    decide(&h, 12, 8).await;
+    let s = h.e.suggest_rhythm().await.expect("judged").remove(0);
+    let seal = h.e.apply_suggestion(&s.id, None, true).await.expect("preview").hash;
+    h.e.apply_suggestion(&s.id, Some(&seal), false).await.expect("applied");
+
+    // Undone by someone else between the write and the record: said, and the old value is back.
+    let applied = h.e.store().get_suggestion(&s.id).await.expect("s");
+    h.e.store().transition_suggestion(&s.id, SuggestionStatus::Applied, SuggestionStatus::Undone, None).await.expect("undone");
+    let raced = h.e.undo_rhythm(applied).await;
+    assert!(matches!(raced, Err(EngineError::Conflict(ref m)) if m.contains("just undone")), "{raced:?}");
+}
+
+#[tokio::test]
+async fn an_offer_made_twice_is_made_once() {
+    let h = engine("");
+    let first = h.e.rhythm_offer("alerts.digest", "09:00".into(), "08:00".into(), 10, 12, "Move the digest?", "body").await;
+    assert!(first.expect("first").is_some());
+    let second = h.e.rhythm_offer("alerts.digest", "09:00".into(), "08:00".into(), 10, 12, "Move the digest?", "body").await;
+    assert!(second.expect("second").is_none(), "one open offer per facet, the database decides");
 }

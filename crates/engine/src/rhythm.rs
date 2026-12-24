@@ -79,24 +79,20 @@ fn same(facet: &str, a: &str, b: &str) -> bool {
     matches!((serde_json::from_str::<Quiet>(a), serde_json::from_str::<Quiet>(b)), (Ok(x), Ok(y)) if x == y)
 }
 
-/// Put `value` in place. `false` when there is no such setting.
-fn set(s: &mut Settings, facet: &str, value: &str) -> bool {
+/// Put `value` in place. `None` when there is no such setting.
+fn set(s: &mut Settings, facet: &str, value: &str) -> Option<()> {
     if facet == core::DIGEST_FACET {
         s.digest_at = Some(value.to_string());
-        return true;
+        return Some(());
     }
-    let (Some(target), Ok(q)) = (core::target_of(facet), serde_json::from_str::<Quiet>(value)) else { return false };
+    let q = serde_json::from_str::<Quiet>(value).ok()?;
+    let target = core::target_of(facet)?;
     if target == "macos" {
         s.macos_quiet = q;
-        return true;
+    } else {
+        s.channels.get_mut(&channel_of(target)?)?.quiet = q;
     }
-    match channel_of(target).and_then(|k| s.channels.get_mut(&k)) {
-        Some(c) => {
-            c.quiet = q;
-            true
-        }
-        None => false,
-    }
+    Some(())
 }
 
 /// The settings file's value of `facet` as `value_in` reads it back after a stop: the stored `to` when the file holds it.
@@ -109,8 +105,7 @@ pub(crate) fn value_in(s: &Suggestion, text: &str) -> Option<String> {
 /// A target in words.
 pub fn target_name(target: &str) -> String {
     match target {
-        "macos" if cfg!(target_os = "macos") => "This Mac".into(),
-        "macos" => "This computer".into(),
+        "macos" => if cfg!(target_os = "macos") { "This Mac" } else { "This computer" }.into(),
         "slack" => "Slack".into(),
         "teams" => "Teams".into(),
         "telegram" => "Telegram".into(),
@@ -292,7 +287,7 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn rhythm_offer(
+    pub(crate) async fn rhythm_offer(
         &self,
         facet: &str,
         from: String,
@@ -336,9 +331,7 @@ impl<S: crate::Scope> Engine<S> {
     /// The page's view of this: on or off, skipped, and how much evidence there is.
     pub async fn rhythm_status(&self) -> Result<Status> {
         // Read like the Learning card's skip offers: looking at the page is when an offer the times now show is made.
-        if let Err(e) = self.suggest_rhythm().await {
-            tracing::warn!("could not judge the notification timing: {e}");
-        }
+        let _ = self.suggest_rhythm().await;
         let log_on = self.friction_on();
         let skipped = [core::DIGEST_FACET, core::QUIET_FACET].into_iter().filter(|f| self.skipped(HOME, f)).collect();
         let have = if log_on {
@@ -401,9 +394,6 @@ impl<S: crate::Scope> Engine<S> {
             Some(now) if !same(&s.facet, &now, &s.from) => return Some("it was changed since".into()),
             Some(_) => {}
         }
-        if s.facet != core::DIGEST_FACET && serde_json::from_str::<Quiet>(&s.from).is_ok_and(|q| q.is_on()) {
-            return Some("quiet hours are already set".into());
-        }
         // Judged again once a day: a habit that no longer shows is no longer suggested.
         if self.now() - s.created_at >= Duration::hours(REJUDGE_HOURS) {
             let ev = self.rhythm_evidence().await.ok()?;
@@ -431,9 +421,7 @@ impl<S: crate::Scope> Engine<S> {
             Some(now) if same(facet, &now, expect) => {}
             _ => return Err(EngineError::Conflict("the setting changed since this was shown, so nothing was changed".into())),
         }
-        if !set(&mut s, facet, new) {
-            return Err(EngineError::Conflict("that setting is no longer there, so nothing was changed".into()));
-        }
+        set(&mut s, facet, new).ok_or_else(|| EngineError::Conflict("that setting is no longer there".into()))?;
         self.save_alert_settings(&s)?;
         let subject = core::target_of(facet).map_or("digest".to_string(), String::from);
         let (action, detail) = if facet == core::DIGEST_FACET {
@@ -462,13 +450,10 @@ fn diff(facet: &str, from: &str, to: &str) -> String {
 impl Engine {
     /// Look at the owner's times, and suggest where they show something.
     pub async fn check_rhythm(&self) -> usize {
-        match self.suggest_rhythm().await {
-            Ok(made) => made.len(),
-            Err(e) => {
-                tracing::warn!("could not judge the notification timing: {e}");
-                0
-            }
-        }
+        self.suggest_rhythm()
+            .await
+            .inspect_err(|e| tracing::warn!("could not judge the notification timing: {e}"))
+            .map_or(0, |made| made.len())
     }
 
     /// Change the setting as suggested (see [`Engine::apply_suggestion`]): `dry_run` only shows it.
@@ -550,21 +535,23 @@ mod tests {
     fn a_setting_is_read_compared_and_written_by_its_facet() {
         let mut s = Settings { digest_at: Some("09:00".into()), ..Settings::default() };
         assert_eq!(current(&s, core::DIGEST_FACET).as_deref(), Some("09:00"));
-        assert!(set(&mut s, core::DIGEST_FACET, "08:00") && s.digest_at.as_deref() == Some("08:00"));
+        assert!(set(&mut s, core::DIGEST_FACET, "08:00").is_some() && s.digest_at.as_deref() == Some("08:00"));
         let q = Quiet { days: vec![0, 1], start: "22:00".into(), end: "07:00".into(), critical_through: true };
         let json = serde_json::to_string(&q).expect("json");
-        assert!(set(&mut s, "alerts.quiet.macos", &json) && s.macos_quiet == q);
+        assert!(set(&mut s, "alerts.quiet.macos", &json).is_some() && s.macos_quiet == q);
         assert!(same("alerts.quiet.macos", &current(&s, "alerts.quiet.macos").expect("now"), &json));
         // A channel that is not set up has no setting to read or write; a value that is not a window is refused.
         assert_eq!(current(&s, "alerts.quiet.slack"), None);
         assert!(
-            !set(&mut s, "alerts.quiet.slack", &json) && !set(&mut s, "alerts.quiet.macos", "nope") && !set(&mut s, "alerts.quiet", &json)
+            set(&mut s, "alerts.quiet.slack", &json).is_none()
+                && set(&mut s, "alerts.quiet.macos", "nope").is_none()
+                && set(&mut s, "alerts.quiet", &json).is_none()
         );
         assert!(!same("alerts.quiet.macos", "nope", &json));
         assert_eq!(current(&s, "alerts.quiet"), None);
         assert_eq!(capital("on 12 days"), "On 12 days");
         assert_eq!(capital(""), "");
-        assert_eq!(target_name("slack"), "Slack");
+        assert_eq!(["slack", "teams", "telegram", "webhook"].map(target_name), ["Slack", "Teams", "Telegram", "Webhook"]);
         assert_eq!(target_name("other"), "other");
         assert!(["This Mac", "This computer"].contains(&target_name("macos").as_str()));
     }

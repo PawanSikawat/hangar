@@ -3282,3 +3282,15 @@ async fn approving_from_notifications_is_a_switch_the_server_refuses_where_butto
     assert_eq!(a.send("PUT", "/api/alerts/channels/desktop", Some(json!({ "kinds": [] }))).await.0, StatusCode::NOT_FOUND);
     assert!(view["channels"].as_array().is_some_and(|c| c.len() == 4 && c.iter().all(|c| c["channel"] != "desktop")), "{view}");
 }
+
+#[tokio::test]
+async fn the_alerts_page_asks_what_it_may_suggest_from_your_times_and_reads_its_history() {
+    let a = app();
+    let v = a.get("/api/alerts/rhythm").await;
+    assert_eq!((v["log_on"].clone(), v["digest_set"].clone(), v["need_digest_days"].clone()), (json!(true), json!(false), json!(8)));
+    assert_eq!(v["skipped"], json!([]));
+    assert_eq!(v["have"]["decision_days"], json!(0), "no decisions yet: too little to suggest from");
+    let h = a.get("/api/alerts/history").await;
+    assert_eq!((h["rows"].clone(), h["more"].clone()), (json!([]), json!(false)));
+    assert_eq!(a.get("/api/alerts/history?before=nothing").await["rows"], json!([]));
+}
