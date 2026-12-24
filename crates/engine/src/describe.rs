@@ -108,6 +108,20 @@ pub fn written_description(text: &str, front_matter: bool) -> Option<String> {
     (!d.is_empty()).then_some(d)
 }
 
+/// Whether the file's YAML (its front matter, for a Markdown file) is readable. A file without front matter is fine.
+fn parses(text: &str, front_matter: bool) -> bool {
+    let yaml = if front_matter {
+        match hangar_core::tag_edit::split_front(text) {
+            Ok(Some((yaml, _))) => yaml,
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    } else {
+        text
+    };
+    hangar_core::yaml::from_str::<hangar_core::yaml::Value>(yaml).is_ok()
+}
+
 /// Run `pass` while `again` is set, then release `running`. A caller that sets
 /// `again` after the last look but before `running` is released saw `running`
 /// and left, so look once more after releasing, and take over if it is set
@@ -261,6 +275,11 @@ impl Engine {
         for t in TagTarget::all(&reg) {
             let Ok((path, fm)) = t.file(&reg) else { continue };
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            // The registry may be a moment behind the disk (an Undo just put a file that does not load back): a file that does
+            // not parse is never written into here, whatever the registry says. Fix… is how it gets its description back.
+            if !parses(&text, fm) {
+                continue;
+            }
             let key = t.key();
             let rec = self.inner.store.description(&key).await.ok().flatten();
             let hash = current_hash(rec.as_ref(), &text, fm);
@@ -520,6 +539,18 @@ mod tests {
         let new = rec(DescSource::Yours, &content_hash(crlf, false), None);
         assert_eq!(current_hash(Some(&new), crlf, false), content_hash(crlf, false));
         assert_eq!(current_hash(None, crlf, false), content_hash(crlf, false));
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_not_described() {
+        // What an Undo puts back for a moment before the registry sees it: the pass must not write into it.
+        assert!(!parses("---\nname: Sign\ndescription: <b>: Sorts: prs\n---\nBody\n", true));
+        assert!(!parses("name: X\ndescription: a: b: c\n", false));
+        assert!(!parses("---\nname: never closes\n", true));
+        assert!(parses("---\nname: Sign\ndescription: \"<b>: Sorts: prs\"\n---\nBody\n", true));
+        assert!(parses("---\n---\n# X\n", true));
+        assert!(parses("# No front matter\n", true));
+        assert!(parses("name: X\n", false));
     }
 
     #[test]
