@@ -3,7 +3,8 @@
 // What leaves the Mac is only Hangar's own words: the automation's id, the
 // kind, numbers and a link back to this app.
 import { desktopWords, sentWord } from "../desktop.js";
-import { view, layout, top, html, head, card, tbl, tabs, empty, lnk, btn, pill, alert, field, input, check, toggle, select, dialog, dialogActions, toasts, skelDetail, checkPill } from "../mock.js";
+import { view, layout, top, html, head, card, tbl, tabs, empty, lnk, btn, pill, alert, field, input, check, toggle, select, dialog, dialogActions, toasts, skelDetail, checkPill, diff } from "../mock.js";
+import { questionBlock } from "../question.js";
 
 // #51: the desktop target is named by the platform the server runs on (`os` in GET /api/meta).
 let W = desktopWords("macos");
@@ -132,6 +133,36 @@ function quietPage({ held = 3 } = {}) {
     ${channels({ daily: true })}`);
 }
 
+// #76: the digest time and quiet hours, suggested from when you actually decide. `mode`: "pending" (two offers),
+// "applied" (one written, with Undo), "little" (too little data), "off" (the friction log is off), "stop" (turned down
+// three times: Stop suggesting), "none" (your times fit what is set).
+const RQ = (kind) => ({ kind: "suggestion", recommended: "change", reason: kind === "digest" ? "on 14 of 18 days you first decided something within two hours of 08:00" : "you did nothing in Hangar then on 21 nights, and 12 notifications arrived in it",
+  choices: [{ id: "change", label: "Change…", effect: kind === "digest" ? "Digest time: moves the digest from 09:00 to 08:00. A critical alert is never held for it. Undo puts 09:00 back." : "Quiet hours for Slack: 21:30 to 08:00 every night. A critical alert still comes through at once. Undo puts quiet hours back to off.", widens: false },
+    { id: "keep", label: "Keep as is", effect: "Changes nothing and is not suggested again.", widens: false }] });
+const REASON_NOTE = html`Only your own times count, from the friction log on this computer: your draft decisions and what you click or type in the app, never anything a run, an event or an automation writes. A suggestion is written only when you click Change, after showing the exact line, and Undo puts back exactly what was there. <b>It never delays a critical alert:</b> a critical alert goes at once whatever the digest time, and a quiet window Hangar writes lets critical alerts through. Times are your local time, read like a schedule.`;
+function rhythmCard(mode = "pending") {
+  const digest = [pill("suggested", "info"), html`${lnk("Move the digest to 08:00", "#")}<div class="sub2">on 14 of 18 days you first decided something between 08:00 and 10:00 · it is at 09:00 now · 2h ago</div>${diff([["-", "digest_at: 09:00"], ["+", "digest_at: 08:00"]])}${questionBlock(RQ("digest"), null, { compact: true })}`, ""];
+  const quiet = [pill("suggested", "info"), html`${lnk("Quiet hours for Slack: 21:30 to 08:00 every night", "#")}<div class="sub2">you did nothing in Hangar between 21:30 and 08:00 on any of the 21 nights it was looked at, and 12 notifications to Slack arrived then · 2h ago</div>${diff([["-", "slack_quiet: off"], ["+", "slack_quiet: 21:30 to 08:00 every night"]])}<div class="sub2">${pill("note", "info")} Critical alerts still come through at once.</div>${questionBlock(RQ("quiet"), null, { compact: true })}`, ""];
+  const applied = [pill("applied", "ok"), html`Digest at 08:00<div class="sub2">was 09:00 · applied 2h ago · next digest tomorrow at 08:00</div>`, btn("Undo", { cls: "sm", icon: "refresh" })];
+  let body;
+  if (mode === "off") body = html`<div class="pad">${alert("Suggestions from your own times are off.", html`Hangar learns this from your own times in the friction log, and the friction log is off (<span class="mono">friction_log: false</span> in hangar.yaml). Nothing is suggested, and nothing already written changes. ${lnk("Turn the friction log on in Settings", "#")}.`, "warn")}</div>`;
+  else if (mode === "little") body = html`<div class="pad">${alert("Not enough decisions yet for a digest time.", "The digest time needs 8 days on which you decided a draft (you have 5).", "info")}</div><div class="pad">${alert("Not enough use yet for quiet hours.", "Quiet hours need 14 days of use and 30 things you did (you have 9 days and 21).", "info")}</div>`;
+  else if (mode === "none") body = html`<div class="pad"><div class="empty-line">Your times fit what is set. Nothing to suggest. Hangar looks again when you open this page, and every 15 minutes while it runs.</div></div>`;
+  else if (mode === "stop") body = html`<div class="pad">${alert("You turned down the last three digest times.", "Hangar can stop suggesting a digest time; the quiet hours suggestions stay.", "info", html`${btn("Keep suggesting", { cls: "sm" })}${btn("Stop suggesting digest times…", { cls: "sm", kind: "primary", icon: "x" })}`)}</div>`;
+  else body = tbl(["Status", "Setting", ""], mode === "applied" ? [applied] : [digest, quiet]);
+  return card({ icon: "sparkle", title: "From your own times", aside: html`<span class="muted">suggested, never applied without you</span>`, id: "rhythm-card", body, note: REASON_NOTE });
+}
+function rhythmPage(mode = "pending", { history = false } = {}) {
+  top(["Govern", "Alerts"]);
+  const { detail } = layout("canvas");
+  detail(html`
+    ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], `Everything Hangar tells you, and where it goes. What leaves ${W.lower} names the automation, what happened and a link back here; never a run's title, text or errors.`)}
+    ${urgencyCard({ digest: mode === "applied" ? "08:00" : "09:00", held: 0 })}
+    ${rhythmCard(mode)}
+    ${history ? card({ icon: "clock", title: "History", aside: html`<span class="muted">changes made through Hangar to the alert settings</span>`, body: tbl(["By", "Change", "Since"], [[pill("you"), html`Digest time: 09:00 → 08:00<div class="sub2">2h ago · from ${lnk("a suggestion", "#")} · <span class="mono">state/alerts.json</span></div>`, html`<span class="muted">not measured</span>`]]) }) : ""}
+    ${quietCard({ held: 0, now: false })}`);
+}
+
 function setup(kind = "slack") {
   if (kind === "teams") {
     const body = html`<div class="stack">${field("Workflow URL", input("", { ph: "https://….logic.azure.com:443/workflows/…" }), { help: "In a Teams channel: Workflows → “Post to a channel when a webhook request is received”, then copy its URL. Kept in Hangar's private state and shown masked from now on." })}
@@ -197,6 +228,12 @@ view("alerts", {
     "quiet-optout": { label: "Critical alerts held too: an explicit opt-out per channel (#50)", covers: ["critical_through: false", "says what waits"], render: () => { quietPage(); quietDialog({ optout: true }); } },
     "quiet-invalid": { label: "Quiet hours refused: not a time (#50)", covers: ["422 from PUT /alerts/quiet/:target"], render: () => { quietPage(); quietDialog({ bad: true }); toasts([["Not saved: quiet hours look like 22:00 to 07:00 (24-hour, local), and start and end differ", "bad"]]); } },
     "quiet-empty": { label: "Quiet hours with nothing held (#50)", covers: ["held now: none"], render: () => quietPage({ held: 0 }) },
+    rhythm: { label: "The digest time and quiet hours, suggested from when you decide: the lines, the reasons (#76)", covers: ["GET /suggestions", "alerts.digest and alerts.quiet.<target>", "evidence from your own times only", "critical alerts never held"], render: () => rhythmPage("pending") },
+    "rhythm-applied": { label: "A digest time written, with Undo and its History row (#76)", covers: ["definition.tuned", "exact Undo", "GET /alerts/history"], render: () => { rhythmPage("applied", { history: true }); toasts([["Digest moved to 08:00 · saved to state/alerts.json", "ok"]]); } },
+    "rhythm-little": { label: "Too little of your own times: nothing is suggested, and the page says how much is missing (#76)", covers: ["GET /alerts/rhythm", "have vs need"], render: () => rhythmPage("little") },
+    "rhythm-off": { label: "The friction log is off: nothing is suggested, and the page says why (#76)", covers: ["log_on: false", "no evidence, no suggestion"], render: () => rhythmPage("off") },
+    "rhythm-stop": { label: "Three digest times turned down: Stop suggesting (#76)", covers: ["alerts.digest in the Stop streak", "analyse: skip in hangar.yaml"], render: () => rhythmPage("stop") },
+    "rhythm-none": { label: "Your times fit what is set: nothing to suggest (#76)", covers: ["status: nothing to offer"], render: () => rhythmPage("none") },
     default: { label: "History and channels", covers: ["GET /alerts", "typed alerts", "per-channel status"], render: () => page() },
     "filter-held": { label: "Filtered by kind", covers: ["?kind=held"], render: () => page({ kind: "held" }) },
     "setup-slack": { label: "Set up Slack: the webhook, its kinds, what it will see", covers: ["POST /alerts/channels/slack", "secret masked", "learning off by default"], render: () => { page({ slack: false }); setup("slack"); } },

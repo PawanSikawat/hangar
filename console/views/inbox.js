@@ -469,6 +469,65 @@ function routinePage(opts = {}, confirm = false) {
   if (confirm) routineConfirm();
 }
 
+// A suggested setting (#76): the digest time, or a channel's quiet hours, from the owner's own times.
+const RHYTHM = { id: "s7", age: "2h", file: "state/alerts.json" };
+const RHYTHM_Q = { kind: "suggestion", recommended: "change", reason: "on 14 of 18 days you first decided something within two hours of 08:00",
+  choices: [ch("change", "Change", "Digest time: moves the digest from 09:00 to 08:00. A critical alert is never held for it. Undo puts 09:00 back."), ch("keep", "Keep as is", "Changes nothing and is not suggested again.")] };
+function rhythmRow(on) {
+  return row(runRing("queued"), html`<a href="#">Move the digest to 08:00</a>`, RHYTHM.age, meta([html`<span class="info">suggested setting</span>`, "from your own times"]), { on, id: "s7" });
+}
+/** `status`: "pending", "applied", "stale", "undone". */
+function rhythmDetail({ status = "pending" } = {}) {
+  const pending = status === "pending";
+  return html`
+    ${dhead(html`${pill(pending ? "suggested setting" : status, pending ? "info" : status === "applied" ? "ok" : "")}<span class="muted">from your own times · low risk, it never holds a critical alert</span>`, status === "applied" ? btn("Undo", { icon: "refresh" }) : "", { href: "#", label: "Inbox" })}
+    ${head("Move the digest to 08:00", [lnk("Alerts", "#"), "you first decided something between 08:00 and 10:00 on 14 of 18 days", html`suggested ${RHYTHM.age} ago`])}
+    ${pending ? questionBlock(RHYTHM_Q) : ""}
+    ${status === "applied" ? alert("Changed: the digest is at 08:00.", html`Undo it here or from ${lnk("the Alerts page", "#")} while the setting still says so: it puts the digest back to 09:00, exactly.`, "ok") : ""}
+    ${status === "stale" ? alert("No longer suggested.", "Your own times no longer show it. Nothing was changed.", "warn") : ""}
+    ${status === "undone" ? alert("Undone: the digest is at 09:00 again.", "The old time is back exactly. Hangar will not suggest 08:00 again.") : ""}
+    ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${RHYTHM.file}</span>`,
+      body: html`<div class="pad"><div class="mono ev-diff"><div class="del">− digest_at: 09:00</div><div class="add">+ digest_at: 08:00</div></div></div>`,
+      note: html`Only the digest's time changes, when you click Change. The digest gathers low alerts; <b>a critical alert goes at once whatever it says</b>. Times are your local time, as for every schedule.` })}
+    ${alert("Why:", "On 14 of the last 18 days your first decision of the day was between 08:00 and 10:00 (local time), and the digest is at 09:00 now. Only your own decisions count, from the friction log on this computer: never anything a run or an event wrote.")}`;
+}
+// A suggested setting (#76): quiet hours for one channel, from the hours the owner never acts in.
+const QUIET = { id: "s8", age: "2h" };
+const QUIET_Q = { kind: "suggestion", recommended: "change", reason: "you did nothing in Hangar then on 21 nights, and 12 notifications arrived in it",
+  choices: [ch("change", "Change", "Quiet hours for Slack: 21:30 to 08:00 every night. A critical alert still comes through at once. Undo puts quiet hours back to off."), ch("keep", "Keep as is", "Changes nothing and is not suggested again.")] };
+function quietRow(on) {
+  return row(runRing("queued"), html`<a href="#">Quiet hours for Slack: 21:30 to 08:00 every night</a>`, QUIET.age, meta([html`<span class="info">suggested setting</span>`, "from your own times"]), { on, id: "s8" });
+}
+/** `status`: "pending", "applied", "dismissed", "undone". */
+function quietDetail({ status = "pending" } = {}) {
+  const pending = status === "pending";
+  return html`
+    ${dhead(html`${pill(pending ? "suggested setting" : status === "dismissed" ? "kept as is" : status, pending ? "info" : status === "applied" ? "ok" : "")}<span class="muted">from your own times · low risk, it never holds a critical alert</span>`, status === "applied" ? btn("Undo", { icon: "refresh" }) : "", { href: "#", label: "Inbox" })}
+    ${head("Quiet hours for Slack: 21:30 to 08:00 every night", [lnk("Alerts", "#"), "you did nothing in Hangar between 21:30 and 08:00 on any of the 21 nights it was looked at, and 12 notifications to Slack arrived then", html`suggested ${QUIET.age} ago`])}
+    ${pending ? questionBlock(QUIET_Q) : ""}
+    ${status === "applied" ? alert("Changed: Slack has quiet hours 21:30 to 08:00 every night.", html`Undo it here or from ${lnk("the Alerts page", "#")} while the setting still says so: it puts quiet hours back to off, exactly.`, "ok") : ""}
+    ${status === "dismissed" ? alert("Kept as is.", "Hangar will not suggest 21:30 to 08:00 every night again.") : ""}
+    ${status === "undone" ? alert("Undone: Slack has quiet hours off again.", "The old value is back exactly. Hangar will not suggest this again.") : ""}
+    ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">state/alerts.json</span>`,
+      body: html`<div class="pad"><div class="mono ev-diff"><div class="del">− slack_quiet: off</div><div class="add">+ slack_quiet: 21:30 to 08:00 every night</div></div></div>`,
+      note: html`Only this target's quiet hours change, when you click Change. <b>A critical alert goes at once whatever it says</b>, and a window Hangar writes always lets critical alerts through. Times are your local time, as for every schedule.` })}
+    ${alert("Why:", "You did nothing in Hangar between 21:30 and 08:00 on any of the 21 nights it was looked at, and 12 notifications to Slack arrived then. Only your own times count, from the friction log on this machine: your draft decisions and what you click or type in the app, never anything a run, an event or an automation wrote.")}`;
+}
+function quietPage(opts = {}, confirm = false) {
+  top(["Work", "Inbox", "Quiet hours for Slack: 21:30 to 08:00 every night"]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], "pending", "", { hrefFor: () => "#" })}</div><div class="rows">${quietRow(true)}</div>${keys([["j k", "move"], ["a", "change"], ["r", "keep"]])}`);
+  D(quietDetail(opts));
+  if (confirm) dialog("Quiet hours for Slack: 21:30 to 08:00 every night?", html`<div>Hangar changes one setting in <span class="mono">state/alerts.json</span>:</div><div class="mono ev-diff"><div class="del">− slack_quiet: off</div><div class="add">+ slack_quiet: 21:30 to 08:00 every night</div></div><div class="muted">Normal alerts for Slack are then held 21:30 to 08:00 every night and sent as one message when the hours end. A critical alert is sent at once, whatever this says. The time is your local time, as for every schedule. Undo puts quiet hours back to off, exactly, from the Alerts page or from this suggestion in the Inbox.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock", wide: true });
+}
+function rhythmPage(opts = {}, confirm = false) {
+  top(["Work", "Inbox", "Move the digest to 08:00"]);
+  const { list: L, detail: D } = layout("split", { sel: true });
+  L(html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], "pending", "", { hrefFor: () => "#" })}</div><div class="rows">${rhythmRow(true)}</div>${keys([["j k", "move"], ["a", "change"], ["r", "keep"]])}`);
+  D(rhythmDetail(opts));
+  if (confirm) dialog("Move the digest to 08:00?", html`<div>Hangar changes one setting in <span class="mono">state/alerts.json</span>:</div><div class="mono ev-diff"><div class="del">− digest_at: 09:00</div><div class="add">+ digest_at: 08:00</div></div><div class="muted">Low alerts then wait for 08:00 instead of 09:00. A critical alert is sent at once, whatever the digest time, and nothing else about quiet hours changes. The time is your local time, as for every schedule. Undo puts the digest back to 09:00, exactly, from the Alerts page or from this suggestion in the Inbox.</div>`, dialogActions("Change", { icon: "check" }), { icon: "clock", wide: true });
+}
+
 function suggestionPage(opts = {}) {
   top(["Work", "Inbox", `Run ${SUGGESTION.automation} less often`]);
   const { list: L, detail: D } = layout("split", { sel: true });
@@ -721,6 +780,15 @@ view("inbox", {
     "suggestion-remind-confirm": { label: "Change: says the safety net gets quieter", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}"], render: () => { remindPage(); remindConfirm(); } },
     "suggestion-remind-applied": { label: "Changed: reminders after 21 days", sel: true, covers: ["definition.tuned", "Undo"], render: () => { remindPage({ status: "applied" }); toasts([["Reminders now after 21 days · saved to automations/issue-triage/automation.yaml", "ok"]]); } },
     "suggestion-remind-stale": { label: "No longer suggested: the value changed", sel: true, covers: ["re-checked on read"], render: () => remindPage({ status: "stale" }) },
+    "suggestion-rhythm": { label: "The digest time, suggested from when you decide: the line and why (#76)", sel: true, covers: ["GET /suggestions?status=pending", "alerts.digest", "the exact line", "critical alerts are never held", "Change (a), Keep as is (r)"], render: () => rhythmPage() },
+    "suggestion-rhythm-confirm": { label: "Change the digest time: the exact line, and that critical alerts are unaffected (#76)", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}", "state/alerts.json"], render: () => rhythmPage({}, true) },
+    "suggestion-rhythm-applied": { label: "The digest time written, with Undo (#76)", sel: true, covers: ["definition.tuned", "exact Undo"], render: () => { rhythmPage({ status: "applied" }); toasts([["Digest moved to 08:00 · saved to state/alerts.json", "ok"]]); } },
+    "suggestion-rhythm-quiet": { label: "Quiet hours for a channel, from the hours you never act in: the line and why (#76)", sel: true, covers: ["alerts.quiet.<target>", "per channel", "critical alerts still come through at once"], render: () => quietPage() },
+    "suggestion-rhythm-quiet-confirm": { label: "Change a channel's quiet hours: the exact line, critical alerts unaffected, what Undo puts back (#76)", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}", "critical_through: true"], render: () => quietPage({}, true) },
+    "suggestion-rhythm-quiet-applied": { label: "A channel's quiet hours written, with Undo (#76)", sel: true, covers: ["definition.tuned", "exact Undo"], render: () => { quietPage({ status: "applied" }); toasts([["Quiet hours for Slack: 21:30 to 08:00 every night · saved to state/alerts.json", "ok"]]); } },
+    "suggestion-rhythm-quiet-dismissed": { label: "Kept as is: that window is not suggested again (#76)", sel: true, covers: ["dismissed", "60 days quiet"], render: () => quietPage({ status: "dismissed" }) },
+    "suggestion-rhythm-quiet-undone": { label: "Undone: the channel has no quiet hours again (#76)", sel: true, covers: ["definition.untuned", "exact Undo"], render: () => { quietPage({ status: "undone" }); toasts([["Undone: Slack has quiet hours off again", "ok"]]); } },
+    "suggestion-rhythm-stale": { label: "No longer suggested: your times no longer show it (#76)", sel: true, covers: ["re-judged after a day", "stale, nothing changed"], render: () => rhythmPage({ status: "stale" }) },
     "suggestion-routine": { label: "A schedule for what you start by hand every day: the line, the cost, the pattern (#77)", sel: true, covers: ["GET /suggestions?status=pending", "trigger.routine", "the exact line", "cost a month from recent runs", "chaining only pointed out", "Change (a), Keep as is (r)"], render: () => routinePage() },
     "suggestion-routine-confirm": { label: "Change to a schedule: the exact line, and what it widens (#77)", sel: true, covers: ["POST /suggestions/:id/apply {dry_run, hash}", "widening words"], render: () => routinePage({}, true) },
     "suggestion-routine-cap": { label: "A schedule that would pass its monthly cap (#77)", sel: true, covers: ["budget.monthly_usd", "cost versus cap"], render: () => routinePage({ cap: true }) },
