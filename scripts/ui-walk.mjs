@@ -3464,12 +3464,44 @@ const fixallBroken = join(home, "knowledge/walk-broken/knowledge.yaml");
 const fixallSecond = join(home, "knowledge/walk-second/knowledge.yaml");
 const fixallSkill = join(home, "automations/pr-digest/skills/walk-skill/SKILL.md");
 const fixallXss = join(home, "guidelines", `${XSS}.md`);
+// A loaded runner is slow, not wrong: every wait in these steps gets a generous limit, and every click waits for its button.
+const FX = 15000;
+const fx = (check, what) => expect(check, what, FX);
+// What the server holds, which a stale draw of the page can lag behind.
+const fixallState = () => api("GET", "/health/fix-all");
+// Undo every open batch through the API and close any dialog, so a step that threw (or left one open) cannot hand the next
+// step a result card or a dialog to be satisfied by.
+const fixallDrain = async () => {
+  if (await b.eval("!!document.querySelector('.scrim')").catch(() => false)) await b.key("Escape").catch(() => {});
+  for (let i = 0; i < 4; i++) {
+    const open = (await fixallState().catch(() => ({ batches: [] }))).batches || [];
+    if (!open.length) return;
+    for (const x of open) await api("POST", "/health/fix-all/undo", { batch: x.batch }).catch(() => {});
+  }
+};
 const fixallBack = async () => {
+  await fixallDrain();
   for (const f of Object.keys(fixallFiles)) rmSync(f, { force: true });
   rmSync(join(home, "knowledge/walk-pack"), { recursive: true, force: true });
   rmSync(fixallXss, { force: true });
   await api("POST", "/reload");
 };
+// Health, loaded again from the server. Going to the hash it is already at would keep the old page and its old card.
+let fixallLoads = 0;
+const fixallPage = () => b.open(`${base}/?fixall=${++fixallLoads}#/health`);
+// The card as the server has it: its button counts the same fixes, and it shows exactly the batches that are open. An element
+// an earlier step (or an earlier draw) left behind never satisfies this.
+const fixallReady = async () => {
+  const s = await fixallState();
+  await b.until(`(() => { const x = document.querySelector('[data-fixall]'); const c = Number(x?.textContent.match(/\\((\\d+)\\)/)?.[1] ?? 0); return !!document.getElementById('fixall-card') && (${s.fixes.length} ? !!x && !x.disabled && c === ${s.fixes.length} : !x || x.disabled) && document.querySelectorAll('[id=fixall-result]').length === ${s.batches.length}; })()`, FX);
+};
+// Click the first enabled match: a button a running request locked is waited for, never clicked in vain.
+const fixallClick = async (selector) => {
+  await b.until(`[...document.querySelectorAll(${JSON.stringify(selector)})].some((e) => !e.disabled)`, FX);
+  await b.click(`${selector}:not([disabled])`);
+};
+// No request of the page's is still running: its buttons are enabled again.
+const fixallSettled = () => b.until("![...document.querySelectorAll('[data-fixall-undo], [data-fixall-undo-one], [data-fixall-hist]')].some((e) => e.disabled)", FX);
 // Every step starts from a home it seeds itself: the same files, whatever an earlier step did to them.
 const fixallSeed = async () => {
   for (const [f, text] of Object.entries(fixallFiles)) { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, text); }
@@ -3477,37 +3509,53 @@ const fixallSeed = async () => {
   writeFileSync(join(home, "knowledge/walk-pack/knowledge.yaml"), `name: Walk pack\ndescription: A local pack for the walk\nsources: [{ type: dir, path: ${fixallPack} }]\naccess: lookup\n`);
   writeFileSync(fixallXss, "no front matter here\n");
   await api("POST", "/reload");
-  await go("#/health");
-  await b.until("!!document.getElementById('fixall-card')");
+  await fixallPage();
+  await fixallReady();
 };
 const fixallFresh = async () => { await fixallBack(); await fixallSeed(); };
+// Every seeded file is exactly as it was written; a failure names the file and what is in it.
+const fixallAsBefore = async () => {
+  const off = () => Object.entries(fixallFiles).filter(([f, text]) => { try { return readFileSync(f, "utf8") !== text; } catch { return true; } });
+  for (let i = 0; i < FX / 100 && off().length; i++) await sleep(100);
+  const bad = off();
+  if (bad.length) throw new Error(`expected: every file is exactly as before; differs: ${bad.map(([f]) => `${f.replace(home, "")} is now ${JSON.stringify((() => { try { return readFileSync(f, "utf8"); } catch { return "(missing)"; } })())}`).join("; ")}`);
+};
+// A step that throws still drains what it left, so the next one starts clean.
+const fixallStep = (name, fn) => step(name, async () => { try { await fn(); } finally { await fixallDrain(); } });
 // Nothing in what the page drew from those names ran or became an element.
 const noInjection = (what) => expect(() => b.eval("!window.__xss && !document.querySelector('img[src=\"x\"]') && !document.querySelector('[onerror]')"), `${what}: a markup-looking name stays text`);
+// Shift+A, and again if the page did not take it (a key before its data, or while a request ran): a second press never opens a second preview.
 const fixallOpen = async () => {
-  await b.key("A", 8);
-  await b.until("document.querySelector('.dialog')?.textContent.includes('No AI tool is asked')");
+  await fixallReady();
+  for (let i = 0; ; i++) {
+    await b.key("A", 8);
+    try { await b.until("document.querySelector('.dialog')?.textContent.includes('No AI tool is asked')", 6000); return; } catch (e) { if (i >= 2) throw e; }
+  }
 };
 // Opened, applied: one batch of every fix.
 const fixallApplyAll = async () => {
   await fixallFresh();
   await fixallOpen();
   await b.click('.dialog [data-act="apply"]');
-  await b.until("document.getElementById('fixall-result')?.textContent.includes('applied')");
+  await b.until("document.getElementById('fixall-result')?.textContent.includes('applied')", FX);
+  await fixallSettled();
 };
 // A step that leaves a batch applied undoes it before it ends, so none outlives its step.
 const fixallClear = async () => {
-  await go("#/health");
-  await b.until("!!document.getElementById('fixall-card')");
+  await fixallPage();
+  await b.until("!!document.getElementById('fixall-card')", FX);
   for (let i = 0; i < 5 && (await b.eval("!!document.querySelector('[data-fixall-undo]')")); i++) {
-    await b.click("[data-fixall-undo]");
-    await sleep(1500);
+    const before = await b.eval("document.querySelectorAll('[data-fixall-undo]').length");
+    await fixallClick("[data-fixall-undo]");
+    await b.until(`!!document.querySelector('.dialog') || document.querySelectorAll('[data-fixall-undo]').length < ${before}`, FX);
     await b.eval("document.querySelector('.dialog [data-act=\"no\"]')?.click(); true");
+    await fixallSettled();
   }
-  await expect(() => b.eval("!document.querySelector('[data-fixall-undo]')"), "no batch is left open");
+  await fx(() => b.eval("!document.querySelector('[data-fixall-undo]')"), "no batch is left open");
 };
-await step("fixall-page", async () => {
+await fixallStep("fixall-page", async () => {
   await fixallFresh();
-  await expect(() => b.eval("Number(document.querySelector('[data-fixall]').textContent.match(/\\((\\d+)\\)/)?.[1]) >= 4"), "the button with its count (three definitions and a reindex)");
+  await fx(() => b.eval("Number(document.querySelector('[data-fixall]').textContent.match(/\\((\\d+)\\)/)?.[1]) >= 4"), "the button with its count (three definitions and a reindex)");
   await expect(() => b.eval("document.querySelector('[data-fixall] kbd')?.textContent === '⇧A'"), "the key is shown as Shift+A");
   await expect(() => b.eval("document.getElementById('fixall-card').textContent.includes('What counts as safe')"), "what counts as safe is explained");
   // The Left out fold names each reason; a file name that looks like markup stays text and runs nothing.
@@ -3516,11 +3564,11 @@ await step("fixall-page", async () => {
   await noInjection("the page");
   await shoot("fixall-page");
 });
-await step("fixall-preview", async () => {
+await fixallStep("fixall-preview", async () => {
   await fixallFresh();
   // Shift+A twice in the same moment: one preview.
   await b.eval("(() => { for (let i = 0; i < 2; i++) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'A', shiftKey: true, bubbles: true })); return true; })()");
-  await b.until("document.querySelector('.dialog')?.textContent.includes('No AI tool is asked')");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('No AI tool is asked')", FX);
   await sleep(800);
   await expect(() => b.eval("document.querySelectorAll('.scrim').length === 1"), "two presses open one preview");
   await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('wording only') && document.querySelector('.dialog').textContent.includes('neutral') && document.querySelector('.dialog').textContent.includes('Walk second: two')"), "the exact combined change, each fix with its proof");
@@ -3529,86 +3577,90 @@ await step("fixall-preview", async () => {
   await noInjection("the preview");
   await shoot("fixall-preview");
 });
-await step("fixall-applied", async () => {
+await fixallStep("fixall-applied", async () => {
   await fixallFresh();
   await fixallOpen();
   // A double click on Apply sends one request: the second is ignored while the first runs.
   await b.eval("(() => { const a = document.querySelector('.dialog [data-act=\"apply\"]'); a.click(); a.click(); return true; })()");
-  await b.until("document.getElementById('fixall-result')?.textContent.includes('applied')");
-  await expect(async () => readFileSync(fixallBroken, "utf8").includes(`name: "${XSS}: one"`) && readFileSync(fixallSkill, "utf8").includes("Sorts: pull requests\""), "each file is fixed");
-  await expect(() => b.eval("document.querySelectorAll('[id=fixall-result]').length === 1 && [...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Undo all'))"), "one batch, and the toast offers Undo all");
-  await expect(() => b.eval("document.getElementById('fixall-result').textContent.includes('ago') && document.getElementById('fixall-result').textContent.includes('nothing to undo: reindex again to go back')"), "its age, and the reindex has nothing to undo");
+  // The toast goes away after 5 s: it is waited for together with the card, never after the other checks on a slow runner.
+  await b.until("document.getElementById('fixall-result')?.textContent.includes('applied') && [...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Undo all'))", FX);
+  const shownOnce = await b.eval("document.querySelectorAll('[id=fixall-result]').length === 1");
   await noInjection("the result card and the toast");
+  await expect(async () => readFileSync(fixallBroken, "utf8").includes(`name: "${XSS}: one"`) && readFileSync(fixallSkill, "utf8").includes("Sorts: pull requests\""), "each file is fixed");
+  if (!shownOnce) throw new Error("expected: one batch");
+  await expect(() => b.eval("document.getElementById('fixall-result').textContent.includes('ago') && document.getElementById('fixall-result').textContent.includes('nothing to undo: reindex again to go back')"), "its age, and the reindex has nothing to undo");
   await shoot("fixall-applied");
   await fixallClear();
 });
-await step("fixall-history", async () => {
+await fixallStep("fixall-history", async () => {
   await fixallApplyAll();
   // The skill belongs to an automation, so its fix is a row in that automation's History, with Undo.
   await go("#/automations/pr-digest");
-  await b.until("document.getElementById('history-card')", 8000);
+  await b.until("document.getElementById('history-card')", FX);
   await b.eval("document.getElementById('history-card').open = true; true");
-  await b.until("document.querySelector('#history-card [data-fixall-hist]')", 8000);
+  await b.until("document.querySelector('#history-card [data-fixall-hist]')", FX);
   await expect(() => b.eval("document.getElementById('history-card').textContent.includes('in one Fix all safe')"), "the row says which batch it was one of");
   await noInjection("the History row");
   await shoot("fixall-history");
-  await b.click("#history-card [data-fixall-hist]");
-  await expect(async () => readFileSync(fixallSkill, "utf8") === fixallFiles[fixallSkill], "Undo from the row puts the file back exactly");
-  await b.until("!document.querySelector('#history-card [data-fixall-hist]')", 8000);
+  await fixallClick("#history-card [data-fixall-hist]");
+  await fx(async () => readFileSync(fixallSkill, "utf8") === fixallFiles[fixallSkill], "Undo from the row puts the file back exactly");
+  await b.until("!document.querySelector('#history-card [data-fixall-hist]')", FX);
   await shoot("fixall-history-undone");
   await fixallClear();
 });
-await step("fixall-undone", async () => {
+await fixallStep("fixall-undone", async () => {
   await fixallApplyAll();
   // One fix on its own, then the rest.
-  await b.eval("document.querySelector('[data-fixall-undo-one]').click(); true");
-  await b.until("document.querySelectorAll('[data-fixall-undo-one]').length === 2", 8000);
-  await b.click("[data-fixall-undo]");
-  await b.until("document.getElementById('fixall-result')?.textContent.includes('Fix all safe undone')");
-  await expect(async () => Object.entries(fixallFiles).every(([f, text]) => readFileSync(f, "utf8") === text), "every file is exactly as before");
-  await expect(() => b.eval("document.getElementById('fixall-result').querySelectorAll('tbody tr').length >= 3"), "the batch's own rows are listed after the last Undo");
+  await fixallClick("[data-fixall-undo-one]");
+  await b.until("document.querySelectorAll('[data-fixall-undo-one]').length === 2", FX);
+  await fixallSettled();
+  await fixallClick("[data-fixall-undo]");
+  await b.until("document.getElementById('fixall-result')?.textContent.includes('Fix all safe undone')", FX);
+  await fixallAsBefore();
+  await fx(() => b.eval("document.getElementById('fixall-result').querySelectorAll('tbody tr').length >= 3"), "the batch's own rows are listed after the last Undo");
   await shoot("fixall-undone");
 });
-await step("fixall-partly", async () => {
+await fixallStep("fixall-partly", async () => {
   await fixallFresh();
   await fixallOpen();
   // The file changes after the preview: that fix is refused with nothing written, the others go on.
   writeFileSync(fixallSecond, `${fixallFiles[fixallSecond]}# edited after the preview\n`);
   await b.click('.dialog [data-act="apply"]');
-  await b.until("document.getElementById('fixall-result')?.textContent.includes('not applied')");
-  await expect(async () => readFileSync(fixallSecond, "utf8") === `${fixallFiles[fixallSecond]}# edited after the preview\n`, "the stale file was not written");
-  await expect(() => b.eval("document.getElementById('fixall-result').textContent.includes('the file changed since the preview')"), "the reason is named");
+  await b.until("document.getElementById('fixall-result')?.textContent.includes('not applied')", FX);
+  await fx(async () => readFileSync(fixallSecond, "utf8") === `${fixallFiles[fixallSecond]}# edited after the preview\n`, "the stale file was not written");
+  await fx(() => b.eval("document.getElementById('fixall-result').textContent.includes('the file changed since the preview')"), "the reason is named");
   // A reload still shows the refusal: the server kept it.
-  await go("#/health");
-  await b.until("document.getElementById('fixall-result')?.textContent.includes('not applied')");
+  await fixallPage();
+  await b.until("document.getElementById('fixall-result')?.textContent.includes('not applied')", FX);
   await shoot("fixall-partly");
   // Undo all keeps a file changed since, and a dialog names that file exactly.
   const fixed = readFileSync(fixallBroken, "utf8");
   writeFileSync(fixallBroken, `${fixed}# mine\n`);
-  await b.click("[data-fixall-undo]");
-  await b.until("document.querySelector('.dialog')?.textContent.includes('could be put back')");
-  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('knowledge/walk-broken/knowledge.yaml changed since the fix')"), "the kept file is named exactly");
+  await fixallClick("[data-fixall-undo]");
+  await b.until("document.querySelector('.dialog')?.textContent.includes('could be put back')", FX);
+  await fx(() => b.eval("document.querySelector('.dialog').textContent.includes('knowledge/walk-broken/knowledge.yaml changed since the fix')"), "the kept file is named exactly");
   await noInjection("the kept dialog");
   await shoot("fixall-undo-partly");
   await b.click('.dialog [data-act="no"]');
+  await fixallSettled();
   // Clean up what this step left: the file as the fix wrote it, then Undo all again, so no batch outlives the step.
   writeFileSync(fixallBroken, fixed);
-  await b.click("[data-fixall-undo]");
-  await b.until("!document.querySelector('[data-fixall-undo]')", 8000);
-  await expect(async () => readFileSync(fixallBroken, "utf8") === fixallFiles[fixallBroken], "the batch is undone and nothing of it is left open");
+  await fixallClick("[data-fixall-undo]");
+  await b.until("!document.querySelector('[data-fixall-undo]')", FX);
+  await fx(async () => readFileSync(fixallBroken, "utf8") === fixallFiles[fixallBroken], "the batch is undone and nothing of it is left open");
 });
-await step("fixall-friction", async () => {
+await fixallStep("fixall-friction", async () => {
   await go("#/settings/friction");
-  await b.until("document.body.textContent.includes('Fix all safe')", 8000);
-  await expect(() => b.eval("document.body.textContent.includes('Fixes applied together') && document.body.textContent.includes('Refused')"), "the Fix all safe card, with refusals by why");
+  await b.until("document.body.textContent.includes('Fix all safe')", FX);
+  await fx(() => b.eval("document.body.textContent.includes('Fixes applied together') && document.body.textContent.includes('Refused')"), "the Fix all safe card, with refusals by why");
   await shoot("fixall-friction");
 });
-await step("fixall-nothing", async () => {
+await fixallStep("fixall-nothing", async () => {
   await fixallBack();
-  await go("#/health");
-  await b.until("!!document.getElementById('fixall-card')");
-  await expect(() => b.eval("!document.querySelector('[data-fixall]') || document.querySelector('[data-fixall]').disabled"), "no Fix all safe to press");
-  await expect(() => b.eval("!document.querySelector('[data-fixall-undo]')"), "no batch is left open");
+  await fixallPage();
+  await b.until("!!document.getElementById('fixall-card')", FX);
+  await fx(() => b.eval("!document.querySelector('[data-fixall]') || document.querySelector('[data-fixall]').disabled"), "no Fix all safe to press");
+  await fx(() => b.eval("!document.querySelector('[data-fixall-undo]')"), "no batch is left open");
   await shoot("fixall-nothing");
 });
 
