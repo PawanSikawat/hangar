@@ -24,6 +24,7 @@ import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } fr
 import { when, chatName } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
 import { hm, cdLeft, cdWords, nextPoll, HOLD, HOLD_END, wantsPing, seenState, seenStep, askOnce, cdResumeSends, cdPausedLine } from "../countdown.js";
+import { isShare } from "../share.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, isRoutine, isRhythm, routineLines, routineCost, routinePerRun, routineBudget, routineCap, routineAfter, timeSpan, actionOf } from "../suggest.js";
 
 // ---- send unless you stop it (#75) ----------------------------------------------------------
@@ -242,9 +243,9 @@ export async function renderInbox(host, params) {
       { on: x.id === p.id, id: x.id },
     )), ...suggestions.map((x) => row(
       runRing("queued"),
-      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isRhythm(x) ? rhythmTitle(x) : isRoutine(x) ? `Run ${x.name} ${x.to_words}` : isSendAfter(x) ? `Send ${x.send_after.action_name} drafts from ${x.name} after ${x.send_after.delay} unless you stop them?` : isAutopilot(x) ? `Let ${x.autopilot.action_name} drafts from ${x.name} send on their own?` : isLimit(x) ? `Raise ${x.name}'s soft ${x.facet.split(".")[1]} limit` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
+      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isShare(x) ? `Share one rule across ${x.runs} automations` : isRhythm(x) ? rhythmTitle(x) : isRoutine(x) ? `Run ${x.name} ${x.to_words}` : isSendAfter(x) ? `Send ${x.send_after.action_name} drafts from ${x.name} after ${x.send_after.delay} unless you stop them?` : isAutopilot(x) ? `Let ${x.autopilot.action_name} drafts from ${x.name} send on their own?` : isLimit(x) ? `Raise ${x.name}'s soft ${x.facet.split(".")[1]} limit` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
       ago(x.created_at),
-      meta([html`<span class="info">${isSendAfter(x) ? "send unless you stop it" : isAutopilot(x) ? "earned autopilot" : isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isSendAfter(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days` : isAutopilot(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days · last on ${day(x.autopilot?.last)}` : isLimit(x) ? `${x.runs} measured runs over it` : isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isRhythm(x) ? "from your own times" : isRoutine(x) ? `from ${x.runs} of your own starts` : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
+      meta([html`<span class="info">${isShare(x) ? "shared guideline" : isSendAfter(x) ? "send unless you stop it" : isAutopilot(x) ? "earned autopilot" : isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isSendAfter(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days` : isAutopilot(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days · last on ${day(x.autopilot?.last)}` : isShare(x) ? `the same words in ${x.runs} automations` : isLimit(x) ? `${x.runs} measured runs over it` : isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isRhythm(x) ? "from your own times" : isRoutine(x) ? `from ${x.runs} of your own starts` : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
       { on: x.id === p.id, id: x.id },
     )), ...groups.map((g) => row(
       runRing("queued"),
@@ -625,6 +626,34 @@ export async function renderInbox(host, params) {
     bindSetting(x);
   }
 
+  /** A rule several automations repeat (#87): one shared guideline, written only on a click, with an exact Undo. */
+  function renderShare(x) {
+    shown = x;
+    const title = `Share one rule across ${x.runs} automations`;
+    setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, title]);
+    const pending = x.status === "pending";
+    const sh = x.share;
+    const card0 = sh?.share;
+    const undoable = x.status === "applied" && card0?.can_undo;
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(pending ? "suggested" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "warn")}<span class="muted">from your own guidelines · it changes other automations</span>`,
+        undoable ? btn("Undo", { icon: "refresh", data: { undo: "1" } }) : "",
+        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(title, [...(sh?.automations || []).map((c) => lnk(c.name, `#/automations/${c.id}`)), html`suggested ${ago(x.created_at, " ago")}`])}
+      ${pending ? questionOf(x.question, settingHandlers(x)) : ""}
+      ${x.status === "applied" ? alert("Shared: the rule is now in one guideline.", undoable ? html`<span class="mono">${x.file}</span> is linked from ${card0.automations.length} automations and their local copies are gone. Undo puts every file back exactly while none was edited since.` : "A file was edited since, so Undo is not offered: Hangar puts back exact files only.", undoable ? "ok" : "warn") : ""}
+      ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
+      ${x.status === "dismissed" ? alert("Kept as is.", "Hangar will not suggest sharing this rule again.") : ""}
+      ${x.status === "undone" ? alert("Undone: the local copies are back.", "Every file is exactly as it was. Hangar will not suggest this again.") : ""}
+      ${card({ icon: "edit", title: "The rule", aside: html`the same words in ${x.runs} automations`, body: html`<div class="pad stack"><div class="share-rule">${sh?.rule || x.from_words}</div>
+        ${sh?.copies?.length ? tbl(["Automation", "Where it is now"], sh.copies.map(([n, f]) => [n, html`<span class="mono">${f}</span>`])) : ""}</div>`,
+        note: "Found by comparing the words of each local guideline, ignoring capitals, punctuation and spacing. No model is used." })}
+      ${alert("Why it is safe to offer:", "It names no automation, trigger, repository or action, and it passes the same checks as a learned rule. A rule that mentions something specific to one job is never offered. Local is the default: this changes nothing until you click Change….")}`);
+    detail.querySelector("[data-undo]")?.addEventListener("click", async (e) => { e.currentTarget.disabled = true; if (await undoSetting(x)) { await refresh(); await showDetail(); } else e.currentTarget.disabled = false; });
+    if (!pending) return;
+    bindSetting(x);
+  }
+
   /** A suggested setting (#76): the digest's time or a channel's quiet hours, from the owner's own times. */
   function renderRhythm(x) {
     shown = x;
@@ -653,6 +682,7 @@ export async function renderInbox(host, params) {
 
   /** A suggested setting (#14 slice 5): a slower schedule, from the automation's own runs. */
   function renderSuggestion(x) {
+    if (isShare(x)) return renderShare(x);
     if (isRhythm(x)) return renderRhythm(x);
     if (isSendAfter(x)) return renderSendAfter(x);
     if (isAutopilot(x)) return renderAutopilot(x);

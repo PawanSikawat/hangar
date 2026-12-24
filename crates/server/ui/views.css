@@ -378,3 +378,25 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .recap-step-title { font-weight: 600; }
 .recap-step.none { color: var(--muted); }
 .recap-note, .recap-foot { padding: 8px 16px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: var(--fs-sm); }
+
+
+/* #87 Share a general instruction: one guideline for many automations */
+/* The offer inside Change…'s proposal: two choices, "just this automation" first and the default. */
+.share-offer { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-sm); }
+.share-q { color: var(--text-2); }
+.share-rule { padding: 8px 12px; border-left: 3px solid var(--line-strong); background: var(--panel); border-radius: var(--r-sm); overflow-wrap: anywhere; }
+.share-rule.quiet { color: var(--muted); }
+.share-modes { display: grid; gap: 8px; }
+.share-modes.tight { gap: 4px; }
+.share-modes .radio { display: flex; gap: 8px; align-items: flex-start; padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); cursor: pointer; }
+.share-modes .radio.on { border-color: var(--accent); }
+.share-modes .radio input { margin-top: 3px; }
+.share-modes .radio i { display: none; }
+.share-body { display: grid; gap: 10px; }
+.share-list { display: grid; gap: 4px; }
+.share-row { display: flex; gap: 10px; align-items: flex-start; padding: 6px 10px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); }
+.share-row.is-held, .share-row.is-paused { background: var(--panel); }
+.share-who { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.share-extend { display: grid; gap: 8px; padding: 10px 12px; border: 1px dashed var(--line-strong); border-radius: var(--r-sm); }
+.share-ext-h { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+.share-files { display: grid; gap: 6px; }

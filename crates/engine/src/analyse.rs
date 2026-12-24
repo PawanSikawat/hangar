@@ -253,6 +253,11 @@ impl<S: crate::Scope> Engine<S> {
                 use hangar_core::tune::SuggestionStatus as S;
                 let mut s = self.suggestions(Some(automation_id), &[S::Pending, S::Applying, S::Applied, S::Dismissed, S::Undone]).await?;
                 s.truncate(10);
+                // A rule several automations repeat (#87) belongs to each of them: it is shown on every page it names.
+                let mut shared =
+                    self.suggestions(Some(hangar_core::share::HOME), &[S::Pending, S::Applying, S::Applied, S::Undone]).await?;
+                shared.retain(|v| v.suggestion.evidence.iter().any(|e| e == automation_id));
+                s.extend(shared);
                 s
             },
         })

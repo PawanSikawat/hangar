@@ -8,6 +8,7 @@ import { dialog, toast } from "./page.js";
 import { questionOf } from "./question.js";
 import { bindQuestion } from "./question-bind.js";
 import { isRhythm, rhythmTitle, rhythmBack, wantHistory } from "./rhythm.js";
+import { isShare, changeMerge } from "./share.js";
 
 /** #14 slice 6: a later case reminder, rather than a slower schedule. */
 export const isReminder = (x) => x.facet === "lifecycle.stale_after_days";
@@ -26,7 +27,7 @@ export const isAutopilot = (x) => x.facet.startsWith("autopilot.");
 export const isSendAfter = (x) => x.facet.startsWith("send_after.");
 /** #77: a schedule for an automation you start by hand every day, from your own starts. */
 export const isRoutine = (x) => x.facet === "trigger.routine";
-export { isRhythm };
+export { isRhythm, isShare };
 const entryLines = (text, sign) => text.split("\n").filter(Boolean).map((l) => [sign, l]);
 /** The exact lines a routine's schedule replaces and writes (the file's own `trigger:` entry, or none). */
 export const routineLines = (x) => [...entryLines(x.from, "-"), ...entryLines(x.to, "+")];
@@ -76,6 +77,7 @@ const lines = (text) => text.split("\n").filter(Boolean).map((l) => [l[0] === "+
 
 /** Show the one-line change, and write it only on Change. Resolves true when written. */
 export async function changeSetting(x) {
+  if (isShare(x)) return changeMerge(x);
   let dry;
   try {
     dry = await post(`/suggestions/${x.id}/apply`, { dry_run: true });
@@ -117,7 +119,7 @@ export async function changeSetting(x) {
 export async function keepSetting(x) {
   try {
     await post(`/suggestions/${x.id}/dismiss`, undefined, x.seen);
-    toast(isRhythm(x) ? `Kept as is. Hangar will not suggest ${x.rhythm?.kind === "quiet" ? x.to_words : x.to} again.` : isSendAfter(x) ? `Kept as is. ${x.automation_id}'s ${x.send_after.action_name} drafts keep waiting for you.` : isAutopilot(x) ? `Kept as is. ${x.automation_id}'s ${x.autopilot.action_name} drafts keep waiting for you.` : `Kept as is. Hangar will not suggest ${x.to_words} for ${isContract(x) ? actionOf(x) : x.automation_id} again.`, "ok");
+    toast(isShare(x) ? "Kept as is. Hangar will not suggest sharing this rule again." : isRhythm(x) ? `Kept as is. Hangar will not suggest ${x.rhythm?.kind === "quiet" ? x.to_words : x.to} again.` : isSendAfter(x) ? `Kept as is. ${x.automation_id}'s ${x.send_after.action_name} drafts keep waiting for you.` : isAutopilot(x) ? `Kept as is. ${x.automation_id}'s ${x.autopilot.action_name} drafts keep waiting for you.` : `Kept as is. Hangar will not suggest ${x.to_words} for ${isContract(x) ? actionOf(x) : x.automation_id} again.`, "ok");
     return true;
   } catch (e) { toast(e.message, "bad"); return false; }
 }
@@ -126,7 +128,7 @@ export async function keepSetting(x) {
 export async function undoSetting(x) {
   try {
     await post(`/suggestions/${x.id}/undo`, undefined, x.seen);
-    toast(isRhythm(x) ? (x.rhythm?.kind === "quiet" ? `Undone: ${x.rhythm.target_name} has quiet hours ${x.from_words} again` : `Undone: the digest is at ${x.from} again`) : isRoutine(x) ? `Undone: ${x.name} is started by hand again` : isSendAfter(x) ? `Undone: ${x.name}'s ${x.send_after.action_name} drafts wait for you again` : isAutopilot(x) ? `Undone: ${x.name}'s ${x.autopilot.action_name} drafts wait for you again` : isLimit(x) ? `Undone: ${x.name}'s soft ${limitWord(x)} limit is ${x.from_words} again` : isGrant(x) ? `Undone: ${x.name} has ${x.from_words} again` : isContract(x) ? `Undone: ${x.name}'s contract no longer says ${x.to_words}` : isReminder(x) ? `Undone: ${x.name} reminds ${x.from_words} again` : isModel(x) ? `Undone: ${x.name} uses ${x.from} again` : `Undone: ${x.name} runs ${x.from_words} again`, "ok");
+    toast(isShare(x) ? "Undone: every file is as before, and the local copies are back." : isRhythm(x) ? (x.rhythm?.kind === "quiet" ? `Undone: ${x.rhythm.target_name} has quiet hours ${x.from_words} again` : `Undone: the digest is at ${x.from} again`) : isRoutine(x) ? `Undone: ${x.name} is started by hand again` : isSendAfter(x) ? `Undone: ${x.name}'s ${x.send_after.action_name} drafts wait for you again` : isAutopilot(x) ? `Undone: ${x.name}'s ${x.autopilot.action_name} drafts wait for you again` : isLimit(x) ? `Undone: ${x.name}'s soft ${limitWord(x)} limit is ${x.from_words} again` : isGrant(x) ? `Undone: ${x.name} has ${x.from_words} again` : isContract(x) ? `Undone: ${x.name}'s contract no longer says ${x.to_words}` : isReminder(x) ? `Undone: ${x.name} reminds ${x.from_words} again` : isModel(x) ? `Undone: ${x.name} uses ${x.from} again` : `Undone: ${x.name} runs ${x.from_words} again`, "ok");
     return true;
   } catch (e) { toast(`Not undone: ${e.message}`, "bad"); return false; }
 }

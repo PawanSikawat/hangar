@@ -118,7 +118,9 @@ impl App {
             ["proposals", id, "accept" | "reject" | "snooze" | "revert"] => {
                 read(format!("/api/proposals/{id}")).await.map(|v| v["seen"].clone())
             }
-            ["suggestions", id, "apply" | "dismiss" | "undo"] => read(format!("/api/suggestions/{id}")).await.map(|v| v["seen"].clone()),
+            ["suggestions", id, "apply" | "dismiss" | "undo"] | ["suggestions", id, "share", "apply"] => {
+                read(format!("/api/suggestions/{id}")).await.map(|v| v["seen"].clone())
+            }
             ["runs", id, "not-an-attack" | "retry"] => read(format!("/api/runs/{id}")).await.map(|v| v["seen"].clone()),
             ["needs", key, "answer"] => {
                 let key = key.replace("%3A", ":");
@@ -3396,4 +3398,72 @@ async fn the_alerts_page_asks_what_it_may_suggest_from_your_times_and_reads_its_
     let h = a.get("/api/alerts/history").await;
     assert_eq!((h["rows"].clone(), h["more"].clone()), (json!([]), json!(false)));
     assert_eq!(a.get("/api/alerts/history?before=nothing").await["rows"], json!([]));
+}
+
+/// Share a general instruction (#87): the offer inside Change…, the preview, the write and the Undo over HTTP, and the merge
+/// of a rule two automations repeat through the suggestions, with the engine's refusals as statuses.
+#[tokio::test]
+async fn a_general_instruction_is_shared_previewed_written_and_undone_over_http() {
+    let a = app();
+    let r = a._home.path().to_path_buf();
+    write(&r, "automations/quill/automation.yaml", "name: Quill\ndescription: Writes the weekly letter.\n");
+    a.engine.reload();
+    let rule = "Keep replies short, with no emoji, and sign off with the owner's first name.";
+    let text = format!("---\nname: Learned\ndescription: Rules.\n---\n\nEdit or delete any of these rules.\n\n- {rule}\n");
+    a.exec.push_json(json!({ "changes": [{ "id": "a", "title": "Keep replies short", "why": "asked", "evidence": ["S"], "depends_on": [], "general": true,
+        "edits": [{ "file": "guidelines/learned.md", "old": "", "new": text }] }], "suggestions": [] }));
+    let (s, p) = a.send("POST", "/api/automations/vote/change", Some(json!({ "sentence": "Keep replies short." }))).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!(p["share"]["rule"], rule);
+    let pid = p["id"].as_str().expect("id").to_string();
+    let uri = |what: &str| format!("/api/change/{pid}/share/{what}");
+    // An unknown automation cannot be ticked; the owner's ticks are previewed.
+    let (s, _) = a.send("POST", &uri("preview"), Some(json!({ "automations": ["nope"] }))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, pv) = a.send("POST", &uri("preview"), Some(json!({ "automations": ["quill"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{pv}");
+    let files: Vec<&str> = pv["files"].as_array().expect("files").iter().filter_map(|f| f["file"].as_str()).collect();
+    assert_eq!(files.len(), 3, "{files:?}");
+    assert_eq!(
+        a.send("POST", &uri("apply"), Some(json!({ "automations": ["quill"], "hash": "0000" }))).await.0,
+        StatusCode::CONFLICT,
+        "stale"
+    );
+    let (s, done) = a.send("POST", &uri("apply"), Some(json!({ "automations": ["quill"], "hash": pv["hash"] }))).await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    assert_eq!(done["automations"].as_array().map(Vec::len), Some(2));
+    let (s, last) = a.send("GET", "/api/automations/quill/share/last", None).await;
+    assert_eq!((s, last["state"].clone(), last["can_undo"].clone()), (StatusCode::OK, json!("applied"), json!(true)));
+    assert_eq!(a.send("GET", "/api/automations/nobody/share/last", None).await.1, Value::Null);
+    let id = done["change_id"].as_str().expect("change").to_string();
+    // An edit since refuses the undo; putting it back allows it.
+    let yaml = std::fs::read_to_string(r.join("automations/quill/automation.yaml")).expect("reads");
+    write(&r, "automations/quill/automation.yaml", &format!("{yaml}# mine\n"));
+    assert_eq!(a.send("POST", &format!("/api/share/{id}/undo"), None).await.0, StatusCode::CONFLICT);
+    write(&r, "automations/quill/automation.yaml", &yaml);
+    let (s, u) = a.send("POST", &format!("/api/share/{id}/undo"), None).await;
+    assert_eq!((s, u["state"].clone()), (StatusCode::OK, json!("reverted")), "{u}");
+    assert!(!r.join("guidelines/replies-short-emoji-sign.md").exists());
+    // The undo of Change… does not take a share.
+    assert_eq!(a.send("POST", &format!("/api/change/{id}/undo"), None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // A repeat: the same rule in two automations' local guidelines.
+    for id in ["vote", "quill"] {
+        write(&r, &format!("automations/{id}/guidelines/learned.md"), &format!("- {rule}\n"));
+    }
+    a.engine.reload();
+    assert_eq!(a.engine.check_merges().await, 1);
+    let list = a.get("/api/suggestions?status=pending").await;
+    let sg = list.as_array().expect("list").iter().find(|x| x["facet"] == "guideline.merge").expect("offered").clone();
+    let sid = sg["id"].as_str().expect("id").to_string();
+    assert_eq!(sg["share"]["rule"], rule);
+    let (s, pv) = a.send("POST", &format!("/api/suggestions/{sid}/share/preview"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{pv}");
+    let (s, done) = a
+        .send("POST", &format!("/api/suggestions/{sid}/share/apply"), Some(json!({ "ticked": ["quill", "vote"], "hash": pv["hash"] })))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    assert_eq!(done["removed"], 2);
+    let (s, u) = a.send("POST", &format!("/api/suggestions/{sid}/undo"), None).await;
+    assert_eq!((s, u["status"].clone()), (StatusCode::OK, json!("undone")), "{u}");
+    assert_eq!(std::fs::read_to_string(r.join("automations/vote/guidelines/learned.md")).expect("reads"), format!("- {rule}\n"));
 }

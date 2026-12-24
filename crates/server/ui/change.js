@@ -10,6 +10,7 @@ import { api, post } from "./api.js";
 import { record } from "./friction.js";
 import { html, v, btn, alert, pill, tbl, check, field, diff, ic, raw, grid, kv } from "./components.js";
 import { dialog, toast, ago } from "./page.js";
+import { offerBox, wireOffer, shareChange } from "./share.js";
 import { select, summaryLine, wideningLink, firstUnticked, costLine, againLabel, anywayOffered, refusalPlan } from "./change-select.js";
 
 const mono = (t) => html`<span class="mono">${t}</span>`;
@@ -188,6 +189,7 @@ function proposalBody(p, ticked) {
     ${echo(p.sentence)}
     ${p.added.length ? html`<div class="muted">Added from the suggestions you ticked (they came from the runs, so they cannot widen anything on their own): ${p.added.join("; ")}.</div>` : ""}
     ${p.changes.length ? p.changes.map((c) => changeCard(c, ticked, leftOf(c.id))) : alert("No change in the diff.", "Everything the tool noticed is a suggestion below.", "info")}
+    ${p.share ? offerBox(p.share) : ""}
     ${p.notes.length ? alert("Hangar did not offer some of what the tool proposed.", html`<ul class="tight">${p.notes.map((n) => html`<li>${n}</li>`)}</ul>`, "warn") : ""}
     ${p.changes.length ? html`<div id="summary" class="apply-sum">${ic("info")}<span>${summaryLine(sel)} The write still has to load, or nothing is written.</span></div>` : ""}
     ${anyWiden ? alert("Some changes widen what this automation may do.", "Each is off until you tick it, one tick for each. An unticked change is left out of what is written; it is never applied silently, and no tick is remembered for next time.", "warn") : ""}
@@ -206,8 +208,10 @@ async function review(a, p, ticked, flow, done, stillHere) {
   const ticks = () => new Set([...document.querySelectorAll("[data-tick]")].filter((x) => x.checked).map((x) => x.dataset.tick));
   const suggs = () => [...document.querySelectorAll("[data-sugg]")].filter((x) => x.checked).map((x) => Number(x.dataset.sugg));
   const sel0 = select(p.changes, ticked);
+  // What the owner chose in the offer to share (#87): kept here because a radio group is not a value of the dialog.
+  const pick = { mode: "local", extend: true };
   const r = await dialog(`Change: ${p.name}`, proposalBody(p, ticked),
-    html`${p.changes.length ? html`<a class="lnk apply-link" href="#" id="widen-link">${wideningLink(sel0)}</a>` : ""}${cancel()}${btn("Propose again", { icon: "refresh", data: { act: "again" }, id: "again-btn" })}${p.changes.length ? btn(p.check.kind === "evals" ? "Run the evals, then apply" : "Try it, then apply", { kind: "primary", icon: "check", data: { act: "try" }, id: "try-btn" }) : ""}`,
+    html`${p.changes.length ? html`<a class="lnk apply-link" href="#" id="widen-link">${wideningLink(sel0)}</a>` : ""}${cancel()}${btn("Propose again", { icon: "refresh", data: { act: "again" }, id: "again-btn" })}${p.changes.length ? btn(p.check.kind === "evals" ? "Run the evals, then apply" : "Try it, then apply", { kind: "primary", icon: "check", data: { act: "try" }, id: "try-btn" }) : ""}${p.share ? btn("Preview the shared change", { kind: "primary", icon: "check", data: { act: "share" }, id: "share-btn" }) : ""}`,
     { icon: "sparkle", wide: true, onOpen: (dlg) => {
       const sync = () => {
         const t = ticks();
@@ -236,8 +240,14 @@ async function review(a, p, ticked, flow, done, stillHere) {
         dlg.querySelector(`#widen-${id ?? p.changes.find((c) => c.widening.length)?.id}`)?.scrollIntoView({ block: "center" });
       });
       sync();
+      if (p.share) wireOffer(dlg, pick);
     } });
   if (!r || r.act === "no" || !stillHere()) return;
+  if (r.act === "share") {
+    const ticks = p.share.automations.filter((c) => !c.origin && r.values[`share-${c.id}`] === true).map((c) => c.id);
+    await shareChange(p, { ticks, extend: pick.extend }, { done, back: () => review(a, p, ticked, flow, done, stillHere) });
+    return;
+  }
   const t = new Set(p.changes.filter((c) => r.values[`tick-${c.id}`] === true).map((c) => c.id));
   if (r.act === "again") {
     const picked = p.suggestions.filter((s) => r.values[`sugg-${s.index}`] === true).map((s) => s.index);

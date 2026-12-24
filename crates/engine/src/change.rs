@@ -1399,6 +1399,9 @@ impl Engine {
     pub async fn revert_change(&self, change_id: &str) -> Result<LastChange> {
         let _one_at_a_time = self.inner.edits.lock().await;
         let rec = self.inner.store.change(change_id).await?.ok_or_else(|| EngineError::NotFound(format!("change {change_id}")))?;
+        if rec.automation_id == crate::share::HOME {
+            return Err(EngineError::Invalid("this is a shared guideline change: undo it as a share".into()));
+        }
         if rec.state != "applied" {
             return Err(EngineError::Conflict(if rec.state == "reverted" {
                 "this change is already undone".into()
@@ -1408,9 +1411,6 @@ impl Engine {
         }
         if rec.files.is_empty() {
             return Err(EngineError::Invalid("this change has no files recorded, so Hangar will not guess what to put back".into()));
-        }
-        if rec.automation_id == crate::share::HOME {
-            return Err(EngineError::Invalid("this is a shared guideline change: undo it as a share".into()));
         }
         let a = self.automation_of(&rec.automation_id)?;
         let mut todo: Vec<&ChangeFile> = Vec::new();

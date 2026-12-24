@@ -232,6 +232,20 @@ fn change(prompt: &str) -> Answer {
     if prompt.contains("[empty]") {
         return ok(vec![], vec![]);
     }
+    // #87: one general line of wording, which Hangar offers to share; `[share-job]` is a line about the job itself, which it never shares.
+    for (marker, rule) in [
+        ("[share]", "Keep replies short, with no emoji, and sign off with the owner's first name."),
+        ("[share-job]", "Mention the release number in the reply, and keep it short."),
+    ] {
+        if prompt.contains(marker) {
+            let text = format!(
+                "---\nname: Learned from your decisions\ndescription: Rules Hangar added.\n---\n\nEdit or delete any of these rules.\n\n- {rule}\n"
+            );
+            let change = json!({ "id": "tone", "title": "Keep replies short", "why": "Your sentence asks for it.", "evidence": ["S"], "depends_on": [],
+                "general": true, "edits": [{ "file": "guidelines/learned.md", "old": "", "new": text }] });
+            return ok(vec![change], vec![]);
+        }
+    }
     if prompt.contains("name: Lumen pull-request review") {
         let text = edit("drafts my review and follows the thread", "drafts my review, with a short summary first, and follows the thread");
         return ok(vec![one("summary", "Open the review with a summary", "Your sentence asks for a summary first.", vec![text])], vec![]);

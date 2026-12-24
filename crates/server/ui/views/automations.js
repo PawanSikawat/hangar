@@ -15,6 +15,7 @@ import { fixProblem } from "../fix.js";
 import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
 import { showHistory } from "../history.js";
 import { openChangeBox, restoreChangeBox, lastChangeCard, wireUndo } from "../change.js";
+import { showShare, isShare, shareRow } from "../share.js";
 import { showScope } from "../scope.js";
 import { showLimits } from "../limits.js";
 import { showWhy } from "../why.js";
@@ -738,6 +739,7 @@ export async function renderAutomations(host, params) {
             body: html`<div class="pad stack">${grid(3, [kv("Trigger", a.trigger.detail || label(a.trigger.kind)), kv("Steps", String(s.steps.length)), kv("May draft for", `${a.actions.filter((x) => x.policy !== "never").length} action${a.actions.filter((x) => x.policy !== "never").length === 1 ? "" : "s"}`, a.actions.filter((x) => x.policy !== "never").map((x) => `${x.id} · ${x.policy}`).join(", "))])}<div id="change-slot"></div></div>`,
             note: "Change… is for what you can say in a sentence. Hangar proposes the exact edit; nothing is written until you apply it." })}
           <div id="change-card-slot"></div>
+          <div id="share-card-slot"></div>
           ${card({ icon: "logs", title: "Steps", tag: s.steps.length || "", body: steps })}
           ${lifecycleCard(a)}
           ${a.trigger.kind === "event" ? html`<div id="events-slot"></div>` : ""}
@@ -781,6 +783,7 @@ export async function renderAutomations(host, params) {
       slot.innerHTML = v(lastChangeCard(c));
       wireUndo(slot, c, () => showDetail());
     }).catch(() => {});
+    showShare(detail.querySelector("#share-card-slot"), a.id, () => showDetail());
     detail.querySelector("[data-runwith]")?.addEventListener("click", () => startRun(a, { choose: true }));
     detail.querySelector('#tool-card select[name="agent"]')?.addEventListener("change", async (e) => {
       const to = e.target.value;
@@ -844,9 +847,10 @@ export async function renderAutomations(host, params) {
         const offers = await loadOffers(`automation:${a.id}`);
         const grants = l.suggestions.filter(isGrant);
         // Soft limits (#25) are on the Limits card.
-        const settings = { ...l, suggestions: l.suggestions.filter((x) => !isGrant(x) && !isLimit(x) && !isAutopilot(x)) };
+        const settings = { ...l, suggestions: l.suggestions.filter((x) => !isGrant(x) && !isLimit(x) && !isAutopilot(x) && !isShare(x)) };
+        const shares = l.suggestions.filter((x) => isShare(x) && x.status === "pending");
         const inCard = !scheduled || decided;
-        learnSlot.innerHTML = v(html`${offers.length && !inCard ? html`<div id="skip-offers">${offersBlock(offers)}</div>` : ""}${inCard ? learningCard(l, offers) : ""}${m ? modelCard(m) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${l.skip?.length ? skipCard(a, l.skip) : ""}${hints.length ? stepsCard(hints) : ""}${drops && (drops.drops || drops.proposal) ? dropsCard(drops, l.proposals) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
+        learnSlot.innerHTML = v(html`${offers.length && !inCard ? html`<div id="skip-offers">${offersBlock(offers)}</div>` : ""}${inCard ? learningCard(l, offers) : ""}${m ? modelCard(m) : ""}${shares.length ? card({ icon: "sparkle", title: "Learning", aside: "a rule shared with others", id: "share-learn", body: shares.map((x) => html`${shareRow(x)}${settingQuestion(x)}`), note: "Nothing is written until you click. The preview names every automation and file." }) : ""}${scheduled || settings.suggestions.length ? settingsCard(settings) : ""}${l.skip?.length ? skipCard(a, l.skip) : ""}${hints.length ? stepsCard(hints) : ""}${drops && (drops.drops || drops.proposal) ? dropsCard(drops, l.proposals) : ""}${grants.length || notes.length ? grantsCard(grants, notes) : ""}${gv?.lookup ? gapsCard(gv) : ""}`);
         wireOffers(learnSlot, offers, () => showDetail());
         learnSlot.querySelectorAll("[data-proposestep]").forEach((b) => (b.onclick = async () => {
           b.disabled = true;
