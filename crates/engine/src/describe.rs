@@ -122,6 +122,11 @@ fn parses(text: &str, front_matter: bool) -> bool {
     hangar_core::yaml::from_str::<hangar_core::yaml::Value>(yaml).is_ok()
 }
 
+/// The file's text, when it can be read and its YAML parses (see [`parses`]); `None` otherwise.
+fn readable(path: &std::path::Path, front_matter: bool) -> Option<String> {
+    std::fs::read_to_string(path).ok().filter(|text| parses(text, front_matter))
+}
+
 /// Run `pass` while `again` is set, then release `running`. A caller that sets
 /// `again` after the last look but before `running` is released saw `running`
 /// and left, so look once more after releasing, and take over if it is set
@@ -274,12 +279,9 @@ impl Engine {
         let mut wrote = 0;
         for t in TagTarget::all(&reg) {
             let Ok((path, fm)) = t.file(&reg) else { continue };
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
             // The registry may be a moment behind the disk (an Undo just put a file that does not load back): a file that does
             // not parse is never written into here, whatever the registry says. Fix… is how it gets its description back.
-            if !parses(&text, fm) {
-                continue;
-            }
+            let Some(text) = readable(&path, fm) else { continue };
             let key = t.key();
             let rec = self.inner.store.description(&key).await.ok().flatten();
             let hash = current_hash(rec.as_ref(), &text, fm);
@@ -551,6 +553,18 @@ mod tests {
         assert!(parses("---\n---\n# X\n", true));
         assert!(parses("# No front matter\n", true));
         assert!(parses("name: X\n", false));
+    }
+
+    #[test]
+    fn a_file_is_readable_only_when_it_exists_and_parses() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let good = dir.path().join("good.md");
+        let bad = dir.path().join("bad.md");
+        std::fs::write(&good, "---\nname: Sign\n---\nBody\n").expect("write");
+        std::fs::write(&bad, "---\nname: never closes\n").expect("write");
+        assert_eq!(readable(&good, true).as_deref(), Some("---\nname: Sign\n---\nBody\n"));
+        assert_eq!(readable(&bad, true), None, "a file that does not parse is skipped");
+        assert_eq!(readable(&dir.path().join("gone.md"), true), None, "a file that cannot be read is skipped");
     }
 
     #[test]
