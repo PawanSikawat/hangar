@@ -707,7 +707,7 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     /// Why a pending suggestion no longer holds, if it does not.
-    async fn no_longer(&self, s: &Suggestion) -> Option<String> {
+    pub(crate) async fn no_longer(&self, s: &Suggestion) -> Option<String> {
         if self.skipped(&s.automation_id, &s.facet) {
             return Some(crate::analyse::SKIPPED.into());
         }

@@ -118,13 +118,25 @@ fn the_owners_time_is_the_sittings_of_the_app_in_use() {
 
 #[test]
 fn the_owners_time_in_words() {
+    // Under a minute is said so; otherwise the nearest minute, never rounded up to "1 minute" from a few seconds.
     assert_eq!(duration_words(0), "under a minute");
-    assert_eq!(duration_words(1), "1 minute");
+    assert_eq!(duration_words(1), "under a minute");
+    assert_eq!(duration_words(59), "under a minute");
     assert_eq!(duration_words(60), "1 minute");
-    assert_eq!(duration_words(61), "2 minutes");
+    assert_eq!(duration_words(89), "1 minute");
+    assert_eq!(duration_words(90), "2 minutes");
     assert_eq!(duration_words(3600), "1 hour");
-    assert_eq!(duration_words(3600 * 2 + 60 * 5), "2 hours 5 minutes");
+    assert_eq!(duration_words(3600 * 2 + 60 * 5 + 20), "2 hours 5 minutes");
     assert_eq!(duration_words(u64::MAX), "71582788 hours 15 minutes");
+}
+
+#[test]
+fn a_week_not_sent_on_its_day_is_never_sent_for_the_first_time_later() {
+    let w = weeks(d(2026, 12, 24), Weekday::Mon, utc);
+    let at = |day: NaiveDate, h| day.and_hms_opt(h, 0, 0).expect("time");
+    assert!(in_grace(&w, at(d(2026, 12, 21), 0)) && in_grace(&w, at(d(2026, 12, 21), 23)), "all of its day");
+    assert!(!in_grace(&w, at(d(2026, 12, 22), 0)), "not the day after");
+    assert!(!in_grace(&w, at(d(2026, 12, 24), 9)));
 }
 
 fn cand(id: &str, facet: &str, measure: Option<Measure>, day: u32) -> Candidate {
@@ -144,8 +156,8 @@ fn the_largest_measured_effect_is_the_one_next_step() {
     ];
     assert_eq!(pick(&all).map(|c| c.id.as_str()), Some("a2"));
     // With no decisions, the larger count of runs.
-    let runs = vec![sched("s1", 6, 1), cand("g1", "capabilities.connectors.mail", Some(Measure::Runs(40)), 2)];
-    assert_eq!(pick(&runs).map(|c| c.id.as_str()), Some("g1"));
+    let runs = vec![sched("s1", 6, 1), sched("s2", 40, 2)];
+    assert_eq!(pick(&runs).map(|c| c.id.as_str()), Some("s2"));
     // A tie goes to the older suggestion, then to the id, whatever the order of the list.
     let tie = vec![auto("b", 5, 3), auto("a", 5, 3), auto("c", 5, 2)];
     assert_eq!(pick(&tie).map(|c| c.id.as_str()), Some("c"));
@@ -166,6 +178,8 @@ fn a_suggestion_without_a_measured_count_is_never_picked() {
         cand("r", "alerts.digest", Some(Measure::Runs(30)), 1),
         cand("q", "alerts.quiet.slack", Some(Measure::Decisions(30)), 1),
         cand("m", "executor.model", Some(Measure::Runs(30)), 1),
+        // A lower connector level does not make the owner do less: it is never ranked, whatever its count.
+        cand("g", "capabilities.connectors.mail", Some(Measure::Runs(300)), 1),
     ];
     assert_eq!(pick(&none), None);
     assert_eq!(pick(&[]), None);

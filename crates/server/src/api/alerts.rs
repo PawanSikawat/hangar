@@ -180,10 +180,17 @@ pub async fn set_digest(State(e): State<Engine>, Json(b): Json<DigestBody>) -> A
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecapBody {
-    /// `monday` ... `sunday`; null switches the recap off.
+    /// `monday` ... `sunday`; null switches the recap off. Required: `{}` never turns it off.
+    #[serde(deserialize_with = "present")]
     day: Option<String>,
-    /// `macos` or a channel that is set up; null: the card on Today only.
+    /// `macos` or a channel that is set up; null: the card on Today only. Required, like `day`.
+    #[serde(deserialize_with = "present")]
     channel: Option<String>,
+}
+
+/// A field that must be there, though it may be null: without `default`, a missing key is an error.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)
 }
 
 /// The weekly recap (#79): what Today's card shows, and the settings it is made from.

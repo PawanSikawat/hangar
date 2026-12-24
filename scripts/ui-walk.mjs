@@ -2857,31 +2857,63 @@ await step("alerts-recap", async () => {
     await go("#/alerts");
     await b.until("document.getElementById('recap-settings')", 8000);
     await expect(() => b.eval("document.getElementById('recap-settings').textContent.includes('Off until you pick a day.') && document.querySelector('[name=\"recap-channel\"]').disabled"), "off, with the channel waiting for a day");
+    // Both selects are labelled, for a screen reader and for a click on the words.
+    await expect(() => b.eval("['recap-day', 'recap-channel'].every((id) => document.querySelector(`label[for=\"${id}\"]`) && document.getElementById(id).getAttribute('aria-label')?.startsWith('Weekly recap'))"), "the selects are labelled");
     await shoot("alerts-recap-off");
-    // A day: the card is on Today from now on; nothing is sent.
+    // A day: the card is on Today from now on; nothing is sent. The selects cannot be changed again while the write is out.
     await recapMark();
+    await b.eval("(() => { window.__real ??= window.fetch; let release; window.__recapHold = new Promise((r) => { release = r; }); window.__recapRelease = release; window.fetch = (u, o) => (o?.method === 'PUT' && /\\/api\\/alerts\\/recap$/.test(String(u)) ? window.__recapHold.then(() => window.__real(u, o)) : window.__real(u, o)); return true; })()");
     await recapPick("recap-day", "friday");
+    await expect(() => b.eval("document.querySelector('[name=\"recap-day\"]').disabled && document.querySelector('[name=\"recap-channel\"]').disabled"), "both selects are off while the write is out");
+    await b.eval("(() => { window.__recapRelease(); window.fetch = window.__real; return true; })()");
     await expect(() => recapToast("Weekly recap on fridays"), "the day is saved");
     if (recapFile()?.day !== "friday" || recapFile()?.channel) throw new Error(`the day is in state/alerts.json: ${JSON.stringify(recapFile())}`);
-    await b.until("!document.querySelector('[name=\"recap-channel\"]').disabled", 8000);
-    // This computer, always there: the message it gets is counts and a link.
+    await b.until("!document.querySelector('[name=\"recap-channel\"]').disabled && !document.querySelector('[name=\"recap-day\"]').disabled", 8000);
+    // This computer, always there: the example is what will be sent, counts and a link.
     await recapMark();
     await recapPick("recap-channel", "macos");
     await expect(() => recapToast("also to"), "the channel is saved");
     await b.until("document.querySelector('[data-recap=\"message\"]')", 8000);
-    await expect(() => b.eval("(() => { const t = document.querySelector('[data-recap=\"message\"]').textContent; return t.startsWith(\"Hangar's weekly recap: \") && /runs?, \\d+ drafts? sent by you, \\d+ drafts? sent on their own, \\d+ cases? closed\\./.test(t) && t.includes('/#/today'); })()"), "the message is counts, one sentence and a link");
+    const shown = await b.eval("document.querySelector('[data-recap=\"message\"]').textContent");
+    const view = await api("GET", "/recap");
+    if (shown !== view.message) throw new Error(`the example is the engine's text: ${shown} / ${view.message}`);
+    if (!/^Hangar's weekly recap: \d+ runs?, \d+ drafts? sent by you, \d+ drafts? sent on their own, \d+ cases? closed\./.test(shown) || !shown.endsWith("/#/today")) throw new Error(`counts and a link: ${shown}`);
+    await expect(() => b.eval("document.getElementById('recap-settings').textContent.includes('Example: what This Mac gets') && document.getElementById('recap-settings').textContent.includes('Hangar: your weekly recap') && document.getElementById('recap-settings').textContent.includes('the default (09:00)')"), "the example is labelled, with the Mac's title and whose time it goes at");
     if (recapFile()?.channel !== "macos") throw new Error("the channel is in the file");
     await b.eval("document.getElementById('recap-settings').scrollIntoView()");
     await shoot("alerts-recap-settings");
     // A channel that is not set up cannot be picked: the page offers only what is.
     if (await b.eval("[...document.querySelectorAll('[name=\"recap-channel\"] option')].some((o) => o.value === 'teams')")) throw new Error("Teams is not set up");
+    // At a phone's width the card fits: nothing scrolls sideways.
+    await b.size(390, 844);
+    await sleep(300);
+    await expect(() => b.eval("document.documentElement.scrollWidth <= window.innerWidth && document.getElementById('recap-settings').getBoundingClientRect().right <= window.innerWidth"), "the settings fit a phone");
+    if (!only || only.some((p) => "alerts-recap-settings-phone".startsWith(p))) await b.shot(join(out, "alerts-recap-settings-phone.png"));
+    await b.size(1440, 900);
     // Off again removes every trace.
     await recapMark();
     await recapPick("recap-day", "");
     await expect(() => recapToast("Weekly recap is off"), "off");
     if (recapFile() !== undefined) throw new Error("off leaves nothing in the file");
   } finally {
+    await b.eval("(() => { if (window.__real) window.fetch = window.__real; return true; })()").catch(() => {});
+    await b.size(1440, 900).catch(() => {});
     await api("PUT", "/alerts/recap", { day: null, channel: null }).catch(() => {});
+  }
+});
+// When the recap cannot be read the page is not lost: a day and a channel to pick, and Off, with a note.
+await step("alerts-recap-unreadable", async () => {
+  try {
+    await api("PUT", "/alerts/recap", { day: null, channel: null });
+    await go("#/overview");
+    await b.until("document.getElementById('recap') || document.querySelector('.tiles')", 8000);
+    await b.eval("(() => { window.__real ??= window.fetch; window.fetch = (u, o) => (/\\/api\\/recap$/.test(String(u)) ? Promise.resolve(new Response('{\"error\":\"no\"}', { status: 500, headers: { 'content-type': 'application/json' } })) : window.__real(u, o)); location.hash = '#/alerts'; return true; })()");
+    await b.until("document.querySelector('[data-recap=\"unreadable\"]')", 8000);
+    await expect(() => b.eval("document.getElementById('recap-settings').textContent.includes('Could not read the recap') && [...document.querySelectorAll('[name=\"recap-day\"] option')].some((o) => o.value === '' && o.textContent === 'Off')"), "the note, and Off");
+    await b.eval("document.getElementById('recap-settings').scrollIntoView()");
+    await shoot("alerts-recap-unreadable");
+  } finally {
+    await b.eval("(() => { if (window.__real) window.fetch = window.__real; return true; })()").catch(() => {});
   }
 });
 await step("overview-recap", async () => {
@@ -2889,26 +2921,37 @@ await step("overview-recap", async () => {
   const logWas = (await api("GET", "/friction")).enabled;
   const db = rhythmDb();
   const cron = () => readFileSync(join(auto, "automation.yaml"), "utf8");
+  const snoozed = [];
   try {
-    // Yesterday's three clicks of the owner, an automation on a half-hourly schedule, and an open suggestion to make it hourly
-    // that counts 500 empty runs: the largest measured count, whatever else the demo has waiting.
-    const add = db.prepare("INSERT INTO friction (session, kind, element, mono_ms, at) VALUES ('walk-recap', 'click', NULL, 0, ?)");
-    for (const m of [0, 5, 10]) add.run(localIso(1, 10, m));
+    // Whatever the demo has waiting is put aside for the step, so this one's suggestion is the largest measured count by
+    // construction: the other pending suggestions of a ranked kind are snoozed, and woken again at the end.
+    for (const x of await api("GET", "/suggestions?status=pending")) {
+      if (/^(autopilot\.|send_after\.|trigger\.schedule)/.test(x.facet)) {
+        await api("POST", "/snoozes", { kind: "suggestion", id: x.id, preset: "3h" });
+        snoozed.push(x.id);
+      }
+    }
+    // An automation on a half-hourly schedule, with a hostile name, and an open suggestion to make it hourly that counts 500 empty runs.
     mkdirSync(auto, { recursive: true });
-    writeFileSync(join(auto, "automation.yaml"), recapOffYaml);
+    writeFileSync(auto + "/automation.yaml", recapOffYaml);
     await api("POST", "/reload");
     db.prepare("INSERT INTO suggestions (id, automation_id, facet, from_value, to_value, runs, days, status, created_at) VALUES ('walk-recap-s1', 'recap-walk', 'trigger.schedule', '*/30 * * * *', '0 * * * *', 500, 9, 'pending', ?)").run(new Date().toISOString());
+    // The log turned off and on again: its turn-on is on the audit log, so a week that began before it is partial, by construction.
+    await api("PUT", "/friction/setting", { on: false });
     await api("PUT", "/friction/setting", { on: true });
     await api("PUT", "/alerts/recap", { day: recapDay(), channel: null });
+    const read = await api("GET", "/recap");
+    if (read.next?.suggestion?.id !== "walk-recap-s1") throw new Error(`the next step is this step's suggestion: ${JSON.stringify(read.next?.suggestion?.id)}`);
     await go("#/overview");
     await b.until("document.getElementById('recap')", 8000);
-    await expect(() => b.eval("(() => { const c = document.getElementById('recap').textContent; return c.includes('Last week') && c.includes('Drafts you sent') && c.includes('Your time on Hangar') && c.includes('Not sent anywhere'); })()"), "the card with its figures, and that it is not sent anywhere");
+    await expect(() => b.eval("(() => { const c = document.getElementById('recap').textContent; return c.includes('Weekly recap') && c.includes('The week before') && c.includes('Drafts you sent') && c.includes('Your time on Hangar') && c.includes('Not sent anywhere'); })()"), "the card with its figures, and that it is not sent anywhere");
+    await expect(() => b.eval("(() => { const c = document.getElementById('recap').textContent; return c.includes('The friction log was turned on after a week began') && c.includes('left out'); })()"), "the time of a week the log did not cover is left out, and says why");
     // Text from a definition is shown as text, never run.
     await expect(() => b.eval("(() => { const c = document.getElementById('recap'); return c.textContent.includes('<img src=x onerror=') && !c.querySelector('img') && window.__recapXss === undefined; })()"), "a hostile name is escaped");
     await expect(() => b.eval("document.querySelector('#recap [data-recap-accept=\"walk-recap-s1\"]')"), "the one next step is the suggestion with the largest measured count");
     await expect(() => b.eval("document.querySelector('#recap [data-recap=\"step\"]').textContent.includes('500 runs · counted, not estimated') && document.querySelector('#recap [data-recap=\"step\"]').textContent.includes('Its last 500 scheduled runs')"), "its measured count and reason");
     await b.eval("document.getElementById('recap').scrollIntoView()");
-    await shoot("overview-recap");
+    await shoot("overview-recap-partial-log");
     // Accept opens the suggestion's own preview, and Cancel writes nothing.
     await b.click('#recap [data-recap-accept="walk-recap-s1"]');
     await b.until("document.querySelector('.dialog')?.textContent.includes('cron')", 8000);
@@ -2934,12 +2977,13 @@ await step("overview-recap", async () => {
     await shoot("overview-recap-log-off");
   } finally {
     // Whatever failed above, nothing this step wrote stays for the steps after it.
-    db.exec("DELETE FROM friction WHERE session = 'walk-recap'; DELETE FROM suggestions WHERE id = 'walk-recap-s1'; DELETE FROM recaps");
+    db.exec("DELETE FROM suggestions WHERE id = 'walk-recap-s1'; DELETE FROM recaps");
     db.close();
     await api("PUT", "/alerts/recap", { day: null, channel: null }).catch(() => {});
     await api("PUT", "/friction/setting", { on: logWas }).catch(() => {});
     rmSync(auto, { recursive: true, force: true });
     await api("POST", "/reload").catch(() => {});
+    for (const id of snoozed) await api("DELETE", `/snoozes/suggestion/${id}`).catch(() => {});
   }
 });
 

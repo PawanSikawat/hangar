@@ -2721,6 +2721,15 @@ async fn the_weekly_recap_is_off_until_a_day_is_picked_and_checked_when_it_is() 
     );
     assert!(v["this_week"]["figures"]["runs"].is_number() && v["last_week"].is_null(), "{v}");
     assert!(v["next_send"].as_str().is_some_and(|t| t.ends_with("09:00")), "{v}");
+    // Both keys are required: an empty body, or one key, never turns it off (or on) by being left out.
+    for body in [json!({}), json!({ "day": null }), json!({ "channel": null })] {
+        assert_eq!(a.send("PUT", "/api/alerts/recap", Some(body)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(a.get("/api/recap").await["day"], json!("friday"), "still as it was");
+    // The example a channel gets is built the way it will be sent, and the channel is ready.
+    let v = a.get("/api/recap").await;
+    assert_eq!((v["channel_ready"].clone(), v["send_time_from"].clone()), (json!(true), json!("the default (09:00)")));
+    assert!(v["message"].as_str().is_some_and(|m| m.starts_with("Hangar's weekly recap: ") && m.ends_with("/#/today")), "{v}");
     // Off again.
     let (s, v) = a.send("PUT", "/api/alerts/recap", Some(json!({ "day": null, "channel": null }))).await;
     assert_eq!((s, v["on"].clone()), (StatusCode::OK, json!(false)));

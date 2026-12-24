@@ -38,7 +38,7 @@ impl Store {
         self.call(move |c| {
             let runs = n(
                 c,
-                "SELECT count(*) FROM runs WHERE kind = 'real' AND julianday(created_at) >= julianday(?1) AND julianday(created_at) < julianday(?2)",
+                "SELECT count(*) FROM runs WHERE kind = 'real' AND created_at >= ?1 AND created_at < ?2",
                 from,
                 to,
             )?;
@@ -46,8 +46,8 @@ impl Store {
                 n(
                     c,
                     &format!(
-                        "SELECT count(*) FROM drafts WHERE status IN ('sent', 'drafted') AND decided_at IS NOT NULL
-                           AND julianday(decided_at) >= julianday(?1) AND julianday(decided_at) < julianday(?2) AND {own}"
+                        "SELECT count(*) FROM drafts WHERE +status IN ('sent', 'drafted') AND decided_at IS NOT NULL
+                           AND decided_at >= ?1 AND decided_at < ?2 AND {own}"
                     ),
                     from,
                     to,
@@ -64,7 +64,7 @@ impl Store {
             )?;
             let spend_usd = c.query_row(
                 "SELECT sum(cost_usd) FROM spend WHERE cost_usd IS NOT NULL AND status != 'skipped'
-                   AND julianday(at) >= julianday(?1) AND julianday(at) < julianday(?2)",
+                   AND at >= ?1 AND at < ?2",
                 params![from, to],
                 |r| r.get::<_, Option<f64>>(0),
             )?;
@@ -82,34 +82,60 @@ impl Store {
         .await
     }
 
-    /// Take `target`'s recap for `week` to send it: true when this call inserted the row, or moved it from `retry` to
-    /// `sending` because its wait (`retry_before`) is over; false when it was sent, skipped, refused, is being sent
-    /// elsewhere, or waits for its retry.
-    pub async fn claim_recap(&self, week: &str, target: &str, at: DateTime<Utc>, retry_before: DateTime<Utc>) -> Result<bool> {
+    /// Take `target`'s recap for `week` to send it: true when this call inserted the row, or moved it from `held` (what
+    /// quiet hours or away mode held), or from `retry` once its wait (`retry_before`) is over and it has been tried
+    /// fewer than `max_tries` times, to `sending`; false when it was sent, skipped, refused, is being sent elsewhere,
+    /// or waits for its retry. Each claim counts as a try.
+    pub async fn claim_recap(
+        &self,
+        week: &str,
+        target: &str,
+        at: DateTime<Utc>,
+        retry_before: DateTime<Utc>,
+        max_tries: u32,
+    ) -> Result<bool> {
         let (week, target) = (week.to_string(), target.to_string());
         self.call(move |c| {
             let inserted = c.execute(
-                "INSERT INTO recaps (week, target, state, at) VALUES (?1, ?2, 'sending', ?3) ON CONFLICT DO NOTHING",
+                "INSERT INTO recaps (week, target, state, at, tries) VALUES (?1, ?2, 'sending', ?3, 1) ON CONFLICT DO NOTHING",
                 params![week, target, at],
             )?;
             if inserted > 0 {
                 return Ok(true);
             }
             Ok(c.execute(
-                "UPDATE recaps SET state = 'sending', at = ?3 WHERE week = ?1 AND target = ?2 AND state = 'retry' AND julianday(at) <= julianday(?4)",
-                params![week, target, at, retry_before],
+                "UPDATE recaps SET state = 'sending', at = ?3, tries = tries + 1
+                  WHERE week = ?1 AND target = ?2 AND (state = 'held' OR (state = 'retry' AND at <= ?4 AND tries < ?5))",
+                params![week, target, at, retry_before, max_tries],
             )? > 0)
         })
         .await
     }
 
-    /// Settle a claimed recap: `sent`, `refused` (the target said no for good) or `retry` (it failed and may be tried again).
-    pub async fn finish_recap(&self, week: &str, target: &str, state: &str, at: DateTime<Utc>) -> Result<()> {
-        let (week, target, state) = (week.to_string(), target.to_string(), state.to_string());
+    /// Record that `target`'s recap for `week` is owed but held by quiet hours or away mode: once, and never over a row
+    /// that is there. It is what lets the send pass send it after the pick day has gone by.
+    pub async fn hold_recap(&self, week: &str, target: &str, at: DateTime<Utc>) -> Result<()> {
+        let (week, target) = (week.to_string(), target.to_string());
         self.call(move |c| {
             c.execute(
-                "UPDATE recaps SET state = ?3, at = ?4 WHERE week = ?1 AND target = ?2 AND state = 'sending'",
-                params![week, target, state, at],
+                "INSERT INTO recaps (week, target, state, at) VALUES (?1, ?2, 'held', ?3) ON CONFLICT DO NOTHING",
+                params![week, target, at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Settle a claimed recap: `sent`, `refused` (the target said no for good) or `retry` (it failed and may be tried again;
+    /// after its last try it is `failed`).
+    pub async fn finish_recap(&self, week: &str, target: &str, state: &str, at: DateTime<Utc>, max_tries: u32) -> Result<()> {
+        let (week, target, state) = (week.to_string(), target.to_string(), state.to_string());
+        self.call(move |c| {
+            // A recap that has used its last try is `failed`, not waiting for one more.
+            c.execute(
+                "UPDATE recaps SET state = CASE WHEN ?3 = 'retry' AND tries >= ?5 THEN 'failed' ELSE ?3 END, at = ?4
+                  WHERE week = ?1 AND target = ?2 AND state = 'sending'",
+                params![week, target, state, at, max_tries],
             )?;
             Ok(())
         })

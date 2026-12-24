@@ -794,17 +794,23 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // 53: The weekly recap (#79). One row per week and target the recap was made for: the primary key is the "once"
     // (a week ends on one date, `week`), and a claim is an insert that does nothing when the row is there
-    // (AGENTS.md, rule 8). `sending` is claimed, `retry` failed and is claimed again after a wait, `sent` and `refused`
-    // are done, `skipped` is a week the owner picked the day during. The week's figures are not kept: they are counted
-    // from the records when the recap is built.
+    // (AGENTS.md, rule 8). `sending` is claimed, `held` waits for quiet hours or away mode to end (the pick day has
+    // passed, so only a row says it is still owed), `retry` failed and is claimed again after a wait (at most `tries`
+    // times), `sent`, `refused` and `failed` are done, `skipped` is a week the owner picked the day during. The week's
+    // figures are not kept: they are counted from the records when the recap is built. A recap is built on every
+    // draw of Today, so the three ranges it counts are indexes: real runs by creation, drafts by decision, the ledger by time.
     r#"
     CREATE TABLE recaps (
         week   TEXT NOT NULL,
         target TEXT NOT NULL,
-        state  TEXT NOT NULL CHECK (state IN ('sending', 'retry', 'sent', 'refused', 'skipped')),
+        state  TEXT NOT NULL CHECK (state IN ('sending', 'held', 'retry', 'sent', 'refused', 'failed', 'skipped')),
         at     TEXT NOT NULL,
+        tries  INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (week, target)
     );
+    CREATE INDEX runs_by_created ON runs (created_at) WHERE kind = 'real';
+    CREATE INDEX drafts_by_decided ON drafts (decided_at) WHERE decided_at IS NOT NULL;
+    CREATE INDEX spend_by_at ON spend (at);
     "#,
 ];
 
@@ -841,6 +847,13 @@ mod tests {
                 "SELECT automation_id, finished_at FROM runs WHERE kind = 'real' AND automation_id <> 'a' AND finished_at >= '2026' AND finished_at <= '2027'",
                 "runs_by_finished",
             ),
+            ("SELECT count(*) FROM runs WHERE kind = 'real' AND created_at >= '2026' AND created_at < '2027'", "runs_by_created"),
+            ("SELECT created_at FROM runs WHERE kind = 'real' ORDER BY created_at LIMIT 1", "runs_by_created"),
+            (
+                "SELECT count(*) FROM drafts WHERE +status IN ('sent', 'drafted') AND decided_at IS NOT NULL AND decided_at >= '2026' AND decided_at < '2027'",
+                "drafts_by_decided",
+            ),
+            ("SELECT sum(cost_usd) FROM spend WHERE cost_usd IS NOT NULL AND at >= '2026' AND at < '2027'", "spend_by_at"),
         ] {
             let plan: Vec<String> = c
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))

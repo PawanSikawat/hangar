@@ -1231,7 +1231,8 @@ await scenario(79, "The weekly recap: off until a day is picked, counted from yo
     check(settings.recap.day === day && settings.recap.channel === "slack", "the choice is in state/alerts.json");
     const row = db.prepare("SELECT target, state FROM recaps").all();
     check(row.length === 1 && row[0].target === "slack" && row[0].state === "skipped", "picking a day never sends at once: this week is marked skipped", JSON.stringify(row));
-    check(!s.log.includes("recap.sent"), "nothing was sent");
+    const sentRows = (await s.get("/audit?limit=500")).filter((a) => a.action === "recap.sent");
+    check(sentRows.length === 0, "nothing was sent: the audit log has no recap.sent", JSON.stringify(sentRows).slice(0, 200));
     // With the friction log off, the time is left out and the card says why.
     check((await s.api("PUT", "/friction/setting", { on: false })).status === 200, "the log is turned off");
     r = await s.get("/recap");

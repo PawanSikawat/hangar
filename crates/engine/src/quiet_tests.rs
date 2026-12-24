@@ -739,6 +739,7 @@ fn every_alert_raising_site_declares_the_rules_its_kind_expects() {
         ("Knowledge", &["low"]),
         ("Learning", &["learning_suggestion", "learning_proposal", "low"]),
         ("System", &["critical"]),
+        ("Recap", &["normal"]),
     ];
     assert_eq!(table.len(), Kind::ALL.len(), "a new kind needs a row here");
     let re = regex::Regex::new(r"Alert::new\(\s*AlertKind::(\w+),\s*Rules::(\w+)").expect("regex");

@@ -13,7 +13,7 @@ import { layout, load, hashFor, ago, dialog, toast } from "../page.js";
 import { onChange } from "../live.js";
 import { desktopWords, sentWord } from "../desktop.js";
 import { DAYS, quietText, quietBody, heldText } from "../quiet.js";
-import { recapSettings } from "../recap.js";
+import { recapSettings, recapFallback } from "../recap.js";
 
 // The desktop target is stored as `macos`; what it is called depends on the platform (#51), set on every draw from `os` in /meta.
 let W = desktopWords("macos");
@@ -190,8 +190,9 @@ async function editQuiet(target, view, refresh) {
   } catch (e) { toast(`Not saved: ${e.message}`, "bad"); }
 }
 
-function kindChecks(view, on) {
-  return html`<div class="grid two">${view.kinds.map(([k, label]) => check(html`${label} <span class="muted mono">${k}</span>`, on.includes(k), { name: k }))}</div>`;
+// The weekly recap (#79) is sent where its own setting says, never by a channel's kinds: only this computer's list has it.
+function kindChecks(view, on, { recap = false } = {}) {
+  return html`<div class="grid two">${view.kinds.filter(([k]) => recap || k !== "recap").map(([k, label]) => check(html`${label} <span class="muted mono">${k}</span>`, on.includes(k), { name: k }))}</div>`;
 }
 
 const chosen = (values, view) => view.kinds.map(([k]) => k).filter((k) => values[k] === true);
@@ -269,7 +270,7 @@ async function editKinds(ch, view, refresh) {
 
 async function editMutes(view, refresh) {
   const on = view.kinds.map(([k]) => k).filter((k) => !view.macos_muted.includes(k));
-  const r = await dialog(`Kinds and timing on ${W.lower}`, html`<div class="stack">${timingFields(view.macos_when)}<div><b>Kinds to show</b></div>${kindChecks(view, on)}</div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
+  const r = await dialog(`Kinds and timing on ${W.lower}`, html`<div class="stack">${timingFields(view.macos_when)}<div><b>Kinds to show</b></div>${kindChecks(view, on, { recap: true })}</div>`, html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn("Save", { kind: "primary", icon: "check", data: { act: "yes" } })}`, { icon: "bell", wide: true });
   if (!r || r.act !== "yes") return;
   const keep = chosen(r.values, view);
   try {
@@ -325,7 +326,7 @@ export async function renderAlerts(host, params) {
       ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], `Everything Hangar tells you, and where it goes. What leaves ${W.lower} names the automation, what happened and a link back here; never a run's title, text or errors.`)}
       ${view.problem ? alert("Alert settings cannot be read.", `${view.problem}. Channels get nothing until state/alerts.json is fixed or removed; Hangar does not write over it.`, "bad") : ""}
       ${urgencyCard(view)}
-      ${recap ? recapSettings(recap, recapTargets) : ""}
+      ${recap ? recapSettings(recap, recapTargets) : recapFallback(recapTargets)}
       ${quietCard(view)}
       ${rhythmCard(rhythm, mine, offers, problem)}
       <div id="alerts-history"></div>
@@ -360,8 +361,11 @@ export async function renderAlerts(host, params) {
     });
     // Picking the day or where it goes (#79): one write of both, from what the page shows.
     const saveRecap = async () => {
+      const selects = detail.querySelectorAll('[name="recap-day"], [name="recap-channel"]');
       const day = detail.querySelector('[name="recap-day"]')?.value || null;
       const channel = day ? detail.querySelector('[name="recap-channel"]')?.value || null : null;
+      // While the write is out, the choice cannot be changed again under it.
+      selects.forEach((el) => { el.disabled = true; });
       try { await put("/alerts/recap", { day, channel }); toast(day ? `Weekly recap on ${day}s${channel ? `, also to ${recapTargets.find((t) => t[0] === channel)?.[1] ?? channel}` : ""}` : "Weekly recap is off", "ok"); } catch (err) { toast(`Not saved: ${err.message}`, "bad"); }
       draw();
     };

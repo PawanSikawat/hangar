@@ -301,7 +301,7 @@ async fn quiet_hours_and_away_mode_delay_it_and_the_first_pass_after_sends_it() 
     assert_eq!(h.e.send_recap_at(h.clock.local()).await, 0);
     assert!(requests(&h).is_empty());
     let key = core::weeks(h.clock.local().date_naive(), h.clock.local().weekday(), crate::recap::local_to_utc).key();
-    assert_eq!(h.e.store().recap_state(&key, "slack").await.expect("state"), None);
+    assert_eq!(h.e.store().recap_state(&key, "slack").await.expect("state").as_deref(), Some("held"), "owed, and not claimed");
     // The hours end: the first pass after sends it, once.
     advance(&h, Dur::hours(2));
     assert_eq!(h.e.send_recap_at(h.clock.local()).await, 1);
@@ -375,7 +375,9 @@ async fn a_failed_post_is_tried_again_after_a_wait_and_a_refused_one_never_is() 
     let task = send(&h);
     // Whoever sleeps between the tries is woken by the clock moving on.
     while !task.is_finished() {
-        h.clock.advance(Duration::from_secs(40));
+        if h.clock.timers_waiting() > 0 {
+            h.clock.advance(Duration::from_secs(40));
+        }
         tokio::task::yield_now().await;
     }
     assert_eq!(task.await.expect("task"), 0);
@@ -409,7 +411,7 @@ async fn a_start_puts_back_a_recap_a_stopped_process_was_sending() {
     next_week(&h).await;
     let key = core::weeks(h.clock.local().date_naive(), h.clock.local().weekday(), crate::recap::local_to_utc).key();
     // Claimed, then the process stopped before it settled.
-    assert!(h.e.store().claim_recap(&key, "slack", h.clock.now(), h.clock.now()).await.expect("claim"));
+    assert!(h.e.store().claim_recap(&key, "slack", h.clock.now(), h.clock.now(), 8).await.expect("claim"));
     assert_eq!(h.e.send_recap_at(h.clock.local()).await, 0, "being sent");
     h.e.prepare_alerts().await;
     assert_eq!(h.e.store().recap_state(&key, "slack").await.expect("state").as_deref(), Some("retry"));
@@ -466,8 +468,10 @@ async fn with_the_friction_log_off_the_owners_time_is_left_out_and_the_recap_say
     for (s, k) in [(0, Fk::Click), (120, Fk::Key), (300, Fk::ViewEnter)] {
         log(&h, k, start + Dur::seconds(s)).await;
     }
-    // What the engine records itself is not the owner's time.
+    // What the engine records itself is not the owner's time, and neither is what came after the week.
     log(&h, Fk::DraftDecided, start + Dur::seconds(3000)).await;
+    log(&h, Fk::Click, h.clock.now()).await;
+    log(&h, Fk::Key, h.clock.now() + Dur::seconds(120)).await;
     let v = h.e.recap_view().await.expect("view");
     let this = v.this_week.expect("this");
     assert_eq!((this.figures.owner_secs, this.owner_words.as_deref()), (Some(300), Some("5 minutes")));
@@ -519,15 +523,58 @@ fn suggestion(facet: &str, runs: u32) -> hangar_core::tune::Suggestion {
     }
 }
 
+fn autopilot_view(runs: u32) -> crate::tune::SuggestionView {
+    let mut v = suggestion_view(suggestion("autopilot.note", runs));
+    v.autopilot = Some(crate::autopilot::AutopilotView {
+        action: "note".into(),
+        action_name: "Team note".into(),
+        count: runs as usize,
+        days: 6,
+        first: None,
+        last: None,
+        record: vec![],
+        rules: vec![],
+        undo_secs: 600,
+        window: "10 minutes".into(),
+        since: None,
+        reverted: None,
+    });
+    v
+}
+
+fn send_after_view(runs: u32) -> crate::tune::SuggestionView {
+    let mut v = suggestion_view(suggestion("send_after.note", runs));
+    v.suggestion.days = 1;
+    v.send_after = Some(crate::send_after::SendAfterView {
+        action: "note".into(),
+        action_name: "Team note".into(),
+        count: runs as usize,
+        days: 1,
+        first: None,
+        last: None,
+        record: vec![],
+        rules: vec![],
+        delay_secs: 1800,
+        delay: "30 minutes".into(),
+        since: None,
+        reverted: None,
+    });
+    v
+}
+
 #[test]
 fn each_kind_of_suggestion_is_measured_by_what_its_own_record_counts() {
     use crate::recap::{candidate, step_of};
     use hangar_core::recap::Measure;
     let measure = |facet: &str| candidate(&suggestion_view(suggestion(facet, 12))).measure;
-    assert_eq!(measure("autopilot.note"), Some(Measure::Decisions(12)));
-    assert_eq!(measure("send_after.note"), Some(Measure::Decisions(12)));
+    assert_eq!(candidate(&autopilot_view(12)).measure, Some(Measure::Decisions(12)));
+    assert_eq!(candidate(&send_after_view(12)).measure, Some(Measure::Decisions(12)));
     assert_eq!(measure("trigger.schedule"), Some(Measure::Runs(12)));
-    assert_eq!(measure("capabilities.connectors.mail"), Some(Measure::Runs(12)));
+    // An autopilot or a delayed send whose own record is missing is no candidate: it never falls through to another kind.
+    assert_eq!(measure("autopilot.note"), None);
+    assert_eq!(measure("send_after.note"), None);
+    // A lower connector level does not make the owner do less, so it is not ranked.
+    assert_eq!(measure("capabilities.connectors.mail"), None);
     for other in [
         "alerts.digest",
         "alerts.quiet.slack",
@@ -540,53 +587,22 @@ fn each_kind_of_suggestion_is_measured_by_what_its_own_record_counts() {
         assert_eq!(measure(other), None, "{other}");
     }
     // Each is told in its own words, from the counts and names of its record, and the count it was ranked by.
-    let mut auto = suggestion_view(suggestion("autopilot.note", 14));
-    auto.autopilot = Some(crate::autopilot::AutopilotView {
-        action: "note".into(),
-        action_name: "Team note".into(),
-        count: 14,
-        days: 6,
-        first: None,
-        last: None,
-        record: vec![],
-        rules: vec![],
-        undo_secs: 600,
-        window: "10 minutes".into(),
-        since: None,
-        reverted: None,
-    });
-    let step = step_of(auto, Measure::Decisions(14));
+    let step = step_of(autopilot_view(14), Measure::Decisions(14)).expect("a step");
     assert_eq!(step.headline, "Let Team note drafts from PR digest send on their own");
     assert_eq!(step.reason, "You approved 14 Team note drafts unchanged over 6 days.");
     assert_eq!((step.effect_n, step.effect_unit), (14, "decisions"));
-    let mut after = suggestion_view(suggestion("send_after.note", 1));
-    after.suggestion.days = 1;
-    after.send_after = Some(crate::send_after::SendAfterView {
-        action: "note".into(),
-        action_name: "Team note".into(),
-        count: 1,
-        days: 1,
-        first: None,
-        last: None,
-        record: vec![],
-        rules: vec![],
-        delay_secs: 1800,
-        delay: "30 minutes".into(),
-        since: None,
-        reverted: None,
-    });
-    let step = step_of(after, Measure::Decisions(1));
+    let step = step_of(send_after_view(1), Measure::Decisions(1)).expect("a step");
     assert_eq!(step.headline, "Send Team note drafts from PR digest after 30 minutes unless you stop them");
     assert_eq!(step.reason, "You approved 1 Team note drafts unchanged over 1 day.");
     let mut sched = suggestion_view(suggestion("trigger.schedule", 9));
     sched.to_words = "hourly".into();
-    let step = step_of(sched, Measure::Runs(9));
+    let step = step_of(sched, Measure::Runs(9)).expect("a step");
     assert_eq!(step.headline, "Run PR digest hourly");
     assert_eq!(step.reason, "Its last 9 scheduled runs, over 6 days, found nothing.");
     assert_eq!((step.effect_n, step.effect_unit), (9, "runs"));
-    let grant = step_of(suggestion_view(suggestion("capabilities.connectors.mail", 5)), Measure::Runs(5));
-    assert_eq!(grant.headline, "Lower mail for PR digest");
-    assert_eq!(grant.reason, "Its last 5 runs, over 6 days, needed only b, never a.");
+    // What has no words here yields no step, never a wrong one.
+    assert!(step_of(suggestion_view(suggestion("capabilities.connectors.mail", 5)), Measure::Runs(5)).is_none());
+    assert!(step_of(suggestion_view(suggestion("autopilot.note", 5)), Measure::Decisions(5)).is_none());
 }
 
 /// `n` empty scheduled runs, 14 hours apart, and one 20 days ago that found something (a digest-like one is not suggested).
@@ -651,4 +667,227 @@ async fn the_one_next_step_is_the_open_suggestion_with_the_largest_measured_coun
     let v = h.e.recap_view().await.expect("view");
     assert!(v.next.is_none(), "an applied suggestion is no longer a next step: {:?}", v.next.map(|n| n.headline));
     assert_eq!(v.others, 0, "and the snoozed one is not counted as waiting");
+}
+
+fn week_key(h: &H) -> String {
+    core::weeks(h.clock.local().date_naive(), h.clock.local().weekday(), crate::recap::local_to_utc).key()
+}
+
+fn local_at(h: &H, hour: u32, min: u32) -> chrono::DateTime<Local> {
+    h.clock.local().date_naive().and_hms_opt(hour, min, 0).expect("time").and_local_timezone(Local).earliest().expect("a time")
+}
+
+#[tokio::test]
+async fn the_next_message_is_not_today_when_this_week_is_already_done() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![]).await;
+    h.e.set_digest_at(Some("23:59".into())).await.expect("digest");
+    // Picked today, before the time: this week is skipped, so the first message is next week's.
+    h.e.set_recap(Some(today_name(&h)), Some("slack".into())).await.expect("picked");
+    let in_a_week = h.clock.local().date_naive() + Dur::days(7);
+    let v = h.e.recap_view().await.expect("view");
+    assert_eq!(v.next_send, Some(format!("{} 23:59", in_a_week.format("%a %-d %b"))));
+    // A week that was not skipped is still to come today (a channel that was not there when the day was picked).
+    if h.clock.local().time() < chrono::NaiveTime::from_hms_opt(23, 58, 0).expect("time") {
+        let mut s = h.e.alert_settings().expect("settings");
+        s.recap.channel = Some("macos".into());
+        h.e.save_alert_settings(&s).expect("saved");
+        let v = h.e.recap_view().await.expect("view");
+        assert_eq!(v.next_send, Some(format!("{} 23:59", h.clock.local().date_naive().format("%a %-d %b"))));
+    }
+}
+
+#[tokio::test]
+async fn a_pass_between_marking_the_week_and_saving_the_settings_finds_it_done() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![]).await;
+    picked(&h, Some("slack")).await;
+    // A week on, the owner saves the same choice again. It is due, and not yet marked: a pass that runs between the two
+    // writes of the change must find it done, whichever way the settings stand then.
+    next_week(&h).await;
+    let sent = std::cell::Cell::new(usize::MAX);
+    h.e.set_recap_with(Some(today_name(&h)), Some("slack".into()), async { sent.set(h.e.send_recap_at(h.clock.local()).await) })
+        .await
+        .expect("saved");
+    assert_eq!(sent.get(), 0, "nothing is sent by a pass in the middle of it");
+    assert!(requests(&h).is_empty());
+    assert_eq!(h.e.store().recap_state(&week_key(&h), "slack").await.expect("state").as_deref(), Some("skipped"));
+}
+
+#[tokio::test]
+async fn an_old_week_is_never_sent_for_the_first_time_days_later() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![]).await;
+    picked(&h, Some("slack")).await;
+    next_week(&h).await;
+    // Hangar was off on the pick day. It starts two days later, and the channel is set up again: nothing is sent for the old week.
+    advance(&h, Dur::days(2));
+    h.e.remove_alert_channel(ChannelKind::Slack).await.expect("removed");
+    slack(&h, vec![]).await;
+    assert_eq!(h.e.send_recap_at(h.clock.local()).await, 0);
+    assert!(requests(&h).is_empty());
+    assert_eq!(h.e.store().recap_state(&week_key(&h), "slack").await.expect("state"), None, "nothing is claimed for it");
+    // The same pass on the pick day itself sends: it is the day that decides.
+    advance(&h, Dur::days(5));
+    assert_eq!(h.e.send_recap_at(h.clock.local()).await, 1);
+}
+
+#[tokio::test]
+async fn a_recap_away_mode_held_is_owed_and_goes_out_after_the_return_even_days_later() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![]).await;
+    picked(&h, Some("slack")).await;
+    next_week(&h).await;
+    h.e.set_away(h.clock.now() + Dur::days(4), true, None).await.expect("away");
+    assert_eq!(h.e.send_recap_at(h.clock.local()).await, 0);
+    let key = week_key(&h);
+    assert_eq!(h.e.store().recap_state(&key, "slack").await.expect("state").as_deref(), Some("held"));
+    advance(&h, Dur::days(2));
+    assert_eq!(h.e.send_recap_at(h.clock.local()).await, 0, "still away");
+    let episode = h.e.away_state().expect("state").expect("a period").episode;
+    h.e.end_away(Some(&episode)).await.expect("back");
+    assert_eq!(h.e.send_recap_at(h.clock.local()).await, 1, "owed, so sent two days after its day");
+    assert_eq!(h.e.store().recap_state(&key, "slack").await.expect("state").as_deref(), Some("sent"));
+    assert_eq!(h.e.send_recap_at(h.clock.local()).await, 0, "once");
+}
+
+#[tokio::test]
+async fn this_mac_respects_the_mute_and_every_recap_is_kept_in_alerts() {
+    let dir = home(true);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![]).await;
+    picked(&h, Some("macos")).await;
+    h.e.set_macos_muted(vec![hangar_core::alerts::Kind::Recap]).await.expect("muted");
+    next_week(&h).await;
+    assert_eq!(h.e.send_recap_at(h.clock.local()).await, 1);
+    assert!(h.notes.sent.lock().expect("lock").is_empty(), "muted here: no notification");
+    let rows = h.e.store().list_alerts(Some(hangar_core::alerts::Kind::Recap), None, 10).await.expect("alerts");
+    assert_eq!((rows.len(), rows[0].sent_to.clone()), (1, Vec::<String>::new()), "but kept, and not shown as sent to this Mac");
+    // Unmuted, it is shown, and Alerts says where it went, in Hangar's words.
+    h.e.set_macos_muted(vec![]).await.expect("unmuted");
+    next_week(&h).await;
+    assert_eq!(h.e.send_recap_at(h.clock.local()).await, 1);
+    assert_eq!(h.notes.sent.lock().expect("lock").len(), 1);
+    let rows = h.e.store().list_alerts(Some(hangar_core::alerts::Kind::Recap), None, 10).await.expect("alerts");
+    assert_eq!((rows.len(), rows[0].sent_to.clone()), (2, vec!["macos".to_string()]));
+    assert!(rows[0].text.starts_with("Hangar's weekly recap: ") && rows[0].text.contains("/#/today"));
+    // A channel's recap is kept too.
+    picked(&h, Some("slack")).await;
+    next_week(&h).await;
+    assert_eq!(h.e.send_recap_at(h.clock.local()).await, 1);
+    let rows = h.e.store().list_alerts(Some(hangar_core::alerts::Kind::Recap), None, 10).await.expect("alerts");
+    assert_eq!(rows[0].sent_to, ["slack"]);
+}
+
+#[tokio::test]
+async fn the_time_it_goes_is_the_digests_else_the_targets_own_daily_time_else_the_default() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![]).await;
+    h.e.set_alert_when(Some(ChannelKind::Slack), hangar_core::alerts::When::Daily("07:30".into())).await.expect("daily");
+    h.e.set_recap(Some(today_name(&h)), Some("slack".into())).await.expect("picked");
+    let v = h.e.recap_view().await.expect("view");
+    assert_eq!((v.send_time.as_str(), v.send_time_from.as_str()), ("07:30", "Slack's daily summary time"));
+    next_week(&h).await;
+    assert_eq!(h.e.send_recap_at(local_at(&h, 7, 29)).await, 0);
+    assert_eq!(h.e.send_recap_at(local_at(&h, 7, 31)).await, 1);
+    // The one digest's time wins over it; with neither there is the default.
+    h.e.set_digest_at(Some("06:00".into())).await.expect("digest");
+    let v = h.e.recap_view().await.expect("view");
+    assert_eq!((v.send_time.as_str(), v.send_time_from.as_str()), ("06:00", "the digest time"));
+    h.e.set_digest_at(None).await.expect("no digest");
+    h.e.set_alert_when(Some(ChannelKind::Slack), hangar_core::alerts::When::Now).await.expect("at once");
+    let v = h.e.recap_view().await.expect("view");
+    assert_eq!((v.send_time.as_str(), v.send_time_from.as_str()), ("09:00", "the default (09:00)"));
+    // This Mac's own daily time counts the same way.
+    h.e.set_alert_when(None, hangar_core::alerts::When::Daily("08:15".into())).await.expect("mac daily");
+    h.e.set_recap(Some(today_name(&h)), Some("macos".into())).await.expect("picked");
+    let v = h.e.recap_view().await.expect("view");
+    assert_eq!((v.send_time.as_str(), v.send_time_from.as_str()), ("08:15", "This Mac's daily summary time"));
+}
+
+#[tokio::test]
+async fn a_failing_channel_is_tried_a_few_times_and_the_week_then_fails() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![]).await;
+    picked(&h, Some("slack")).await;
+    next_week(&h).await;
+    *h.sender.code.lock().expect("code") = 503;
+    let key = week_key(&h);
+    for i in 0..hangar_core::recap::MAX_TRIES {
+        let e = h.e.clone();
+        let local = h.clock.local();
+        let task = tokio::spawn(async move { e.send_recap_at(local).await });
+        while !task.is_finished() {
+            // Only when the pass is asleep between its tries does the clock move, so it never runs on past its day.
+            if h.clock.timers_waiting() > 0 {
+                h.clock.advance(Duration::from_secs(40));
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(task.await.expect("task"), 0, "try {i}");
+        advance(&h, Dur::minutes(16));
+    }
+    assert_eq!(requests(&h).len(), 3 * hangar_core::recap::MAX_TRIES as usize);
+    assert_eq!(h.e.store().recap_state(&key, "slack").await.expect("state").as_deref(), Some("failed"));
+    assert_eq!(h.e.send_recap_at(h.clock.local()).await, 0, "no further try");
+    assert_eq!(requests(&h).len(), 3 * hangar_core::recap::MAX_TRIES as usize);
+}
+
+#[tokio::test]
+async fn the_card_says_when_the_log_dropped_the_start_of_the_week_and_when_the_channel_is_gone() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    slack(&h, vec![]).await;
+    picked(&h, Some("slack")).await;
+    next_week(&h).await;
+    let v = h.e.recap_view().await.expect("view");
+    assert!(v.channel_ready && v.channel_name.as_deref() == Some("Slack"));
+    // The text of the example is what will be sent, built the same way, with this week's counts.
+    let counts = v.this_week.as_ref().expect("this").figures.counts();
+    assert_eq!(v.message, Some(core::text(&counts, false, &h.e.alert_base())));
+    assert_eq!(v.message_title, "Hangar: your weekly recap");
+    // The channel is taken away: still picked, no longer ready, and nothing is sent.
+    h.e.remove_alert_channel(ChannelKind::Slack).await.expect("removed");
+    let v = h.e.recap_view().await.expect("view");
+    assert_eq!((v.channel.as_deref(), v.channel_ready), (Some("slack"), false));
+    // The log at its size cap has dropped the oldest events: the week's time is "at least".
+    let start = h.clock.now() - Dur::days(5);
+    let max = hangar_core::friction::MAX_EVENTS;
+    let events: Vec<Event> =
+        (0..=max).map(|i| Event::new(&Tag::new("tab1").expect("tag"), Fk::Click, start + Dur::seconds(i as i64))).collect();
+    for chunk in events.chunks(20_000) {
+        h.e.store().add_friction(chunk.to_vec()).await.expect("log");
+    }
+    let v = h.e.recap_view().await.expect("view");
+    let words = v.this_week.expect("this").owner_words.expect("time");
+    assert!(words.starts_with("at least "), "{words}");
+}
+
+#[tokio::test]
+async fn reading_the_card_judges_and_writes_nothing() {
+    let dir = home(false);
+    let p = dir.path().join("automations/ci");
+    std::fs::create_dir_all(&p).expect("mkdir");
+    std::fs::write(p.join("automation.yaml"), "name: CI watch\ntrigger:\n  type: schedule\n  cron: '*/30 * * * *'\n").expect("file");
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    h.e.set_recap(Some(today_name(&h)), None).await.expect("a day");
+    quiet_runs(&h, "ci", 10).await;
+    assert_eq!(h.e.check_suggestions().await, 1);
+    let id = h.e.store().suggestions(Some("ci"), &[]).await.expect("rows")[0].id.clone();
+    assert!(h.e.recap_view().await.expect("view").next.is_some());
+    // The schedule is changed by hand: the suggestion no longer applies. The card leaves it out and does not mark it stale.
+    std::fs::write(p.join("automation.yaml"), "name: CI watch\ntrigger:\n  type: schedule\n  cron: '0 * * * *'\n").expect("file");
+    h.e.reload();
+    let v = h.e.recap_view().await.expect("view");
+    assert!(v.next.is_none() && v.others == 0);
+    assert_eq!(h.e.store().get_suggestion(&id).await.expect("row").status, SuggestionStatus::Pending, "a read of the card writes nothing");
+    // The Inbox's own read is what judges it.
+    h.e.suggestions(None, &[SuggestionStatus::Pending]).await.expect("list");
+    assert_eq!(h.e.store().get_suggestion(&id).await.expect("row").status, SuggestionStatus::Stale);
 }

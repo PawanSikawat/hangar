@@ -175,28 +175,28 @@ async fn the_first_run_is_the_oldest_real_one() {
 async fn a_recap_is_claimed_once_per_week_and_target_and_retried_after_a_wait() {
     let s = Store::in_memory().expect("store");
     let (week, now) = ("2026-12-21", at(21, 9));
-    assert!(s.claim_recap(week, "slack", now, now).await.expect("first"));
-    assert!(!s.claim_recap(week, "slack", now, now).await.expect("second"), "one winner");
-    assert!(s.claim_recap(week, "teams", now, now).await.expect("another target"));
-    assert!(s.claim_recap("2026-12-28", "slack", now, now).await.expect("another week"));
+    assert!(s.claim_recap(week, "slack", now, now, 8).await.expect("first"));
+    assert!(!s.claim_recap(week, "slack", now, now, 8).await.expect("second"), "one winner");
+    assert!(s.claim_recap(week, "teams", now, now, 8).await.expect("another target"));
+    assert!(s.claim_recap("2026-12-28", "slack", now, now, 8).await.expect("another week"));
     assert_eq!(s.recap_state(week, "slack").await.expect("state").as_deref(), Some("sending"));
     // A failed post is tried again, but only after its wait.
-    s.finish_recap(week, "slack", "retry", now).await.expect("finish");
+    s.finish_recap(week, "slack", "retry", now, 8).await.expect("finish");
     assert!(
-        !s.claim_recap(week, "slack", now + Duration::minutes(5), now + Duration::minutes(5) - Duration::minutes(15))
+        !s.claim_recap(week, "slack", now + Duration::minutes(5), now + Duration::minutes(5) - Duration::minutes(15), 8)
             .await
             .expect("too soon")
     );
-    assert!(s.claim_recap(week, "slack", now + Duration::minutes(20), now + Duration::minutes(5)).await.expect("after the wait"));
-    assert!(!s.claim_recap(week, "slack", now + Duration::minutes(21), now + Duration::minutes(21)).await.expect("being sent"));
+    assert!(s.claim_recap(week, "slack", now + Duration::minutes(20), now + Duration::minutes(5), 8).await.expect("after the wait"));
+    assert!(!s.claim_recap(week, "slack", now + Duration::minutes(21), now + Duration::minutes(21), 8).await.expect("being sent"));
     // Sent is final, and only a claimed row is settled.
-    s.finish_recap(week, "slack", "sent", now).await.expect("finish");
-    s.finish_recap(week, "slack", "retry", now).await.expect("a sent one is not unsent");
+    s.finish_recap(week, "slack", "sent", now, 8).await.expect("finish");
+    s.finish_recap(week, "slack", "retry", now, 8).await.expect("a sent one is not unsent");
     assert_eq!(s.recap_state(week, "slack").await.expect("state").as_deref(), Some("sent"));
-    assert!(!s.claim_recap(week, "slack", now + Duration::days(1), now + Duration::days(1)).await.expect("sent"));
+    assert!(!s.claim_recap(week, "slack", now + Duration::days(1), now + Duration::days(1), 8).await.expect("sent"));
     // Refused for good is final too.
-    s.finish_recap(week, "teams", "refused", now).await.expect("finish");
-    assert!(!s.claim_recap(week, "teams", now + Duration::days(1), now + Duration::days(1)).await.expect("refused"));
+    s.finish_recap(week, "teams", "refused", now, 8).await.expect("finish");
+    assert!(!s.claim_recap(week, "teams", now + Duration::days(1), now + Duration::days(1), 8).await.expect("refused"));
     // A start puts back what a crash cut off.
     assert_eq!(s.reset_recaps().await.expect("reset"), 1, "only the other week's, still sending");
     assert_eq!(s.recap_state("2026-12-28", "slack").await.expect("state").as_deref(), Some("retry"));
@@ -208,9 +208,33 @@ async fn a_skipped_week_is_never_sent_and_never_overwrites_a_row() {
     let s = Store::in_memory().expect("store");
     let now = at(21, 9);
     s.skip_recap("2026-12-21", "slack", now).await.expect("skip");
-    assert!(!s.claim_recap("2026-12-21", "slack", now, now + Duration::days(9)).await.expect("skipped"));
+    assert!(!s.claim_recap("2026-12-21", "slack", now, now + Duration::days(9), 8).await.expect("skipped"));
     assert_eq!(s.recap_state("2026-12-21", "slack").await.expect("state").as_deref(), Some("skipped"));
-    assert!(s.claim_recap("2026-12-28", "slack", now, now).await.expect("claimed"));
+    assert!(s.claim_recap("2026-12-28", "slack", now, now, 8).await.expect("claimed"));
     s.skip_recap("2026-12-28", "slack", now).await.expect("skip over a claim");
     assert_eq!(s.recap_state("2026-12-28", "slack").await.expect("state").as_deref(), Some("sending"));
+}
+
+#[tokio::test]
+async fn what_quiet_hours_held_is_owed_until_it_is_sent_and_a_week_is_tried_a_few_times_only() {
+    let s = Store::in_memory().expect("store");
+    let now = at(21, 9);
+    // Held: a row says it is owed, once, and never over a row that is there; it is claimed whenever it is let go.
+    s.hold_recap("2026-12-21", "slack", now).await.expect("held");
+    s.hold_recap("2026-12-21", "slack", now + Duration::days(1)).await.expect("held again");
+    assert_eq!(s.recap_state("2026-12-21", "slack").await.expect("state").as_deref(), Some("held"));
+    assert!(s.claim_recap("2026-12-21", "slack", now + Duration::days(3), now, 8).await.expect("owed"), "days later too");
+    assert!(!s.claim_recap("2026-12-21", "slack", now + Duration::days(3), now, 8).await.expect("one winner"));
+    s.finish_recap("2026-12-21", "slack", "sent", now, 8).await.expect("sent");
+    s.hold_recap("2026-12-21", "slack", now).await.expect("never over a sent one");
+    assert_eq!(s.recap_state("2026-12-21", "slack").await.expect("state").as_deref(), Some("sent"));
+    // Tried at most three times here: the third failure is the last, and the week is failed, never claimed again.
+    let week = "2026-12-28";
+    for i in 0..3 {
+        let t = now + Duration::hours(i * 2);
+        assert!(s.claim_recap(week, "teams", t, t - Duration::minutes(15), 3).await.expect("claim"), "try {i}");
+        s.finish_recap(week, "teams", "retry", t, 3).await.expect("finish");
+    }
+    assert_eq!(s.recap_state(week, "teams").await.expect("state").as_deref(), Some("failed"));
+    assert!(!s.claim_recap(week, "teams", now + Duration::days(1), now + Duration::days(1), 3).await.expect("failed is final"));
 }

@@ -127,6 +127,22 @@ impl Store {
         .await
     }
 
+    /// The times of the events of `kinds` from `from` up to (not including) `to`: nothing else is read (#79).
+    pub async fn friction_times_between(&self, from: DateTime<Utc>, to: DateTime<Utc>, kinds: &[Kind]) -> Result<Vec<DateTime<Utc>>> {
+        let kinds: Vec<String> = kinds.iter().map(|k| k.as_str().to_string()).collect();
+        self.call(move |c| {
+            let marks = kinds.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            let mut st = c.prepare(&format!("SELECT at FROM friction WHERE kind IN ({marks}) AND at >= ? AND at < ? ORDER BY at"))?;
+            let mut args: Vec<rusqlite::types::Value> = kinds.into_iter().map(rusqlite::types::Value::Text).collect();
+            args.push(rusqlite::types::Value::Text(stamp(from)));
+            args.push(rusqlite::types::Value::Text(stamp(to)));
+            let rows = st.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))?;
+            let at = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(at.into_iter().filter_map(|s| DateTime::parse_from_rfc3339(&s).ok()).map(|t| t.with_timezone(&Utc)).collect())
+        })
+        .await
+    }
+
     /// How many events are kept, and when the oldest happened.
     pub async fn friction_extent(&self) -> Result<(usize, Option<DateTime<Utc>>)> {
         self.call(|c| {

@@ -11,7 +11,7 @@
 //! - **The one next step** is the open suggestion with the largest *measured* effect: the owner's decisions it
 //!   would have taken away (drafts approved unchanged that an autopilot or a delayed send would have sent), then
 //!   the runs it would have taken away (empty runs a slower schedule would not make). A suggestion with no such
-//!   count is never picked.
+//!   count is never picked; a lower connector level is not ranked at all (it does not make the owner do less).
 //! - **What leaves the machine** is [`text`]: four counts, one fixed sentence and a link. Never a title, a name, a
 //!   draft, or the owner's own time.
 
@@ -25,7 +25,11 @@ pub const LINK: &str = "today";
 /// The target a recap goes to besides the channels: this computer's notification.
 pub const MAC: &str = "macos";
 /// Pending suggestions of these kinds can be the one next step: each has a measured count (see [`Measure`]).
-pub const RANKED: [&str; 4] = ["autopilot.", "send_after.", "trigger.schedule", "capabilities.connectors."];
+pub const RANKED: [&str; 3] = ["autopilot.", "send_after.", "trigger.schedule"];
+/// The title of this Mac's notification.
+pub const MAC_TITLE: &str = "Hangar: your weekly recap";
+/// A failed post is tried again at most this many times a week.
+pub const MAX_TRIES: u32 = 8;
 
 /// The owner's choice, kept in the alert settings: off until a day is picked.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -111,6 +115,13 @@ pub fn send_at(weeks: &Weeks, time: NaiveTime) -> NaiveDateTime {
     weeks.ends_on().and_time(time)
 }
 
+/// Whether a recap whose week ended on `weeks.ends_on()` may still be sent for the first time at `now` (local): on that
+/// day only. A week that was not sent by the end of its day is left: Hangar being restarted, or a channel set up
+/// again, days later never sends an old week (what quiet hours or away mode held is kept by its own row).
+pub fn in_grace(weeks: &Weeks, now: NaiveDateTime) -> bool {
+    now.date() == weeks.ends_on()
+}
+
 /// What Hangar did in one week, and what it asked of the owner.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Figures {
@@ -151,7 +162,17 @@ impl Figures {
 /// engine's), in one timeline across tabs, split where the gap passes [`SITTING_GAP_SECS`]; each sitting counts from
 /// its first event to its last. A single event is no time.
 pub fn owner_secs(events: &[Event], from: DateTime<Utc>, to: DateTime<Utc>) -> u64 {
-    let mut times: Vec<DateTime<Utc>> = events.iter().filter(|e| e.kind.from_page() && e.at >= from && e.at < to).map(|e| e.at).collect();
+    sitting_secs(events.iter().filter(|e| e.kind.from_page() && e.at >= from && e.at < to).map(|e| e.at).collect())
+}
+
+/// The kinds of friction event the page posts: the only ones that are the owner's time.
+pub fn page_kinds() -> Vec<crate::friction::Kind> {
+    crate::friction::Kind::ALL.iter().copied().filter(|k| k.from_page()).collect()
+}
+
+/// The sittings in `times` (any order): one timeline, split where the gap passes [`SITTING_GAP_SECS`], each counted
+/// from its first time to its last.
+pub fn sitting_secs(mut times: Vec<DateTime<Utc>>) -> u64 {
     times.sort();
     let mut total = 0;
     let mut sitting: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
@@ -221,9 +242,12 @@ fn plural(n: u32, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// The owner's time in words: whole minutes, or hours and minutes.
+/// The owner's time in words: under a minute, else to the nearest minute, as minutes or hours and minutes.
 pub fn duration_words(secs: u64) -> String {
-    let m = u32::try_from(secs.div_ceil(60).min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
+    if secs < 60 {
+        return "under a minute".into();
+    }
+    let m = u32::try_from((secs / 60 + u64::from(secs % 60 >= 30)).min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
     match (m / 60, m % 60) {
         (0, 0) => "under a minute".into(),
         (0, m) => plural(m, "minute", "minutes"),

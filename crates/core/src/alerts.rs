@@ -28,6 +28,8 @@ str_enum! {
         Knowledge => "knowledge",
         Learning => "learning",
         System => "system",
+        /// The weekly recap (#79): sent where the owner picks it, never routed by a channel's kinds.
+        Recap => "recap",
     }
 }
 
@@ -87,6 +89,7 @@ impl Kind {
             Kind::Knowledge => "Knowledge waits",
             Kind::Learning => "Suggestions and proposals",
             Kind::System => "Hangar itself",
+            Kind::Recap => "Weekly recap",
         }
     }
 }
@@ -328,6 +331,7 @@ fn sentence(a: &Alert) -> String {
         Kind::Knowledge => "derived knowledge waits for budget.".into(),
         Kind::Learning => "Hangar has a suggestion for you.".into(),
         Kind::System => "Hangar needs your attention.".into(),
+        Kind::Recap => "your weekly recap is ready.".into(),
     }
 }
 
@@ -947,7 +951,7 @@ impl Settings {
 
 /// The kinds a new channel gets unless the owner picks: everything but `learning`.
 pub fn default_kinds() -> Vec<Kind> {
-    Kind::ALL.iter().copied().filter(|k| *k != Kind::Learning).collect()
+    Kind::ALL.iter().copied().filter(|k| !matches!(k, Kind::Learning | Kind::Recap)).collect()
 }
 
 /// Per channel and kind, at most this many alerts an hour; the rest are
@@ -1090,7 +1094,7 @@ mod tests {
     #[test]
     fn severities() {
         assert!(!default_kinds().contains(&Kind::Learning));
-        assert_eq!(default_kinds().len(), Kind::ALL.len() - 1);
+        assert_eq!(default_kinds().len(), Kind::ALL.len() - 2);
     }
 
     #[test]
