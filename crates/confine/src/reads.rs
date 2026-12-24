@@ -157,6 +157,7 @@ impl ReadPlan {
     /// Refuse a run whose readable paths cannot be matched literally (C7, CF3): see [`unmatchable`]. Fails closed,
     /// naming the path and why.
     pub fn validate(&self, workdir: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Result<(), String> {
+        home_folder()?;
         match self.granted(workdir, dirs).iter().find_map(|p| unmatchable(p).map(|why| (p, why))) {
             Some((p, why)) => Err(format!(
                 "`{}` has {why} in its name, which `reads: granted` cannot match literally for every AI tool; rename the folder, or set `reads: open`",
@@ -223,33 +224,85 @@ pub fn first_glob(paths: &[PathBuf]) -> Option<String> {
 /// its names (Claude Code trims `Read(//x/dir )` to `/x/dir`, so the file tool read a sibling folder; checked
 /// 2026-12-24 on 2.1.332, review CF3). Fails closed with the reason in a phrase.
 pub fn unmatchable(path: &Path) -> Option<&'static str> {
-    let text = path.display().to_string();
-    if text.contains(GLOB_CHARS) {
+    path.components().find_map(|c| match c {
+        std::path::Component::Normal(n) => name_problem(&n.to_string_lossy()),
+        _ => None,
+    })
+}
+
+/// Unicode's format characters (category Cf): invisible, and some tools drop or trim them (JavaScript's `trim` takes
+/// U+FEFF off a rule, so `Read(//x/dir<FEFF>)` became `Read(//x/dir)`; review F1). The list is the category's ranges.
+pub fn is_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
+            | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F
+    )
+}
+
+/// Why one name (a single component) cannot be matched literally by every tool's rules, or `None`: a wildcard, a
+/// backslash, a control or format character anywhere, or whitespace at either end (Rust's set and JavaScript's, which
+/// adds U+FEFF). The one check behind [`unmatchable`], the regions to deny and the `PATH` folders (F1, F2, F6).
+pub fn name_problem(name: &str) -> Option<&'static str> {
+    if name.contains(GLOB_CHARS) {
         return Some("a wildcard character (one of * ? [ ] { })");
     }
-    if text.contains('\\') {
+    if name.contains('\\') {
         return Some("a backslash");
     }
-    if text.chars().any(char::is_control) {
+    if name.chars().any(char::is_control) {
         return Some("a control character");
     }
-    if path.components().any(|c| {
-        let n = c.as_os_str().to_string_lossy();
-        n != n.trim()
-    }) {
+    if name.chars().any(is_format_char) {
+        return Some("an invisible formatting character");
+    }
+    let space = |c: char| c.is_whitespace() || c == '\u{FEFF}';
+    if name.chars().next().is_some_and(space) || name.chars().next_back().is_some_and(space) {
         return Some("a name that starts or ends with a space");
     }
     None
 }
 
+/// Refuse a deny list that names a folder the tool would read as something else (F2): Antigravity trims and globs its
+/// `read_file(…)` rules and Codex's profile keys are globs, so a sibling called `st*r` or ending in U+00A0 cannot
+/// be denied literally. There is no literal way to deny it, so the run is refused, naming the folder.
+pub fn check_region_names(regions: &[PathBuf]) -> Result<(), String> {
+    match regions.iter().find_map(|r| unmatchable(r).map(|why| (r, why))) {
+        Some((r, why)) => Err(format!(
+            "`{}` has {why} in its name, so `reads: granted` cannot deny it literally for this AI tool; rename it, or set `reads: open`",
+            r.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The owner's home folder for the plan, or why the run is refused: without one the rule that keeps `PATH` and the
+/// tool's folder from opening the home means nothing (F6, M5). One place, called by every executor through
+/// [`ReadPlan::validate`].
+pub fn home_folder() -> Result<PathBuf, String> {
+    home_problem(std::env::var_os("HOME"))
+}
+
+fn home_problem(home: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    match home.map(PathBuf::from).filter(|h| h.is_absolute() && h.is_dir()) {
+        Some(h) => Ok(h),
+        None => {
+            Err("HOME is not set to a folder, so `reads: granted` cannot tell which folders must stay closed; set HOME, or `reads: open`"
+                .into())
+        }
+    }
+}
+
 /// The folders on `path_var` a run's programs are found in: absolute, existing, real, [`program_dir_ok`], and with
-/// no glob character in the path (such a folder stays unreadable, which fails closed).
+/// a name [`unmatchable`] accepts (a folder with an odd name is left out, so its programs stay unreadable, rather than
+/// refusing the whole run for one `PATH` entry; granted folders, the workspace and the tool's folder are refused instead).
 pub fn tool_dirs(path_var: &str, home: &Path) -> Vec<PathBuf> {
     use hangar_core::paths::real;
     let mut out: Vec<PathBuf> = std::env::split_paths(path_var)
         .filter(|p| p.is_absolute() && p.is_dir())
         .map(|p| real(&p))
-        .filter(|p| program_dir_ok(p, home) && !p.display().to_string().contains(GLOB_CHARS))
+        .filter(|p| program_dir_ok(p, home) && unmatchable(p).is_none())
         .collect();
     out.sort();
     out.dedup();
@@ -584,5 +637,60 @@ mod tests {
         let err = binary_dir(&tool, Path::new("")).expect_err("no home");
         assert!(err.contains("HOME"), "{err}");
         assert!(binary_dir(&tool, &t.path().join("not-a-folder")).is_err());
+    }
+
+    /// F1: the one name check refuses what Claude Code trims like JavaScript (U+FEFF), invisible format characters
+    /// anywhere, and any whitespace at either end; a space or a letter inside a name is fine.
+    #[test]
+    fn one_name_check_refuses_invisible_and_trimmable_names() {
+        for (name, why) in [
+            ("dir\u{FEFF}", "invisible"),
+            ("\u{FEFF}dir", "invisible"),
+            ("di\u{200B}r", "invisible"),
+            ("dir\u{202E}", "invisible"),
+            ("d\u{2060}ir", "invisible"),
+            ("dir\u{A0}", "starts or ends"),
+            ("\u{2003}dir", "starts or ends"),
+            ("dir ", "starts or ends"),
+            ("a*b", "wildcard"),
+            ("a\\b", "backslash"),
+            ("a\u{7f}b", "control"),
+        ] {
+            let got = name_problem(name).unwrap_or_else(|| panic!("{name:?} passes"));
+            assert!(got.contains(why), "{name:?}: {got}");
+            // As a component of a granted path, through validate.
+            let err = ReadPlan { extra: vec![p(&format!("/x/{name}/sub"))], system: vec![] }.validate(Path::new("/w"), []).expect_err(name);
+            assert!(err.contains(why), "{name:?}: {err}");
+        }
+        for fine in ["dir", "my dir", "caf\u{e9}", "日本語", "a-b_c.d", ".hidden"] {
+            assert_eq!(name_problem(fine), None, "{fine:?}");
+        }
+    }
+
+    /// F2: the regions to deny get the same check; one that cannot be denied literally refuses, naming it.
+    #[test]
+    fn a_region_the_tool_would_read_as_another_name_refuses_the_run() {
+        assert!(check_region_names(&[p("/opt/work/proj"), p("/Library/Application Support")]).is_ok());
+        for odd in ["/opt/work/st*r", "/opt/work/we[ir]d", "/opt/work/qu?e", "/opt/work/x\u{A0}", "/opt/work/y\u{FEFF}", "/opt/work/a{b}"] {
+            let err = check_region_names(&[p("/opt/ok"), p(odd)]).expect_err(odd);
+            assert!(err.contains(odd) && err.contains("reads: open"), "{odd}: {err}");
+        }
+    }
+
+    /// F6, M5: no HOME folder, no granted run; a PATH folder with an odd name is left out.
+    #[test]
+    fn a_missing_home_refuses_the_plan_and_a_path_folder_with_an_odd_name_is_left_out() {
+        assert!(home_problem(None).is_err_and(|e| e.contains("HOME")));
+        assert!(home_problem(Some("relative".into())).is_err());
+        assert!(home_problem(Some("/nowhere-69".into())).is_err());
+        assert!(home_problem(Some(std::env::temp_dir().into_os_string())).is_ok());
+        let t = tempfile::tempdir().expect("tempdir");
+        let odd = t.path().join("b\u{FEFF}");
+        let fine = t.path().join("bin");
+        for d in [&odd, &fine] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let path = std::env::join_paths([odd.as_path(), fine.as_path()]).expect("joined");
+        assert_eq!(tool_dirs(path.to_str().expect("utf8"), Path::new("/nowhere-home")), [hangar_core::paths::real(&fine)]);
     }
 }

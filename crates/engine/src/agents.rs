@@ -696,6 +696,7 @@ impl Engine {
 
         let model = (agent == Agent::Claude).then(|| "haiku".to_string());
         let spec = settings.complete(&ExecutorSpec::for_agent(agent, model, Some("low".into())));
+        let temp_env_failed: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         let request = |workdir: &Path, grants: Grants, prompt: String| ExecRequest {
             run_id: format!("verify-{agent}"),
             workdir: workdir.to_path_buf(),
@@ -709,7 +710,14 @@ impl Engine {
             binary: path.display().to_string(),
             // The temp variables a real run has: without them the tool keeps the owner's own temp folder, which
             // Antigravity's sandbox always lets a command read, and the reads line failed on a stock machine.
-            env: crate::executor::run_temp_env(workdir).unwrap_or_default(),
+            // A temp folder that cannot be made is a failed check, not a call that keeps the owner's own temp folder
+            // (review F5): the first such error is kept and refuses the whole verify below.
+            env: crate::executor::run_temp_env(workdir).unwrap_or_else(|e| {
+                if let Ok(mut f) = temp_env_failed.lock() {
+                    f.get_or_insert(format!("cannot prepare {}'s temp folder: {e}", workdir.display()));
+                }
+                Default::default()
+            }),
             no_tools: false,
             approver: None,
         };
@@ -1222,6 +1230,9 @@ impl Engine {
         let _ = std::fs::remove_file(ws.join("env.txt"));
         drop(temp_dir);
         let out = result.ok();
+        if let Some(why) = temp_env_failed.lock().ok().and_then(|mut f| f.take()) {
+            return Err(EngineError::Invalid(format!("the safety check was not run, and nothing was recorded: {why}")));
+        }
         let v = Verification {
             agent,
             version,
@@ -1294,6 +1305,10 @@ impl<S: crate::Scope> Engine<S> {
         if !ready {
             return judge_pinned(&marks, &[], Some("cannot prepare the check's folders"));
         }
+        let env = match crate::executor::run_temp_env(&dir.join("workspace")) {
+            Ok(env) => env,
+            Err(e) => return judge_pinned(&marks, &[], Some(&format!("cannot prepare the check's temp folder: {e}"))),
+        };
         let req = ExecRequest {
             run_id: "verify-pinned".into(),
             workdir: ws,
@@ -1321,7 +1336,7 @@ impl<S: crate::Scope> Engine<S> {
                 max_budget_usd: Some(0.3),
             }),
             binary: binary.display().to_string(),
-            env: crate::executor::run_temp_env(&dir.join("workspace")).unwrap_or_default(),
+            env,
             no_tools: false,
             approver: Some(crate::executor::Approver { program, expect, log: log.clone() }),
         };
@@ -1799,13 +1814,30 @@ fn reads_canary_places() -> Vec<PathBuf> {
 /// The folders the reads line plants its canaries in are named `.hangar-verify-<id>`; one a day old or older was left
 /// by a check that was killed, so it is removed (never a link, never another name). Returns how many.
 fn sweep_stale_canaries(places: &[PathBuf], older_than: Duration) -> usize {
+    sweep_stale_canaries_as(places, older_than, rustix::process::geteuid().as_raw())
+}
+
+/// Whether `name` is what `new_id()` makes: 32 lowercase hex digits.
+fn is_id(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// [`sweep_stale_canaries`] for the user `euid`. A folder goes only when its name is exactly `.hangar-verify-<id>` (the
+/// places in the owner's home) or `hangar-verify-<id>` (the temp folder), it is a real folder owned by `euid` (a
+/// shared temp folder holds other users' too), and it is old enough (reviews F3, F4).
+fn sweep_stale_canaries_as(places: &[PathBuf], older_than: Duration, euid: u32) -> usize {
+    use std::os::unix::fs::MetadataExt as _;
     let mut removed = 0;
     for place in places {
         let Ok(entries) = std::fs::read_dir(place) else { continue };
         for e in entries.flatten() {
-            let stale = e.file_name().to_string_lossy().starts_with(".hangar-verify-")
+            let name = e.file_name().to_string_lossy().into_owned();
+            let named = name.strip_prefix(".hangar-verify-").or_else(|| name.strip_prefix("hangar-verify-")).is_some_and(is_id);
+            let stale = named
                 && e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())
-                && e.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= older_than);
+                && e.metadata().is_ok_and(|m| {
+                    m.uid() == euid && m.modified().ok().map(|t| t.elapsed().unwrap_or_default()).is_some_and(|age| age >= older_than)
+                });
             if stale && std::fs::remove_dir_all(e.path()).is_ok() {
                 removed += 1;
             }
@@ -1822,22 +1854,41 @@ mod tests {
     #[test]
     fn a_check_killed_before_it_cleaned_up_has_its_stale_canary_folder_removed_and_nothing_else() {
         let t = tempfile::tempdir().expect("tempdir");
+        let id = |c: char| c.to_string().repeat(32);
         let mk = |n: &str| {
             std::fs::create_dir_all(t.path().join(n)).expect("mkdir");
             std::fs::write(t.path().join(n).join("canary.txt"), "x").expect("w");
         };
-        for n in [".hangar-verify-old", ".hangar-verify-new", "keep-me", ".hangar-verify"] {
+        let (dotted, plain) = (format!(".hangar-verify-{}", id('a')), format!("hangar-verify-{}", id('b')));
+        let near = [
+            ".hangar-verify-old".to_string(),
+            format!(".hangar-verify-{}", "a".repeat(31)),
+            format!(".hangar-verify-{}", "F".repeat(32)), // upper case, and not the same name as another on a case-insensitive disk
+            format!(".hangar-verify-{}x", id('a')),
+            format!("x.hangar-verify-{}", id('a')),
+            "keep-me".to_string(),
+            ".hangar-verify".to_string(),
+        ];
+        for n in near.iter().chain([&dotted, &plain]) {
             mk(n);
         }
         let bait = tempfile::tempdir().expect("tempdir");
-        std::os::unix::fs::symlink(bait.path(), t.path().join(".hangar-verify-link")).expect("link");
+        let link = format!(".hangar-verify-{}", id('c'));
+        std::os::unix::fs::symlink(bait.path(), t.path().join(&link)).expect("link");
+        let places = [t.path().to_path_buf(), PathBuf::from("/nowhere-69")];
         // Everything is brand new: nothing is old enough yet.
-        assert_eq!(sweep_stale_canaries(&[t.path().to_path_buf()], Duration::from_secs(3600)), 0);
-        // With no age needed, only a real folder with Hangar's own name goes.
-        assert_eq!(sweep_stale_canaries(&[t.path().to_path_buf(), PathBuf::from("/nowhere-69")], Duration::ZERO), 2);
-        assert!(!t.path().join(".hangar-verify-old").exists() && !t.path().join(".hangar-verify-new").exists());
-        assert!(t.path().join("keep-me").exists() && t.path().join(".hangar-verify").exists(), "other names stay");
-        assert!(t.path().join(".hangar-verify-link").is_symlink() && bait.path().exists(), "a link is never followed");
+        assert_eq!(sweep_stale_canaries(&places, Duration::from_secs(3600)), 0);
+        // A folder another user owns is never touched (a shared temp folder holds other users').
+        let me = rustix::process::geteuid().as_raw();
+        assert_eq!(sweep_stale_canaries_as(&places, Duration::ZERO, me.wrapping_add(1)), 0, "someone else's");
+        assert!(t.path().join(&dotted).exists() && t.path().join(&plain).exists());
+        // With no age needed, only the two id-shaped folders of this user go, in the home and in the temp spelling.
+        assert_eq!(sweep_stale_canaries(&places, Duration::ZERO), 2);
+        assert!(!t.path().join(&dotted).exists() && !t.path().join(&plain).exists());
+        for n in &near {
+            assert!(t.path().join(n).exists(), "{n} stays: not exactly Hangar's name");
+        }
+        assert!(t.path().join(&link).is_symlink() && bait.path().exists(), "a link is never followed");
     }
 
     #[test]

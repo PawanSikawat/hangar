@@ -99,7 +99,10 @@ pub fn nested_read_only<'a>(g: &'a crate::confinement::Grants, workdir: &Path) -
 /// Codex fails to prepare its Seatbelt profile with such a path in it (checked 2026-12-24, 0.179.0, by bisecting
 /// a refused profile to that one entry), and the run, a child of this process, is refused it by the same system.
 pub(crate) fn codex_regions(plan: &crate::reads::ReadPlan) -> Result<Vec<PathBuf>, String> {
-    keep_statable(crate::reads::regions_here(&plan.system, &[])?, |p| std::fs::symlink_metadata(p).map(|_| ()))
+    let regions = keep_statable(crate::reads::regions_here(&plan.system, &[])?, |p| std::fs::symlink_metadata(p).map(|_| ()))?;
+    // Codex's profile keys are globs: a folder it would read as another name cannot be denied (review F2).
+    crate::reads::check_region_names(&regions)?;
+    Ok(regions)
 }
 
 /// Drop the entries the OS refuses to show (`PermissionDenied`: EPERM, EACCES) and fail closed on any other error

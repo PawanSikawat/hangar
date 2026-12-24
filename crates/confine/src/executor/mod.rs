@@ -253,3 +253,21 @@ mod look_tests {
         assert!(entries.contains(crate::links::NOT_LOOKED_THROUGH));
     }
 }
+
+#[cfg(test)]
+mod temp_env_tests {
+    use super::run_temp_env;
+
+    /// F5's source: a workspace whose `.tmp` cannot be made is an error, never an empty environment.
+    #[test]
+    fn the_temp_environment_is_made_in_the_workspace_and_an_unmakeable_folder_is_an_error() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let env = run_temp_env(t.path()).expect("made");
+        let tmp = t.path().join(".tmp").display().to_string();
+        assert_eq!(env.len(), 3);
+        assert!(env.values().all(|v| *v == tmp) && t.path().join(".tmp").is_dir());
+        let blocked = tempfile::tempdir().expect("tempdir");
+        std::fs::write(blocked.path().join(".tmp"), "a file where the folder goes").expect("w");
+        assert!(run_temp_env(blocked.path()).is_err());
+    }
+}

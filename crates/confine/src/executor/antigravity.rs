@@ -165,7 +165,10 @@ pub(crate) fn agy_regions(plan: &crate::reads::ReadPlan, g: &Grants, workdir: &P
     let keep: Vec<PathBuf> = plan.system.iter().chain(&granted).cloned().collect();
     let home = std::env::var_os("HOME").map(|h| real(Path::new(&h)));
     let skip: Vec<PathBuf> = home.into_iter().filter(|h| granted.iter().any(|p| p.starts_with(h))).collect();
-    crate::reads::regions_here(&keep, &skip)
+    let regions = crate::reads::regions_here(&keep, &skip)?;
+    // Antigravity globs and trims its `read_file(…)` rules: a folder it would read as another name cannot be denied (F2).
+    crate::reads::check_region_names(&regions)?;
+    Ok(regions)
 }
 
 /// The prompt as `agy` reads it on stdin (`--input-format stream-json`): one

@@ -252,7 +252,15 @@ impl Dir {
             Ok(()) | Err(Errno::EXIST) => {}
             Err(e) => return Err(io_err(e)),
         }
-        let sub = self.sub(name)?;
+        // A folder an earlier run left unopenable (`chmod 000`) is given its owner's access back, without following a
+        // link, and opened again.
+        let sub = match self.sub(name) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                self.unlock_sub(name)?;
+                self.sub(name)?
+            }
+            other => other?,
+        };
         rustix::fs::fchmod(&sub.fd, Mode::RWXU).map_err(io_err)?;
         Ok(sub)
     }
@@ -321,6 +329,13 @@ mod tests {
         std::fs::write(t.path().join("f"), "x").expect("w");
         assert!(root.sub_private(OsStr::new("f")).is_err());
         assert!(root.sub_private(OsStr::new("a/b")).is_err(), "one plain name");
+        // Info: a folder an earlier run left at mode 000 is repaired, not refused.
+        std::fs::create_dir(t.path().join("locked")).expect("mkdir");
+        std::fs::set_permissions(t.path().join("locked"), std::fs::Permissions::from_mode(0o000)).expect("lock");
+        if std::fs::read_dir(t.path().join("locked")).is_err() {
+            root.sub_private(OsStr::new("locked")).expect("repaired and opened");
+            assert_eq!(std::fs::metadata(t.path().join("locked")).expect("meta").permissions().mode() & 0o777, 0o700);
+        }
     }
 
     use super::*;
