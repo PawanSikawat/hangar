@@ -1000,6 +1000,16 @@ Hangar may suggest moving the one digest to where you first decide things, and q
 - **Turned down:** Keep as is, or an Undo, means that value is never suggested again and that facet stays quiet for 60 days. A pending offer is judged again after a day and goes stale when your times no longer show it, or the setting changed; one that went stale is not offered again for a day. An applied one whose setting holds the old value again at the next start (an Undo cut short) is recorded as undone. A misspelt word in `analyse:` of `hangar.yaml` shows as a warning in Health. Stop suggesting this here is offered after three turned down in a row and writes `analyse: { skip: [alerts.digest] }` to `hangar.yaml` (`alerts.quiet`, or `alerts.quiet.slack` for one target, skips quiet hours); Undo removes exactly those words.
 - **All three AI tools:** no model is involved, so it is the same on Claude Code, Codex and Antigravity.
 
+### The weekly recap
+
+An optional summary of last week and the one change most likely to need you less. It is **off until you pick a day** (Alerts → **Weekly recap**), and the choice is in `state/alerts.json` as `recap: { day: friday, channel: slack }` (`channel` is `macos` or a channel that is set up; none: the card on Today only).
+
+- **The figures** are counts and sums of Hangar's own records, never estimates: runs started (evals left out), drafts you sent, drafts sent on their own (an autopilot's, or a delayed send nobody stopped), cases closed, spend (the costs the ledger holds), and your own time on Hangar. A week is seven local calendar days (a daylight-saving change makes it 167 or 169 hours and moves no day); the recap covers the seven days before the picked weekday, with the week before beside it. In the first week there is nothing to compare, and it says so.
+- **Your time** is the time the app was in use, from the friction log on this computer. With `friction_log: false`, or a log turned on after that week began, it is left out and the card says why. It is never sent anywhere.
+- **The one next step** is the open suggestion with the largest count its own record holds: drafts you approved unchanged that an autopilot or a delayed send would have sent, then the runs a slower schedule or a lower connector level would have taken away. A suggestion with no such count is not picked, and with none to pick the card says so. **Accept** shows the exact change first, like the Inbox, and writes nothing until you press Change there.
+- **A channel gets** four counts, one fixed sentence and a link to Today, never a title, a name, a draft or your time. It is sent at the digest's time (09:00 unless you set one) on the picked day, once a week, after quiet hours and away mode (which delay it, like the digest). Picking a day never sends at once: the first message is on the next such day.
+- **All three AI tools:** no model is involved, so it is the same on Claude Code, Codex and Antigravity.
+
 ### What Hangar may suggest (`analyse:`)
 
 By default, Hangar may suggest any change in this section for any automation or action. Each suggestion waits for you. To say "never suggest this here":

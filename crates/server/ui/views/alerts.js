@@ -13,6 +13,7 @@ import { layout, load, hashFor, ago, dialog, toast } from "../page.js";
 import { onChange } from "../live.js";
 import { desktopWords, sentWord } from "../desktop.js";
 import { DAYS, quietText, quietBody, heldText } from "../quiet.js";
+import { recapSettings } from "../recap.js";
 
 // The desktop target is stored as `macos`; what it is called depends on the platform (#51), set on every draw from `os` in /meta.
 let W = desktopWords("macos");
@@ -317,10 +318,14 @@ export async function renderAlerts(host, params) {
     }
     const offers = rhythm ? await loadOffers("home:alerts") : [];
     W = desktopWords((await api("/meta").catch(() => null))?.os);
+    // The weekly recap (#79): its day and channel. A read that fails leaves the card out, never the page.
+    const recap = await api("/recap").catch(() => null);
+    const recapTargets = [["macos", W.name], ...view.channels.filter((c) => c.configured).map((c) => [c.channel, NAMES[c.channel]])];
     detail.innerHTML = v(html`
       ${head("Alerts", ["kept 90 days", "the text sent out is Hangar's own"], `Everything Hangar tells you, and where it goes. What leaves ${W.lower} names the automation, what happened and a link back here; never a run's title, text or errors.`)}
       ${view.problem ? alert("Alert settings cannot be read.", `${view.problem}. Channels get nothing until state/alerts.json is fixed or removed; Hangar does not write over it.`, "bad") : ""}
       ${urgencyCard(view)}
+      ${recap ? recapSettings(recap, recapTargets) : ""}
       ${quietCard(view)}
       ${rhythmCard(rhythm, mine, offers, problem)}
       <div id="alerts-history"></div>
@@ -353,6 +358,14 @@ export async function renderAlerts(host, params) {
       try { await put("/alerts/digest", { at }); toast(at ? `One digest at ${at}` : "No digest: low alerts go at once", "ok"); } catch (err) { toast(`Not saved: ${err.message}`, "bad"); }
       draw();
     });
+    // Picking the day or where it goes (#79): one write of both, from what the page shows.
+    const saveRecap = async () => {
+      const day = detail.querySelector('[name="recap-day"]')?.value || null;
+      const channel = day ? detail.querySelector('[name="recap-channel"]')?.value || null : null;
+      try { await put("/alerts/recap", { day, channel }); toast(day ? `Weekly recap on ${day}s${channel ? `, also to ${recapTargets.find((t) => t[0] === channel)?.[1] ?? channel}` : ""}` : "Weekly recap is off", "ok"); } catch (err) { toast(`Not saved: ${err.message}`, "bad"); }
+      draw();
+    };
+    detail.querySelectorAll('[name="recap-day"], [name="recap-channel"]').forEach((el) => el.addEventListener("change", saveRecap));
     detail.querySelectorAll("[data-kinds]").forEach((b) => (b.onclick = () => editKinds(b.dataset.kinds, view, draw)));
     detail.querySelector("[data-mutes]")?.addEventListener("click", () => editMutes(view, draw));
     detail.querySelector("[data-preview]")?.addEventListener("click", decidePreview);

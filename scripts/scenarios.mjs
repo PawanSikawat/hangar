@@ -1201,6 +1201,48 @@ await scenario(33, "Notification timing from your habits: the digest time sugges
   } finally { db.close(); await s.kill(); }
 });
 
+await scenario(79, "The weekly recap: off until a day is picked, counted from your own records, the owner's time left out with the log off, nothing sent at once, nothing of a run in what leaves", async () => {
+  const dir = fresh("s79");
+  const s = await new Server(["test", "--dir", dir, "--listen", `127.0.0.1:${PORT + 3}`, "--no-open"], PORT + 3).start();
+  const db = new DatabaseSync(join(dir, "state/hangar.db"));
+  db.exec("PRAGMA busy_timeout = 5000");
+  const alertsFile = join(dir, "state/alerts.json");
+  const day = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"][new Date().getDay()];
+  try {
+    let r = await s.get("/recap");
+    check(r.on === false && r.this_week === null && r.next === null, "off by default: no card, no week", JSON.stringify(r).slice(0, 200));
+    check((await s.api("PUT", "/alerts/recap", { day: null, channel: "macos" })).status === 422, "a channel without a day is refused");
+    check((await s.api("PUT", "/alerts/recap", { day: "someday", channel: null })).status === 422, "a day that is none is refused");
+    check((await s.api("PUT", "/alerts/recap", { day, channel: "slack" })).status === 404, "a channel that is not set up is refused");
+    check(!existsSync(alertsFile) || !readFileSync(alertsFile, "utf8").includes("recap"), "nothing was written by the refused ones");
+    // The owner's own time: three clicks yesterday, ten minutes apart in all, in one sitting.
+    const yesterday = (h, m) => { const d = new Date(); d.setDate(d.getDate() - 1); d.setHours(h, m, 0, 0); return d.toISOString(); };
+    const add = db.prepare("INSERT INTO friction (session, kind, element, mono_ms, at) VALUES ('s79', ?, ?, 0, ?)");
+    for (const m of [0, 5, 10]) add.run("click", null, yesterday(10, m));
+    add.run("draft.decided", "inbox", yesterday(10, 20));
+    check((await s.api("PUT", "/alerts/channels/slack", { secret: { type: "slack", url: "https://hooks.slack.com/services/T0/B0/s79" }, kinds: ["run_failed"] })).status === 200, "a Slack channel is set up");
+    const put = await s.api("PUT", "/alerts/recap", { day, channel: "slack" });
+    check(put.status === 200 && put.json.on === true && put.json.day === day && put.json.channel === "slack", "a day and a channel are picked", JSON.stringify(put.json).slice(0, 200));
+    r = put.json;
+    check(r.this_week.figures.owner_secs === 600 && r.this_week.owner_words === "10 minutes", "the owner's time is the sitting of the app in use, not what the engine recorded", JSON.stringify(r.this_week));
+    check(typeof r.this_week.figures.runs === "number" && r.last_week !== undefined && typeof r.first_week === "boolean", "figures for the week, and last week or a first week");
+    check(r.next_send && r.next_send.endsWith("09:00"), "the next message is on the picked day at the digest's default time", r.next_send);
+    const settings = JSON.parse(readFileSync(alertsFile, "utf8"));
+    check(settings.recap.day === day && settings.recap.channel === "slack", "the choice is in state/alerts.json");
+    const row = db.prepare("SELECT target, state FROM recaps").all();
+    check(row.length === 1 && row[0].target === "slack" && row[0].state === "skipped", "picking a day never sends at once: this week is marked skipped", JSON.stringify(row));
+    check(!s.log.includes("recap.sent"), "nothing was sent");
+    // With the friction log off, the time is left out and the card says why.
+    check((await s.api("PUT", "/friction/setting", { on: false })).status === 200, "the log is turned off");
+    r = await s.get("/recap");
+    check(r.this_week.figures.owner_secs === null && r.this_week.owner_words === null && /friction log is off/.test(r.owner_time_note || ""), "the time is left out and the reason is given", JSON.stringify(r.owner_time_note));
+    check(typeof r.this_week.figures.runs === "number", "every other figure stays");
+    // Off again removes every trace.
+    const off = await s.api("PUT", "/alerts/recap", { day: null, channel: null });
+    check(off.status === 200 && off.json.on === false && !readFileSync(alertsFile, "utf8").includes("recap"), "off leaves nothing in the file");
+  } finally { db.close(); await s.kill(); }
+});
+
 await scenario(10, "Real end to end: Claude Code + Gmail + Hangar's approver + read-back (to HANGAR_SCENARIO_MAIL)", async () => {
   // Outside any temp folder: Claude Code lets every run write to temp folders, so a home there fails Verify safety (as it should).
   const home = join(homedir(), `.hangar-scenario-${process.pid}`);

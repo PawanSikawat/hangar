@@ -2841,6 +2841,108 @@ await step("alerts-rhythm", async () => {
   }
 });
 
+// The weekly recap (#79): its settings on Alerts and its card on Today. The steps seed what they need themselves (rows of the
+// friction log with their own session id, an automation with a hostile name and one open suggestion with a measured count)
+// and remove all of it, and they click only their own elements, by id and by name, with old toasts marked.
+const recapDay = () => ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"][new Date().getDay()];
+const recapOffYaml = "name: \"<img src=x onerror=window.__recapXss=1> Recap walk\"\ntrigger: { type: schedule, cron: \"*/30 * * * *\" }\nlifecycle: single\n";
+const recapMark = () => b.eval("(() => { document.querySelectorAll('.toast').forEach((t) => { t.dataset.walkOld = '1'; }); return true; })()");
+const recapToast = (text) => b.eval(`[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`);
+const recapPick = (name, value) => b.eval(`(() => { const el = document.querySelector('[name="${name}"]'); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('change', { bubbles: true })); return el.value; })()`);
+await step("alerts-recap", async () => {
+  const recapFile = () => JSON.parse(readFileSync(join(home, "state/alerts.json"), "utf8")).recap;
+  try {
+    await api("PUT", "/alerts/recap", { day: null, channel: null });
+    // Off by default, and the channel waits for a day.
+    await go("#/alerts");
+    await b.until("document.getElementById('recap-settings')", 8000);
+    await expect(() => b.eval("document.getElementById('recap-settings').textContent.includes('Off until you pick a day.') && document.querySelector('[name=\"recap-channel\"]').disabled"), "off, with the channel waiting for a day");
+    await shoot("alerts-recap-off");
+    // A day: the card is on Today from now on; nothing is sent.
+    await recapMark();
+    await recapPick("recap-day", "friday");
+    await expect(() => recapToast("Weekly recap on fridays"), "the day is saved");
+    if (recapFile()?.day !== "friday" || recapFile()?.channel) throw new Error(`the day is in state/alerts.json: ${JSON.stringify(recapFile())}`);
+    await b.until("!document.querySelector('[name=\"recap-channel\"]').disabled", 8000);
+    // This computer, always there: the message it gets is counts and a link.
+    await recapMark();
+    await recapPick("recap-channel", "macos");
+    await expect(() => recapToast("also to"), "the channel is saved");
+    await b.until("document.querySelector('[data-recap=\"message\"]')", 8000);
+    await expect(() => b.eval("(() => { const t = document.querySelector('[data-recap=\"message\"]').textContent; return t.startsWith(\"Hangar's weekly recap: \") && /runs?, \\d+ drafts? sent by you, \\d+ drafts? sent on their own, \\d+ cases? closed\\./.test(t) && t.includes('/#/today'); })()"), "the message is counts, one sentence and a link");
+    if (recapFile()?.channel !== "macos") throw new Error("the channel is in the file");
+    await b.eval("document.getElementById('recap-settings').scrollIntoView()");
+    await shoot("alerts-recap-settings");
+    // A channel that is not set up cannot be picked: the page offers only what is.
+    if (await b.eval("[...document.querySelectorAll('[name=\"recap-channel\"] option')].some((o) => o.value === 'teams')")) throw new Error("Teams is not set up");
+    // Off again removes every trace.
+    await recapMark();
+    await recapPick("recap-day", "");
+    await expect(() => recapToast("Weekly recap is off"), "off");
+    if (recapFile() !== undefined) throw new Error("off leaves nothing in the file");
+  } finally {
+    await api("PUT", "/alerts/recap", { day: null, channel: null }).catch(() => {});
+  }
+});
+await step("overview-recap", async () => {
+  const auto = join(home, "automations/recap-walk");
+  const logWas = (await api("GET", "/friction")).enabled;
+  const db = rhythmDb();
+  const cron = () => readFileSync(join(auto, "automation.yaml"), "utf8");
+  try {
+    // Yesterday's three clicks of the owner, an automation on a half-hourly schedule, and an open suggestion to make it hourly
+    // that counts 500 empty runs: the largest measured count, whatever else the demo has waiting.
+    const add = db.prepare("INSERT INTO friction (session, kind, element, mono_ms, at) VALUES ('walk-recap', 'click', NULL, 0, ?)");
+    for (const m of [0, 5, 10]) add.run(localIso(1, 10, m));
+    mkdirSync(auto, { recursive: true });
+    writeFileSync(join(auto, "automation.yaml"), recapOffYaml);
+    await api("POST", "/reload");
+    db.prepare("INSERT INTO suggestions (id, automation_id, facet, from_value, to_value, runs, days, status, created_at) VALUES ('walk-recap-s1', 'recap-walk', 'trigger.schedule', '*/30 * * * *', '0 * * * *', 500, 9, 'pending', ?)").run(new Date().toISOString());
+    await api("PUT", "/friction/setting", { on: true });
+    await api("PUT", "/alerts/recap", { day: recapDay(), channel: null });
+    await go("#/overview");
+    await b.until("document.getElementById('recap')", 8000);
+    await expect(() => b.eval("(() => { const c = document.getElementById('recap').textContent; return c.includes('Last week') && c.includes('Drafts you sent') && c.includes('Your time on Hangar') && c.includes('Not sent anywhere'); })()"), "the card with its figures, and that it is not sent anywhere");
+    // Text from a definition is shown as text, never run.
+    await expect(() => b.eval("(() => { const c = document.getElementById('recap'); return c.textContent.includes('<img src=x onerror=') && !c.querySelector('img') && window.__recapXss === undefined; })()"), "a hostile name is escaped");
+    await expect(() => b.eval("document.querySelector('#recap [data-recap-accept=\"walk-recap-s1\"]')"), "the one next step is the suggestion with the largest measured count");
+    await expect(() => b.eval("document.querySelector('#recap [data-recap=\"step\"]').textContent.includes('500 runs · counted, not estimated') && document.querySelector('#recap [data-recap=\"step\"]').textContent.includes('Its last 500 scheduled runs')"), "its measured count and reason");
+    await b.eval("document.getElementById('recap').scrollIntoView()");
+    await shoot("overview-recap");
+    // Accept opens the suggestion's own preview, and Cancel writes nothing.
+    await b.click('#recap [data-recap-accept="walk-recap-s1"]');
+    await b.until("document.querySelector('.dialog')?.textContent.includes('cron')", 8000);
+    await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Hangar changes one line in') && document.querySelector('.dialog').textContent.includes('recap-walk/automation.yaml')"), "the exact change, as in the Inbox");
+    await shoot("overview-recap-accept");
+    await b.click('.dialog [data-act="no"]');
+    await b.until("!document.querySelector('.dialog')", 8000);
+    if (!cron().includes("*/30 * * * *")) throw new Error("Cancel writes nothing");
+    // Accept, then Change: the same write path as the Inbox, and the card has no next step from it any more.
+    await recapMark();
+    await b.click('#recap [data-recap-accept="walk-recap-s1"]');
+    await b.until("document.querySelector('.dialog')?.textContent.includes('cron')", 8000);
+    await b.click('.dialog [data-act="yes"]');
+    await expect(() => recapToast("Schedule changed to hourly"), "changed");
+    if (!cron().includes('cron: "0 * * * *"')) throw new Error(`only the cron changes: ${cron()}`);
+    await expect(() => b.eval("!document.querySelector('#recap [data-recap-accept=\"walk-recap-s1\"]')"), "an applied suggestion is no longer the next step");
+    // With the friction log off, the owner's time is left out and the card says why.
+    await api("PUT", "/friction/setting", { on: false });
+    await go("#/overview");
+    await b.until("document.getElementById('recap')", 8000);
+    await expect(() => b.eval("(() => { const c = document.getElementById('recap').textContent; return c.includes('The friction log is off') && c.includes('left out') && !/\\d+ minutes?/.test(c.split('Your time on Hangar')[1].slice(0, 40)); })()"), "the time is left out and the reason is given");
+    await b.eval("document.getElementById('recap').scrollIntoView()");
+    await shoot("overview-recap-log-off");
+  } finally {
+    // Whatever failed above, nothing this step wrote stays for the steps after it.
+    db.exec("DELETE FROM friction WHERE session = 'walk-recap'; DELETE FROM suggestions WHERE id = 'walk-recap-s1'; DELETE FROM recaps");
+    db.close();
+    await api("PUT", "/alerts/recap", { day: null, channel: null }).catch(() => {});
+    await api("PUT", "/friction/setting", { on: logWas }).catch(() => {});
+    rmSync(auto, { recursive: true, force: true });
+    await api("POST", "/reload").catch(() => {});
+  }
+});
+
 // Alerts (#26): the history the demo raised, and a channel set up, tested,
 // routed and removed (the demo records sends; nothing leaves the machine).
 await step("alerts-default", async () => {

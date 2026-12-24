@@ -791,6 +791,7 @@ const MIGRATIONS: &[&str] = &[
         state      TEXT NOT NULL
     );
     CREATE INDEX conversations_updated ON conversations (updated_at);
+    "#,
     // 53: The weekly recap (#79). One row per week and target the recap was made for: the primary key is the "once"
     // (a week ends on one date, `week`), and a claim is an insert that does nothing when the row is there
     // (AGENTS.md, rule 8). `sending` is claimed, `retry` failed and is claimed again after a wait, `sent` and `refused`

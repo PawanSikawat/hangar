@@ -6,6 +6,8 @@ import { html, v, head, card, tbl, empty, skelCards, lnk, runPill, label, alert,
 import { layout, load, ago, toast } from "../page.js";
 import { onChange } from "../live.js";
 import { todayBlock } from "../today.js";
+import { recapCard } from "../recap.js";
+import { changeSetting } from "../suggest.js";
 import { wireAway } from "../away-actions.js";
 import { questionOf } from "../question.js";
 import { bindQuestion } from "../question-bind.js";
@@ -88,13 +90,15 @@ export async function renderOverview(host) {
     onTrust: () => bindFirst(),
   });
   const draw = async () => {
-    const [o, today, runs, meta, ledger, automations] = await Promise.all([
+    const [o, today, runs, meta, ledger, automations, recap] = await Promise.all([
       api("/overview"),
       api(since ? `/today?since=${encodeURIComponent(since)}&known=${known ? "true" : "false"}` : "/today"),
       api("/runs?limit=8"),
       api("/meta"),
       api("/costs?months=3"),
       api("/automations"),
+      // The weekly recap (#79) is a card of its own: a read that fails leaves it out, never the page.
+      api("/recap").catch(() => null),
     ]);
     const setup = await api("/setup").catch(() => null);
     // The page left while this was loading: nothing is drawn, bound or timed.
@@ -110,6 +114,7 @@ export async function renderOverview(host) {
       ${!o.automations ? alert("Welcome to Hangar.", html`Your home is <span class="mono">${home}</span>. Add a folder under <span class="mono">automations/</span> with an <span class="mono">automation.yaml</span>, or run <span class="mono">hangar init</span> for two examples.`, "", btn("Open Settings", { cls: "sm", icon: "settings", href: "#/settings" })) : ""}
       ${o.problems ? alert(`${o.problems} problem(s) in your definitions.`, html`${lnk("See them on the Health page", "#/health")}`, "warn") : ""}
       ${todayBlock(today, { question: (n) => questionOf(n.question, needHandlers(n), { compact: true }) })}
+      ${recapCard(recap)}
       <div class="tiles">
         ${tile("Waiting on you", o.inbox, "#/inbox", waitingParts(o), o.waiting_critical ? "bad" : o.inbox ? "warn" : "")}
         ${tile("My action items", o.items_mine, "#/items?tab=mine", `${o.items_required} required · ${o.items_overdue} overdue`, o.items_overdue ? "bad" : "")}
@@ -126,6 +131,13 @@ export async function renderOverview(host) {
     detail.querySelectorAll('.tl-line[data-kind="need"]').forEach((row, i) => {
       const n = needs[i]?.need;
       if (n) bindQuestion(row, n.question, needHandlers(n, draw), { id: n.key, primary: i === 0 && trusted });
+    });
+    // Accept (#79) is the suggestion's own flow: its exact change first, written only on Change there.
+    detail.querySelector("[data-recap-accept]")?.addEventListener("click", async (e) => {
+      const b = e.currentTarget;
+      if (b.disabled || !recap?.next) return;
+      b.disabled = true;
+      if (await changeSetting(recap.next.suggestion)) draw(); else b.disabled = false;
     });
     detail.querySelectorAll("[data-retry]").forEach((b) => { b.onclick = () => draw(); });
     // Stop (#75): a waiting draft's countdown, from Today. It only keeps the draft waiting, so it names nothing.
