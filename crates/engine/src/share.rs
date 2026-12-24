@@ -1559,12 +1559,14 @@ mod tests {
     /// A state that cannot be written together with its audit rows is written alone, and the rows are tried again.
     #[tokio::test]
     async fn the_state_moves_alone_when_its_audit_rows_cannot_be_written() {
+        let clock = crate::Clock::manual();
         let dir = tempfile::tempdir().expect("dir");
         put(dir.path(), "hangar.yaml", "notifications: false\n");
         let e = Engine::builder(dir.path())
             .store(hangar_store::Store::in_memory().expect("store"))
             .executors(crate::executor::Executors::default())
             .notifier(std::sync::Arc::new(crate::notify::RecordingNotifier::default()))
+            .clock(clock.clone())
             .build()
             .expect("engine");
         let calls = std::sync::Mutex::new(Vec::<usize>::new());
@@ -1578,6 +1580,18 @@ mod tests {
             .expect("settled");
         assert!(moved);
         assert_eq!(*calls.lock().expect("lock"), [1, 0], "with its rows first, then alone");
+        // The rows come at the first retry, on the engine's clock: none yet, then written.
+        let rows = || async { e.inner.store.list_audit(hangar_store::AuditFilter::default()).await.expect("audit").len() };
+        assert_eq!(rows().await, 0);
+        for _ in 0..50 {
+            clock.advance(std::time::Duration::from_secs(6));
+            tokio::task::yield_now().await;
+            if rows().await == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(rows().await, 1, "the audit row was written again later");
     }
 
     #[cfg(unix)]

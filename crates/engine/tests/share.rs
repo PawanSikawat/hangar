@@ -714,6 +714,17 @@ async fn a_merge_into_a_guideline_that_holds_the_rule_writes_links_and_removes_c
     let wrong = h.e.merge_apply(&id, &["reply-bot".into(), "triage".into()], "0000").await.expect_err("stale");
     assert!(matches!(wrong, EngineError::Refused { kind: "stale", .. }));
     assert!(matches!(h.e.merge_preview(&id, Some(&["nobody".to_string()])).await, Err(EngineError::Conflict(_))));
+    // A folder that cannot be written: nothing is written, and the suggestion is waiting again.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = h.home.path().join("automations/triage");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("locks");
+        let err = h.e.merge_apply(&id, &["reply-bot".into(), "triage".into(), "docs-links".into()], &p.hash).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("unlocks");
+        assert!(err.is_err());
+        assert_eq!(h.e.store().get_suggestion(&id).await.expect("row").status, SuggestionStatus::Pending);
+    }
     h.e.merge_apply(&id, &["reply-bot".into(), "triage".into(), "docs-links".into()], &p.hash).await.expect("applied");
     assert_eq!(h.read("guidelines/tone.md"), tone, "the shared file is not touched");
     // Decided: it can be previewed and applied no more.
