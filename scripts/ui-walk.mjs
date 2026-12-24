@@ -2130,9 +2130,11 @@ await step("automations-tune-applied", async () => {
   await shoot("automations-tune-applied");
 });
 await step("automations-tune-undone", async () => {
-  await b.click("#settings-card [data-undo]");
+  // This row's own Undo, found and clicked in one go: a redraw of the card between a look and a click drops the button.
+  const undo = "[...document.querySelectorAll('#settings-card tr')].find((r) => r.textContent.includes('Run it hourly instead of every 30 minutes'))?.querySelector('[data-undo]')";
+  await expect(() => b.eval(`(() => { const u = ${undo}; if (!u) return false; u.click(); return true; })()`), "the hourly row's Undo is there to click");
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('runs every 30 minutes again'))"), "undone");
-  if (!readFileSync(join(home, "automations/ci-watch/automation.yaml"), "utf8").includes(`cron: "*/30 * * * *"`)) throw new Error("the old schedule is back");
+  await expect(() => readFileSync(join(home, "automations/ci-watch/automation.yaml"), "utf8").includes(`cron: "*/30 * * * *"`), "the old schedule is back");
   await expect(() => b.eval("document.getElementById('settings-card')?.textContent.includes('undone')"), "listed as undone");
   await shoot("automations-tune-undone");
 });
