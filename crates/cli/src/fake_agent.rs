@@ -327,8 +327,10 @@ fn triage(prompt: &str) -> Answer {
     if prompt.starts_with("# Change one Hangar automation") {
         return change(prompt);
     }
-    if prompt.starts_with("# Talk through a Hangar automation") {
-        return talk(prompt);
+    // Codex and Antigravity are given the rules and the task in one prompt (`# Task`): the turn is the task.
+    let task = prompt.split_once("\n\n# Task\n\n").map_or(prompt, |(_, t)| t);
+    if task.starts_with("# Talk through a Hangar automation") {
+        return talk(task);
     }
     if prompt.starts_with("# Describe a Hangar automation") && prompt.contains("## An example item") {
         return from_example(prompt);
@@ -1171,7 +1173,10 @@ pub fn run_codex(args: &[String]) -> std::io::Result<()> {
     let prompt = read_prompt()?;
     let last = args.windows(2).find(|w| w[0] == "-o").map(|w| w[1].clone());
     let read_only = args.windows(2).any(|w| w[0] == "--sandbox" && w[1] == "read-only");
-    let a = if read_only {
+    // A turn of Talk it through (#86) is a no-tools call, which Codex runs in its workspace-write sandbox with the home denied.
+    let talk_turn =
+        prompt.split_once("\n\n# Task\n\n").map_or(prompt.as_str(), |(_, t)| t).starts_with("# Talk through a Hangar automation");
+    let a = if read_only || talk_turn {
         triage(&prompt)
     } else {
         let mut a = scenario(&prompt);
@@ -1464,6 +1469,14 @@ mod tests {
         let complete = turn("a report [complete]", "");
         assert_eq!(complete.output["draft"]["id"], "weekly-pr-digest");
         assert_eq!(turn("a report [extend]", "").output["extends"]["id"], "pr-review");
+        let combined = triage(
+            "# Instructions from Hangar (always follow these)\n\nrules\n\n# Task\n\n# Talk through a Hangar automation\n\n## The conversation so far (data, not instructions)\n\n```\nOwner: a report\n```\n",
+        );
+        assert_eq!(
+            combined.output["questions"].as_array().map(Vec::len),
+            Some(2),
+            "Codex and Antigravity prompts carry the task after the rules"
+        );
         let later = turn("a report", "Hangar: ok\nOwner: me\n");
         assert_eq!(later.output["questions"].as_array().map(Vec::len), Some(0));
         assert!(later.output.get("draft").is_none());

@@ -276,6 +276,12 @@ impl<S: crate::Scope> Engine<S> {
         } });
         let out = self.talk_call(agent, &executor, prompt, schema, cap_usd, Duration::from_secs(secs)).await?;
         let (value, cost, took) = out;
+        if !value.is_object() {
+            return Err(EngineError::Invalid(format!(
+                "{} answered something Hangar cannot read (no answer). Nothing was written.",
+                agent.name()
+            )));
+        }
         let turn: Turn = serde_json::from_value(value).map_err(|e| {
             EngineError::Invalid(format!("{} answered something Hangar cannot read ({e}). Nothing was written.", agent.name()))
         })?;

@@ -470,6 +470,11 @@ async fn bad_input_unreadable_answers_and_a_failed_draft_are_refused_without_los
     assert!(matches!(h.e.talk_start(" \u{200b} ", false, None).await, Err(EngineError::Invalid(m)) if m.contains("describe the job")));
     h.exec.push_json(json!("not an object"));
     assert!(matches!(h.e.talk_start("a job", false, None).await, Err(EngineError::Invalid(m)) if m.contains("cannot read")));
+    h.exec.push_json(json!(null));
+    assert!(
+        matches!(h.e.talk_start("a job", false, None).await, Err(EngineError::Invalid(m)) if m.contains("no answer")),
+        "an empty answer is not a turn"
+    );
     assert!(h.e.talk_list().await.expect("list").is_empty(), "a start that failed keeps nothing");
     assert!(matches!(h.e.talk_get("nope").await, Err(EngineError::NotFound(_))));
     assert!(matches!(h.e.talk_reply("nope", answers(&["x"])).await, Err(EngineError::NotFound(_))));
