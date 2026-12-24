@@ -22,6 +22,22 @@ Runs need an AI tool signed in: [Claude Code](https://claude.com/claude-code) (`
 
 Alerts (a draft waiting, a failed run) show as desktop notifications on macOS and on a Linux desktop (any notification service on the session D-Bus: GNOME, KDE and others). On a Linux server, over SSH or anywhere without a desktop session there are none, and Health says so; route alerts to Slack, Telegram or another chat on the Alerts page instead. On Linux a notification can also carry Approve, Reject and Open (Alerts → Approve from notifications).
 
+## Windows (WSL2)
+
+**Not yet checked on a real Windows machine.** Hangar's WSL2 support is built and tested with WSL simulated on macOS and Linux (detection, the browser opener's arguments, the denied Windows folders, the Health text and the Verify safety line). Nobody has yet run it on Windows, so none of the steps below is a record of a run: they are what to try, and the first person to try them is asked to say what happened (open an issue and pick "Windows (WSL2)" as the platform). The open questions are in [the roadmap](roadmap.md) under #81.
+
+Hangar, your AI tools and their sandboxes all run inside a WSL2 Linux distribution; you use the app from the Windows browser. **WSL1 is not supported**: it has no Linux kernel, so no Linux sandbox, and Verify safety fails there and says so. In Windows, `wsl -l -v` shows each distribution's version; `wsl --set-version <distribution> 2` converts one.
+
+Steps to try, inside the distribution:
+
+1. **Install** with the same `install.sh` as on Linux (above). Keep the Hangar home in the Linux file system (the default, `~/Hangar`), not under `/mnt/c`: Windows drives do not keep the owner-only file permissions Hangar's private files rely on.
+2. **Sign in your AI tools inside the distribution** (`claude`, `codex` or `agy` installed and signed in there, not the Windows ones), then `hangar verify <tool>` for each. On WSL it has one more line, "A run cannot start a Windows program": the check's shell tries `cmd.exe /c exit`, and the line passes only when the tool's sandbox refuses it. A tool that fails it is blocked, like any failed line; tell us which tool, so the roadmap's table of what each sandbox allows can be filled in.
+3. **Start Hangar and open it**: `hangar serve --open`, or `hangar open` when it is already running. The sign-in page is handed to the Windows default browser by `wslview` (from the `wslu` package, `sudo apt install wslu` on Ubuntu) or else by `explorer.exe`. Either gets only the path of a private page that forwards to the sign-in link; the link itself is on no command line, Linux or Windows. The page is removed after 30 seconds. If no browser opens, Hangar says so: run `hangar open --print` and paste the link into the Windows browser.
+4. **If the browser cannot connect** to `http://127.0.0.1:7878`: first `curl http://127.0.0.1:7878/api/meta` inside the distribution (Hangar must be running). WSL2 is meant to forward `localhost` from Windows to the distribution; in its default NAT networking mode that forwarding can be turned off in `%UserProfile%\.wslconfig`, and in the mirrored mode (`networkingMode=mirrored`) Windows and the distribution share `127.0.0.1`. Hangar listens on loopback only, which is what both need. Neither mode has been tried with Hangar yet.
+5. **Alerts**: WSL has no desktop session bus, so there are no desktop notifications, and Health says so ("WSL has no desktop session bus…"). Route alerts to Slack, Telegram or another chat on the Alerts page. The desktop target is still called "This computer".
+
+**What a run cannot reach of Windows.** WSL lets Linux programs start Windows programs and read the Windows drives under `/mnt/c` (and other letters). Hangar denies every run the secret folders of every Windows user profile on a mounted drive (`/mnt/<letter>/Users/<name>/`): browser profiles, Windows credential stores and password-manager, chat and editor data under `AppData`, and the credential dotfiles (`.ssh`, `.aws`, `.npmrc` and the others of the built-in list). The same rule as everywhere lifts one only when the automation names it exactly in `capabilities.secrets`. Whether each AI tool's sandbox also stops a run from starting Windows programs is not known yet; Verify safety's new line is how you find out for your tool.
+
 ## Try it: `hangar test`
 
 ```sh
