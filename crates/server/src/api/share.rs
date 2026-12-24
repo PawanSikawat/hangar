@@ -26,11 +26,14 @@ pub struct ApplyBody {
     extend: Option<String>,
     /// The hash of the files as previewed.
     hash: String,
+    /// Each file of the preview with its short hash, so a refusal names what changed.
+    #[serde(default)]
+    seen: std::collections::BTreeMap<String, String>,
 }
 
 /// Write it, as the shared guideline instead of the local line. Refused when the files changed after the preview.
 pub async fn change_apply(State(e): State<Engine>, Path(pid): Path<String>, Json(b): Json<ApplyBody>) -> ApiResult<SharedView> {
-    let choice = Choice { automations: b.automations, extend: b.extend };
+    let choice = Choice { automations: b.automations, extend: b.extend, seen: b.seen };
     Ok(Json(e.share_apply(&pid, &choice, &b.hash).await?))
 }
 
@@ -51,11 +54,13 @@ pub async fn merge_preview(State(e): State<Engine>, Path(id): Path<String>, Json
 pub struct MergeBody {
     ticked: Vec<String>,
     hash: String,
+    #[serde(default)]
+    seen: std::collections::BTreeMap<String, String>,
 }
 
 /// Write a merge, on the suggestion as it was shown (`seen`) and the files as they were previewed (`hash`).
 pub async fn merge_apply(State(e): State<Engine>, Path(id): Path<String>, seen: Seen, Json(b): Json<MergeBody>) -> ApiResult<SharedView> {
-    Ok(Json(e.guarded(Subject::Suggestion(&id), seen.as_deref(), e.merge_apply(&id, &b.ticked, &b.hash)).await?))
+    Ok(Json(e.guarded(Subject::Suggestion(&id), seen.as_deref(), e.merge_apply_seen(&id, &b.ticked, &b.hash, &b.seen)).await?))
 }
 
 /// The automation's latest share, for its card.

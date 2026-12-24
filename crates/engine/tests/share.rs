@@ -108,7 +108,7 @@ fn ids(v: &[hangar_engine::share::Candidate]) -> Vec<&str> {
 }
 
 fn choice(ids: &[&str]) -> Choice {
-    Choice { automations: ids.iter().map(|s| s.to_string()).collect(), extend: None }
+    Choice { automations: ids.iter().map(|s| s.to_string()).collect(), extend: None, ..Default::default() }
 }
 
 async fn audit(h: &H, prefix: &str) -> Vec<hangar_core::model::AuditEntry> {
@@ -325,9 +325,9 @@ async fn a_close_shared_guideline_is_offered_for_extending_and_extending_adds_on
     assert_eq!(ext.users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["docs-links"], "who already reads it is named");
     assert!(!ids(&offer.automations).contains(&"docs-links"), "an automation that uses it is not listed again");
     // Only the guideline Hangar named may be extended.
-    let bad = Choice { automations: vec![], extend: Some("review-format".into()) };
+    let bad = Choice { automations: vec![], extend: Some("review-format".into()), ..Default::default() };
     assert!(matches!(h.e.share_preview(&v.id, &bad).await, Err(EngineError::Conflict(_))));
-    let ext_choice = Choice { automations: vec!["triage".into()], extend: Some("public-voice".into()) };
+    let ext_choice = Choice { automations: vec!["triage".into()], extend: Some("public-voice".into()), ..Default::default() };
     let p = h.e.share_preview(&v.id, &ext_choice).await.expect("preview");
     assert!(p.extending && p.users.len() == 1);
     assert_eq!(p.files[0].file, "guidelines/public-voice.md");
@@ -354,7 +354,7 @@ async fn a_rule_a_shared_guideline_already_holds_only_needs_a_link() {
     let offer = v.share.expect("offered");
     let ext = offer.extend.expect("it is there");
     assert!(ext.same);
-    let c = Choice { automations: vec![], extend: Some("tone".into()) };
+    let c = Choice { automations: vec![], extend: Some("tone".into()), ..Default::default() };
     let p = h.e.share_preview(&v.id, &c).await.expect("preview");
     assert!(p.same && p.files.len() == 1 && p.files[0].what == "link", "{:?}", p.files.iter().map(|f| &f.file).collect::<Vec<_>>());
     let tone = h.read("guidelines/tone.md");
@@ -951,4 +951,33 @@ async fn an_offer_to_add_to_a_guideline_is_stale_when_that_guideline_is_gone() {
     h.e.reload();
     let err = h.e.merge_preview(&id, None).await.expect_err("not silently a new guideline");
     assert!(matches!(err, EngineError::Refused { kind: "stale", .. }), "{err}");
+}
+
+#[tokio::test]
+async fn a_stale_refusal_names_the_file_that_changed_and_a_line_not_offered_says_why() {
+    let h = harness();
+    let v = propose(&h, RULE, true).await;
+    let c = choice(&["triage"]);
+    let p = h.e.share_preview(&v.id, &c).await.expect("preview");
+    let seen: std::collections::BTreeMap<String, String> = p.files.iter().map(|f| (f.file.clone(), f.was.clone())).collect();
+    let t = h.read("automations/triage/automation.yaml");
+    h.put("automations/triage/automation.yaml", &format!("{t}# edited\n"));
+    let c = Choice { seen, ..c };
+    let EngineError::Refused { kind: "stale", message, .. } = h.e.share_apply(&v.id, &c, &p.hash).await.expect_err("stale") else {
+        panic!("not a stale refusal")
+    };
+    assert!(
+        message.contains("automations/triage/automation.yaml") && message.contains("previewed") && !message.contains("reply-bot"),
+        "{message}"
+    );
+    // A single general-looking line the tool called general but Hangar judges for the job is kept local, and says why.
+    let v = propose(&h, "Keep every pull request comment short.", true).await;
+    assert!(v.share.is_none());
+    assert!(
+        v.share_note.as_deref().is_some_and(|n| n.starts_with("Not offered as a shared guideline") && n.contains("pull")),
+        "{:?}",
+        v.share_note
+    );
+    // Not claimed general by the tool: nothing is said.
+    assert!(propose(&h, "Keep every pull request comment short.", false).await.share_note.is_none());
 }

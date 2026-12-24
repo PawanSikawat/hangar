@@ -211,6 +211,8 @@ pub struct ProposalView {
     pub selection: SelectionView,
     /// "Make it a shared guideline" (#87), offered only for one general line of wording.
     pub share: Option<crate::share::ShareOffer>,
+    /// Why a single line of wording is kept for this automation only, when Hangar does not offer to share it.
+    pub share_note: Option<String>,
 }
 
 /// One eval, before and after.
@@ -795,6 +797,7 @@ impl<S: crate::Scope> Engine<S> {
         evidence: EvidenceView,
         check: CheckPlan,
         share: Option<crate::share::ShareOffer>,
+        share_note: Option<String>,
     ) -> ProposalView {
         let (_, selection) = Self::selection_view(k, &BTreeSet::new());
         let agent = self.registry().settings.default_agent;
@@ -843,6 +846,7 @@ impl<S: crate::Scope> Engine<S> {
             check,
             selection,
             share,
+            share_note,
         }
     }
 
@@ -912,7 +916,7 @@ impl Engine {
             tried: None,
             share: None,
         };
-        let offer = self.share_offer(&a, &k.proposal, &k.files).await;
+        let (offer, share_note) = self.share_offer(&a, &k.proposal, &k.files).await;
         let k = Kept { share: offer.as_ref().map(|(rule, _)| rule.clone()), ..k };
         {
             let mut kept = self.inner.changes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -931,7 +935,7 @@ impl Engine {
             None,
         );
         let check = self.check_plan(automation_id).await;
-        Ok(self.proposal_view(&k, &a.spec.name, evidence_view, check, offer.map(|(_, o)| o)))
+        Ok(self.proposal_view(&k, &a.spec.name, evidence_view, check, offer.map(|(_, o)| o), share_note))
     }
 }
 

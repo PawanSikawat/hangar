@@ -78,3 +78,26 @@ test("a share's card offers Undo only while every file is as it was left, and sa
   assert.match(v(s.shareCard({ ...c, state: "reverted", reverted_at: "2026-12-24T11:00:00Z" })), /Share undone/);
   assert.equal(v(s.shareCard(null)), "");
 });
+
+test("a fresh share says just now, and the title starts with the rule", () => {
+  assert.match(v(s.when(new Date(Date.now() - 5000).toISOString())), /just now/);
+  assert.doesNotMatch(v(s.when(new Date(Date.now() - 5000).toISOString())), /now ago/);
+  assert.match(v(s.when(new Date(Date.now() - 3 * 3600 * 1000).toISOString())), /ago/);
+  assert.equal(s.shareTitle({ runs: 3, share: { rule: "Keep replies short, with no emoji, and sign off." } }), "Share one rule: “Keep replies short, with no emoji, and s…”");
+  assert.equal(s.shareTitle({ runs: 3, from_words: "Be brief." }), "Share one rule: “Be brief.”");
+  assert.equal(s.shareTitle({ runs: 3 }), "Share one rule across 3 automations");
+});
+
+test("what stops Undo is named on the card, and what was chosen is kept when the proposal is drawn again", () => {
+  const c = { change_id: "c1", state: "applied", applied_at: "2026-12-24T10:00:00Z", rule: "r", guideline: "x", extended: false, automations: [], removed: 0, can_undo: false, blocker: "automations/a/automation.yaml was edited since this share", diff: [] };
+  assert.match(v(s.shareCard(c)), /automations\/a\/automation\.yaml was edited since this share/);
+  const offer = { rule: "Keep it short.", new_id: "keep-it-short", extend: null, extend_note: "A shared guideline already says something close, but it is not extended: Docs is held.", automations: [cand({ id: "a", name: "A", ticked: true }), cand({ id: "b", name: "B", ticked: true })] };
+  const kept = v(s.offerBox(offer, { mode: "shared", extend: true, ticks: new Set(["a"]) }));
+  assert.match(kept, /name="share-mode" value="shared" checked/);
+  assert.doesNotMatch(kept, /name="share-mode" value="local" checked/);
+  assert.doesNotMatch(kept, /<div class="share-body" hidden>/);
+  assert.match(kept, /not extended: Docs is held/);
+  const rows = kept.split('data-cand="');
+  assert.match(rows.find((r) => r.startsWith("a")), /name="share-a" checked/);
+  assert.doesNotMatch(rows.find((r) => r.startsWith("b")), /name="share-b"[^>]* checked/);
+});

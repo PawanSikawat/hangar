@@ -401,3 +401,11 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .share-extend { display: grid; gap: 8px; padding: 10px 12px; border: 1px dashed var(--line-strong); border-radius: var(--r-sm); }
 .share-ext-h { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
 .share-files { display: grid; gap: 6px; }
+/* #87 review: a tick follows the input (the class is only how it was drawn), and a row that cannot be ticked looks it. */
+.share-row .check:has(input:checked) i { background: var(--text-2); border-color: var(--text-2); }
+.share-row .check:has(input:checked) i::after { content: ""; width: 4px; height: 7px; border-right: 2px solid var(--panel); border-bottom: 2px solid var(--panel); transform: rotate(45deg) translate(-1px, -1px); }
+.share-row .check.on:not(:has(input:checked)) i { background: var(--panel); border-color: var(--line-strong); }
+.share-row .check.on:not(:has(input:checked)) i::after { content: none; }
+.share-row .check:has(input:disabled) { cursor: not-allowed; }
+.share-row .check:has(input:disabled) i { opacity: .45; }
+.share-note { padding: 8px 12px; border-left: 3px solid var(--line-soft); }

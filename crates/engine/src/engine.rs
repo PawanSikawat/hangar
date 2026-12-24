@@ -339,7 +339,7 @@ pub struct Inner {
     /// Proposed changes (#83) waiting for the owner's tick and Apply.
     pub(crate) changes: Mutex<Vec<crate::change::Kept>>,
     /// What a pass over the home reads for shared guidelines (#87), kept while no definition file changes.
-    pub(crate) share_scan: Mutex<Option<((u64, u64), Arc<crate::share::Scan>)>>,
+    pub(crate) share_scan: Mutex<Option<crate::share::KeptScan>>,
     /// The last `analyse.md` problem the owner was told about (told once).
     pub(crate) rules_told: Mutex<Option<String>>,
     /// Packs' declared names, per pack generation (#15 slice 6).

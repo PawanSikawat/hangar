@@ -253,7 +253,7 @@ fn only_a_rule_made_wholly_of_wording_words_is_shared() {
 #[test]
 fn a_rule_turned_round_is_not_a_close_one() {
     let g = shared("voice", "How replies sound.", "- Never use emoji in replies.\n");
-    assert_eq!(closest("Use emoji in replies.", &[g.clone()]), None, "the opposite is not close");
+    assert_eq!(closest("Use emoji in replies.", std::slice::from_ref(&g)), None, "the opposite is not close");
     assert!(closest("Never use emoji in replies.", &[g]).is_some_and(|c| c.kind == CloseKind::Same));
     assert_ne!(key("Never use emoji"), key("Use emoji"));
     assert_eq!(key("Keep it SHORT, please!"), key("please keep it short"));

@@ -155,6 +155,7 @@ async function failed(a, message, sentence, flow, done, stillHere) {
   } catch (e) { w(); if (stillHere()) await failed(a, e.message, sentence, flow, done, stillHere); }
 }
 
+const SHARE_SUMMARY = "Share instead of apply. The line is then not added to learned.md here; it lives in the shared guideline, and this automation links it.";
 const FOLD = raw('<svg class="i" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>');
 const evidenceFold = (e, files, isNew) => html`<details class="card fold"><summary class="h">${FOLD}<b>What Hangar looked at</b><span class="muted">${e.runs} runs · ${e.days} days</span></summary><div class="pad stack">
   ${tbl(["Order", "Evidence", "Count"], e.rows.map(([o, w, n]) => [o, w, String(n)]))}
@@ -189,7 +190,7 @@ function proposalBody(p, ticked) {
     ${echo(p.sentence)}
     ${p.added.length ? html`<div class="muted">Added from the suggestions you ticked (they came from the runs, so they cannot widen anything on their own): ${p.added.join("; ")}.</div>` : ""}
     ${p.changes.length ? p.changes.map((c) => changeCard(c, ticked, leftOf(c.id))) : alert("No change in the diff.", "Everything the tool noticed is a suggestion below.", "info")}
-    ${p.share ? offerBox(p.share) : ""}
+    ${p.share ? offerBox(p.share, keep) : p.share_note ? html`<div class="muted share-note" id="share-note">${p.share_note}</div>` : ""}
     ${p.notes.length ? alert("Hangar did not offer some of what the tool proposed.", html`<ul class="tight">${p.notes.map((n) => html`<li>${n}</li>`)}</ul>`, "warn") : ""}
     ${p.changes.length ? html`<div id="summary" class="apply-sum">${ic("info")}<span>${summaryLine(sel)} The write still has to load, or nothing is written.</span></div>` : ""}
     ${anyWiden ? alert("Some changes widen what this automation may do.", "Each is off until you tick it, one tick for each. An unticked change is left out of what is written; it is never applied silently, and no tick is remembered for next time.", "warn") : ""}
@@ -204,12 +205,12 @@ function proposalBody(p, ticked) {
 }
 
 /** The proposal dialog: ticks update the summary, the pills and the footer at once; the server works them out again at every step. */
-async function review(a, p, ticked, flow, done, stillHere) {
+async function review(a, p, ticked, flow, done, stillHere, keep = null) {
   const ticks = () => new Set([...document.querySelectorAll("[data-tick]")].filter((x) => x.checked).map((x) => x.dataset.tick));
   const suggs = () => [...document.querySelectorAll("[data-sugg]")].filter((x) => x.checked).map((x) => Number(x.dataset.sugg));
   const sel0 = select(p.changes, ticked);
   // What the owner chose in the offer to share (#87): kept here because a radio group is not a value of the dialog.
-  const pick = { mode: "local", extend: true };
+  const pick = { mode: keep?.mode || "local", extend: keep?.extend !== false };
   const r = await dialog(`Change: ${p.name}`, proposalBody(p, ticked),
     html`${p.changes.length ? html`<a class="lnk apply-link" href="#" id="widen-link">${wideningLink(sel0)}</a>` : ""}${cancel()}${btn("Propose again", { icon: "refresh", data: { act: "again" }, id: "again-btn" })}${p.changes.length ? btn(p.check.kind === "evals" ? "Run the evals, then apply" : "Try it, then apply", { kind: "primary", icon: "check", data: { act: "try" }, id: "try-btn" }) : ""}${p.share ? btn("Preview the shared change", { kind: "primary", icon: "check", data: { act: "share" }, id: "share-btn" }) : ""}`,
     { icon: "sparkle", wide: true, onOpen: (dlg) => {
@@ -217,7 +218,7 @@ async function review(a, p, ticked, flow, done, stillHere) {
         const t = ticks();
         const sel = select(p.changes, t);
         const sum = dlg.querySelector("#summary span:last-child");
-        if (sum) sum.textContent = `${summaryLine(sel)} The write still has to load, or nothing is written.`;
+        if (sum) sum.textContent = pick.mode === "shared" ? SHARE_SUMMARY : `${summaryLine(sel)} The write still has to load, or nothing is written.`;
         const link = dlg.querySelector("#widen-link");
         if (link) link.textContent = wideningLink(sel);
         // A card is "left out" only when it is left out with another change; an unticked widening card is just unticked.
@@ -240,12 +241,13 @@ async function review(a, p, ticked, flow, done, stillHere) {
         dlg.querySelector(`#widen-${id ?? p.changes.find((c) => c.widening.length)?.id}`)?.scrollIntoView({ block: "center" });
       });
       sync();
-      if (p.share) wireOffer(dlg, pick);
+      if (p.share) wireOffer(dlg, pick, sync);
     } });
   if (!r || r.act === "no" || !stillHere()) return;
   if (r.act === "share") {
     const ticks = p.share.automations.filter((c) => !c.origin && r.values[`share-${c.id}`] === true).map((c) => c.id);
-    await shareChange(p, { ticks, extend: pick.extend }, { done, back: () => review(a, p, ticked, flow, done, stillHere) });
+    const kept = { mode: "shared", extend: pick.extend, ticks: new Set(ticks) };
+    await shareChange(p, { ticks, extend: pick.extend }, { done, back: () => review(a, p, ticked, flow, done, stillHere, kept) });
     return;
   }
   const t = new Set(p.changes.filter((c) => r.values[`tick-${c.id}`] === true).map((c) => c.id));

@@ -125,12 +125,17 @@ pub struct Choice {
     /// The id of the offered close guideline, to extend it; none for a new one.
     #[serde(default)]
     pub extend: Option<String>,
+    /// Each file of the preview and the short hash it had then (`FileView::was`): a refusal after a change names the files.
+    #[serde(default)]
+    pub seen: BTreeMap<String, String>,
 }
 
 /// One file of a preview.
 #[derive(Debug, Clone, Serialize)]
 pub struct FileView {
     pub file: String,
+    /// A short hash of the file as previewed, sent back with Apply so a refusal can name what changed.
+    pub was: String,
     /// For a local copy removed: the line exactly as it is written there.
     pub line: Option<String>,
     /// `new`, `link`, `line` (added to a shared guideline) or `removed` (a local copy).
@@ -197,11 +202,37 @@ pub struct Facts {
     /// It adds the rule to a shared guideline that already says something close.
     pub extending: bool,
     pub automations: Vec<Candidate>,
-    /// For each automation, where the rule is now.
-    pub copies: Vec<(String, String)>,
+    /// For each automation, where the rule is now: its id, its name and the file.
+    pub copies: Vec<(String, String, String)>,
     /// The share, once it was applied.
     pub share: Option<ShareCard>,
 }
+
+/// A short hash of a file as it was previewed.
+fn was_of(rel: &str, before_lf: Option<&String>) -> String {
+    let one: Files = [(rel.to_string(), before_lf.cloned())].into();
+    change_core::files_hash(&one)[..8].to_string()
+}
+
+/// Why a hash no longer matches, in words: the files that are not as they were previewed, each with its two short hashes.
+fn stale_message(plan: &Plan, seen: &BTreeMap<String, String>) -> String {
+    let changed: Vec<String> = plan
+        .edits
+        .iter()
+        .filter_map(|e| {
+            let now = was_of(&e.rel, e.before_lf.as_ref());
+            seen.get(&e.rel).filter(|w| **w != now).map(|w| format!("{} (previewed {w}, now {now})", e.rel))
+        })
+        .collect();
+    if changed.is_empty() {
+        "the files changed after this preview, so nothing was written. Preview again".into()
+    } else {
+        format!("{} changed after this preview, so nothing was written. Preview again", changed.join(", "))
+    }
+}
+
+/// A pass over the home with the two fingerprints it was made under (the files on disk, the registry loaded).
+pub(crate) type KeptScan = ((u64, u64), Arc<Scan>);
 
 /// What one pass over the home reads, once (see `Engine::scan`).
 #[derive(Debug, Default)]
@@ -471,21 +502,44 @@ impl<S: crate::Scope> Engine<S> {
         origin: &Automation,
         proposal: &change_core::Proposal,
         files: &Files,
-    ) -> Option<(String, ShareOffer)> {
-        let [c] = proposal.changes.as_slice() else { return None };
-        if !c.general || !c.widening.is_empty() || !c.depends_on.is_empty() {
-            return None;
+    ) -> (Option<(String, ShareOffer)>, Option<String>) {
+        let none = (None, None);
+        let [c] = proposal.changes.as_slice() else { return none };
+        if !c.widening.is_empty() || !c.depends_on.is_empty() {
+            return none;
         }
         let touched: BTreeSet<&str> = c.edits.iter().map(|e| e.file.as_str()).collect();
-        let [file] = touched.iter().copied().collect::<Vec<_>>()[..] else { return None };
+        let [file] = touched.iter().copied().collect::<Vec<_>>()[..] else { return none };
         if !file.starts_with("guidelines/") {
-            return None;
+            return none;
         }
-        let new = change_core::apply(files, &[c]).ok()?.get(file).cloned().flatten()?;
+        let Some(new) = change_core::apply(files, &[c]).ok().and_then(|f| f.get(file).cloned().flatten()) else { return none };
         let old = files.get(file).cloned().flatten().unwrap_or_default();
-        let rule = added_rule(&old, &new)?;
-        let (rule, offer) = self.offer_for(origin, &rule).await.ok()??;
-        Some((rule, offer))
+        let Some(rule) = added_rule(&old, &new) else { return none };
+        // The tool did not call it general: nothing is offered, and nothing is said (it was never claimed).
+        if !c.general {
+            return none;
+        }
+        match self.offer_for(origin, &rule).await {
+            Ok(Some(o)) => (Some(o), None),
+            Ok(None) => (None, Some(self.not_offered_why(origin, &rule).await)),
+            Err(_) => none,
+        }
+    }
+
+    /// Why a line of wording that Change… adds is kept local, in one sentence: the offer area says it instead of staying empty.
+    async fn not_offered_why(&self, origin: &Automation, rule: &str) -> String {
+        let why = match self.scan().await {
+            Err(e) => e.to_string(),
+            Ok(scan) => match core::general(rule, scan.about.get(&origin.id).unwrap_or(&BTreeSet::new())) {
+                Err(e) => format!("it is kept for this automation only: the line {e}"),
+                Ok(_) if self.state_of(origin).await.is_ok_and(|s| s.0 == "held") => {
+                    "this automation is held, so nothing new is shared from it".into()
+                }
+                Ok(_) => scan.link.get(&origin.id).cloned().flatten().unwrap_or_else(|| "it cannot be offered now".into()),
+            },
+        };
+        format!("Not offered as a shared guideline: {why}.")
     }
 
     async fn offer_for(&self, origin: &Automation, rule: &str) -> Result<Option<(String, ShareOffer)>> {
@@ -707,6 +761,7 @@ impl<S: crate::Scope> Engine<S> {
                 .iter()
                 .map(|e| FileView {
                     file: e.rel.clone(),
+                    was: was_of(&e.rel, e.before_lf.as_ref()),
                     line: e.line.clone(),
                     what: e.what,
                     automation: e.automation.clone(),
@@ -808,11 +863,7 @@ impl Engine {
         let input = self.input_of(pid, choice).await?;
         let plan = self.plan(&input).await?;
         if plan.hash != hash {
-            return Err(EngineError::Refused {
-                kind: "stale",
-                conflict: true,
-                message: "the files changed after this preview, so nothing was written. Preview again".into(),
-            });
+            return Err(EngineError::Refused { kind: "stale", conflict: true, message: stale_message(&plan, &choice.seen) });
         }
         let done = self.write_plan(&plan, "change", Some(&origin)).await?;
         self.drop_kept(pid);
@@ -1474,9 +1525,9 @@ impl<S: crate::Scope> Engine<S> {
             let copies = cands
                 .iter()
                 .filter_map(|c| {
-                    reg.automations
-                        .get(&c.id)
-                        .and_then(|a| Self::copies_in(&scan, &a.id, &s.from).first().map(|(f, _)| (c.name.clone(), f.clone())))
+                    reg.automations.get(&c.id).and_then(|a| {
+                        Self::copies_in(&scan, &a.id, &s.from).first().map(|(f, _)| (c.id.clone(), c.name.clone(), f.clone()))
+                    })
                 })
                 .collect();
             return Some(Facts {
@@ -1505,33 +1556,40 @@ impl Engine {
             let preview = Self::preview_of(&self.plan(&input).await?);
             return Ok(tune_preview(&preview, s));
         }
-        let (s, preview) = self.merge_apply_plan(s, hash, None).await?;
+        let (s, preview) = self.merge_apply_plan(s, hash, None, &BTreeMap::new()).await?;
         Ok(tune_preview(&preview, s))
     }
 
     /// Apply a merge with the owner's own ticks, against the hash of the preview they saw.
     pub async fn merge_apply(&self, id: &str, ticked: &[String], hash: &str) -> Result<SharedView> {
+        self.merge_apply_seen(id, ticked, hash, &BTreeMap::new()).await
+    }
+
+    /// [`Engine::merge_apply`], with the short hashes the preview showed, so a refusal can name the files that changed.
+    pub async fn merge_apply_seen(&self, id: &str, ticked: &[String], hash: &str, seen: &BTreeMap<String, String>) -> Result<SharedView> {
         let s = self.inner.store.get_suggestion(id).await?;
         if !is_home(&s) || s.status != SuggestionStatus::Pending {
             return Err(EngineError::Conflict(format!("this suggestion is {}", s.status)));
         }
-        let (s, preview) = self.merge_apply_plan(s, Some(hash), Some(ticked.to_vec())).await?;
+        let (s, preview) = self.merge_apply_plan(s, Some(hash), Some(ticked.to_vec()), seen).await?;
         let rows = self.inner.store.changes_checked(HOME, &tag_key(&s.id)).await?;
         let rec = rows.first().ok_or_else(|| EngineError::NotFound("the change".into()))?;
         Ok(shared_view(rec, &preview.guideline, preview.extending, &self.registry()))
     }
 
-    async fn merge_apply_plan(&self, s: Suggestion, hash: Option<&str>, ticked: Option<Vec<String>>) -> Result<(Suggestion, SharePreview)> {
+    async fn merge_apply_plan(
+        &self,
+        s: Suggestion,
+        hash: Option<&str>,
+        ticked: Option<Vec<String>>,
+        seen: &BTreeMap<String, String>,
+    ) -> Result<(Suggestion, SharePreview)> {
         let _one_at_a_time = self.inner.edits.lock().await;
         // Built inside the lock: what was previewed is what is written, or the hash differs and nothing is.
         let (input, _) = self.merge_input(&s, ticked.as_deref()).await?;
         let plan = self.plan(&input).await?;
         if hash != Some(plan.hash.as_str()) {
-            return Err(EngineError::Refused {
-                kind: "stale",
-                conflict: true,
-                message: "the files changed after this preview, so nothing was written. Preview again".into(),
-            });
+            return Err(EngineError::Refused { kind: "stale", conflict: true, message: stale_message(&plan, seen) });
         }
         if !self.inner.store.transition_suggestion(&s.id, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await? {
             return Err(EngineError::Conflict("this suggestion was just decided".into()));

@@ -3439,6 +3439,11 @@ async fn a_general_instruction_is_shared_previewed_written_and_undone_over_http(
     // An edit since refuses the undo; putting it back allows it.
     let yaml = std::fs::read_to_string(r.join("automations/quill/automation.yaml")).expect("reads");
     write(&r, "automations/quill/automation.yaml", &format!("{yaml}# mine\n"));
+    let (_, blocked) = a.send("GET", "/api/automations/quill/share/last", None).await;
+    assert_eq!(
+        (blocked["can_undo"].clone(), blocked["blocker"].as_str()),
+        (json!(false), Some("automations/quill/automation.yaml was edited since this share"))
+    );
     assert_eq!(a.send("POST", &format!("/api/share/{id}/undo"), None).await.0, StatusCode::CONFLICT);
     write(&r, "automations/quill/automation.yaml", &yaml);
     let (s, u) = a.send("POST", &format!("/api/share/{id}/undo"), None).await;

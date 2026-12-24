@@ -1586,14 +1586,23 @@ const seedTone = () => {
     writeFileSync(join(home, `automations/${id}/automation.yaml`), toneYaml(name, about));
   }
 };
-const forgetTone = async () => {
-  for (const p of ["automations/tone-a", "automations/tone-b", `guidelines/${SHARE_ID}.md`, "guidelines/short-voice.md", "automations/team-note/guidelines"]) rmSync(join(home, p), { recursive: true, force: true });
+const teamGuidelines = join(home, "automations/team-note/guidelines");
+/** team-note's guidelines folder as it is now (null when there is none), so a step puts back what it found, never more or less. */
+const keepTeam = () => (existsSync(teamGuidelines) ? Object.fromEntries(readdirSync(teamGuidelines).map((f) => [f, readFileSync(join(teamGuidelines, f), "utf8")])) : null);
+const forgetTone = async (team = null) => {
+  for (const p of ["automations/tone-a", "automations/tone-b", "automations/tone-c", `guidelines/${SHARE_ID}.md`, "guidelines/short-voice.md"]) rmSync(join(home, p), { recursive: true, force: true });
+  rmSync(teamGuidelines, { recursive: true, force: true });
+  if (team) {
+    mkdirSync(teamGuidelines, { recursive: true });
+    for (const [f, text] of Object.entries(team)) writeFileSync(join(teamGuidelines, f), text);
+  }
   await api("POST", "/reload");
 };
 const newToast = (text) => b.eval(`[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`);
 const oldToasts = () => b.eval("(() => { document.querySelectorAll('.toast').forEach((t) => { t.dataset.walkOld = '1'; }); return true; })()");
 const sharePicked = (what) => b.eval(`(() => { const d = document.querySelector('.dialog'); return ${what}; })()`);
 await step("share-offer", async () => {
+  const team = keepTeam();
   try {
     seedTone();
     await api("POST", "/reload");
@@ -1606,8 +1615,20 @@ await step("share-offer", async () => {
     await expect(() => sharePicked("[...d.querySelectorAll('.share-row.is-held input, .share-row.is-paused input, .share-row.is-disabled input')].every((i) => !i.checked)"), "a held, paused or disabled automation is listed but not ticked");
     await b.eval("(() => { const d = document.querySelector('.dialog .db'); if (d) d.scrollTop = 0; return true; })()");
     await shoot("share-offer-shared");
+    // A tick follows the input, visibly; a row that cannot be ticked looks it.
+    const markOf = (id) => `getComputedStyle(document.querySelector('.dialog [data-cand="${id}"] .check i'), '::after').content`;
+    await b.click('.dialog input[name="share-tone-b"]');
+    await expect(() => b.eval(`${markOf("tone-b")} === "none" && ${markOf("tone-a")} !== "none"`), "an unticked box is drawn unticked, a ticked one ticked");
     await b.click('.dialog [data-act="share"]');
-    await b.until(dialogHas("A shared guideline changes other automations."), 15000);
+    await b.until(dialogHas("previewed as"), 15000);
+    await expect(() => sharePicked("!d.textContent.includes('automations/tone-b/automation.yaml')"), "the unticked automation is not in the preview");
+    // Back to the change keeps the choice: the mode, the ticks.
+    await b.click('.dialog [data-act="back"]');
+    await b.until("!!document.querySelector('.dialog #share-offer')", 15000);
+    await expect(() => sharePicked("d.querySelector('input[name=\"share-mode\"][value=\"shared\"]').checked && !d.querySelector('input[name=\"share-tone-b\"]').checked && d.querySelector('input[name=\"share-tone-a\"]').checked && d.querySelector('#summary').textContent.includes('Share instead of apply')"), "back keeps shared mode and the ticks, and the summary says what the write is");
+    await b.click('.dialog input[name="share-tone-b"]');
+    await b.click('.dialog [data-act="share"]');
+    await b.until(dialogHas("previewed as"), 15000);
     await expect(() => sharePicked(`d.textContent.includes('guidelines/${SHARE_ID}.md') && d.textContent.includes('automations/tone-a/automation.yaml') && d.textContent.includes('automations/tone-b/automation.yaml') && d.querySelectorAll('.diff').length >= 3`), "every file is named, with its diff");
     if (existsSync(join(home, `guidelines/${SHARE_ID}.md`))) throw new Error("the preview wrote the guideline");
     await b.eval("(() => { const d = document.querySelector('.dialog .db'); if (d) d.scrollTop = 0; return true; })()");
@@ -1620,6 +1641,7 @@ await step("share-offer", async () => {
     if (!readFileSync(join(home, "automations/tone-a/automation.yaml"), "utf8").includes(`guidelines: [${SHARE_ID}]`)) throw new Error("tone-a links it");
     if (existsSync(join(home, "automations/team-note/guidelines/learned.md"))) throw new Error("the local line was not written");
     await expect(() => newToast("Shared as"), "the toast says what was shared");
+    await expect(() => b.eval("document.getElementById('share-card')?.textContent.includes('just now') && !document.getElementById('share-card').textContent.includes('now ago')"), "a fresh share says just now");
     await shoot("share-applied");
     await b.click("[data-undoshare]");
     await b.until("document.getElementById('share-card')?.textContent.includes('Share undone')", 15000);
@@ -1627,17 +1649,22 @@ await step("share-offer", async () => {
     if (readFileSync(join(home, "automations/tone-a/automation.yaml"), "utf8") !== toneYaml("Tone check A", "Reads incoming letters.")) throw new Error("undo puts tone-a back byte for byte");
     await shoot("share-undone");
   } finally {
-    await forgetTone();
+    await forgetTone(team);
   }
 });
 await step("share-not-general", async () => {
-  await openChange("[share-job] Mention the release number in the reply.");
-  await propose(dialogHas("Keep replies short"));
-  await expect(() => b.eval("!document.querySelector('.dialog #share-offer') && !document.querySelector('.dialog #share-btn') && !!document.querySelector('.dialog #try-btn')"), "a line about the job is never offered as shared: Hangar judges it itself");
-  await shoot("share-not-general");
-  await b.click('.dialog [data-act="no"]');
+  try {
+    await openChange("[share-job] Mention the release number in the reply.");
+    await propose(dialogHas("Keep replies short"));
+    await expect(() => b.eval("!document.querySelector('.dialog #share-offer') && !document.querySelector('.dialog #share-btn') && !!document.querySelector('.dialog #try-btn')"), "a line about the job is never offered as shared: Hangar judges it itself");
+    await expect(() => sharePicked("d.querySelector('#share-note')?.textContent.startsWith('Not offered as a shared guideline')"), "one muted line says why nothing is offered");
+    await shoot("share-not-general");
+  } finally {
+    if (await b.eval("!!document.querySelector('.dialog')")) await b.click('.dialog [data-act="no"]').catch(() => {});
+  }
 });
 await step("share-extend", async () => {
+  const team = keepTeam();
   try {
     seedTone();
     writeFileSync(join(home, "guidelines/short-voice.md"), "---\nname: Short voice\ndescription: Short friendly replies without emoji.\ntags: [writing]\n---\n\n- Replies are short and friendly; no emoji.\n- Sign off with a first name.\n");
@@ -1657,12 +1684,13 @@ await step("share-extend", async () => {
     await b.click('.dialog [data-act="no"]');
     if (readFileSync(join(home, "guidelines/short-voice.md"), "utf8").includes(SHARE_RULE)) throw new Error("nothing is written without the click");
   } finally {
-    await forgetTone();
+    await forgetTone(team);
   }
 });
 await step("share-merge", async () => {
   const seedRule = (id) => writeFileSync(join(home, `automations/${id}/guidelines/learned.md`), `---\nname: Learned\ndescription: Rules Hangar added.\n---\n\nEdit or delete any of these rules.\n\n- ${SHARE_RULE}\n- Only for ${id}.\n`);
   const read = (p) => readFileSync(join(home, p), "utf8");
+  const team = keepTeam();
   try {
     seedTone();
     for (const id of ["tone-a", "tone-b"]) { mkdirSync(join(home, `automations/${id}/guidelines`), { recursive: true }); seedRule(id); }
@@ -1673,16 +1701,18 @@ await step("share-merge", async () => {
     const seeds = { a: read("automations/tone-a/automation.yaml"), la: read("automations/tone-a/guidelines/learned.md"), lb: read("automations/tone-b/guidelines/learned.md") };
     await go("#/automations/tone-a");
     await b.until("document.getElementById('share-learn')", 8000);
-    await expect(() => b.eval("document.getElementById('share-learn').textContent.includes('Share one rule across 2 automations?') && !!document.querySelector('#share-learn [data-q=\"change\"]')"), "the same suggestion on the automation, with Change…");
+    await expect(() => b.eval("document.getElementById('share-learn').textContent.includes('Share one rule across 2 automations?') && !!document.querySelector('.detail #share-learn [data-q=\"change\"]')"), "the same suggestion on the automation, with Change…");
     await shoot("share-merge-auto");
     await go(`#/inbox/${x.id}`);
-    await expect(() => b.eval(`document.body.textContent.includes('Share one rule across 2 automations') && document.body.textContent.includes(${JSON.stringify(SHARE_RULE)}) && !!document.querySelector('[data-q="change"]')`), "the card says what repeats, and where");
+    await expect(() => b.eval(`document.body.textContent.includes('Share one rule: “Keep replies short, with no emoj') && document.body.textContent.includes(${JSON.stringify(SHARE_RULE)}) && !!document.querySelector('.detail [data-q="change"]') && !!document.querySelector('.detail a[href="#/automations/tone-a"]')`), "the title starts with the rule, the card says what repeats and links each automation");
+    await expect(() => b.eval("[...document.querySelectorAll('.list .row a')].some((a) => a.textContent.startsWith('Share one rule: “Keep replies short'))"), "the Inbox row's title starts with the rule too");
     await shoot("share-merge-inbox");
-    await b.click('[data-q="change"]');
+    await b.click('.detail [data-q="change"]');
     await b.until(dialogHas("Hangar will move one rule into a shared guideline."), 15000);
-    await expect(() => sharePicked("d.querySelectorAll('tbody tr').length === 5 && d.textContent.includes('local copy removed') && d.querySelector('input[name=\"tick-tone-a\"]').checked"), "five files: the new guideline, two links, two local copies removed");
+    await b.until(dialogHas("previewed as"), 15000);
+    await expect(() => sharePicked("d.querySelector('#again-btn').disabled && d.querySelectorAll('tbody tr').length === 5 && d.textContent.includes('local copy removed') && d.querySelector('input[name=\"tick-tone-a\"]').checked"), "five files: the new guideline, two links, two local copies removed");
     await b.click('.dialog input[name="tick-tone-b"]');
-    await expect(() => sharePicked("d.querySelector('#write-btn').disabled && !d.querySelector('[data-ticknote]').hidden"), "changed ticks must be previewed again before anything is written");
+    await expect(() => sharePicked("d.querySelector('#write-btn').disabled && !d.querySelector('#again-btn').disabled && d.querySelector('[data-ticknote]').getAttribute('role') === 'status' && !d.querySelector('[data-ticknote]').hidden"), "changed ticks must be previewed again before anything is written, and the note is a status");
     await b.click('.dialog input[name="tick-tone-b"]');
     await b.eval("(() => { const d = document.querySelector('.dialog .db'); if (d) d.scrollTop = 0; return true; })()");
     await shoot("share-merge-preview");
@@ -1691,14 +1721,16 @@ await step("share-merge", async () => {
     await api("POST", "/reload");
     await b.click('.dialog [data-act="write"]');
     await b.until(dialogHas("The files changed after this preview"), 15000);
+    await expect(() => sharePicked("d.textContent.includes('automations/tone-a/automation.yaml') && d.textContent.includes('previewed') && !!d.querySelector('[data-act=\"again\"]')"), "the refusal names the file that changed, and offers Preview again");
     if (existsSync(join(home, `guidelines/${SHARE_ID}.md`))) throw new Error("a stale preview wrote nothing");
     await shoot("share-stale");
     await b.click('.dialog [data-act="no"]');
     writeFileSync(join(home, "automations/tone-a/automation.yaml"), seeds.a);
     await api("POST", "/reload");
     await go(`#/inbox/${x.id}`);
-    await b.click('[data-q="change"]');
+    await b.click('.detail [data-q="change"]');
     await b.until(dialogHas("Hangar will move one rule into a shared guideline."), 15000);
+    await b.until(dialogHas("previewed as"), 15000);
     await oldToasts();
     await b.click('.dialog [data-act="write"]');
     await expect(() => newToast("Shared"), "shared, with Undo on the toast");
@@ -1710,7 +1742,7 @@ await step("share-merge", async () => {
     // An edit since: Undo is not offered, and nothing is guessed.
     writeFileSync(join(home, "automations/tone-b/guidelines/learned.md"), `${read("automations/tone-b/guidelines/learned.md")}- Mine.\n`);
     await go(`#/inbox/${x.id}`);
-    await b.until("document.body.textContent.includes('A file was edited since') && !document.querySelector('[data-undo]')", 15000);
+    await b.until("document.body.textContent.includes('automations/tone-b/guidelines/learned.md was edited since this share') && !document.querySelector('[data-undo]')", 15000);
     await shoot("share-undo-refused");
     writeFileSync(join(home, "automations/tone-b/guidelines/learned.md"), seeds.lb.replace(`- ${SHARE_RULE}\n`, ""));
     await go(`#/inbox/${x.id}`);
@@ -1722,7 +1754,7 @@ await step("share-merge", async () => {
     if (existsSync(join(home, `guidelines/${SHARE_ID}.md`))) throw new Error("undo removes the new guideline");
     await shoot("share-merge-undone");
   } finally {
-    await forgetTone();
+    await forgetTone(team);
   }
 }, { expected: /\/api\/suggestions\/[0-9a-f]+\/share\/apply/ });
 await step("change-proposal-evals", async () => {
