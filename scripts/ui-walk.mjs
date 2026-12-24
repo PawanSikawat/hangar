@@ -2876,12 +2876,13 @@ await step("alerts-recap", async () => {
     await recapMark();
     await recapPick("recap-channel", "macos");
     await expect(() => recapToast("also to"), "the channel is saved");
-    await b.until("document.querySelector('[data-recap=\"message\"]')", 8000);
-    const shown = await b.eval("document.querySelector('[data-recap=\"message\"]').textContent");
+    // Found and read in one go: a redraw between a look and a read drops the element.
+    let shown = null;
+    await expect(async () => (shown = await b.eval("document.querySelector('[data-recap=\"message\"]')?.textContent ?? null")) !== null, "the example message is shown");
     const view = await api("GET", "/recap");
     if (shown !== view.message) throw new Error(`the example is the engine's text: ${shown} / ${view.message}`);
     if (!/^Hangar's weekly recap: \d+ runs?, \d+ drafts? sent by you, \d+ drafts? sent on their own, \d+ cases? closed\./.test(shown) || !shown.endsWith("/#/today")) throw new Error(`counts and a link: ${shown}`);
-    await expect(() => b.eval("document.getElementById('recap-settings').textContent.includes('Example: what This Mac gets') && document.getElementById('recap-settings').textContent.includes('Hangar: your weekly recap') && document.getElementById('recap-settings').textContent.includes('the default (09:00)')"), "the example is labelled, with the Mac's title and whose time it goes at");
+    await expect(() => b.eval(`document.getElementById('recap-settings').textContent.includes('Example: what ' + ${JSON.stringify(process.platform === "darwin" ? "This Mac" : "This computer")} + ' gets') && document.getElementById('recap-settings').textContent.includes('Hangar: your weekly recap') && document.getElementById('recap-settings').textContent.includes('the default (09:00)')`), "the example is labelled, with the Mac's title and whose time it goes at");
     if (recapFile()?.channel !== "macos") throw new Error("the channel is in the file");
     await b.eval("document.getElementById('recap-settings').scrollIntoView()");
     await shoot("alerts-recap-settings");

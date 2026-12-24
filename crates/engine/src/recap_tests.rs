@@ -807,7 +807,9 @@ async fn the_time_it_goes_is_the_digests_else_the_targets_own_daily_time_else_th
     h.e.set_alert_when(None, hangar_core::alerts::When::Daily("08:15".into())).await.expect("mac daily");
     h.e.set_recap(Some(today_name(&h)), Some("macos".into())).await.expect("picked");
     let v = h.e.recap_view().await.expect("view");
-    assert_eq!((v.send_time.as_str(), v.send_time_from.as_str()), ("08:15", "This Mac's daily summary time"));
+    // The desktop target's name is the platform's word: "This Mac" on macOS, "This computer" elsewhere.
+    let mine = format!("{}'s daily summary time", if cfg!(target_os = "macos") { "This Mac" } else { "This computer" });
+    assert_eq!((v.send_time.as_str(), v.send_time_from.as_str()), ("08:15", mine.as_str()));
 }
 
 #[tokio::test]
