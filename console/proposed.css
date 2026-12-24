@@ -163,3 +163,37 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 /* #86 Talk it through, round 1: the action bar wraps, Hangar's record of a tick is a quiet line */
 .talk-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; width: 100%; }
 .talk .record { font-size: var(--fs-sm); padding-left: 12px; border-left: 2px solid var(--line-soft); color: var(--muted); }
+
+/* #87 Share a general instruction: one guideline for many automations */
+/* The offer inside Change…'s proposal: two choices, "just this automation" first and the default. */
+.share-offer { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-sm); }
+.share-q { color: var(--text-2); }
+.share-rule { padding: 8px 12px; border-left: 3px solid var(--line-strong); background: var(--panel); border-radius: var(--r-sm); overflow-wrap: anywhere; }
+.share-rule.quiet { color: var(--muted); }
+.share-modes { display: grid; gap: 8px; }
+.share-modes.tight { gap: 4px; }
+.share-modes .radio { display: flex; gap: 8px; align-items: flex-start; padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); cursor: pointer; }
+.share-modes .radio.on { border-color: var(--accent); }
+.share-modes .radio input { margin-top: 3px; }
+.share-modes .radio i { display: none; }
+.share-body { display: grid; gap: 10px; }
+.share-list { display: grid; gap: 4px; }
+.share-row { display: flex; gap: 10px; align-items: flex-start; padding: 6px 10px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); }
+.share-row.is-held, .share-row.is-paused { background: var(--panel); }
+.share-who { min-width: 0; overflow-wrap: anywhere; }
+.share-who .sub2 { display: block; }
+.share-extend { display: grid; gap: 8px; padding: 10px 12px; border: 1px dashed var(--line-strong); border-radius: var(--r-sm); }
+.share-ext-h { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+.share-files { display: grid; gap: 6px; }
+/* #87 review: a held row's tick looks disabled; the note when sharing is not offered */
+.check input:disabled + i { opacity: .45; cursor: not-allowed; }
+.share-row.is-held .share-who b, .share-row.is-held .check { opacity: .8; }
+.share-note { padding: 8px 12px; border-left: 3px solid var(--line-soft); }
+/* #87 review: a tick follows the input (the class is only how it was drawn), and a row that cannot be ticked looks it. */
+.share-row .check:has(input:checked) i { background: var(--text-2); border-color: var(--text-2); }
+.share-row .check:has(input:checked) i::after { content: ""; width: 4px; height: 7px; border-right: 2px solid var(--panel); border-bottom: 2px solid var(--panel); transform: rotate(45deg) translate(-1px, -1px); }
+.share-row .check.on:not(:has(input:checked)) i { background: var(--panel); border-color: var(--line-strong); }
+.share-row .check.on:not(:has(input:checked)) i::after { content: none; }
+.share-row .check:has(input:disabled) { cursor: not-allowed; }
+.share-row .check:has(input:disabled) i { opacity: .45; }
+.share-note { padding: 8px 12px; border-left: 3px solid var(--line-soft); }
