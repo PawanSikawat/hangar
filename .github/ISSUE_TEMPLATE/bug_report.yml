@@ -40,6 +40,7 @@ body:
         - macOS, Apple silicon
         - macOS, Intel
         - Linux x86_64
+        - Windows (WSL2)
         - Other (say which below)
     validations:
       required: true
