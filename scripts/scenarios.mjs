@@ -1039,28 +1039,28 @@ await scenario(87, "A shared guideline: a general line of wording is offered as 
   const read = (p) => readFileSync(join(demoDir, p), "utf8");
   const tone = (n) => `name: Tone ${n}\ndescription: Reads incoming letters ${n}.\nlifecycle: single\nsteps:\n  - { title: Read it, instructions: Read the letter. }\n`;
   const forget = async () => {
-    for (const p of ["automations/tone-a", "automations/tone-b", `guidelines/${id}.md`, "automations/team-note/guidelines"]) rmSync(join(demoDir, p), { recursive: true, force: true });
+    for (const p of ["automations/tone-a", "automations/tone-b", "automations/tone-c", `guidelines/${id}.md`, "automations/tone-c/guidelines"]) rmSync(join(demoDir, p), { recursive: true, force: true });
     await s.api("POST", "/reload");
   };
   try {
-    for (const n of ["a", "b"]) { mkdirSync(join(demoDir, `automations/tone-${n}`), { recursive: true }); writeFileSync(join(demoDir, `automations/tone-${n}/automation.yaml`), tone(n)); }
+    for (const n of ["a", "b", "c"]) { mkdirSync(join(demoDir, `automations/tone-${n}`), { recursive: true }); writeFileSync(join(demoDir, `automations/tone-${n}/automation.yaml`), tone(n)); }
     await s.api("POST", "/reload");
     const before = { a: read("automations/tone-a/automation.yaml"), b: read("automations/tone-b/automation.yaml") };
     for (const tool of ["claude", "codex", "antigravity"]) {
       check((await s.api("PUT", "/agents/default", { agent: tool })).status === 200, `${tool} is the default tool`);
-      const job = (await s.api("POST", "/automations/team-note/change", { sentence: "[share-job] Mention the release number in the reply." })).json;
+      const job = (await s.api("POST", "/automations/tone-c/change", { sentence: "[share-job] Mention the release number in the reply." })).json;
       check(job.id && job.share === null, `${tool}: a line about the job is never offered as shared`, JSON.stringify(job.share));
-      const p = (await s.api("POST", "/automations/team-note/change", { sentence: "[share] Keep replies short, no emoji, sign off with my first name." })).json;
-      check(p.share?.rule === rule && p.share.automations.some((c) => c.id === "tone-a" && c.ticked), `${tool}: the general line is offered, with the automations to tick`, JSON.stringify(p).slice(0, 300));
+      const p = (await s.api("POST", "/automations/tone-c/change", { sentence: "[share] Keep replies short, no emoji, sign off with my first name." })).json;
+      check(p.share?.rule === rule && p.share.automations.some((c) => c.id === "tone-a" && c.ticked), `${tool}: the general line is offered, with the automations to tick`, JSON.stringify(p.share ?? p.error ?? p.notes).slice(0, 700));
       const choice = { automations: ["tone-a"] };
       const pv = (await s.api("POST", `/change/${p.id}/share/preview`, choice)).json;
-      check(pv.files?.map((f) => f.file).join() === `guidelines/${id}.md,automations/team-note/automation.yaml,automations/tone-a/automation.yaml`, `${tool}: the preview names every file`, JSON.stringify(pv.files?.map((f) => f.file)));
+      check(pv.files?.map((f) => f.file).join() === `guidelines/${id}.md,automations/tone-a/automation.yaml,automations/tone-c/automation.yaml`, `${tool}: the preview names every file`, JSON.stringify(pv.files?.map((f) => f.file)));
       check(!existsSync(join(demoDir, `guidelines/${id}.md`)), `${tool}: a preview writes nothing`);
       const stale = await s.api("POST", `/change/${p.id}/share/apply`, { ...choice, hash: "0000" });
       check(stale.status === 409 && !existsSync(join(demoDir, `guidelines/${id}.md`)), `${tool}: a hash that is not the preview's writes nothing`, stale.status);
       const done = await s.api("POST", `/change/${p.id}/share/apply`, { ...choice, hash: pv.hash });
       check(done.status === 200 && read(`guidelines/${id}.md`).includes(`- ${rule}`) && read("automations/tone-a/automation.yaml").includes(`guidelines: [${id}]`), `${tool}: written as one guideline and two links`, JSON.stringify(done.json).slice(0, 200));
-      check(!existsSync(join(demoDir, "automations/team-note/guidelines/learned.md")), `${tool}: the local line was not written`);
+      check(!existsSync(join(demoDir, "automations/tone-c/guidelines/learned.md")), `${tool}: the local line was not written`);
       const edit = `${read("automations/tone-a/automation.yaml")}# mine\n`;
       writeFileSync(join(demoDir, "automations/tone-a/automation.yaml"), edit);
       await s.api("POST", "/reload");

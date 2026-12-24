@@ -238,11 +238,22 @@ fn change(prompt: &str) -> Answer {
         ("[share-job]", "Mention the release number in the reply, and keep it short."),
     ] {
         if prompt.contains(marker) {
-            let text = format!(
-                "---\nname: Learned from your decisions\ndescription: Rules Hangar added.\n---\n\nEdit or delete any of these rules.\n\n- {rule}\n"
-            );
+            // A `learned.md` that does not exist yet is made; one that does gets the line after its last one.
+            let existing =
+                prompt.split("### `guidelines/learned.md`").nth(1).filter(|a| !a.trim_start().starts_with("Does not exist yet")).and_then(
+                    |a| {
+                        let mut lines = a.lines().skip_while(|l| l.is_empty());
+                        let fence = lines.next().filter(|f| f.starts_with("```"))?;
+                        lines.take_while(|l| *l != fence).filter(|l| !l.trim().is_empty()).last().map(String::from)
+                    },
+                );
+            let edit = match existing {
+                Some(last) => json!({ "file": "guidelines/learned.md", "old": last, "new": format!("{last}\n- {rule}") }),
+                None => json!({ "file": "guidelines/learned.md", "old": "", "new": format!(
+                    "---\nname: Learned from your decisions\ndescription: Rules Hangar added.\n---\n\nEdit or delete any of these rules.\n\n- {rule}\n") }),
+            };
             let change = json!({ "id": "tone", "title": "Keep replies short", "why": "Your sentence asks for it.", "evidence": ["S"], "depends_on": [],
-                "general": true, "edits": [{ "file": "guidelines/learned.md", "old": "", "new": text }] });
+                "general": true, "edits": [edit] });
             return ok(vec![change], vec![]);
         }
     }
@@ -340,11 +351,11 @@ fn triage(prompt: &str) -> Answer {
     if prompt.starts_with("# Fix a Hangar definition") {
         return fix_window(prompt);
     }
-    if prompt.starts_with("# Change one Hangar automation") {
-        return change(prompt);
-    }
     // Codex and Antigravity are given the rules and the task in one prompt (`# Task`): the turn is the task.
     let task = prompt.split_once("\n\n# Task\n\n").map_or(prompt, |(_, t)| t);
+    if task.starts_with("# Change one Hangar automation") {
+        return change(task);
+    }
     if task.starts_with("# Talk through a Hangar automation") {
         return talk(task);
     }
@@ -1190,8 +1201,9 @@ pub fn run_codex(args: &[String]) -> std::io::Result<()> {
     let last = args.windows(2).find(|w| w[0] == "-o").map(|w| w[1].clone());
     let read_only = args.windows(2).any(|w| w[0] == "--sandbox" && w[1] == "read-only");
     // A turn of Talk it through (#86) is a no-tools call, which Codex runs in its workspace-write sandbox with the home denied.
-    let talk_turn =
-        prompt.split_once("\n\n# Task\n\n").map_or(prompt.as_str(), |(_, t)| t).starts_with("# Talk through a Hangar automation");
+    let task_of = prompt.split_once("\n\n# Task\n\n").map_or(prompt.as_str(), |(_, t)| t);
+    // So is a Change… (#87): no tools, whichever tool is the default.
+    let talk_turn = task_of.starts_with("# Talk through a Hangar automation") || task_of.starts_with("# Change one Hangar automation");
     let a = if read_only || talk_turn {
         triage(&prompt)
     } else {
