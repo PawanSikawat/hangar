@@ -306,11 +306,16 @@ export async function renderAlerts(host, params) {
   const { detail } = layout(host, "canvas");
   const kind = params.query.get("kind") || "";
   const draw = async () => {
-    const both = await load(detail, () => Promise.all([api("/alerts/settings"), api(`/alerts?${new URLSearchParams(kind ? { kind } : {})}`), api("/alerts/rhythm").catch(() => null)]), { skel: skelDetail(3), what: "alerts" });
+    const both = await load(detail, () => Promise.all([api("/alerts/settings"), api(`/alerts?${new URLSearchParams(kind ? { kind } : {})}`), api("/alerts/rhythm").then((ok) => ({ ok }), (e) => ({ error: e.message }))]), { skel: skelDetail(3), what: "alerts" });
     if (!both) return;
-    const [view, rows, rhythm] = both;
+    const [view, rows, read] = both;
+    const rhythm = read.ok;
+    let problem = read.error || "";
     // Read after the status, which makes any offer the owner's times now show.
-    const mine = rhythm ? (await api("/suggestions?status=pending,applied").catch(() => [])).filter((x) => x.automation_id === "home:alerts") : [];
+    let mine = [];
+    if (rhythm) {
+      try { mine = (await api("/suggestions?status=pending,applied")).filter((x) => x.automation_id === "home:alerts"); } catch (e) { problem = e.message; }
+    }
     const offers = rhythm ? await loadOffers("home:alerts") : [];
     W = desktopWords((await api("/meta").catch(() => null))?.os);
     detail.innerHTML = v(html`
