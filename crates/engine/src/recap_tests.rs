@@ -512,6 +512,7 @@ fn suggestion_view(s: hangar_core::tune::Suggestion) -> crate::tune::SuggestionV
         send_after: None,
         routine: None,
         rhythm: None,
+        share: None,
         question: None,
         seen: String::new(),
     }
