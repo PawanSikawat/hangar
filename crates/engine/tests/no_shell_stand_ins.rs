@@ -24,6 +24,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("engine/tests/remote.rs", 2, "stand-ins for `curl` and `gh`, not an AI tool"),
     ("engine/tests/flows.rs", 6, "an automation's own `poll.sh` trigger script is the thing run"),
     ("engine/tests/example.rs", 1, "a stand-in for `gh`, not an AI tool"),
+    ("engine/src/opener.rs", 4, "stand-ins for `wslview`, `wslpath` and `explorer.exe`, not an AI tool: starting them is what is tested"),
     ("engine/src/notify.rs", 1, "a stand-in for `osascript`, not an AI tool"),
     ("engine/src/agents.rs", 1, "a script is not a foreign binary: the file's first bytes are the input, it is never run"),
     ("engine/src/hold.rs", 4, "git hook files a clone plants: their presence is what is checked, they are never run"),
