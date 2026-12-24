@@ -142,7 +142,7 @@ enum Command {
         /// automation, connectors, actions, knowledge, skills, guidelines, tags, settings, home, or `all`.
         topic: Option<String>,
     },
-    /// The Claude Code skills for writing Hangar definitions.
+    /// The agent skills for writing Hangar definitions, for Claude Code, Codex and Antigravity.
     Skills {
         #[command(subcommand)]
         command: SkillsCommand,
