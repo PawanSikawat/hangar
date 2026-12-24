@@ -318,6 +318,42 @@ const NOT_WORDING: &[&str] = &[
     "Keep the point short.",
     "Keep it short, never.",
     "Keep it short, avoid the.",
+    "Use emoji only.",
+    "Use only a greeting.",
+    "Use a title only.",
+    "Use only thanks.",
+    "Use a signature only.",
+    "Use the first sentence only.",
+    "Use the first line only.",
+    "Use only the last sentence.",
+    "Use only quotes.",
+    "Reply in English only.",
+    "Use the first three words.",
+    "Use the last word.",
+    "Use the next line.",
+    "Keep replies to one word.",
+    "Use one word.",
+    "Write in one word.",
+    "Use exactly one word.",
+    "Use at most one word.",
+    "Use less than one sentence.",
+    "Avoid less than three sentences.",
+    "Use few words.",
+    "Use a single character.",
+    "Mark.",
+    "Sign off with a person's name.",
+    "Sign off with their name.",
+    "Sign off with a name.",
+    "Sign off with my name.",
+    "Sign off as owner's first name.",
+    "Sign off with the owner's surname.",
+    "Use any language.",
+    "Use a language.",
+    "Use language.",
+    "Put the answer in the title.",
+    "Put emoji in every line.",
+    "Put the first word last.",
+    "Be vague, keep it short.",
 ];
 
 /// Real rules about wording: shared.
@@ -333,17 +369,47 @@ const WORDING_RULES: &[&str] = &[
     "Never use emoji in replies.",
     "Keep replies short and clear.",
     "Avoid hedging.",
+    "Never apologise.",
+    "Never apologize in replies.",
+    "Don't apologise.",
+    "Avoid apologies.",
+    "Never keep apologising.",
+    "Reply in English.",
+    "Be formal, not casual.",
+    "Be clear, not short.",
+    "Be warm, not formal.",
+    "Don't quote.",
+    "Use a single sentence.",
+    "Spell out abbreviations once.",
+    "Be as short as possible.",
+    "Use emoji sparingly.",
+    "Do not be vague.",
+    "Do not be rude.",
+    "Never be sarcastic.",
+    "Use British spelling.",
+    "Use American English.",
+    "Put the summary first.",
+    "Put the answer first.",
+    "Put the sign-off last.",
+    "Sign off with their first name.",
 ];
 
 #[test]
 fn a_rule_about_what_to_do_or_who_is_never_shared_and_a_rule_about_wording_is() {
     let none = BTreeSet::new();
+    // Every row is tried, so one run names all that are wrong.
+    let mut wrong: Vec<String> = Vec::new();
     for r in NOT_WORDING {
-        assert!(general(r, &none).is_err(), "must be refused: {r}");
+        if general(r, &none).is_ok() {
+            wrong.push(format!("must be refused: {r}"));
+        }
     }
     for r in WORDING_RULES {
-        assert!(general(r, &none).is_ok(), "must pass: {r}: {:?}", general(r, &none));
+        if let Err(e) = general(r, &none) {
+            wrong.push(format!("must pass: {r}: {e}"));
+        }
     }
+    assert!(wrong.is_empty(), "{} rows wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 #[test]

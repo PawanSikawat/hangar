@@ -32,8 +32,8 @@ const STOP: &[&str] = &[
     "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "by", "for", "with", "from", "as", "is", "are", "be", "it", "its",
     "this", "that", "these", "those", "you", "your", "my", "me", "i", "we", "our", "they", "them", "their", "no", "not", "do", "does",
     "don", "t", "s", "so", "if", "then", "than", "too", "very", "any", "all", "each", "every", "always", "never", "keep", "make", "sure",
-    "use", "please", "should", "must", "can", "will", "when", "while", "also", "only", "just", "more", "most", "into", "out", "up", "off",
-    "over", "own", "one", "two", "has", "have", "had", "was", "were", "what", "who", "which", "there", "here", "about", "like", "per",
+    "use", "please", "should", "must", "can", "will", "when", "while", "also", "just", "more", "most", "into", "out", "up", "off", "over",
+    "own", "one", "two", "has", "have", "had", "was", "were", "what", "who", "which", "there", "here", "about", "like", "per",
 ];
 
 /// Words that say how something is written. At least one must be in a rule for it to count as wording.
@@ -119,6 +119,14 @@ const CUES: &[&str] = &[
     "emphasis",
     "address",
     "mark",
+    "apologise",
+    "apologize",
+    "apology",
+    "vague",
+    "unclear",
+    "rude",
+    "sarcastic",
+    "blunt",
 ];
 
 /// The words of a rule about wording, besides the function words and the cues: a rule is shared only when every word of it is
@@ -182,12 +190,9 @@ const WORDING: &[&str] = &[
     "within",
     "using",
     "exactly",
-    "few",
     "many",
     "much",
     "little",
-    "fewer",
-    "less",
     "enough",
     "longer",
     "shorter",
@@ -249,6 +254,20 @@ const WORDING: &[&str] = &[
     "ten",
     "step",
     "steps",
+    "british",
+    "american",
+    "single",
+    "once",
+    "possible",
+    "plainly",
+    "rude",
+    "sarcastic",
+    "blunt",
+    "sparingly",
+    "sorry",
+    "vague",
+    "unclear",
+    "put",
 ];
 
 /// Words every kind of automation uses about its output, so sharing a rule about them says nothing about one job.
@@ -512,22 +531,58 @@ const NEGATABLE: &[&str] = &[
     "eight",
     "nine",
     "ten",
-    "few",
-    "fewer",
-    "less",
     "more",
     "repetition",
     "repeating",
+    "formal",
+    "casual",
+    "short",
+    "brief",
+    "warm",
+    "clear",
+    "polite",
+    "friendly",
+    "plain",
+    "simple",
+    "kind",
+    "professional",
+    "concise",
+    "quote",
+    "apologise",
+    "apologize",
+    "apology",
+    "rude",
+    "sarcastic",
+    "blunt",
+    "vague",
+    "unclear",
+    "sorry",
+];
+
+/// Numbers that, in front of a piece of the text, cut it down to almost nothing.
+const COUNTS: &[&str] = &["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "single"];
+/// Where in a message something is put.
+const ORDINALS: &[&str] = &["first", "second", "third", "last", "next"];
+/// What a count in front of it makes a cut ("one word") of.
+const COUNTED: &[&str] = &["word", "words", "letter", "letters", "character", "characters"];
+/// Pieces of a message an ordinal may not pick out.
+const PIECES: &[&str] =
+    &["word", "words", "letter", "letters", "character", "characters", "line", "lines", "sentence", "sentences", "paragraph", "paragraphs"];
+/// Words that put a thing somewhere.
+const PREPS: &[&str] = &[
+    "in", "on", "at", "into", "under", "after", "before", "between", "to", "with", "from", "by", "inside", "within", "over", "above",
+    "below",
 ];
 
 /// What a rule about wording is built of, beyond its words: things, not actions or people; a way of writing to turn away
 /// from, not a part of the message; no "every" with a thing. "Avoid replying", "Always post a comment", "Email the owner" and
 /// "Avoid the first paragraph" are about what to do or leave out, not about how to word it.
-fn structure(rule: &str) -> Result<(), String> {
+fn structure(rule: &str) -> Result<bool, String> {
     let toks = words(rule);
     let verbish = stems_of(VERBISH);
     let negatable = stems_of(NEGATABLE);
     let manner: Vec<&str> = MANNER.to_vec();
+    let mut ordered = false;
     for (i, w) in toks.iter().enumerate() {
         let st = stem(w);
         let prev = i.checked_sub(1).map(|j| toks[j].as_str());
@@ -555,10 +610,44 @@ fn structure(rule: &str) -> Result<(), String> {
             let plural = !ing_or_ed && n > 3 && w.ends_with('s') && !w.ends_with("ss");
             let thing = plural || (!ing_or_ed && prev.is_some_and(|p| BEFORE_NOUN.contains(&p)));
             let writes = st == stem("write");
-            let how = writes && toks.get(i + 1).is_some_and(|n| manner.contains(&n.as_str()));
+            let how = (writes || st == stem("reply")) && toks.get(i + 1).is_some_and(|n| manner.contains(&n.as_str()));
             if !thing && !how {
                 return Err(format!("it uses `{w}` to ask for something to be done, which is not a matter of wording"));
             }
+        }
+        let next = toks.get(i + 1).map(String::as_str);
+        // A count or an ordinal in front of a piece of the text keeps the body out: "the first three words", "one word".
+        if next.is_some_and(|n| COUNTED.contains(&n)) && (COUNTS.contains(&w.as_str()) || ORDINALS.contains(&w.as_str())) {
+            return Err(format!("`{w} {}` keeps most of the message out, which is no matter of wording", next.unwrap_or("")));
+        }
+        if ORDINALS.contains(&w.as_str()) && next.is_some_and(|n| PIECES.contains(&n)) {
+            return Err(format!("`{w} {}` picks a part of the message, which is no matter of wording", next.unwrap_or("")));
+        }
+        if matches!(w.as_str(), "name" | "names" | "surname")
+            && !(prev == Some("first") && i >= 2 && ["your", "their", "my", "s"].contains(&toks[i - 2].as_str()))
+        {
+            return Err("it names whose name to use, which is not a matter of wording (only `your first name` and the like)".into());
+        }
+        if w == "as" && matches!(prev, Some("off" | "sign" | "signed" | "signoff")) {
+            return Err("it signs off as someone, which is not a matter of wording".into());
+        }
+        if st == stem("language") && !toks.iter().any(|t| matches!(t.as_str(), "english" | "british" | "american")) {
+            return Err("it speaks of a language without naming one, which can mean any".into());
+        }
+        if matches!(w.as_str(), "vague" | "unclear") && !toks[i.saturating_sub(3)..i].iter().any(|t| NEGATIONS.contains(&t.as_str())) {
+            return Err(format!("it asks for `{w}`, which is only a thing to turn away from"));
+        }
+        if w == "put" {
+            let at = toks[i + 1..].iter().position(|t| t == "first" || t == "last").map(|k| i + 1 + k);
+            let plain = at.is_some_and(|j| {
+                j - i <= 5
+                    && !toks[i + 1..=j].iter().any(|t| PREPS.contains(&t.as_str()))
+                    && !toks.get(j + 1).is_some_and(|t| PREPS.contains(&t.as_str()))
+            });
+            if !plain {
+                return Err("it moves a part of the message into a place, which is not a matter of wording (only `first` or `last`)".into());
+            }
+            ordered = true;
         }
         if NEGATIONS.contains(&w.as_str()) && w != "always" {
             let target =
@@ -570,7 +659,7 @@ fn structure(rule: &str) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(ordered)
 }
 
 /// The rule as it would be written, if Hangar finds nothing specific to the job in it; or why not.
@@ -587,7 +676,13 @@ pub fn general(rule: &str, job: &BTreeSet<String>) -> Result<String, String> {
     let mut start = true;
     for w in r.split_whitespace() {
         let plain = w.trim_matches(|c: char| !c.is_alphabetic());
-        if !start && plain != "I" && plain != "English" && plain.chars().next().is_some_and(char::is_uppercase) {
+        if !start
+            && plain != "I"
+            && plain != "English"
+            && plain != "British"
+            && plain != "American"
+            && plain.chars().next().is_some_and(char::is_uppercase)
+        {
             return Err(format!("it names `{plain}`, which may be one job's"));
         }
         start = w.ends_with(['.', '!', '?']);
@@ -602,9 +697,12 @@ pub fn general(rule: &str, job: &BTreeSet<String>) -> Result<String, String> {
     if let Some(w) = words(&r).into_iter().find(|w| !allowed.contains(&stem(w))) {
         return Err(format!("it uses `{w}`, which is not a word about how something is written, so it is not shared"));
     }
-    structure(&r)?;
+    if stems.len() < 2 {
+        return Err("it is one word, which is no instruction".into());
+    }
+    let ordered = structure(&r)?;
     let cues = stems_of(CUES);
-    if !stems.iter().any(|s| cues.contains(s)) {
+    if !ordered && !stems.iter().any(|s| cues.contains(s)) {
         return Err("it does not say how something is written (a length, a tone, a sign-off, a format)".into());
     }
     let trigger = stems_of(TRIGGER_WORDS);
