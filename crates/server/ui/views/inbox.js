@@ -18,12 +18,13 @@ import { needHandlers } from "../need-handlers.js";
 import { copyText } from "../utils.js";
 import { noteBatch } from "../friction.js";
 import { questionOf } from "../question.js";
+import { rhythmTitle, rhythmLines } from "../rhythm.js";
 import { bindQuestion } from "../question-bind.js";
 import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } from "../snooze.js";
 import { when, chatName } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
 import { hm, cdLeft, cdWords, nextPoll, HOLD, HOLD_END, wantsPing, seenState, seenStep, askOnce, cdResumeSends, cdPausedLine } from "../countdown.js";
-import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, isRoutine, routineLines, routineCost, routinePerRun, routineBudget, routineCap, routineAfter, timeSpan, actionOf } from "../suggest.js";
+import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, isRoutine, isRhythm, routineLines, routineCost, routinePerRun, routineBudget, routineCap, routineAfter, timeSpan, actionOf } from "../suggest.js";
 
 // ---- send unless you stop it (#75) ----------------------------------------------------------
 const VIA = { inbox: "the Inbox", telegram: "Telegram", slack: "Slack" };
@@ -241,9 +242,9 @@ export async function renderInbox(host, params) {
       { on: x.id === p.id, id: x.id },
     )), ...suggestions.map((x) => row(
       runRing("queued"),
-      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isRoutine(x) ? `Run ${x.name} ${x.to_words}` : isSendAfter(x) ? `Send ${x.send_after.action_name} drafts from ${x.name} after ${x.send_after.delay} unless you stop them?` : isAutopilot(x) ? `Let ${x.autopilot.action_name} drafts from ${x.name} send on their own?` : isLimit(x) ? `Raise ${x.name}'s soft ${x.facet.split(".")[1]} limit` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
+      html`<a href="${hashFor(`#/inbox/${x.id}`, p.query)}">${isRhythm(x) ? rhythmTitle(x) : isRoutine(x) ? `Run ${x.name} ${x.to_words}` : isSendAfter(x) ? `Send ${x.send_after.action_name} drafts from ${x.name} after ${x.send_after.delay} unless you stop them?` : isAutopilot(x) ? `Let ${x.autopilot.action_name} drafts from ${x.name} send on their own?` : isLimit(x) ? `Raise ${x.name}'s soft ${x.facet.split(".")[1]} limit` : isGrant(x) ? `Lower ${x.to_words.split(":")[0]} for ${x.name}` : isContract(x) ? `Tighten ${x.name}: ${x.to_words}` : isReminder(x) ? `Remind later about ${x.name} cases` : isModel(x) ? `Use ${x.to} for ${x.name}` : `Run ${x.automation_id} less often`}</a>`,
       ago(x.created_at),
-      meta([html`<span class="info">${isSendAfter(x) ? "send unless you stop it" : isAutopilot(x) ? "earned autopilot" : isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isSendAfter(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days` : isAutopilot(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days · last on ${day(x.autopilot?.last)}` : isLimit(x) ? `${x.runs} measured runs over it` : isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isRoutine(x) ? `from ${x.runs} of your own starts` : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
+      meta([html`<span class="info">${isSendAfter(x) ? "send unless you stop it" : isAutopilot(x) ? "earned autopilot" : isContract(x) ? "tighter contract" : isGrant(x) ? "narrower grant" : "suggested setting"}</span>`, isSendAfter(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days` : isAutopilot(x) ? `you approved the last ${x.runs} unchanged · over ${x.days} days · last on ${day(x.autopilot?.last)}` : isLimit(x) ? `${x.runs} measured runs over it` : isGrant(x) ? `its last ${x.runs} runs used ${x.to} at most` : isContract(x) ? (x.runs ? `would have caught ${x.runs} of your refusals` : `from ${x.days} drafts it kept`) : isRhythm(x) ? "from your own times" : isRoutine(x) ? `from ${x.runs} of your own starts` : isReminder(x) ? `from your Too early on ${x.days} cases` : isModel(x) ? `from ${x.runs} of its evals` : `from ${x.runs} of its runs`]),
       { on: x.id === p.id, id: x.id },
     )), ...groups.map((g) => row(
       runRing("queued"),
@@ -624,8 +625,35 @@ export async function renderInbox(host, params) {
     bindSetting(x);
   }
 
+  /** A suggested setting (#76): the digest's time or a channel's quiet hours, from the owner's own times. */
+  function renderRhythm(x) {
+    shown = x;
+    const title = rhythmTitle(x);
+    setCrumbs(["Work", { label: "Inbox", href: "#/inbox" }, title]);
+    const pending = x.status === "pending";
+    const quiet = x.rhythm?.kind === "quiet";
+    detail.innerHTML = v(html`
+      ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from your own times · low risk, it never holds a critical alert</span>`,
+        x.status === "applied" ? btn("Undo", { icon: "refresh", data: { undo: "1" } }) : "",
+        { href: hashFor("#/inbox", p.query), label: "Inbox" })}
+      ${head(title, [lnk("Alerts", "#/alerts"), x.rhythm?.reason || "", html`suggested ${ago(x.created_at, " ago")}`])}
+      ${pending ? questionOf(x.question, settingHandlers(x)) : ""}
+      ${x.status === "applied" ? alert(`Changed: ${quiet ? `${x.rhythm.target_name} has quiet hours ${x.to_words}` : `the digest is at ${x.to}`}.`, html`Undo it here or from ${lnk("the Alerts page", "#/alerts")} while the setting still says so; ${quiet ? x.from_words : x.from} goes back exactly.`, "ok") : ""}
+      ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
+      ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not suggest ${quiet ? x.to_words : x.to} again.`) : ""}
+      ${x.status === "undone" ? alert(`Undone: ${quiet ? `${x.rhythm.target_name} has quiet hours ${x.from_words} again` : `the digest is at ${x.from} again`}.`, "The old value is back exactly. Hangar will not suggest this again.") : ""}
+      ${card({ icon: "edit", title: "The change", aside: html`<span class="mono">${x.file}</span>`,
+        body: html`<div class="pad">${diff(rhythmLines(x))}</div>`,
+        note: html`Only ${quiet ? "this target's quiet hours" : "the digest's time"} change${quiet ? "" : "s"}, when you click Change. <b>A critical alert goes at once whatever it says</b>${quiet ? ", and a window Hangar writes always lets critical alerts through" : ""}. Times are your local time, as for every schedule.` })}
+      ${alert("Why:", `${x.rhythm?.reason ? `${x.rhythm.reason[0].toUpperCase()}${x.rhythm.reason.slice(1)}. ` : ""}Only your own times count, from the friction log on this machine: your draft decisions and what you click or type in the app, never anything a run, an event or an automation wrote.`)}`);
+    if (x.status === "applied") detail.querySelector("[data-undo]").onclick = async () => { if (await undoSetting(x)) { await refresh(); await showDetail(); } };
+    if (!pending) return;
+    bindSetting(x);
+  }
+
   /** A suggested setting (#14 slice 5): a slower schedule, from the automation's own runs. */
   function renderSuggestion(x) {
+    if (isRhythm(x)) return renderRhythm(x);
     if (isSendAfter(x)) return renderSendAfter(x);
     if (isAutopilot(x)) return renderAutopilot(x);
     if (isContract(x)) return renderContract(x);

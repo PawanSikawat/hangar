@@ -987,6 +987,19 @@ Steps…
 
 Without front matter, the first `# heading` is the name and the first paragraph the description. A skill's whole folder (scripts, references) is copied into each run that uses it, under `.claude/skills/` in its workspace: Claude Code loads it from there, and a Codex or Antigravity run is told each skill's `SKILL.md` path in its prompt.
 
+### The digest time and quiet hours, from when you decide
+
+Hangar may suggest moving the one digest to where you first decide things, and quiet hours for a target where you never act (`alerts.digest`, `alerts.quiet.<target>`). Nothing is written until you click Change, and a suggestion never delays a critical alert.
+
+- **Evidence is only your own times**, from the friction log on this computer. The digest reads your draft decisions (`draft.decided`, written by Hangar when you decide in the Inbox, Telegram or Slack); quiet hours read what you did in the app (those decisions, clicks, keys, answers and holds you released). Nothing a run, an event or an automation writes counts: a draft being ready, an auto-send or a countdown's send is no decision. The times of notifications reaching a target are used only to see that there is something to hold, never as evidence of your habit.
+- **With `friction_log: false`, nothing is suggested**, a pending offer goes stale, and the Alerts page says why. With too little data nothing is suggested either, and the page says how much there is and how much is needed.
+- **The digest:** only when you have set one (turning the digest on changes how every low alert is routed, which is yours to decide). The time is the 25th percentile of the first decision of each local day in the last 28 days, rounded down to 30 minutes, when at least 8 days have a decision, at least 70% of those days' first decision falls within two hours after it, and it differs from the current time by at least an hour. The card says "on 14 of 18 days you first decided something between 08:00 and 10:00".
+- **Quiet hours:** per target (this Mac, each channel that is set up), offered only for one that has none (a window you set is never replaced). The window is the longest run of half-hours in which you acted on at most 10% of the days, 4 to 12 hours long, possibly across midnight; it holds on the weekdays a night starts on that were seen at least 3 times and were quiet every time (at least 5 weekdays); and at least 5 notifications to that target, on 3 days, arrived in it. It needs 14 days of use, 30 things you did on 10 days. The window written always lets critical alerts through (`critical_through: true`); Hangar refuses to write one that does not.
+- **Local time, read like a schedule:** the wall clock is read, so a daylight-saving change moves nothing, and a window across midnight belongs to the day it starts on.
+- **What is written:** one value in `state/alerts.json` (the digest's `digest_at`, or one target's `quiet`), compared with the value the suggestion was made from, with the audit entry `definition.tuned`, a row in the Alerts page's History and an exact Undo (refused over a change you made since). The exact change is shown first.
+- **Turned down:** Keep as is, or an Undo, means that value is never suggested again and that facet stays quiet for 60 days. A pending offer is judged again after a day and goes stale when your times no longer show it, or the setting changed. Stop suggesting this here is offered after three turned down in a row and writes `analyse: { skip: [alerts.digest] }` to `hangar.yaml` (`alerts.quiet`, or `alerts.quiet.slack` for one target, skips quiet hours); Undo removes exactly those words.
+- **All three AI tools:** no model is involved, so it is the same on Claude Code, Codex and Antigravity.
+
 ### What Hangar may suggest (`analyse:`)
 
 By default, Hangar may suggest any change in this section for any automation or action. Each suggestion waits for you. To say "never suggest this here":
@@ -1006,6 +1019,7 @@ analyse: { skip: [action.contract] }          # or one rule: action.contract.lin
 - **What can be skipped:**
   - for an automation: `guideline.text`, `automation.steps`, `automation.findings`, `trigger.schedule`, `trigger.routine` (a schedule for what you start by hand), `lifecycle.stale_after_days`, `executor.model`, `capabilities.connectors` (connector levels, or one connector: `capabilities.connectors.github`; the notes about unused programs are never skipped), `knowledge.gaps` and `autopilot` (or one action: `autopilot.team-note`);
   - for an action: `action.contract`, or one rule, such as `action.contract.links`.
+  - for the home (`analyse:` in `hangar.yaml`): `alerts.digest`, `alerts.quiet` (or one target: `alerts.quiet.slack`).
 - **A skip stops offers only.** No suggestion or proposal is made, no model is called, and the cards stay quiet. A pending one goes stale when it is next read, and nothing is written.
 - **What keeps going:**
   - Hangar still records your decisions, run usage and knowledge gaps, so removing the skip finds the history.
@@ -1426,6 +1440,7 @@ min_free_disk_gb: 5                    # below: Health warns and tells you; belo
 max_workspace_gb: 5                    # a finished run's workspace is cut down to this (largest files first); a re-run refuses a bigger copy (0: no cap)
 workspace_keep_days: 0                 # remove finished runs' workspaces after this many days; records stay (0: keep for good)
 friction_log: true                     # record, on this machine only, how much effort Hangar asks of you (never text); false records nothing new
+analyse: { skip: [] }                 # what Hangar may not suggest for the whole home: alerts.digest, alerts.quiet (or alerts.quiet.slack)
 auto_retry_waits_secs: [300, 1800]     # the waits before each automatic retry of a run that failed for a passing reason: at most 2, so at most 2 retries (empty: none)
 baseline_tools: [ls, cat, head, tail, wc, grep, rg, find, diff, sort, uniq, pwd, echo, date, which, file, shasum,
                  cd, mkdir, cp, mv, touch, tee, printf, test, tr, cut, basename, dirname, realpath]

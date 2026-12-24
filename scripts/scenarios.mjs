@@ -14,6 +14,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { drawnSeen } from "./lib/drawn.mjs";
@@ -1088,6 +1089,48 @@ await scenario(32, "Findings you keep dropping: only your own drops count, one r
     hint = await s.get("/automations/review/drops");
     check(hint.proposal == null && hint.blocked == null, "a reverted rule leaves the card", JSON.stringify(hint));
   } finally { await s.kill(); }
+});
+
+await scenario(33, "Notification timing from your habits: the digest time suggested from your own decisions, written only on your click, undone exactly, nothing without the log", async () => {
+  const dir = fresh("s33");
+  const s = await new Server(["test", "--dir", dir, "--listen", `127.0.0.1:${PORT + 4}`, "--no-open"], PORT + 4).start();
+  const db = new DatabaseSync(join(dir, "state/hangar.db"));
+  db.exec("PRAGMA busy_timeout = 5000");
+  const at = (daysAgo, h, m) => { const d = new Date(); d.setDate(d.getDate() - daysAgo); d.setHours(h, m, 0, 0); return d.toISOString(); };
+  const alertsFile = join(dir, "state/alerts.json");
+  try {
+    check((await s.api("PUT", "/alerts/digest", { at: "09:00" })).status === 200, "a digest time is set");
+    const before = readFileSync(alertsFile, "utf8");
+    let r = await s.get("/alerts/rhythm");
+    const base = r.have.decision_days; // the demo's own decisions today
+    check(r.log_on && r.digest_set && base < 8, "too few decisions yet: nothing to go on", JSON.stringify(r));
+    check(!(await s.get("/suggestions?status=pending")).some((x) => x.automation_id === "home:alerts"), "nothing is suggested without your times");
+    // Runs and events write notifications and drafts being ready; only your own decisions are evidence.
+    const add = db.prepare("INSERT INTO friction (session, kind, element, mono_ms, at) VALUES ('s33', ?, ?, 0, ?)");
+    for (let d = 1; d <= 12; d++) { add.run("draft.ready", null, at(d, 7, 0)); add.run("notification.sent", "macos.approval", at(d, 7, 5)); }
+    r = await s.get("/alerts/rhythm");
+    check(r.have.decision_days === base, "what a run or an event wrote is not a decision", JSON.stringify(r.have));
+    for (let d = 1; d <= 12; d++) add.run("draft.decided", "inbox", at(d, 8, 5 + ((d * 3) % 20)));
+    r = await s.get("/alerts/rhythm");
+    check(r.have.decision_days === base + 12, "twelve more days of decisions", JSON.stringify(r.have));
+    const offer = (await s.get("/suggestions?status=pending")).find((x) => x.automation_id === "home:alerts");
+    check(offer && offer.facet === "alerts.digest" && offer.from === "09:00" && offer.to === "08:00", "the digest time is suggested", JSON.stringify(offer));
+    check(readFileSync(alertsFile, "utf8") === before, "nothing is written without the click");
+    const dry = await s.api("POST", `/suggestions/${offer.id}/apply`, { dry_run: true });
+    check(dry.status === 200 && dry.json.diff === "- digest_at: 09:00\n+ digest_at: 08:00" && dry.json.file === "state/alerts.json", "the exact change first", JSON.stringify(dry.json));
+    check((await s.api("POST", `/suggestions/${offer.id}/apply`, { hash: "stale" })).status === 409, "refused without the hash it showed");
+    check((await s.api("POST", `/suggestions/${offer.id}/apply`, { hash: dry.json.hash })).status === 200 && JSON.parse(readFileSync(alertsFile, "utf8")).digest_at === "08:00", "written on the click");
+    const hist = await s.get("/alerts/history");
+    check(hist.rows[0]?.what === "Digest time: 09:00 → 08:00" && hist.rows[0].by === "you", "a History row", JSON.stringify(hist.rows[0]));
+    check((await s.api("POST", `/suggestions/${offer.id}/undo`)).status === 200 && readFileSync(alertsFile, "utf8") === before, "Undo puts the file back exactly");
+    check(!(await s.get("/suggestions?status=pending")).some((x) => x.automation_id === "home:alerts"), "an undone value is not offered again");
+    // The friction log off: nothing new is suggested, and the page says so.
+    db.exec("DELETE FROM suggestions WHERE automation_id = 'home:alerts'");
+    check((await s.api("PUT", "/friction/setting", { on: false })).status === 200, "the log is turned off");
+    r = await s.get("/alerts/rhythm");
+    check(!r.log_on && r.have === null, "the page says the log is off", JSON.stringify(r));
+    check(!(await s.get("/suggestions?status=pending")).some((x) => x.automation_id === "home:alerts"), "nothing is suggested with the log off");
+  } finally { db.close(); await s.kill(); }
 });
 
 await scenario(10, "Real end to end: Claude Code + Gmail + Hangar's approver + read-back (to HANGAR_SCENARIO_MAIL)", async () => {

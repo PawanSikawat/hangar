@@ -14,6 +14,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { drawnSeen } from "./lib/drawn.mjs";
@@ -2578,6 +2579,122 @@ await step("inbox-suggestion-routine-keep", async () => {
   await expect(() => b.eval("document.body.textContent.includes('Kept as is.')"), "the Inbox says so");
   const again = (await api("GET", "/suggestions?status=pending")).some((y) => y.facet === "trigger.routine" && y.automation_id === "example-script");
   if (again) throw new Error("a kept-as-is offer comes back");
+});
+
+// The digest time and quiet hours from your own times (#76). The step seeds what it needs itself (rows of the friction
+// log with its own session id, a digest time, a Slack channel, three turned-down offers) and removes all of it, so no
+// other step leans on it or is left with it. It clicks its own rows' and its own offers' buttons, by id.
+const rhythmDb = () => {
+  const db = new DatabaseSync(join(home, "state/hangar.db"));
+  db.exec("PRAGMA busy_timeout = 5000");
+  return db;
+};
+const localIso = (daysAgo, h, m) => { const d = new Date(); d.setDate(d.getDate() - daysAgo); d.setHours(h, m, 0, 0); return d.toISOString(); };
+const rhythmSeed = () => {
+  const db = rhythmDb();
+  const add = db.prepare("INSERT INTO friction (session, kind, element, mono_ms, at) VALUES ('walk-rhythm', ?, ?, 0, ?)");
+  for (let d = 1; d <= 25; d++) {
+    if (d <= 12) add.run("draft.decided", "inbox", localIso(d, 8, 5 + ((d * 3) % 20)));
+    for (let h = 8; h <= 21; h++) add.run("click", null, localIso(d, h, 0));
+    add.run("notification.sent", "slack.run_failed", localIso(d, 23, 0));
+  }
+  db.close();
+};
+const rhythmClean = () => {
+  const db = rhythmDb();
+  db.exec("DELETE FROM friction WHERE session = 'walk-rhythm'; DELETE FROM suggestions WHERE automation_id = 'home:alerts'; DELETE FROM skip_offers WHERE element = 'home:alerts'");
+  db.close();
+};
+await step("alerts-rhythm", async () => {
+  const settings = () => api("GET", "/alerts/settings");
+  const before = await settings();
+  const logWas = (await api("GET", "/friction")).enabled;
+  const yamlFile = join(home, "hangar.yaml");
+  let yamlBefore = "";
+  const pending = async (facet) => (await api("GET", "/suggestions?status=pending")).find((x) => x.automation_id === "home:alerts" && x.facet === facet);
+  const reopen = async () => { await go("#/overview"); await go("#/alerts"); await b.until("document.getElementById('rhythm-card')", 8000); };
+  try {
+    rhythmClean();
+    if (!logWas) await api("PUT", "/friction/setting", { on: true });
+    await api("PUT", "/alerts/digest", { at: "09:00" });
+    // Too little of your own times: nothing is suggested, and the page says how much there is.
+    await reopen();
+    await expect(() => b.eval("document.getElementById('rhythm-card').textContent.includes('Not enough of your own times yet.') && document.getElementById('rhythm-card').textContent.includes('you have 0')"), "too little data, with the count");
+    if (await pending("alerts.digest")) throw new Error("nothing is suggested without the times");
+    await shoot("alerts-rhythm-little");
+    // The friction log off: nothing is suggested, and the page says why.
+    await api("PUT", "/friction/setting", { on: false });
+    await reopen();
+    await expect(() => b.eval("document.getElementById('rhythm-card').textContent.includes('Suggestions from your own times are off.')"), "the log is off, said");
+    await shoot("alerts-rhythm-off");
+    await api("PUT", "/friction/setting", { on: true });
+    yamlBefore = readFileSync(yamlFile, "utf8");
+    // Your own times: 12 days of first decisions at about 08:10, 25 days of work from 08:00 to 21:00, Slack's alerts at 23:00.
+    rhythmSeed();
+    await api("PUT", "/alerts/channels/slack", { secret: { type: "slack", url: "https://hooks.slack.com/services/T0/B0/walkrhythm" }, kinds: ["run_failed"] });
+    await reopen();
+    await expect(() => b.eval("document.getElementById('rhythm-card').textContent.includes('Move the digest to 08:00') && document.getElementById('rhythm-card').textContent.includes('Quiet hours for Slack: 21:30 to 08:00 every night')"), "both offers, in words");
+    await expect(() => b.eval("document.getElementById('rhythm-card').textContent.includes('critical alert')"), "the card says critical alerts are never delayed");
+    const digest = await pending("alerts.digest");
+    const quiet = await pending("alerts.quiet.slack");
+    if (!digest || !quiet) throw new Error("both offers exist");
+    if ((await settings()).digest_at !== "09:00") throw new Error("nothing is written without a click");
+    await b.eval("document.getElementById('rhythm-card').scrollIntoView()");
+    await shoot("alerts-rhythm");
+    // Keep as is on the digest time: nothing written, not offered again.
+    await go(`#/inbox/${digest.id}`);
+    await expect(() => b.eval("document.body.textContent.includes('Move the digest to 08:00') && document.body.textContent.includes('never anything a run')"), "the offer and its evidence");
+    await shoot("inbox-suggestion-rhythm");
+    await b.click('[data-q="keep"]');
+    await expect(() => toastHas("Kept as is. Hangar will not suggest 08:00 again"), "kept as is");
+    if ((await settings()).digest_at !== "09:00") throw new Error("Keep as is writes nothing");
+    await reopen();
+    if (await pending("alerts.digest")) throw new Error("a kept-as-is offer comes back");
+    // Quiet hours for Slack: the exact line, written on Change, critical alerts let through, Undo exact.
+    await go(`#/inbox/${quiet.id}`);
+    await b.click('[data-q="change"]');
+    await b.until("document.querySelector('.dialog')?.textContent.includes('slack_quiet')", 8000);
+    await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('A critical alert is sent at once')"), "the dialog says critical alerts are unaffected");
+    await shoot("inbox-suggestion-rhythm-confirm");
+    await b.click('.dialog [data-act="yes"]');
+    await expect(() => toastHas("Quiet hours for Slack: 21:30 to 08:00 every night"), "written");
+    const slack = (await settings()).channels.find((c) => c.channel === "slack").quiet;
+    if (slack.start !== "21:30" || slack.end !== "08:00" || slack.days.length !== 7 || slack.critical_through !== true) throw new Error(`the window written: ${JSON.stringify(slack)}`);
+    await go(`#/inbox/${quiet.id}`);
+    await b.until("document.querySelector('[data-undo=\"1\"]')", 8000);
+    await shoot("inbox-suggestion-rhythm-applied");
+    await go("#/alerts");
+    await b.until(`document.querySelector('[data-undo="${quiet.id}"]')`, 8000);
+    await expect(() => b.eval("document.getElementById('history-card')?.textContent.includes('Quiet hours: slack')"), "its History row");
+    await shoot("alerts-rhythm-applied");
+    await b.click(`[data-undo="${quiet.id}"]`);
+    await expect(() => toastHas("Undone: Slack has quiet hours off again"), "undone");
+    if ((await settings()).channels.find((c) => c.channel === "slack").quiet.days.length !== 0) throw new Error("undo puts the window back to off");
+    // Three digest times turned down in a row: Stop suggesting, written to hangar.yaml and put back by Undo.
+    const db = rhythmDb();
+    const add = db.prepare("INSERT INTO suggestions (id, automation_id, facet, from_value, to_value, runs, days, status, created_at, decided_at) VALUES (?, 'home:alerts', 'alerts.digest', '09:00', ?, 10, 12, 'dismissed', ?, ?)");
+    ["06:00", "07:00", "07:30"].forEach((to, i) => add.run(`walk-rhythm-${i}`, to, localIso(5 - i, 12, 0), localIso(5 - i, 12, 5)));
+    db.close();
+    await reopen();
+    await b.until("document.querySelector('[data-skipstop]')", 8000);
+    await expect(() => b.eval("document.getElementById('rhythm-card').textContent.includes('You turned down the last three digest times.')"), "Stop suggesting is offered");
+    await shoot("alerts-rhythm-stop");
+    const offer = (await api("GET", "/skip-offers?element=home:alerts"))[0];
+    await b.click(`[data-skipstop="${offer.id}"]`);
+    await b.until("document.querySelector('.dialog')?.textContent.includes('hangar.yaml')", 8000);
+    await b.click('.dialog [data-act="yes"]');
+    await expect(() => toastHas("Stopped digest time suggestions"), "stopped");
+    if (!readFileSync(yamlFile, "utf8").includes("alerts.digest")) throw new Error("analyse: skip is in hangar.yaml");
+    await b.until(`document.querySelector('[data-skipundo="${offer.id}"]')`, 8000);
+    await b.click(`[data-skipundo="${offer.id}"]`);
+    await expect(() => toastHas("Undone"), "the stop undone");
+    if (readFileSync(yamlFile, "utf8") !== yamlBefore) throw new Error("undo puts hangar.yaml back exactly");
+  } finally {
+    rhythmClean();
+    await api("PUT", "/alerts/digest", { at: before.digest_at || null }).catch(() => {});
+    if (!before.channels.find((c) => c.channel === "slack").configured) await api("DELETE", "/alerts/channels/slack").catch(() => {});
+    await api("PUT", "/friction/setting", { on: logWas }).catch(() => {});
+  }
 });
 
 // Alerts (#26): the history the demo raised, and a channel set up, tested,

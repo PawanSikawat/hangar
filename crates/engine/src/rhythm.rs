@@ -335,6 +335,10 @@ impl<S: crate::Scope> Engine<S> {
 
     /// The page's view of this: on or off, skipped, and how much evidence there is.
     pub async fn rhythm_status(&self) -> Result<Status> {
+        // Read like the Learning card's skip offers: looking at the page is when an offer the times now show is made.
+        if let Err(e) = self.suggest_rhythm().await {
+            tracing::warn!("could not judge the notification timing: {e}");
+        }
         let log_on = self.friction_on();
         let skipped = [core::DIGEST_FACET, core::QUIET_FACET].into_iter().filter(|f| self.skipped(HOME, f)).collect();
         let have = if log_on {

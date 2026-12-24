@@ -517,7 +517,7 @@ fn suggestion(setting: Setting, name: &str, basis: usize, days: u32, from: &str,
             choice(
                 "change",
                 "Change",
-                format!("Moves the digest from {from} to {to}. A critical alert is never held for it. Undo puts {from} back."),
+                format!("{name}: moves the digest from {from} to {to}. A critical alert is never held for it. Undo puts {from} back."),
             ),
             format!("on {basis} of {} you first decided something within two hours of {to}", plural(days as usize, "day", "days")),
         ),

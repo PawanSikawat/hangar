@@ -43,6 +43,10 @@ Everywhere: `⌘K` go to anything, `c` capture an action item, `j` / `k` move, `
 
 A run's **closure** follows from its items: it stays `open` while a required item is unresolved, becomes `closed_with_open_items` when only recommended items remain, and is `closed` otherwise. Failed and blocked runs get a required "investigate" item, so they never silently disappear.
 
+## The digest time and quiet hours from your own times
+
+Once you have used Hangar for a couple of weeks, the Alerts page may suggest moving the digest to where you first decide things on most days ("on 14 of 18 days you first decided something between 08:00 and 10:00"), and quiet hours for a channel (or this Mac) in the hours you never act in while notifications arrive. It shows the exact line, writes it only when you click Change, and Undo puts back exactly what was there. A critical alert is never delayed by it. Only your own times count, from the friction log on this computer: with the log off, or with too little of your own times, nothing is suggested, and the page says why. Keep as is is remembered, and after three turned down in a row Hangar offers to stop suggesting it.
+
 ## A schedule from your own starts
 
 When you start an automation with the Run button at about the same time on most days (within an hour, on at least 5 days in 3 weeks, and on each weekday of the schedule in at least 2 of the weeks), its Learning card and the Inbox offer to run it on a schedule. Only starts you make in the app count: `hangar run`, re-runs, retries, evals and scheduled or event runs never do. The offer shows the exact line it adds to `automation.yaml` (`trigger: { type: schedule, cron: "0 9 * * 1-5", catch_up: skip }`), in words ("weekdays at 09:00"), with about how many runs a month it makes and what that would cost from its recent runs, and the monthly budget that applies (or that none does). A schedule starts runs without you, so nothing is written until you click Change; Undo puts the old line back exactly. Keep as is keeps it quiet for 60 days, and after three turned down, Stop suggesting schedules adds `analyse: { skip: [trigger.routine] }` for that automation.

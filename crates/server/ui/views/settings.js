@@ -152,6 +152,8 @@ const FAMILY = {
   "automation.findings": "A rule for findings you drop",
   "trigger.schedule": "A slower schedule",
   "trigger.routine": "A schedule for what you start by hand",
+  "alerts.digest": "A digest time from your decisions",
+  "alerts.quiet": "Quiet hours from your own times",
   "lifecycle.stale_after_days": "A later reminder",
   "executor.model": "A cheaper model",
   "action.contract": "Tighter contracts",

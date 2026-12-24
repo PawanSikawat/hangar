@@ -10,6 +10,7 @@ const ui = resolve(import.meta.dirname, "../crates/server/ui");
 const dir = mkdtempSync(join(tmpdir(), "hangar-routine-words-"));
 copyFileSync(join(ui, "suggest.js"), join(dir, "suggest.js"));
 copyFileSync(join(ui, "components.js"), join(dir, "components.js"));
+copyFileSync(join(ui, "rhythm.js"), join(dir, "rhythm.js"));
 writeFileSync(join(dir, "api.js"), "export const post = async () => ({});\n");
 writeFileSync(join(dir, "page.js"), "export const dialog = async () => null, toast = () => {};\n");
 writeFileSync(join(dir, "question.js"), "export const questionOf = () => '';\n");
