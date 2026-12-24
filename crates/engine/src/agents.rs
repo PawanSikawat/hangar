@@ -1476,6 +1476,16 @@ impl<S: crate::Scope> Engine<S> {
             ("blocked", Some(format!("failed its safety check: {}", v.reason())))
         } else if needs && current.is_none() {
             ("unverified", Some(format!("{} has not passed a safety check for this version", agent.name())))
+        } else if needs && reg.settings.reads == hangar_core::enums::Reads::Granted && current.is_some_and(|v| !reads_line_passed(v)) {
+            // `reads: granted` (#69) runs only a tool shown to refuse a file no grant names.
+            let why = current.map(reads_line_detail).unwrap_or_default();
+            (
+                "blocked",
+                Some(format!(
+                    "{} has not been shown to refuse a file no grant names, which this home's `reads: granted` needs: {why}",
+                    agent.name()
+                )),
+            )
         } else {
             ("ready", None)
         };

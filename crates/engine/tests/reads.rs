@@ -255,6 +255,9 @@ async fn a_tool_that_has_not_shown_it_refuses_an_ungranted_file_is_blocked_on_gr
         if let Some(c) = reads {
             assert!(c.status == CheckStatus::Fail && c.detail.contains("has not run on this version"), "{c:?}");
         }
+        // The AI tools page says the same: blocked on granted, ready on open.
+        let status = e.agent_statuses(false).await.into_iter().find(|s| s.id == Agent::Claude).expect("claude");
+        assert_eq!(status.status == "blocked", blocked, "{:?}", (status.status, status.problem));
         // Once the line passed for this version, the home may run it.
         let mut v = e.agent_verification(Agent::Claude).await.expect("verified");
         v.checks.push(CheckResult {
@@ -267,6 +270,7 @@ async fn a_tool_that_has_not_shown_it_refuses_an_ungranted_file_is_blocked_on_gr
         });
         e.save_agent_verification(&v).await.expect("saved");
         assert!(e.agent_ready(Agent::Claude).await.iter().all(|c| c.id != "agent:reads"));
+        assert_eq!(e.agent_statuses(false).await.into_iter().find(|s| s.id == Agent::Claude).expect("claude").status, "ready");
         let report = e.reads_report().await.expect("report");
         assert!(report.tools.iter().any(|t| t.id == "claude" && t.verified), "{:?}", report.tools);
     }
