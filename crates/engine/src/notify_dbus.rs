@@ -47,6 +47,16 @@ fn session_address(var: impl Fn(&str) -> Option<String>, exists: impl Fn(&str) -
     exists(&path).then(|| format!("unix:path={path}"))
 }
 
+/// Why there is no session bus to notify through. WSL has no desktop session (and so no session bus) of its own:
+/// the reason is said in those words there (#81).
+fn no_bus_why(wsl: hangar_core::wsl::Wsl) -> String {
+    if wsl.is_wsl() {
+        "WSL has no desktop session bus, so desktop notifications are unavailable here: alerts reach your chats only".into()
+    } else {
+        "no session bus (no desktop session): alerts reach your chats only".into()
+    }
+}
+
 /// Why a notification did not go out.
 #[derive(Debug, PartialEq, Eq)]
 enum SendError {
@@ -60,7 +70,7 @@ enum SendError {
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoBus => f.write_str("no session bus (no desktop session): alerts reach your chats only"),
+            Self::NoBus => f.write_str(&no_bus_why(hangar_core::wsl::detect())),
             Self::TimedOut => f.write_str("the notification service did not answer in time"),
             Self::Failed(e) => write!(f, "no notification service answered: {e}"),
             Self::Recent(why) => f.write_str(why),
@@ -977,6 +987,20 @@ mod tests {
         assert_eq!(session_address(env(&[]), yes), None);
         assert_eq!(session_address(env(&[("XDG_RUNTIME_DIR", "run")]), yes), None);
         assert_eq!(session_address(env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]), no), None);
+    }
+
+    /// #81: on WSL the reason says so; anywhere else it is the words it always was.
+    #[test]
+    fn the_missing_bus_is_explained_on_wsl_and_unchanged_elsewhere() {
+        use hangar_core::wsl::Wsl;
+        for wsl in [Wsl::V1, Wsl::V2] {
+            let why = no_bus_why(wsl);
+            assert!(why.contains("WSL has no desktop session bus") && why.contains("alerts reach your chats"), "{why}");
+        }
+        assert_eq!(no_bus_why(Wsl::No), "no session bus (no desktop session): alerts reach your chats only");
+        // The reason Health shows is this one, with a chat channel suggested.
+        let row = crate::health::desktop_check(&crate::notify::DesktopStatus::Unavailable(no_bus_why(Wsl::V2))).expect("a row");
+        assert!(row.detail.contains("WSL") && row.remedy.expect("remedy").contains("Slack, Telegram"));
     }
 
     #[test]

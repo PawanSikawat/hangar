@@ -634,5 +634,7 @@ mod tests {
         assert_eq!(["slack", "teams", "telegram", "webhook"].map(target_name), ["Slack", "Teams", "Telegram", "Webhook"]);
         assert_eq!(target_name("other"), "other");
         assert!(["This Mac", "This computer"].contains(&target_name("macos").as_str()));
+        // #81: WSL is Linux here, so the desktop target is "This computer" there; only macOS says "This Mac".
+        assert_eq!(target_name("macos"), if cfg!(target_os = "macos") { "This Mac" } else { "This computer" });
     }
 }
