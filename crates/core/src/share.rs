@@ -346,6 +346,25 @@ fn negations(text: &str) -> BTreeSet<String> {
     words(text).into_iter().filter(|w| NEGATIONS.contains(&w.as_str())).collect()
 }
 
+/// The words a turning word is turned on: in "no emoji, sign off" it is `emoji`, not `sign`. A rule and a line that hold a
+/// word the one turns and the other does not say opposite things, whatever else they share.
+fn negated(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut open = false;
+    for w in words(text) {
+        if w == "always" {
+            continue;
+        }
+        if NEGATIONS.contains(&w.as_str()) {
+            open = true;
+        } else if open && w.chars().count() > 1 && !STOP.contains(&w.as_str()) {
+            out.insert(stem(&w));
+            open = false;
+        }
+    }
+    out
+}
+
 /// What two rules of the same meaning share however they are worded: their content stems, sorted. A rule held back (turned
 /// down, applied, stale) holds back every rule with these words.
 pub fn key(rule: &str) -> String {
@@ -516,6 +535,7 @@ pub fn closest(rule: &str, shared: &[Shared]) -> Option<Close> {
     let norm = normalise(rule);
     let mine = content(rule);
     let mine_neg = negations(rule);
+    let mine_turned = negated(rule);
     let mut best: Option<(f64, Close)> = None;
     for g in shared {
         if rules_of(&g.text).iter().any(|r| normalise(r) == norm) {
@@ -534,7 +554,9 @@ pub fn closest(rule: &str, shared: &[Shared]) -> Option<Close> {
         // A line that says the opposite (the same words, turned round) makes it no match at all.
         let contradicts = lines_of(&g.text).iter().any(|l| {
             let theirs = content(l);
-            jaccard(&mine, &theirs) >= CLOSE_JACCARD && mine.intersection(&theirs).count() >= 2 && negations(l) != mine_neg
+            let shared = mine.intersection(&theirs).count();
+            let turned = negated(l).symmetric_difference(&mine_turned).any(|w| mine.contains(w) && theirs.contains(w));
+            shared >= 2 && ((jaccard(&mine, &theirs) >= CLOSE_JACCARD && negations(l) != mine_neg) || turned)
         });
         let neg_stems: BTreeSet<String> = NEGATIONS.iter().map(|w| stem(w)).collect();
         let topic = mine.difference(&neg_stems).count().max(1);

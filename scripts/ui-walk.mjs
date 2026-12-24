@@ -1640,7 +1640,7 @@ await step("share-offer", async () => {
     await b.click('.dialog input[name="share-tone-b"]');
     await b.click('.dialog [data-act="share"]');
     await b.until(dialogHas("previewed as"), 15000);
-    await expect(() => sharePicked(`d.textContent.includes('guidelines/${SHARE_ID}.md') && d.textContent.includes('automations/tone-a/automation.yaml') && d.textContent.includes('automations/tone-b/automation.yaml') && d.querySelectorAll('.diff').length >= 3`), "every file is named, with its diff");
+    await expect(() => sharePicked(`d.textContent.includes('guidelines/${SHARE_ID}.md') && d.textContent.includes('automations/tone-a/automation.yaml') && d.textContent.includes('automations/tone-b/automation.yaml') && d.querySelectorAll('.diff').length >= 3`), `every file is named, with its diff (${await b.eval("(() => { const d = document.querySelector('.dialog'); return [...d.querySelectorAll('tbody tr')].map((r) => r.textContent.slice(0, 80)).join(' | ') + ' diffs=' + d.querySelectorAll('.diff').length; })()")})`);
     if (existsSync(join(home, `guidelines/${SHARE_ID}.md`))) throw new Error("the preview wrote the guideline");
     await b.eval("(() => { const d = document.querySelector('.dialog .db'); if (d) d.scrollTop = 0; return true; })()");
     await shoot("share-preview");
@@ -1712,7 +1712,7 @@ await step("share-merge", async () => {
     const seeds = { a: read("automations/tone-a/automation.yaml"), la: read("automations/tone-a/guidelines/learned.md"), lb: read("automations/tone-b/guidelines/learned.md") };
     await go("#/automations/tone-a");
     await b.until("document.getElementById('share-learn')", 8000);
-    await expect(() => b.eval("document.getElementById('share-learn').textContent.includes('Share one rule across 2 automations?') && !!document.querySelector('.detail #share-learn [data-q=\"change\"]')"), "the same suggestion on the automation, with Change…");
+    await expect(() => b.eval("document.getElementById('share-learn')?.textContent.includes('Share one rule: “Keep replies short') && !!document.querySelector('.detail #share-learn [data-q=\"change\"]')"), "the same suggestion on the automation, with Change…");
     await shoot("share-merge-auto");
     await go(`#/inbox/${x.id}`);
     await expect(() => b.eval(`document.body.textContent.includes('Share one rule: “Keep replies short, with no emoj') && document.body.textContent.includes(${JSON.stringify(SHARE_RULE)}) && !!document.querySelector('.detail [data-q="change"]') && !!document.querySelector('.detail a[href="#/automations/tone-a"]')`), "the title starts with the rule, the card says what repeats and links each automation");

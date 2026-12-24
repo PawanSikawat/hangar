@@ -268,3 +268,17 @@ fn a_turning_word_in_what_a_job_says_is_no_part_of_what_it_is_about() {
     assert!(general("Never use emoji.", &j).is_ok());
     assert!(general("Keep replies short and clear.", &job(&["Writes release notes"])).is_ok());
 }
+
+#[test]
+fn a_guideline_that_forbids_what_the_rule_asks_for_is_not_close_even_when_the_description_matches() {
+    let voice = shared(
+        "public-voice",
+        "How anything written in my name reads: plain, specific, no hedging, replies and messages.",
+        "- Lead with the point.\n- No sign-offs, no AI disclaimers.\n",
+    );
+    let rule = "Keep replies short, with no emoji, and sign off with the owner's first name.";
+    assert_eq!(closest(rule, std::slice::from_ref(&voice)), None, "it says no sign-offs, the rule asks for one");
+    // The same words about something it does not forbid stay close.
+    let ok = shared("public-voice", "How anything written in my name reads: plain, specific, replies and messages.", "- Lead with the point.\n- No AI disclaimers.\n");
+    assert_eq!(closest(rule, &[ok]).map(|c| c.kind), Some(CloseKind::Close));
+}
