@@ -179,6 +179,26 @@ pub async fn set_digest(State(e): State<Engine>, Json(b): Json<DigestBody>) -> A
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RecapBody {
+    /// `monday` ... `sunday`; null switches the recap off.
+    day: Option<String>,
+    /// `macos` or a channel that is set up; null: the card on Today only.
+    channel: Option<String>,
+}
+
+/// The weekly recap (#79): what Today's card shows, and the settings it is made from.
+pub async fn recap(State(e): State<Engine>) -> ApiResult<hangar_engine::recap::RecapView> {
+    Ok(Json(e.recap_view().await?))
+}
+
+/// Pick the recap's day and where it is also sent (#79). Off until a day is picked; the first message is on the next such day.
+pub async fn set_recap(State(e): State<Engine>, Json(b): Json<RecapBody>) -> ApiResult<hangar_engine::recap::RecapView> {
+    e.set_recap(b.day, b.channel).await?;
+    Ok(Json(e.recap_view().await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnoozeBody {
     /// `draft`, `need` or `suggestion`.
     kind: String,

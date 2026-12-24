@@ -505,6 +505,18 @@ impl Secret {
         self.build(&a, back_text(counts, waiting, base), Heading::Back, Some(counts), base, at)
     }
 
+    /// The weekly recap (#79): four counts, one fixed sentence and a link (`recap::text`), and for a webhook the counts.
+    pub fn recap_request(&self, c: &crate::recap::Counts, change_waits: bool, base: &str, at: &str) -> (String, String) {
+        let text = crate::recap::text(c, change_waits, base);
+        if let Secret::Webhook { url } = self {
+            let link = format!("{}/#/{}", base.trim_end_matches('/'), crate::recap::LINK);
+            let body = serde_json::json!({ "kind": "recap", "severity": "info", "text": text, "counts": c, "link": link, "at": at });
+            return (url.clone(), body.to_string());
+        }
+        let a = Alert::new(Kind::System, Rules::low()).at(crate::recap::LINK);
+        self.build(&a, text, Heading::Recap, None, base, at)
+    }
+
     fn build(&self, a: &Alert, text: String, heading: Heading, counts: Option<&[DigestCount]>, base: &str, at: &str) -> (String, String) {
         match self {
             Secret::Slack { url } => (url.clone(), serde_json::json!({ "text": slack_escape(&text) }).to_string()),
@@ -570,6 +582,7 @@ fn teams_card(a: &Alert, heading: Heading, text: &str) -> serde_json::Value {
         Heading::Summary => ("Daily summary", true),
         Heading::Quiet => ("Held during quiet hours", true),
         Heading::Back => ("Welcome back", true),
+        Heading::Recap => ("Weekly recap", true),
     };
     let heading = title;
     let color = match urgency(a, Utc::now()).severity() {
@@ -606,6 +619,8 @@ enum Heading {
     Quiet,
     /// The owner is back from being away (#71).
     Back,
+    /// The weekly recap (#79).
+    Recap,
 }
 
 /// When a channel (or this Mac) gets alerts (#31): each at once, or the
@@ -915,6 +930,9 @@ pub struct Settings {
     /// alerts, and each daily channel keeps its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest_at: Option<String>,
+    /// The weekly recap (#79): off until the owner picks a day, and sent only where they pick.
+    #[serde(default, skip_serializing_if = "crate::recap::Settings::is_off")]
+    pub recap: crate::recap::Settings,
 }
 
 /// The digest's time when the owner set none.

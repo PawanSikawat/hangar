@@ -185,6 +185,8 @@ pub fn routes() -> Router<Engine> {
         .route("/alerts/macos/decide", put(alerts::set_desktop_decide))
         .route("/alerts/quiet/{target}", put(alerts::set_quiet))
         .route("/alerts/digest", put(alerts::set_digest))
+        .route("/recap", get(alerts::recap))
+        .route("/alerts/recap", put(alerts::set_recap))
         .route("/alerts/rhythm", get(alerts::rhythm))
         .route("/alerts/history", get(alerts::history))
         .route("/snoozes", get(alerts::snoozed).post(alerts::snooze))

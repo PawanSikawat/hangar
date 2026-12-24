@@ -52,6 +52,7 @@ pub mod outside;
 pub mod paths;
 pub mod profile;
 pub mod question;
+pub mod recap;
 pub mod reference;
 pub mod registry;
 pub mod remote;

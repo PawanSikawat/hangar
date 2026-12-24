@@ -622,7 +622,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Record a send's outcome on its channel: last sent, or failing since
     /// (told once per failing spell, on this Mac only).
-    async fn note_channel(&self, channel: ChannelKind, code: u16) {
+    pub(crate) async fn note_channel(&self, channel: ChannelKind, code: u16) {
         let ok = (200..300).contains(&code);
         let mut st = self.inner.store.channel_status(channel).await.unwrap_or_default();
         st.last_code = Some(u32::from(code));
@@ -649,7 +649,7 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     /// Send `req` with retries, as an alert is: the HTTP status, or 0.
-    async fn send_retrying(&self, req: SendRequest) -> u16 {
+    pub(crate) async fn send_retrying(&self, req: SendRequest) -> u16 {
         let mut code = 0u16;
         for attempt in 1..=ATTEMPTS {
             code = self.inner.alert_sender.send(req.clone()).await.unwrap_or(0);
@@ -1066,6 +1066,7 @@ impl Engine {
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move {
                 done.0.send_digests_at(done.0.clock().local()).await;
+                done.0.send_recap_at(done.0.clock().local()).await;
                 done.0.return_snoozes(done.0.now()).await;
                 drop(done);
             });
@@ -1099,6 +1100,8 @@ impl<S: crate::Scope> Engine<S> {
         let _ = self.inner.store.reset_digesting().await;
         // A "you are back" message a stopped process was sending may or may not have gone: it is sent again (#71).
         let _ = self.inner.store.reset_away_back().await;
+        // A recap a stopped process was sending may or may not have gone: it is tried again.
+        self.reset_recaps().await;
     }
 
     /// [`Self::prepare_alerts`], then send what is waiting: the whole of a start, for a caller that has no scheduler

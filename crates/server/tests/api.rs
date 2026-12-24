@@ -2695,6 +2695,38 @@ async fn today_is_per_session_and_moves_forward_only_when_the_page_says_it_looke
 }
 
 #[tokio::test]
+async fn the_weekly_recap_is_off_until_a_day_is_picked_and_checked_when_it_is() {
+    let a = app();
+    // Off: the card has nothing, and says so.
+    let v = a.get("/api/recap").await;
+    assert_eq!((v["on"].clone(), v["this_week"].clone(), v["next"].clone()), (json!(false), json!(null), json!(null)));
+    // A channel with no day, a day that is none, a channel that is not set up: refused, nothing written.
+    assert_eq!(
+        a.send("PUT", "/api/alerts/recap", Some(json!({ "day": null, "channel": "macos" }))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        a.send("PUT", "/api/alerts/recap", Some(json!({ "day": "someday", "channel": null }))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(a.send("PUT", "/api/alerts/recap", Some(json!({ "day": "monday", "channel": "slack" }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.send("PUT", "/api/alerts/recap", Some(json!({ "day": "monday", "other": 1 }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(a.get("/api/recap").await["on"], json!(false));
+    // A day, and this Mac.
+    let (s, v) = a.send("PUT", "/api/alerts/recap", Some(json!({ "day": "friday", "channel": "macos" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["on"].clone(), v["day"].clone(), v["channel"].clone(), v["first_week"].clone()),
+        (json!(true), json!("friday"), json!("macos"), json!(true))
+    );
+    assert!(v["this_week"]["figures"]["runs"].is_number() && v["last_week"].is_null(), "{v}");
+    assert!(v["next_send"].as_str().is_some_and(|t| t.ends_with("09:00")), "{v}");
+    // Off again.
+    let (s, v) = a.send("PUT", "/api/alerts/recap", Some(json!({ "day": null, "channel": null }))).await;
+    assert_eq!((s, v["on"].clone()), (StatusCode::OK, json!(false)));
+}
+
+#[tokio::test]
 async fn quiet_hours_the_digest_and_snoozes_are_set_and_listed_through_the_api() {
     let a = app();
     // Quiet hours (#50): this Mac, checked; a channel that is not set up is not found.

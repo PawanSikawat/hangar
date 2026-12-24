@@ -79,6 +79,7 @@ pub mod profile;
 pub mod prompt;
 pub mod question;
 pub mod quiet;
+pub mod recap;
 pub mod remote;
 pub mod resolve;
 pub mod rhythm;
@@ -105,6 +106,8 @@ pub mod workspace;
 mod away_tests;
 #[cfg(test)]
 mod quiet_tests;
+#[cfg(test)]
+mod recap_tests;
 #[cfg(test)]
 mod rhythm_tests;
 

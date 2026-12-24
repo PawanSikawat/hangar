@@ -180,7 +180,7 @@ struct Evidence {
 impl<S: crate::Scope> Engine<S> {
     /// When the friction log was last turned on from the app or the API, if it was turned off and on: what was written
     /// before is not read (the owner's call: evidence starts from the moment the log was turned back on).
-    async fn log_on_since(&self) -> Option<DateTime<Utc>> {
+    pub(crate) async fn log_on_since(&self) -> Option<DateTime<Utc>> {
         let filter = hangar_store::AuditFilter { action_prefix: Some("settings.friction_log".into()), ..Default::default() };
         let latest = self.inner.store.list_audit(filter).await.ok()?.into_iter().next()?;
         // The time on Hangar's own clock when the entry has it (the friction log's times are on that clock), else the entry's.
