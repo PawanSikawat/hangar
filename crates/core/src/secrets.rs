@@ -145,6 +145,8 @@ pub const WINDOWS_SECRET_PATHS: &[&str] = &[
     "AppData/Local/Opera Software",
     "AppData/Roaming/Opera Software",
     "AppData/Local/Arc",
+    "AppData/Local/Google/Chrome Beta/User Data",
+    "AppData/Local/Google/Chrome SxS/User Data",
     // Windows credential stores and the keys that unlock them
     "AppData/Roaming/Microsoft/Credentials",
     "AppData/Local/Microsoft/Credentials",
@@ -152,6 +154,15 @@ pub const WINDOWS_SECRET_PATHS: &[&str] = &[
     "AppData/Roaming/Microsoft/Vault",
     "AppData/Local/Microsoft/Vault",
     "AppData/Roaming/Microsoft/SystemCertificates",
+    "AppData/Roaming/Microsoft/Crypto",
+    // developer tools' logins and shell history
+    "AppData/Roaming/GitHub CLI",
+    "AppData/Roaming/gcloud",
+    "AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine",
+    // the registry hive of the user's own settings
+    "NTUSER.DAT",
+    // Store apps keep their data and tokens here: a run has no business in it
+    "AppData/Local/Packages",
     // password managers, chat and editor apps
     "AppData/Local/1Password",
     "AppData/Roaming/1Password",
@@ -164,13 +175,29 @@ pub const WINDOWS_SECRET_PATHS: &[&str] = &[
     "AppData/Roaming/Microsoft/Teams",
     "AppData/Roaming/Claude",
     "AppData/Roaming/Code",
+    "AppData/Roaming/Code - Insiders",
+    "AppData/Roaming/VSCodium",
     "AppData/Roaming/Cursor",
+    "AppData/Roaming/Windsurf",
+    "AppData/Roaming/JetBrains",
+    "AppData/Local/JetBrains",
 ];
 
 /// Every secret path inside one Windows user profile `user_dir` (#81): the same dotfile credentials a Linux or
 /// macOS home has (`.ssh`, `.aws`, `.npmrc`, …; not the macOS `Library` ones) and [`WINDOWS_SECRET_PATHS`].
 pub fn windows_profile_secrets(user_dir: &Path) -> Vec<PathBuf> {
     SECRET_PATHS.iter().filter(|p| !p.starts_with("Library/")).chain(WINDOWS_SECRET_PATHS).map(|p| user_dir.join(p)).collect()
+}
+
+/// Every path `capabilities.secrets` may name: [`secret_paths`] and, on WSL, `windows` (the Windows profiles' secrets,
+/// [`crate::windrives::Scan::paths`]), so the lift that works for a denial of one of them is not refused as "not a
+/// secret path" (#81).
+pub fn liftable_paths(home_dir: &Path, env: &[(String, String)], extra: &[String], windows: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = secret_paths(home_dir, env, extra);
+    out.extend_from_slice(windows);
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Variables that point a tool at its credentials somewhere else: the place
@@ -466,7 +493,34 @@ mod tests {
             assert!(paths.contains(&Path::new("/mnt/c/Users/sam").join(p)), "missing {p}");
         }
         assert!(!paths.iter().any(|p| p.to_string_lossy().contains("/Library/")), "macOS folders do not exist there");
-        assert!(WINDOWS_SECRET_PATHS.iter().all(|p| p.starts_with("AppData/") && !p.ends_with('/')));
+        for p in [
+            "AppData/Roaming/GitHub CLI",
+            "AppData/Roaming/gcloud",
+            "AppData/Roaming/Microsoft/Crypto",
+            "AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine",
+            "AppData/Local/Google/Chrome Beta/User Data",
+            "AppData/Local/Google/Chrome SxS/User Data",
+            "AppData/Roaming/Code - Insiders",
+            "AppData/Roaming/VSCodium",
+            "AppData/Roaming/Windsurf",
+            "AppData/Roaming/JetBrains",
+            "AppData/Local/Packages",
+            "NTUSER.DAT",
+        ] {
+            assert!(WINDOWS_SECRET_PATHS.contains(&p), "missing {p}");
+        }
+        assert!(WINDOWS_SECRET_PATHS.iter().all(|p| (p.starts_with("AppData/") || *p == "NTUSER.DAT") && !p.ends_with('/')));
+    }
+
+    /// #81: what a run may be denied on a Windows drive is what `capabilities.secrets` may name.
+    #[test]
+    fn windows_denials_can_be_named_in_capabilities_secrets_and_nothing_else_changes() {
+        let h = Path::new("/h");
+        let win = vec![PathBuf::from("/mnt/c/Users/sam/.ssh"), PathBuf::from("/mnt/c/Users/sam/AppData/Local/Packages")];
+        let with = liftable_paths(h, &[], &[], &win);
+        assert!(win.iter().all(|p| with.contains(p)));
+        assert_eq!(liftable_paths(h, &[], &[], &[]), secret_paths(h, &[], &[]), "off WSL it is the old list");
+        assert!(with.windows(2).all(|w| w[0] < w[1]), "sorted, no repeats");
     }
 
     #[test]

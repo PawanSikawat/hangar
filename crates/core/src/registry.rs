@@ -292,10 +292,13 @@ impl Registry {
             if !a.spec.capabilities.secrets.is_empty() {
                 let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
                 let env: Vec<(String, String)> = crate::secrets::env_vars();
-                let known: Vec<std::path::PathBuf> = crate::secrets::secret_paths(&home_dir, &env, &self.settings.secret_paths_extra)
-                    .iter()
-                    .map(|p| crate::paths::real(p))
-                    .collect();
+                // On WSL a Windows profile's secret folders can be lifted too (#81).
+                let windows = crate::windrives::scan_real(crate::wsl::detect()).paths;
+                let known: Vec<std::path::PathBuf> =
+                    crate::secrets::liftable_paths(&home_dir, &env, &self.settings.secret_paths_extra, &windows)
+                        .iter()
+                        .map(|p| crate::paths::real(p))
+                        .collect();
                 for s in &a.spec.capabilities.secrets {
                     let p = crate::paths::real(&crate::paths::resolve(s, &home_dir));
                     if !known.contains(&p) {
