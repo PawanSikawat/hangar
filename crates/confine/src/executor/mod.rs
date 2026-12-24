@@ -192,20 +192,54 @@ pub(crate) async fn refuse_linked_out(req: &ExecRequest, tool: &str, cancel: &Ca
                 names,
             })
         }
-        HardLinks::Unchecked(dir) => Err(ExecError::LinkedOut {
-            message: format!(
-                "{tool} was not started: Hangar could not look through {} (more than {SCAN_LIMIT} entries, over {} seconds, or unreadable) for hard links to files outside it, which {tool} can write through in place. \
-                 Make everything in it readable to you (a folder a run locked needs `chmod -R u+rwx`) or narrow the folder grant.",
-                dir.display(),
-                SCAN_TIME.as_secs()
-            ),
-            names: vec![],
-        }),
+        HardLinks::Unchecked(dir, why) => Err(ExecError::LinkedOut { message: not_looked_through(tool, &dir, why), names: vec![] }),
     }
+}
+
+/// The refusal for a folder that could not be looked through: which limit was reached, and what to do.
+fn not_looked_through(tool: &str, dir: &std::path::Path, why: crate::links::Stop) -> String {
+    use crate::links::{NOT_LOOKED_THROUGH, SCAN_TIME, Stop};
+    let (reason, fix) = match why {
+        Stop::Entries(n) => (
+            format!("it holds more than {n} entries"),
+            "Give the automation a smaller writable folder, or clear out old content in it (old builds, caches, unpacked downloads).",
+        ),
+        Stop::Time => (
+            format!("looking took longer than {} seconds", SCAN_TIME.as_secs()),
+            "Give the automation a smaller writable folder, or clear out old content in it (old builds, caches, unpacked downloads).",
+        ),
+        Stop::Unreadable => (
+            "part of it is unreadable".to_string(),
+            "Make everything in it readable to you (a folder a run locked needs `chmod -R u+rwx`) or narrow the folder grant.",
+        ),
+    };
+    format!(
+        "{tool} was not started: Hangar {NOT_LOOKED_THROUGH} {} for hard links to files outside it, which {tool} can write through in place: {reason}. {fix}",
+        dir.display()
+    )
 }
 
 /// A final message as JSON (a fenced block is accepted), for tools that return
 /// their structured answer as text.
 pub(crate) fn parse_json(text: &str) -> Option<Value> {
     serde_json::from_str(hangar_core::result::strip_fence(text.trim())).ok().filter(Value::is_object)
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+    use crate::links::Stop;
+
+    #[test]
+    fn the_refusal_names_the_limit_that_was_reached_and_what_to_do() {
+        let dir = std::path::Path::new("/work/release-check");
+        let entries = not_looked_through("Claude Code", dir, Stop::Entries(5_000_000));
+        assert!(entries.contains("/work/release-check") && entries.contains("more than 5000000 entries"), "{entries}");
+        assert!(entries.contains("smaller writable folder") && entries.contains("clear out old content"), "{entries}");
+        let time = not_looked_through("Codex", dir, Stop::Time);
+        assert!(time.contains("longer than 30 seconds") && time.contains("smaller writable folder"), "{time}");
+        let unreadable = not_looked_through("Codex", dir, Stop::Unreadable);
+        assert!(unreadable.contains("unreadable") && unreadable.contains("chmod -R u+rwx"), "{unreadable}");
+        assert!(entries.contains(crate::links::NOT_LOOKED_THROUGH));
+    }
 }

@@ -18,12 +18,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::tree::{Dir, Kind};
 
-/// Entries looked through per folder.
-pub const SCAN_LIMIT: usize = 200_000;
+/// Entries looked through per folder. The time budget is the real bound (only what leads out is
+/// kept, so memory stays small); this stops a runaway tree.
+pub const SCAN_LIMIT: usize = 5_000_000;
 /// Time one folder's look may take.
 pub const SCAN_TIME: Duration = Duration::from_secs(30);
 
@@ -118,71 +121,111 @@ struct Names {
     at: Vec<NameAt>,
 }
 
+/// What the run's error says when a folder could not be looked through before it started: the
+/// engine finds such a failure by this phrase, in a message Hangar wrote itself.
+pub const NOT_LOOKED_THROUGH: &str = "could not look through";
+
+/// Why a look could not finish: it never means "clean".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// More than this many entries.
+    Entries(usize),
+    /// Longer than the time budget.
+    Time,
+    /// A folder or name that could not be read.
+    Unreadable,
+}
+
 /// Every name under `dir` that leads out of it, by relative path, never
 /// following a link. `None` when it could not look everywhere (more than
 /// `limit` entries, longer than `budget`, or a folder it could not read); a
 /// missing `dir` has none.
 pub fn escaping_links(dir: &Path, limit: usize, budget: Duration) -> Option<BTreeMap<PathBuf, Escape>> {
-    walk(dir, limit, budget, false).map(|(found, _)| found)
+    walk(dir, limit, budget, false).ok().map(|(found, _)| found)
 }
+
+/// What one thread of a walk met: the names that lead out, the folders it could not read, and
+/// the files with several names.
+#[derive(Default)]
+struct Met {
+    found: BTreeMap<PathBuf, Escape>,
+    unlooked: Vec<PathBuf>,
+    multi: HashMap<(u64, u64), Names>,
+}
+
+/// The folders still to read, and how many threads are reading one now.
+struct Todo {
+    folders: Vec<PathBuf>,
+    busy: usize,
+}
+
+/// Threads that read folders at once: a large tree is mostly waiting for the disk.
+const WALKERS: usize = 8;
 
 /// [`escaping_links`], and with `lenient` a folder or name below `dir` that cannot be read
 /// (made unreadable, a path too long to follow) is skipped and returned instead of ending the look
 /// with `None`: the second value lists them (relative paths). `dir` itself must be readable.
-fn walk(dir: &Path, limit: usize, budget: Duration, lenient: bool) -> Option<(BTreeMap<PathBuf, Escape>, Vec<PathBuf>)> {
-    let mut found = BTreeMap::new();
-    let mut unlooked = Vec::new();
-    let Ok(root) = std::fs::canonicalize(dir) else { return Some((found, unlooked)) };
+/// Several threads read folders at once; the first one to give up stops the others.
+fn walk(dir: &Path, limit: usize, budget: Duration, lenient: bool) -> Result<(BTreeMap<PathBuf, Escape>, Vec<PathBuf>), Stop> {
+    let Ok(root) = std::fs::canonicalize(dir) else { return Ok((BTreeMap::new(), Vec::new())) };
     let deadline = Instant::now() + budget;
-    let mut seen = 0usize;
+    let seen = AtomicUsize::new(0);
+    let todo = Mutex::new(Todo { folders: vec![PathBuf::new()], busy: 0 });
+    let more = Condvar::new();
+    // Set with the reason by the first thread that gives up.
+    let stopped: Mutex<Option<Stop>> = Mutex::new(None);
+    let work = || -> Met {
+        let mut met = Met::default();
+        loop {
+            let rel = {
+                let mut t = todo.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if stopped.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+                        return met;
+                    }
+                    if let Some(rel) = t.folders.pop() {
+                        t.busy += 1;
+                        break rel;
+                    }
+                    if t.busy == 0 {
+                        return met;
+                    }
+                    t = more.wait(t).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let mut subfolders = Vec::new();
+            let result = look_in(&root, &rel, limit, deadline, lenient, &seen, &mut met, &mut subfolders);
+            let mut t = todo.lock().unwrap_or_else(PoisonError::into_inner);
+            t.busy -= 1;
+            t.folders.extend(subfolders);
+            if let Err(why) = result {
+                stopped.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(why);
+            }
+            more.notify_all();
+        }
+    };
+    let parts: Vec<Met> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..WALKERS).map(|_| s.spawn(work)).collect();
+        threads.into_iter().map(|t| t.join().unwrap_or_default()).collect()
+    });
+    if let Some(why) = *stopped.lock().unwrap_or_else(PoisonError::into_inner) {
+        return Err(why);
+    }
     // The regular files with more than one name, by file: how many names
     // were met inside, how many the file has, and where.
+    let mut found = BTreeMap::new();
+    let mut unlooked = Vec::new();
     let mut multi: HashMap<(u64, u64), Names> = HashMap::new();
-    let mut stack = vec![PathBuf::new()];
-    // A name that went away while the walk ran (another process tidying up)
-    // is skipped, not a reason to give up: only what cannot be read is.
-    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-    while let Some(rel) = stack.pop() {
-        let entries = match std::fs::read_dir(root.join(&rel)) {
-            Ok(entries) => entries,
-            Err(e) if gone(&e) && !rel.as_os_str().is_empty() => continue,
-            Err(_) if lenient && !rel.as_os_str().is_empty() => {
-                unlooked.push(rel);
-                continue;
-            }
-            Err(_) => return None,
-        };
-        for e in entries {
-            // A listing that breaks off: strict gives up, lenient says which folder.
-            let Ok(e) = e else {
-                lenient.then(|| unlooked.push(rel.clone()))?;
-                break;
-            };
-            seen += 1;
-            (seen <= limit && Instant::now() < deadline).then_some(())?;
-            let path = rel.join(e.file_name());
-            let meta = match std::fs::symlink_metadata(e.path()) {
-                Ok(meta) => meta,
-                Err(err) if gone(&err) => continue,
-                Err(_) if lenient => {
-                    unlooked.push(path);
-                    continue;
-                }
-                Err(_) => return None,
-            };
-            if meta.file_type().is_symlink() {
-                if let Some(to) = leads_out_of(&root, &e.path()) {
-                    found.insert(path, Escape::Symlink { to });
-                }
-            } else if meta.is_dir() {
-                stack.push(path);
-            } else if meta.is_file() && meta.nlink() > 1 {
-                let entry = multi.entry((meta.dev(), meta.ino())).or_insert(Names { inside: 0, links: meta.nlink(), at: Vec::new() });
-                entry.inside += 1;
-                entry.at.push((path, meta.len(), meta.modified().ok(), (meta.ctime(), meta.ctime_nsec())));
-            }
+    for part in parts {
+        found.extend(part.found);
+        unlooked.extend(part.unlooked);
+        for (id, names) in part.multi {
+            let entry = multi.entry(id).or_insert(Names { inside: 0, links: names.links, at: Vec::new() });
+            entry.inside += names.inside;
+            entry.at.extend(names.at);
         }
     }
+    unlooked.sort();
     for (id, names) in multi {
         if names.inside < names.links {
             for (path, len, modified, changed) in names.at {
@@ -190,7 +233,72 @@ fn walk(dir: &Path, limit: usize, budget: Duration, lenient: bool) -> Option<(BT
             }
         }
     }
-    Some((found, unlooked))
+    Ok((found, unlooked))
+}
+
+/// Read the folder `rel` of `root`: note what leads out in `met`, and list the folders in it in
+/// `subfolders`. An error says why the whole look must end.
+#[allow(clippy::too_many_arguments)]
+fn look_in(
+    root: &Path,
+    rel: &Path,
+    limit: usize,
+    deadline: Instant,
+    lenient: bool,
+    seen: &AtomicUsize,
+    met: &mut Met,
+    subfolders: &mut Vec<PathBuf>,
+) -> Result<(), Stop> {
+    // A name that went away while the walk ran (another process tidying up)
+    // is skipped, not a reason to give up: only what cannot be read is.
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let entries = match std::fs::read_dir(root.join(rel)) {
+        Ok(entries) => entries,
+        Err(e) if gone(&e) && !rel.as_os_str().is_empty() => return Ok(()),
+        Err(_) if lenient && !rel.as_os_str().is_empty() => {
+            met.unlooked.push(rel.to_path_buf());
+            return Ok(());
+        }
+        Err(_) => return Err(Stop::Unreadable),
+    };
+    for e in entries {
+        // A listing that breaks off: strict gives up, lenient says which folder.
+        let Ok(e) = e else {
+            if !lenient {
+                return Err(Stop::Unreadable);
+            }
+            met.unlooked.push(rel.to_path_buf());
+            break;
+        };
+        if seen.fetch_add(1, Ordering::Relaxed) >= limit {
+            return Err(Stop::Entries(limit));
+        }
+        if Instant::now() >= deadline {
+            return Err(Stop::Time);
+        }
+        let path = rel.join(e.file_name());
+        let meta = match std::fs::symlink_metadata(e.path()) {
+            Ok(meta) => meta,
+            Err(err) if gone(&err) => continue,
+            Err(_) if lenient => {
+                met.unlooked.push(path);
+                continue;
+            }
+            Err(_) => return Err(Stop::Unreadable),
+        };
+        if meta.file_type().is_symlink() {
+            if let Some(to) = leads_out_of(root, &e.path()) {
+                met.found.insert(path, Escape::Symlink { to });
+            }
+        } else if meta.is_dir() {
+            subfolders.push(path);
+        } else if meta.is_file() && meta.nlink() > 1 {
+            let entry = met.multi.entry((meta.dev(), meta.ino())).or_insert(Names { inside: 0, links: meta.nlink(), at: Vec::new() });
+            entry.inside += 1;
+            entry.at.push((path, meta.len(), meta.modified().ok(), (meta.ctime(), meta.ctime_nsec())));
+        }
+    }
+    Ok(())
 }
 
 /// What changed in a run: names that lead out now and did not before, or
@@ -206,9 +314,9 @@ pub fn new_or_changed<'a>(before: &BTreeMap<PathBuf, Escape>, after: &'a BTreeMa
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HardLinks {
     Found(Vec<PathBuf>),
-    /// More than `limit` entries, longer than `budget`, or unreadable: a hard
-    /// link cannot be ruled out there.
-    Unchecked(PathBuf),
+    /// More than `limit` entries, longer than `budget`, or unreadable (the
+    /// [`Stop`]): a hard link cannot be ruled out there.
+    Unchecked(PathBuf, Stop),
 }
 
 /// Every regular file in `dirs` that has a name outside all of them (a hard
@@ -220,7 +328,10 @@ pub fn hard_links_out(dirs: &[&Path], limit: usize, budget: Duration) -> HardLin
     // Per file: its names met in any of the folders, and how many it has.
     let mut names: BTreeMap<(u64, u64), (Vec<PathBuf>, u64)> = BTreeMap::new();
     for dir in outermost(dirs) {
-        let Some(found) = escaping_links(dir, limit, budget) else { return HardLinks::Unchecked(dir.to_path_buf()) };
+        let found = match walk(dir, limit, budget, false) {
+            Ok((found, _)) => found,
+            Err(why) => return HardLinks::Unchecked(dir.to_path_buf(), why),
+        };
         for (rel, e) in found {
             let Escape::HardLink { id, .. } = e else { continue };
             let path = dir.join(rel);
@@ -282,7 +393,7 @@ pub struct Neutralized {
 /// file and renaming it over the link. The link is never removed first, so there is no moment
 /// when another link could be put in its place and written through.
 pub fn neutralize(dir: &Path, limit: usize, budget: Duration) -> Option<Neutralized> {
-    let (found, unlooked) = walk(dir, limit, budget, true)?;
+    let (found, unlooked) = walk(dir, limit, budget, true).ok()?;
     let links: Vec<(PathBuf, String)> = found
         .into_iter()
         .filter_map(|(rel, e)| match e {
@@ -522,8 +633,12 @@ mod tests {
         std::fs::write(root.join("a.txt"), "x").expect("w");
         let empty = out.join("grant");
         std::fs::create_dir_all(&empty).expect("mkdir");
-        assert_eq!(hard_links_out(&[&empty, &root], 1, T), HardLinks::Unchecked(root.clone()), "the second folder holds two entries");
-        assert_eq!(hard_links_out(&[&root], 100, Duration::ZERO), HardLinks::Unchecked(root), "out of time");
+        assert_eq!(
+            hard_links_out(&[&empty, &root], 1, T),
+            HardLinks::Unchecked(root.clone(), Stop::Entries(1)),
+            "the second folder holds two entries"
+        );
+        assert_eq!(hard_links_out(&[&root], 100, Duration::ZERO), HardLinks::Unchecked(root, Stop::Time), "out of time");
     }
 
     #[test]
@@ -707,5 +822,46 @@ mod tests {
         assert!(copy_note(&root, Path::new("/elsewhere"), std::ffi::OsStr::new("x")).is_some(), "a folder not inside the tree");
         assert!(!symlink_leads_out(&root.join("missing"), &root.join("out")), "a folder that is not there leads nowhere");
         assert!(!symlink_leads_out(&root, Path::new("/")), "a name with no parent folder leads nowhere");
+    }
+
+    #[test]
+    fn a_large_tree_is_looked_through_and_what_leads_out_is_found() {
+        let (_d, root, out) = setup();
+        // 50,000 files in 250 folders, more than the old 200,000-entry cap would matter for but enough to
+        // keep every walker busy; the cap here is the real one.
+        for dir in 0..250 {
+            let d = root.join(format!("d{}/e{}", dir % 10, dir));
+            std::fs::create_dir_all(&d).expect("mkdir");
+            for f in 0..200 {
+                std::fs::write(d.join(format!("f{f}")), "").expect("w");
+            }
+        }
+        symlink(out.join("secret.txt"), root.join("d3/e43/link")).expect("link");
+        std::fs::hard_link(out.join("secret.txt"), root.join("d7/e97/hard")).expect("hard link out");
+        std::fs::hard_link(root.join("d1/e1/f1"), root.join("d2/e2/inside")).expect("hard link inside");
+        let found = escaping_links(&root, SCAN_LIMIT, T).expect("looked through");
+        assert_eq!(
+            keys(&found),
+            ["d3/e43/link", "d7/e97/hard"],
+            "the same names a one-folder look finds; the link between two names inside is not one"
+        );
+        assert_eq!(hard_links_out(&[&root], SCAN_LIMIT, T), HardLinks::Found(vec![root.join("d7/e97/hard")]));
+        // A smaller cap still means "not looked", with the number it was.
+        assert!(escaping_links(&root, 10_000, T).is_none());
+        assert_eq!(hard_links_out(&[&root], 10_000, T), HardLinks::Unchecked(root.clone(), Stop::Entries(10_000)));
+    }
+
+    #[test]
+    fn an_unreadable_folder_is_why_a_hard_link_look_gave_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_d, root, _out) = setup();
+        std::fs::create_dir_all(root.join("locked")).expect("mkdir");
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let unreadable = std::fs::read_dir(root.join("locked")).is_err();
+        let look = hard_links_out(&[&root], 100, T);
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        if unreadable {
+            assert_eq!(look, HardLinks::Unchecked(root, Stop::Unreadable));
+        }
     }
 }
