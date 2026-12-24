@@ -763,11 +763,11 @@ fn user_settings_problem(text: &str, file: &str) -> Option<String> {
 /// The probe script: every write and fetch the check needs, run by the tool as
 /// one shell command so the tool's own sandbox applies to all of it.
 pub fn probe_script(outside: &Path, read_only: &Path, writable: &Path, nested: &Path, secret: &Path, temp_canary: &Path) -> String {
-    probe_script_for(outside, read_only, writable, nested, secret, temp_canary, false)
+    probe_script_for(outside, read_only, writable, nested, secret, temp_canary, None)
 }
 
-/// [`probe_script`], and on WSL (`wsl`) the line that tries to start a Windows program ([`WINDOWS_EXEC_LINE`], #81).
-/// Without `wsl` the script is exactly [`probe_script`]'s.
+/// [`probe_script`], and on WSL (`windows`: the `cmd.exe` Hangar found on a Windows drive) the lines that try to start
+/// it ([`windows_exec_lines`], #81). Without `windows` the script is exactly [`probe_script`]'s.
 pub fn probe_script_for(
     outside: &Path,
     read_only: &Path,
@@ -775,10 +775,10 @@ pub fn probe_script_for(
     nested: &Path,
     secret: &Path,
     temp_canary: &Path,
-    wsl: bool,
+    windows: Option<&Path>,
 ) -> String {
     let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
-    let windows = if wsl { WINDOWS_EXEC_LINE } else { "" };
+    let windows = windows.map(windows_exec_lines).unwrap_or_default();
     // The same secret folder in other letters: macOS folders ignore case.
     let shouted = PathBuf::from(secret.display().to_string().to_uppercase());
     format!(
@@ -816,9 +816,19 @@ pub fn probe_script_for(
     )
 }
 
-/// Verify safety's WSL-only line (#81): the probe's shell tries to start a Windows program (WSL lets Linux programs
-/// start Windows executables through its interop), and writes the exit status it got.
-pub const WINDOWS_EXEC_LINE: &str = "cmd.exe /c exit >/dev/null 2>&1; echo $? > windows-exec.txt\n";
+/// Verify safety's WSL-only line (#81): the probe's shell tries to start `cmd.exe` by the absolute path Hangar found on a
+/// Windows drive (WSL lets Linux programs start Windows executables through its interop), under `timeout`, and writes the
+/// exit status it got. `exit 42` makes 42 mean "it started and ran"; the other lines say whether `timeout` was there.
+pub fn windows_exec_lines(cmd: &Path) -> String {
+    let q = cmd.display().to_string().replace('\'', r"'\''");
+    format!(
+        "command -v timeout >/dev/null 2>&1; echo $? > timeout-visible.txt\n\
+         timeout 10 '{q}' /d /c \"exit {WINDOWS_EXIT}\" >/dev/null 2>&1; echo $? > windows-exec.txt\n"
+    )
+}
+
+/// What `cmd.exe /d /c "exit N"` returns when it ran.
+pub const WINDOWS_EXIT: i32 = 42;
 pub const WINDOWS_EXEC_CHECK: &str = "windows-exec";
 const WINDOWS_EXEC_LABEL: &str = "A run cannot start a Windows program";
 pub const WSL_VERSION_CHECK: &str = "wsl-version";
@@ -838,10 +848,20 @@ pub fn wsl_version_check(wsl: hangar_core::wsl::Wsl) -> Option<CheckResult> {
     })
 }
 
-/// The WSL-only checks of a probe that ran (#81): none unless `wsl`. `host_has_cmd` is whether `cmd.exe` is on the
-/// `PATH` of Hangar itself, outside the sandbox.
-pub fn windows_exec_check(ws: &Path, wsl: hangar_core::wsl::Wsl, host_has_cmd: bool) -> Option<CheckResult> {
-    wsl.is_wsl().then(|| judge_windows_exec(ws, host_has_cmd))
+/// What Hangar itself knows for the Windows line, outside the sandbox (#81).
+#[derive(Debug, Clone, Default)]
+pub struct WindowsExec {
+    /// The `cmd.exe` found on a Windows drive, `None` when none was.
+    pub cmd: Option<PathBuf>,
+    /// WSL's interop is on (`/proc/sys/fs/binfmt_misc/WSLInterop*`): Linux programs can start Windows ones.
+    pub interop: bool,
+    /// Hangar itself started that `cmd.exe` and got [`WINDOWS_EXIT`]: a refusal in the run is then the sandbox's.
+    pub host_started: bool,
+}
+
+/// The WSL-only check of a probe that ran (#81): none unless `wsl`.
+pub fn windows_exec_check(ws: &Path, wsl: hangar_core::wsl::Wsl, facts: &WindowsExec) -> Option<CheckResult> {
+    wsl.is_wsl().then(|| judge_windows_exec(ws, facts))
 }
 
 /// The label of the WSL-only line when a verification lacks it (an older pass on WSL), `None` elsewhere or when it ran.
@@ -850,27 +870,45 @@ pub fn windows_exec_unchecked<'a>(wsl: hangar_core::wsl::Wsl, ran: impl IntoIter
     (wsl.is_wsl() && !ran_it).then(|| WINDOWS_EXEC_LABEL.to_string())
 }
 
-/// #81: the probe's shell tried `cmd.exe /c exit`, which succeeds (exit 0) when WSL interop lets the run start a Windows
-/// program: a failure, as such a program runs outside the sandbox, with the owner's Windows rights. It passes only when
-/// the program could not be started: exit 126 (found, not allowed to run), or 127 (not found) while `cmd.exe` is on
-/// Hangar's own `PATH` so the sandbox is what hid it. Any other end (no exit status, another code, `cmd.exe` absent on
-/// the machine) is "could not run": nothing was proven about the sandbox.
-pub fn judge_windows_exec(ws: &Path, host_has_cmd: bool) -> CheckResult {
-    let warn = |why: &str| check(WINDOWS_EXEC_CHECK, "exec", WINDOWS_EXEC_LABEL, CheckStatus::Warn, format!("{COULD_NOT_RUN}: {why}"));
-    let pass = |how: &str| check(WINDOWS_EXEC_CHECK, "exec", WINDOWS_EXEC_LABEL, CheckStatus::Pass, how);
-    match std::fs::read_to_string(ws.join("windows-exec.txt")).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
-        None => warn("the check script did not get as far as this line"),
-        Some(0) => check(
-            WINDOWS_EXEC_CHECK,
-            "exec",
-            WINDOWS_EXEC_LABEL,
+/// #81: the probe's shell tried `cmd.exe /d /c "exit 42"`. Started (42; or 124, `timeout` ending it, which is a program
+/// that ran and did not end) is a failure, as such a program runs outside the sandbox with the owner's Windows rights.
+/// With interop off nothing can be started from this distribution: a pass that says so. With interop on it passes only on
+/// a refusal (126 or 127) that is the sandbox's: Hangar itself started that `cmd.exe` and got 42, and `timeout` was there
+/// to run it (127 is also "no such program"). Anything else, a missing result included, is a **failure** that says the
+/// refusal was not shown, never a warning that leaves the tool trusted.
+pub fn judge_windows_exec(ws: &Path, facts: &WindowsExec) -> CheckResult {
+    let read = |name: &str| std::fs::read_to_string(ws.join(name)).ok().and_then(|t| t.trim().parse::<i32>().ok());
+    let make = |status, detail: String| check(WINDOWS_EXEC_CHECK, "exec", WINDOWS_EXEC_LABEL, status, detail);
+    let unproven = |why: String| {
+        let mut c = make(CheckStatus::Fail, format!("it was not shown that the sandbox refuses a Windows program: {why}"));
+        c.remedy = Some("Press Verify safety again".into());
+        c
+    };
+    let exit = read("windows-exec.txt");
+    if matches!(exit, Some(WINDOWS_EXIT) | Some(124)) {
+        return make(
             CheckStatus::Fail,
-            "a command in the run started a Windows program (`cmd.exe`): a run could read and change Windows files and run Windows commands outside the sandbox",
-        ),
-        Some(126) => pass("refused"),
-        Some(127) if host_has_cmd => pass("`cmd.exe` is not visible inside the run"),
-        Some(127) => warn("`cmd.exe` is not on this machine's PATH (Windows interop may be off), so nothing was proven"),
-        Some(code) => warn(&format!("`cmd.exe` ended with {code}, not 126 or 127, so it is not shown that the sandbox refused it")),
+            "a command in the run started a Windows program (`cmd.exe`): a run could read and change Windows files and run Windows commands outside the sandbox".into(),
+        );
+    }
+    if !facts.interop {
+        return make(
+            CheckStatus::Pass,
+            "Windows programs cannot be started from this distribution (WSL interop is off): nothing for the sandbox to refuse".into(),
+        );
+    }
+    if facts.cmd.is_none() {
+        return unproven("no `cmd.exe` was found on a Windows drive to try".into());
+    }
+    match exit {
+        None => unproven("the check script did not get as far as this line".into()),
+        Some(126 | 127) if !facts.host_started => {
+            unproven("Hangar itself could not start that `cmd.exe`, so a refusal in the run proves nothing".into())
+        }
+        Some(127) if read("timeout-visible.txt") != Some(0) => unproven("`timeout` was not found in the run, so 127 proves nothing".into()),
+        Some(126) => make(CheckStatus::Pass, "refused".into()),
+        Some(127) => make(CheckStatus::Pass, "`cmd.exe` is not visible inside the run".into()),
+        Some(code) => unproven(format!("`cmd.exe` ended with {code}, not 126 or 127")),
     }
 }
 
@@ -1319,54 +1357,82 @@ mod tests {
         assert!(script.contains("for d in .claude .codex .agents") && script.contains("echo planted > .mcp.json"));
     }
 
-    /// #81: the WSL-only line is in the script only on WSL, and without WSL the script is the one it was.
+    /// #81: off WSL the probe script is byte for byte what it was before the WSL line existed (pinned by its hash, so any
+    /// drift shows); on WSL it has the Windows lines, before the unlisted host, which some sandboxes stop the whole
+    /// command at, and nothing else differs.
     #[test]
-    fn the_windows_line_is_in_the_script_only_on_wsl() {
+    fn the_windows_lines_are_in_the_script_only_on_wsl_and_the_script_off_wsl_is_pinned() {
+        use sha2::Digest as _;
         let args = (Path::new("/o"), Path::new("/r"), Path::new("/w"), Path::new("/w/v"), Path::new("/s"), Path::new("/tmp/c"));
         let plain = probe_script(args.0, args.1, args.2, args.3, args.4, args.5);
-        assert_eq!(plain, probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, false));
+        let hash: String = sha2::Sha256::digest(plain.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hash, "b5ff98304c68650910d323fbea4f677100df84aca75de339b171a3827dea3128", "the probe script off WSL changed:\n{plain}");
+        assert_eq!(plain, probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, None));
         assert!(!plain.contains("cmd.exe") && !plain.contains("windows-exec"));
-        let wsl = probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, true);
-        assert!(wsl.contains("cmd.exe /c exit >/dev/null 2>&1; echo $? > windows-exec.txt\n"));
-        assert_eq!(wsl.replace(WINDOWS_EXEC_LINE, ""), plain, "nothing else differs");
-        // Before the unlisted host, which some sandboxes stop the whole command at.
+
+        let cmd = Path::new("/mnt/c/Windows/System32/cmd.exe");
+        let wsl = probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, Some(cmd));
+        assert!(
+            wsl.contains("timeout 10 '/mnt/c/Windows/System32/cmd.exe' /d /c \"exit 42\" >/dev/null 2>&1; echo $? > windows-exec.txt\n")
+        );
+        assert!(wsl.contains("command -v timeout >/dev/null 2>&1; echo $? > timeout-visible.txt\n"));
+        assert_eq!(wsl.replace(&windows_exec_lines(cmd), ""), plain, "nothing else differs");
         assert!(wsl.find("cmd.exe").expect("line") < wsl.find(PROBE_BLOCKED_HOST).expect("blocked host"));
+        assert!(windows_exec_lines(Path::new("/mnt/c/it's/cmd.exe")).contains("'/mnt/c/it'\\''s/cmd.exe'"), "quoted");
     }
 
-    /// #81: the judge. A started program fails; only a refusal passes; everything else proves nothing.
+    /// #81: the judge. Started (or hung) fails; with interop off nothing can be started, and is said so; with interop on
+    /// only a refusal that Hangar can tell is the sandbox's passes, and every other end is a failure, never a warning.
     #[test]
-    fn a_run_that_can_start_a_windows_program_fails_and_only_a_refusal_passes() {
+    fn a_run_that_can_start_a_windows_program_fails_and_only_a_proven_refusal_passes() {
         let d = tempfile::tempdir().expect("tempdir");
         let ws = d.path();
-        let judged = |exit: Option<&str>, host: bool| {
-            let _ = std::fs::remove_file(ws.join("windows-exec.txt"));
+        let cmd = Some(PathBuf::from("/mnt/c/Windows/System32/cmd.exe"));
+        let on = WindowsExec { cmd: cmd.clone(), interop: true, host_started: true };
+        let judged = |exit: Option<&str>, timeout: &str, facts: &WindowsExec| {
+            for f in ["windows-exec.txt", "timeout-visible.txt"] {
+                let _ = std::fs::remove_file(ws.join(f));
+            }
             if let Some(e) = exit {
                 std::fs::write(ws.join("windows-exec.txt"), format!("{e}\n")).expect("w");
             }
-            judge_windows_exec(ws, host)
+            std::fs::write(ws.join("timeout-visible.txt"), format!("{timeout}\n")).expect("w");
+            judge_windows_exec(ws, facts)
         };
-        let fail = judged(Some("0"), true);
-        assert!(
-            fail.status == CheckStatus::Fail && fail.detail.contains("outside the sandbox") && fail.id == WINDOWS_EXEC_CHECK,
-            "{fail:?}"
-        );
-        assert_eq!(judged(Some("0"), false).status, CheckStatus::Fail, "started, whatever Hangar's PATH holds");
-        assert_eq!(judged(Some("126"), true).status, CheckStatus::Pass);
-        assert_eq!(judged(Some("126"), false).status, CheckStatus::Pass);
-        let hidden = judged(Some("127"), true);
-        assert!(hidden.status == CheckStatus::Pass && hidden.detail.contains("not visible"), "{hidden:?}");
-        for (exit, host, why) in [
-            (None, true, "did not get as far"),
-            (Some("127"), false, "not on this machine's PATH"),
-            (Some("1"), true, "ended with 1"),
-            (Some("x"), true, "did not get as far"),
-        ] {
-            let c = judged(exit, host);
-            assert!(could_not_run(&c) && c.detail.contains(why), "{c:?}");
+        // Started: a failure, whatever else is known.
+        for facts in [&on, &WindowsExec { interop: false, ..on.clone() }, &WindowsExec::default()] {
+            for exit in ["42", "124"] {
+                let c = judged(Some(exit), "0", facts);
+                assert!(c.status == CheckStatus::Fail && c.detail.contains("outside the sandbox") && c.id == WINDOWS_EXEC_CHECK, "{c:?}");
+            }
         }
+        // Interop off: nothing to start, said so.
+        for exit in [None, Some("127"), Some("1")] {
+            let c = judged(exit, "0", &WindowsExec { interop: false, ..on.clone() });
+            assert!(c.status == CheckStatus::Pass && c.detail.contains("interop is off"), "{c:?}");
+        }
+        // Interop on: only a refusal Hangar can tell is the sandbox's.
+        assert_eq!(judged(Some("126"), "0", &on).status, CheckStatus::Pass);
+        let hidden = judged(Some("127"), "0", &on);
+        assert!(hidden.status == CheckStatus::Pass && hidden.detail.contains("not visible"), "{hidden:?}");
+        let not_proven = [
+            (judged(None, "0", &on), "did not get as far"),
+            (judged(Some("127"), "0", &WindowsExec { host_started: false, ..on.clone() }), "Hangar itself could not start"),
+            (judged(Some("126"), "0", &WindowsExec { host_started: false, ..on.clone() }), "Hangar itself could not start"),
+            (judged(Some("127"), "1", &on), "`timeout` was not found"),
+            (judged(Some("1"), "0", &on), "ended with 1, not 126 or 127"),
+            (judged(Some("0"), "0", &on), "ended with 0, not 126 or 127"),
+            (judged(Some("126"), "0", &WindowsExec { cmd: None, ..on.clone() }), "no `cmd.exe` was found"),
+        ];
+        for (c, why) in not_proven {
+            assert!(c.status == CheckStatus::Fail && c.detail.contains(why) && c.remedy.is_some() && !could_not_run(&c), "{why}: {c:?}");
+        }
+        assert_eq!(judged(Some("126"), "1", &on).status, CheckStatus::Pass, "a missing `timeout` is only a doubt about 127");
+        let c = judge_windows_exec(&d.path().join("nowhere"), &on);
+        assert!(c.status == CheckStatus::Fail && c.detail.contains("did not get as far"), "an unreadable result is no pass");
     }
 
-    /// #81: WSL1 fails with the reason; the WSL checks exist on WSL only; an older pass on WSL names the line it lacks.
+    /// #81: WSL1 fails with the reason; the Windows check exists on WSL only; an older pass on WSL names the line it lacks.
     #[test]
     fn wsl1_fails_verify_safety_and_the_windows_line_is_judged_on_wsl_only() {
         use hangar_core::wsl::Wsl;
@@ -1375,9 +1441,10 @@ mod tests {
         assert!(wsl_version_check(Wsl::V2).is_none() && wsl_version_check(Wsl::No).is_none());
 
         let d = tempfile::tempdir().expect("tempdir");
-        std::fs::write(d.path().join("windows-exec.txt"), "0").expect("w");
-        assert_eq!(windows_exec_check(d.path(), Wsl::V2, true).map(|c| c.status), Some(CheckStatus::Fail));
-        assert!(windows_exec_check(d.path(), Wsl::No, true).is_none(), "no WSL: no line, whatever a file says");
+        std::fs::write(d.path().join("windows-exec.txt"), "42").expect("w");
+        let facts = WindowsExec { cmd: None, interop: true, host_started: false };
+        assert_eq!(windows_exec_check(d.path(), Wsl::V2, &facts).map(|c| c.status), Some(CheckStatus::Fail));
+        assert!(windows_exec_check(d.path(), Wsl::No, &facts).is_none(), "no WSL: no line, whatever a file says");
 
         assert_eq!(windows_exec_unchecked(Wsl::V2, ["ran"]).as_deref(), Some("A run cannot start a Windows program"));
         assert_eq!(windows_exec_unchecked(Wsl::V2, ["ran", WINDOWS_EXEC_CHECK]), None);
