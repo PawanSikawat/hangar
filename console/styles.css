@@ -27,6 +27,7 @@
   --info: #6aa6f8;
   --pill: #1b1e26;
   --sel-fill: rgba(167, 139, 250, .11);
+  --card-head: var(--panel-2);
   --sel-line: rgba(167, 139, 250, .30);
   --sel-ink: #c4b5fd;
   --sel-badge: rgba(167, 139, 250, .18);
@@ -70,6 +71,7 @@
   --info: #2f6fd6;
   --pill: #f1f2f5;
   --sel-fill: #f3eefe;
+  --card-head: #f6f7f9;
   --sel-line: #ddd0fb;
   --sel-ink: #5b21b6;
   --sel-badge: #ffffff;
@@ -106,6 +108,7 @@
   --info: #2f6fd6;
   --pill: #f1f2f5;
   --sel-fill: #f3eefe;
+  --card-head: #f6f7f9;
   --sel-line: #ddd0fb;
   --sel-ink: #5b21b6;
   --sel-badge: #ffffff;
@@ -332,6 +335,9 @@ h1 { font-size: var(--fs-title); font-weight: 600; letter-spacing: -.015em; marg
 .card { background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--r-card); min-width: 0; position: relative; }
 .card > .h { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--line-soft); min-height: 46px; white-space: nowrap; }
 .card > .h:last-child { border-bottom: 0; }
+/* A card's header is tinted so each section's start is easy to find; neutral, because violet marks only what is selected. */
+.card > .h, details.card.fold > summary { background: var(--card-head); border-radius: calc(var(--r-card) - 1px) calc(var(--r-card) - 1px) 0 0; }
+.card > .h:last-child, details.card.fold:not([open]) > summary { border-radius: calc(var(--r-card) - 1px); }
 .card > .h b { font-weight: 600; }
 .card > .h > svg.i { color: var(--text-2); }
 .card > .h .r { margin-left: auto; color: var(--muted); display: flex; gap: 8px; align-items: center; }
