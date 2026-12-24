@@ -1032,6 +1032,67 @@ await scenario(86, "Talk it through: a rough idea asks only the gaps, what the m
   }
 });
 
+await scenario(87, "A shared guideline: a general line of wording is offered as shared only when Hangar finds nothing about the job in it, written as one file and links on a click, undone byte for byte, and a rule two automations repeat is merged, on all three tools", async () => {
+  const s = demo;
+  const rule = "Keep replies short, with no emoji, and sign off with the owner's first name.";
+  const id = "replies-short-emoji-sign";
+  const read = (p) => readFileSync(join(demoDir, p), "utf8");
+  const tone = (n) => `name: Tone ${n}\ndescription: Reads incoming letters ${n}.\nlifecycle: single\nsteps:\n  - { title: Read it, instructions: Read the letter. }\n`;
+  const forget = async () => {
+    for (const p of ["automations/tone-a", "automations/tone-b", `guidelines/${id}.md`, "automations/team-note/guidelines"]) rmSync(join(demoDir, p), { recursive: true, force: true });
+    await s.api("POST", "/reload");
+  };
+  try {
+    for (const n of ["a", "b"]) { mkdirSync(join(demoDir, `automations/tone-${n}`), { recursive: true }); writeFileSync(join(demoDir, `automations/tone-${n}/automation.yaml`), tone(n)); }
+    await s.api("POST", "/reload");
+    const before = { a: read("automations/tone-a/automation.yaml"), b: read("automations/tone-b/automation.yaml") };
+    for (const tool of ["claude", "codex", "antigravity"]) {
+      check((await s.api("PUT", "/agents/default", { agent: tool })).status === 200, `${tool} is the default tool`);
+      const job = (await s.api("POST", "/automations/team-note/change", { sentence: "[share-job] Mention the release number in the reply." })).json;
+      check(job.id && job.share === null, `${tool}: a line about the job is never offered as shared`, JSON.stringify(job.share));
+      const p = (await s.api("POST", "/automations/team-note/change", { sentence: "[share] Keep replies short, no emoji, sign off with my first name." })).json;
+      check(p.share?.rule === rule && p.share.automations.some((c) => c.id === "tone-a" && c.ticked), `${tool}: the general line is offered, with the automations to tick`, JSON.stringify(p).slice(0, 300));
+      const choice = { automations: ["tone-a"] };
+      const pv = (await s.api("POST", `/change/${p.id}/share/preview`, choice)).json;
+      check(pv.files?.map((f) => f.file).join() === `guidelines/${id}.md,automations/team-note/automation.yaml,automations/tone-a/automation.yaml`, `${tool}: the preview names every file`, JSON.stringify(pv.files?.map((f) => f.file)));
+      check(!existsSync(join(demoDir, `guidelines/${id}.md`)), `${tool}: a preview writes nothing`);
+      const stale = await s.api("POST", `/change/${p.id}/share/apply`, { ...choice, hash: "0000" });
+      check(stale.status === 409 && !existsSync(join(demoDir, `guidelines/${id}.md`)), `${tool}: a hash that is not the preview's writes nothing`, stale.status);
+      const done = await s.api("POST", `/change/${p.id}/share/apply`, { ...choice, hash: pv.hash });
+      check(done.status === 200 && read(`guidelines/${id}.md`).includes(`- ${rule}`) && read("automations/tone-a/automation.yaml").includes(`guidelines: [${id}]`), `${tool}: written as one guideline and two links`, JSON.stringify(done.json).slice(0, 200));
+      check(!existsSync(join(demoDir, "automations/team-note/guidelines/learned.md")), `${tool}: the local line was not written`);
+      const edit = `${read("automations/tone-a/automation.yaml")}# mine\n`;
+      writeFileSync(join(demoDir, "automations/tone-a/automation.yaml"), edit);
+      await s.api("POST", "/reload");
+      const refused = await s.api("POST", `/share/${done.json.change_id}/undo`);
+      check(refused.status === 409 && existsSync(join(demoDir, `guidelines/${id}.md`)), `${tool}: Undo is refused after an edit, and writes nothing`, refused.status);
+      writeFileSync(join(demoDir, "automations/tone-a/automation.yaml"), edit.replace("# mine\n", ""));
+      await s.api("POST", "/reload");
+      const undone = await s.api("POST", `/share/${done.json.change_id}/undo`);
+      check(undone.status === 200 && !existsSync(join(demoDir, `guidelines/${id}.md`)) && read("automations/tone-a/automation.yaml") === before.a, `${tool}: Undo puts every file back byte for byte`, undone.status);
+    }
+    check((await s.api("PUT", "/agents/default", { agent: "claude" })).status === 200, "back to Claude Code");
+    // A rule two automations repeat: found from the words, no model.
+    for (const n of ["a", "b"]) {
+      mkdirSync(join(demoDir, `automations/tone-${n}/guidelines`), { recursive: true });
+      writeFileSync(join(demoDir, `automations/tone-${n}/guidelines/learned.md`), `---\nname: Learned\ndescription: Rules.\n---\n\nEdit or delete any of these rules.\n\n- ${rule}\n- Only for ${n}.\n`);
+    }
+    await s.api("POST", "/reload");
+    await s.get("/automations/tone-a/learning");
+    const x = (await s.get("/suggestions?status=pending")).find((y) => y.facet === "guideline.merge");
+    check(!!x && x.runs === 2 && x.share?.rule === rule && x.question?.choices.some((c) => c.id === "change" && c.widens), "the repeat is offered, as a widening, with the rule", JSON.stringify(x?.share));
+    const pv = (await s.api("POST", `/suggestions/${x.id}/share/preview`, {})).json;
+    check(pv.files?.length === 5 && pv.files.filter((f) => f.what === "removed").length === 2, "the preview: the new file, two links, two local copies removed", JSON.stringify(pv.files?.map((f) => f.file)));
+    const done = await s.api("POST", `/suggestions/${x.id}/share/apply`, { ticked: ["tone-a", "tone-b"], hash: pv.hash });
+    check(done.status === 200 && !read("automations/tone-b/guidelines/learned.md").includes(rule) && read("automations/tone-b/guidelines/learned.md").includes("Only for b."), "applied: one line removed from each, nothing else", JSON.stringify(done.json));
+    check((await s.api("POST", `/suggestions/${x.id}/undo`)).status === 200 && read("automations/tone-b/guidelines/learned.md").includes(rule) && read("automations/tone-a/automation.yaml") === before.a, "Undo through the suggestion puts the files back");
+    check((await s.get(`/suggestions/${x.id}`)).status === "undone", "the suggestion is undone, and is not offered again");
+  } finally {
+    await s.api("PUT", "/agents/default", { agent: "claude" });
+    await forget();
+  }
+});
+
 if (demo) await demo.kill();
 
 await scenario(9, "Crash in the undo window: nothing is sent, the draft comes back", async () => {

@@ -218,7 +218,11 @@ pub fn words(e: &AuditEntry) -> String {
             let who = if others == 0 {
                 String::new()
             } else {
-                format!(" · {others} other automation{} use it too", if others == 1 { "" } else { "s" })
+                format!(
+                    " · {others} other automation{} use{} it too",
+                    if others == 1 { "" } else { "s" },
+                    if others == 1 { "s" } else { "" }
+                )
             };
             return format!("Shared guideline: “{}” {verb} {g}; this automation uses it now{who}", s("sentence"));
         }

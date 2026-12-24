@@ -466,7 +466,7 @@ impl<S: crate::Scope> Engine<S> {
             }
         };
         let target = guideline.as_str();
-        let candidates = self.candidates(&reg, &rule, p.origin.as_deref(), Some(target).filter(|_| extending), p.norm.as_deref()).await?;
+        let candidates = self.candidates(&reg, &rule, p.origin.as_deref(), extending.then_some(target), p.norm.as_deref()).await?;
         let mut chosen: Vec<&Candidate> = Vec::new();
         let mut want: Vec<&String> = p.ticked.iter().chain(p.origin.iter()).collect();
         want.sort();
@@ -1238,77 +1238,6 @@ impl<S: crate::Scope> Engine<S> {
 }
 
 impl Engine {
-    /// Look at every automation's local guidelines, and suggest sharing the rules two or more of them repeat.
-    pub async fn check_merges(&self) -> usize {
-        if self.skipped(HOME, core::FACET) {
-            return 0;
-        }
-        let found = match self.merge_candidates().await {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::warn!("could not judge repeated guidelines: {e}");
-                return 0;
-            }
-        };
-        let Ok(past) = self.inner.store.suggestions(Some(HOME), &[]).await else { return 0 };
-        let mut made = 0;
-        for (f, cands) in found {
-            if self.held_back(&past, &f.norm) {
-                continue;
-            }
-            let reg = self.registry();
-            let shared = self.shared_docs(&reg);
-            let to = core::closest(&f.rule, &shared).map_or_else(|| self.new_id(&reg, &f.rule), |c| c.id);
-            let ids: Vec<String> = cands.iter().map(|c| c.id.clone()).collect();
-            let s = Suggestion {
-                id: hangar_core::model::new_id(),
-                automation_id: HOME.into(),
-                facet: core::FACET.into(),
-                from: f.norm.clone(),
-                to,
-                runs: u32::try_from(ids.len()).unwrap_or(u32::MAX),
-                evidence: ids,
-                days: 0,
-                cost_usd: None,
-                status: SuggestionStatus::Pending,
-                reason: None,
-                created_at: self.now(),
-                decided_at: None,
-            };
-            match self.inner.store.add_suggestion(s.clone()).await {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(e) => {
-                    tracing::warn!("could not keep a suggestion to share a rule: {e}");
-                    continue;
-                }
-            }
-            self.audit(
-                "hangar",
-                "suggestion.made",
-                format!("suggestion:{}", s.id),
-                json!({ "automation": HOME, "facet": s.facet, "to": s.to, "runs": s.runs }),
-            )
-            .await;
-            self.friction_suggestion(Kind::SuggestionOffered, &s.facet);
-            self.alert(
-                hangar_core::alerts::Alert::new(
-                    hangar_core::alerts::Kind::Learning,
-                    hangar_core::alerts::Rules::learning_suggestion(&s.id),
-                )
-                .at(format!("inbox/{}", s.id)),
-                "Share one rule across your automations?",
-                &format!(
-                    "{} of your automations say the same thing in their own guidelines. Hangar suggests writing it once: {}",
-                    s.runs, f.rule
-                ),
-            );
-            self.inner.bus.publish("suggestion", Some(&s.id));
-            made += 1;
-        }
-        made
-    }
-
     /// Apply a merge through the generic flow (the default ticks); the owner's own ticks come through [`Engine::merge_apply`].
     pub(crate) async fn apply_share_suggestion(
         &self,
@@ -1411,6 +1340,77 @@ fn tune_preview(p: &SharePreview, s: Suggestion) -> crate::tune::TunePreview {
 }
 
 impl<S: crate::Scope> Engine<S> {
+    /// Look at every automation's local guidelines, and suggest sharing the rules two or more of them repeat.
+    pub async fn check_merges(&self) -> usize {
+        if self.skipped(HOME, core::FACET) {
+            return 0;
+        }
+        let found = match self.merge_candidates().await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!("could not judge repeated guidelines: {e}");
+                return 0;
+            }
+        };
+        let Ok(past) = self.inner.store.suggestions(Some(HOME), &[]).await else { return 0 };
+        let mut made = 0;
+        for (f, cands) in found {
+            if self.held_back(&past, &f.norm) {
+                continue;
+            }
+            let reg = self.registry();
+            let shared = self.shared_docs(&reg);
+            let to = core::closest(&f.rule, &shared).map_or_else(|| self.new_id(&reg, &f.rule), |c| c.id);
+            let ids: Vec<String> = cands.iter().map(|c| c.id.clone()).collect();
+            let s = Suggestion {
+                id: hangar_core::model::new_id(),
+                automation_id: HOME.into(),
+                facet: core::FACET.into(),
+                from: f.norm.clone(),
+                to,
+                runs: u32::try_from(ids.len()).unwrap_or(u32::MAX),
+                evidence: ids,
+                days: 0,
+                cost_usd: None,
+                status: SuggestionStatus::Pending,
+                reason: None,
+                created_at: self.now(),
+                decided_at: None,
+            };
+            match self.inner.store.add_suggestion(s.clone()).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!("could not keep a suggestion to share a rule: {e}");
+                    continue;
+                }
+            }
+            self.audit(
+                "hangar",
+                "suggestion.made",
+                format!("suggestion:{}", s.id),
+                json!({ "automation": HOME, "facet": s.facet, "to": s.to, "runs": s.runs }),
+            )
+            .await;
+            self.friction_suggestion(Kind::SuggestionOffered, &s.facet);
+            self.alert(
+                hangar_core::alerts::Alert::new(
+                    hangar_core::alerts::Kind::Learning,
+                    hangar_core::alerts::Rules::learning_suggestion(&s.id),
+                )
+                .at(format!("inbox/{}", s.id)),
+                "Share one rule across your automations?",
+                &format!(
+                    "{} of your automations say the same thing in their own guidelines. Hangar suggests writing it once: {}",
+                    s.runs, f.rule
+                ),
+            );
+            self.inner.bus.publish("suggestion", Some(&s.id));
+            made += 1;
+        }
+        made
+    }
+
     /// At startup: a merge a stop caught while it was applied or undone is settled from the change it journalled.
     pub(crate) async fn settle_share_suggestions(&self, cutoff: chrono::DateTime<Utc>) -> usize {
         let mut n = 0;

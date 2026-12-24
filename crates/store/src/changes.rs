@@ -361,4 +361,49 @@ mod tests {
         assert!(!store.roll_back_change("b", Some(entry("x5"))).await.expect("again"));
         assert_eq!(audited().await, 4, "a move that did not happen writes no row");
     }
+
+    #[tokio::test]
+    async fn a_shared_change_moves_with_all_its_audit_rows_and_is_found_again() {
+        let store = Store::in_memory().expect("store");
+        let now = Utc::now();
+        let entry = |id: &str, a: &str| AuditEntry {
+            id: id.into(),
+            at: now,
+            actor: "me".into(),
+            action: "change.shared".into(),
+            subject: format!("automation:{a}"),
+            detail: serde_json::json!({}),
+        };
+        let audited = || async { store.list_audit(crate::AuditFilter::default()).await.expect("lists").len() };
+        let shared = |id: &str, state: &str, checked: &str| ChangeRecord {
+            automation_id: "home:guidelines".into(),
+            state: state.into(),
+            checked: checked.into(),
+            files: vec![ChangeFile { file: "automations/triage/automation.yaml".into(), before: Some("a".into()), after: "b".into() }],
+            ..record(id, now)
+        };
+        store.add_change(shared("s1", "applying", "suggestion:x")).await.expect("adds");
+        assert!(!store.move_change_audits("s1", "applied", "reverted", vec![entry("e0", "a")]).await.expect("wrong state"));
+        assert_eq!(audited().await, 0, "a move that did not happen writes no row");
+        assert!(
+            store.move_change_audits("s1", "applying", "applied", vec![entry("e1", "triage"), entry("e2", "docs")]).await.expect("moves")
+        );
+        assert_eq!(audited().await, 2, "every automation's row lands with the state");
+        // A row that cannot be written takes the move with it.
+        store.add_change(shared("s2", "applying", "change")).await.expect("adds");
+        assert!(store.move_change_audits("s2", "applying", "applied", vec![entry("e1", "triage")]).await.is_err());
+        assert_eq!(store.change("s2").await.expect("reads").map(|c| c.state).as_deref(), Some("applying"));
+        assert!(store.roll_back_change_audits("s2", vec![entry("e3", "x")]).await.expect("rolls back"));
+        assert!(!store.roll_back_change_audits("s2", vec![entry("e4", "x")]).await.expect("again"));
+        assert!(store.change("s2").await.expect("reads").is_some_and(|c| c.files.is_empty()), "the texts only recovery needed are cleared");
+        assert!(store.revert_change_audits("s1", now, vec![entry("e5", "triage")]).await.expect("reverts"));
+        assert!(!store.revert_change_audits("s1", now, vec![entry("e6", "triage")]).await.expect("once"));
+        assert_eq!(audited().await, 4);
+        // Found again by what it was made for, and by the automation whose file it touched.
+        assert_eq!(store.changes_checked("home:guidelines", "suggestion:x").await.expect("lists").len(), 1);
+        assert!(store.changes_checked("home:guidelines", "change").await.expect("lists").is_empty(), "a rolled back change is not listed");
+        assert_eq!(store.changes_touching("home:guidelines", "automations/triage/", 5).await.expect("lists").len(), 1);
+        assert!(store.changes_touching("home:guidelines", "automations/other/", 5).await.expect("lists").is_empty());
+        assert!(store.changes_touching("pr-digest", "automations/triage/", 5).await.expect("lists").is_empty());
+    }
 }

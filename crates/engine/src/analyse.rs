@@ -225,6 +225,8 @@ impl<S: crate::Scope> Engine<S> {
     /// The Learning card for an automation.
     pub async fn learning(&self, automation_id: &str) -> Result<Learning> {
         self.stale_skipped_proposals().await;
+        // Reading the page is when a rule several automations repeat is noticed (#87), as for the notification timing.
+        self.check_merges().await;
         let el = element(automation_id);
         let since = self.now() - chrono::Duration::days(30);
         let signals = self.inner.store.signals(&el, since).await?;

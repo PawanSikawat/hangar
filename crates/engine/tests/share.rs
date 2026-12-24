@@ -336,9 +336,7 @@ async fn a_rule_a_shared_guideline_already_holds_only_needs_a_link() {
     write(
         h.home.path(),
         "guidelines/tone.md",
-        &format!(
-            "---\nname: Tone\ndescription: Tone.\n---\n\n- keep REPLIES short with no emoji and sign off with the owner's first name\n"
-        ),
+        "---\nname: Tone\ndescription: Tone.\n---\n\n- keep REPLIES short with no emoji and sign off with the owner's first name\n",
     );
     h.e.reload();
     let v = propose(&h, RULE, true).await;

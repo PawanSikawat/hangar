@@ -21,6 +21,7 @@ export async function drawnSeen(get, method, path, body) {
   if (kind === "drafts" && ["approve", "reject"].includes(verb)) return found("/drafts?limit=1000", (d) => d.id === id);
   if (kind === "proposals" && ["accept", "reject", "snooze", "revert"].includes(verb)) return found(`/proposals/${id}`);
   if (kind === "suggestions" && ["apply", "dismiss", "undo"].includes(verb) && !(body && body.dry_run)) return found(`/suggestions/${id}`);
+  if (kind === "suggestions" && verb === "share" && parts[3] === "apply") return found(`/suggestions/${id}`);
   if (kind === "runs" && ["not-an-attack", "retry"].includes(verb)) return found(`/runs/${id}`);
   if (kind === "needs" && verb === "answer") return found("/needs", (n) => n.key === decodeURIComponent(id));
   return undefined;

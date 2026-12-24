@@ -191,3 +191,23 @@ fn the_file_and_the_source() {
     assert_eq!(source(&e("me", "", "automation:vote", json!({ "run": "r1" }))), Some(("run", "r1".into())));
     assert_eq!(source(&e("me", "", "automation:vote", json!({}))), None);
 }
+
+#[test]
+fn a_shared_guideline_is_a_row_in_each_automations_history() {
+    let d = json!({ "automation": "triage", "sentence": "Keep it short.", "guideline": "keep-short", "extended": false, "automations": 3 });
+    let shared = e("me", "change.shared", "automation:triage", d.clone());
+    assert_eq!(
+        words(&shared),
+        "Shared guideline: “Keep it short.” shared as keep-short; this automation uses it now · 2 other automations use it too"
+    );
+    assert_eq!((owner(&shared), by(&shared)), (Owner::Element("automation:triage".into()), "you"));
+    let one = json!({ "automation": "a", "sentence": "x", "guideline": "g", "extended": true, "automations": 2 });
+    assert_eq!(
+        words(&e("me", "change.shared", "automation:a", one)),
+        "Shared guideline: “x” added to the shared guideline g; this automation uses it now · 1 other automation uses it too"
+    );
+    let alone = json!({ "sentence": "x", "guideline": "g", "automations": 1 });
+    assert!(!words(&e("me", "change.shared", "automation:a", alone)).contains("other"));
+    assert_eq!(words(&e("me", "change.unshared", "automation:a", d)), "Share undone: “Keep it short.”; every file is as before");
+    assert!(SHOWN.contains(&"change.shared") && SHOWN.contains(&"change.unshared"));
+}

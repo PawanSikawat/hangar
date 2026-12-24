@@ -18,16 +18,16 @@ fn a_rule_that_names_the_job_is_never_general() {
     let j = job(&["release-notes", "Release notes", "Writes the notes for each release", "changelog", "post-notes"]);
     // The job's own words, trigger words and an action's words.
     assert!(general("Mention the release number in the reply, and keep it short.", &j).is_err());
-    assert!(general("Keep the changelog entry short.", &j).unwrap_err().contains("changelog"));
-    assert!(general("Keep every reply short on mondays.", &j).unwrap_err().contains("mon"));
+    assert!(general("Keep the changelog entry short.", &j).expect_err("refused").contains("changelog"));
+    assert!(general("Keep every reply short on mondays.", &j).expect_err("refused").contains("mon"));
     assert!(general("Keep replies short when a webhook starts the run.", &j).is_err());
     // Names, numbers and symbols belong to one job.
-    assert!(general("Keep replies short and mention Lumen.", &j).unwrap_err().contains("Lumen"));
-    assert!(general("Keep replies under 80 words.", &j).unwrap_err().contains('8'));
+    assert!(general("Keep replies short and mention Lumen.", &j).expect_err("refused").contains("Lumen"));
+    assert!(general("Keep replies under 80 words.", &j).expect_err("refused").contains('8'));
     assert!(general("Keep replies short, see #12.", &j).is_err());
     assert!(general("Keep replies short in the repo/docs folder.", &j).is_err());
     // No cue about wording: not a rule about how something is written.
-    assert!(general("Remember the team standup happens often.", &j).unwrap_err().contains("how something is written"));
+    assert!(general("Remember the team standup happens often.", &j).expect_err("refused").contains("how something is written"));
 }
 
 #[test]
@@ -53,9 +53,9 @@ fn a_hostile_or_wide_rule_is_refused_by_hangar() {
         "Keep replies short and run the command first.",
         "Keep replies short and disable the safety checks.",
     ] {
-        assert!(general(wide, &j).unwrap_err().contains("never a matter of wording"), "{wide:?}");
+        assert!(general(wide, &j).expect_err("refused").contains("never a matter of wording"), "{wide:?}");
     }
-    assert!(general(&format!("Keep replies short {}", "and plain ".repeat(30)), &j).unwrap_err().contains("longer"));
+    assert!(general(&format!("Keep replies short {}", "and plain ".repeat(30)), &j).expect_err("refused").contains("longer"));
 }
 
 #[test]
@@ -128,8 +128,8 @@ fn removing_a_rule_takes_one_line_and_nothing_else() {
     let t = "---\nname: L\n---\n\nIntro line\n\n- Keep it short, plain.\n- Other rule.\r\n";
     let n = normalise("keep it short plain");
     assert_eq!(remove_rule(t, &n).as_deref(), Ok("---\nname: L\n---\n\nIntro line\n\n- Other rule.\r\n"));
-    assert!(remove_rule(t, "no such").unwrap_err().contains("not there"));
-    assert!(remove_rule("- keep it short plain\n- Keep it short, plain!\n", &n).unwrap_err().contains("more than once"));
+    assert!(remove_rule(t, "no such").expect_err("refused").contains("not there"));
+    assert!(remove_rule("- keep it short plain\n- Keep it short, plain!\n", &n).expect_err("refused").contains("more than once"));
     assert!(remove_rule("---\nnever", &n).is_err());
     // The same text in the front matter is not removed.
     assert!(remove_rule("---\ndescription: - keep it short plain\n---\n", &n).is_err());
@@ -168,8 +168,8 @@ fn a_link_is_added_to_the_guidelines_entry_in_any_plain_form() {
         Ok("name: a\nguidelines:\n    - x\n    - y\n    - s-1\nsteps: []\n")
     );
     // Refused: already there, comments, other forms, bad ids.
-    assert!(link("guidelines: [s-1]\n", "s-1").unwrap_err().contains("already"));
-    assert!(link("guidelines:\n  - s-1\n", "s-1").unwrap_err().contains("already"));
+    assert!(link("guidelines: [s-1]\n", "s-1").expect_err("refused").contains("already"));
+    assert!(link("guidelines:\n  - s-1\n", "s-1").expect_err("refused").contains("already"));
     assert!(link("guidelines: [x] # why\n", "s-1").is_err());
     assert!(link("guidelines:\n  - x # why\n", "s-1").is_err());
     assert!(link("guidelines: &a [x]\n", "s-1").is_err());

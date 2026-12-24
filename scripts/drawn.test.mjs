@@ -21,6 +21,8 @@ test("a decision carries the seen of the item as its view draws it", async () =>
   assert.equal(await drawnSeen(get, "POST", "/drafts/d1/reject"), "s-d1");
   for (const verb of ["accept", "reject", "snooze", "revert"]) assert.equal(await drawnSeen(get, "POST", `/proposals/p1/${verb}`), "s-p1");
   for (const verb of ["apply", "dismiss", "undo"]) assert.equal(await drawnSeen(get, "POST", `/suggestions/x1/${verb}`, { hash: "h" }), "s-x1");
+  assert.equal(await drawnSeen(get, "POST", "/suggestions/x1/share/apply", { hash: "h" }), "s-x1");
+  assert.equal(await drawnSeen(get, "POST", "/suggestions/x1/share/preview", {}), undefined);
   for (const verb of ["retry", "not-an-attack"]) assert.equal(await drawnSeen(get, "POST", `/runs/r1/${verb}`), "s-r1");
   assert.equal(await drawnSeen(get, "POST", "/needs/health%3Aa/answer", { choice: "recheck" }), "s-need");
 });
