@@ -73,6 +73,7 @@ pub mod triage;
 pub mod trial;
 pub mod tune;
 pub mod why;
+pub mod wsl;
 pub mod yaml;
 pub mod yaml_fix;
 
