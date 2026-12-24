@@ -575,7 +575,7 @@ impl<S: crate::Scope> Engine<S> {
         let d = match self.offer_gate(draft_id, channel, &ch.when, &ch.quiet, true, at, &chat, &config).await? {
             Gate::Not => return Ok(Offered::Not),
             Gate::Already => {
-                self.settle_as_offered(origin, channel, held.take()).await;
+                self.settle_as_offered(origin, held.take()).await;
                 return Ok(Offered::Handled);
             }
             Gate::Go(d) => *d,
@@ -754,34 +754,21 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
-    /// A live offer carries the draft already: the row it belongs to says so (made if there is none; a released row leaves the
+    /// A live offer carries the draft already: the row it belongs to says so (a claimed one, or a released one leaving the
     /// pass's batch), and nothing is delivered.
-    async fn settle_as_offered(&self, origin: Offering<'_>, channel: ChannelKind, held: Option<Held>) {
+    async fn settle_as_offered(&self, origin: Offering<'_>, held: Option<Held>) {
         let (store, me) = (&self.inner.store, self.inner.holder.as_str());
         if let Some(h) = held {
             let _ = store.step(&h.id, me, "offering", "offered", true).await;
             return;
         }
         match origin {
-            Offering::Alert { id, alert, .. } => {
-                let d = Delivery {
-                    id: hangar_core::model::new_id(),
-                    alert_id: id.to_string(),
-                    channel,
-                    kind: alert.kind,
-                    state: "offered".into(),
-                    attempts: 0,
-                    code: 0,
-                    at: self.now(),
-                    next_try: None,
-                    automation: alert.automation.clone(),
-                };
-                let _ = store.open_slot(d, me, false).await;
-            }
             Offering::Release { row } => {
                 let _ = store.step(row, me, "digesting", "offered", true).await;
             }
-            Offering::Check | Offering::Renewal => {}
+            // The alert's own row (made by whoever claims it) is not made here: a live offer carries the draft, and a later check
+            // finds it through the gate before it looks at a row.
+            Offering::Alert { .. } | Offering::Check | Offering::Renewal => {}
         }
     }
 
@@ -909,7 +896,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// A fresh message for a draft that waits again (a countdown was stopped): its earlier messages were closed, so the
     /// buttons are made anew; no first notification is in question ([`Offering::Renewal`]).
-    pub(crate) async fn offer_fresh(&self, draft_id: &str) {
+    pub async fn offer_fresh(&self, draft_id: &str) {
         self.offer_in_chats(draft_id, Offering::Renewal).await;
     }
 

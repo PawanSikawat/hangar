@@ -4174,3 +4174,146 @@ async fn an_abandoned_claim_is_finished_by_the_first_sweep_and_only_once() {
         assert_eq!(told(&h, 0), 1, "{order:?}: the sweep finished it once: {:?}", h.sender.requests());
     }
 }
+
+/// A refused post for an approval alert on a channel that takes a daily summary: the claimer holds the alert for the summary under
+/// its claim, delivering nothing now.
+#[tokio::test]
+async fn a_refused_offer_on_a_daily_channel_holds_the_alert_for_its_summary() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("kinds");
+    h.e.set_alert_when(Some(ChannelKind::Telegram), hangar_core::alerts::When::Daily("09:00".into())).await.expect("daily");
+    h.fake.set_down(true);
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.store().digest_waiting(ChannelKind::Telegram).await.unwrap_or(0) }) == 1
+    })
+    .await;
+    let alert = approval_alert_id(&h, &d.id).await;
+    assert_eq!(row_state(&h, &alert).await, "digest");
+    assert!(h.sender.requests().is_empty());
+}
+
+/// The hour's cap holds a refused offer's plain message back too: the row is `suppressed`, told in the next folded message.
+#[tokio::test]
+async fn a_refused_offer_past_the_hours_cap_is_suppressed_not_sent() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("kinds");
+    for i in 0..hangar_core::alerts::PER_KIND_HOUR {
+        h.e.store()
+            .add_delivery(hangar_store::Delivery {
+                id: format!("c{i}"),
+                alert_id: format!("capped{i}"),
+                channel: ChannelKind::Telegram,
+                kind: Kind::Approval,
+                state: "sent".into(),
+                attempts: 1,
+                code: 200,
+                at: chrono::Utc::now(),
+                next_try: None,
+                automation: None,
+            })
+            .await
+            .expect("delivery");
+    }
+    h.fake.set_down(true);
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| {
+        let e = h.e.clone();
+        futures::executor::block_on(async move { e.store().held_back(ChannelKind::Telegram, Kind::Approval).await.unwrap_or(0) }) == 1
+    })
+    .await;
+    let alert = approval_alert_id(&h, &d.id).await;
+    assert_eq!(row_state(&h, &alert).await, "suppressed");
+    assert!(h.sender.requests().is_empty());
+}
+
+/// An abandoned claim whose channel is in quiet hours when the sweep finishes it is held for them, not sent into them.
+#[tokio::test]
+async fn an_abandoned_claim_finished_in_quiet_hours_is_held_for_them() {
+    use chrono::{Duration as Dur, Local};
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    let alert = approval_alert_id(&h, &d.id).await;
+    dead_holders_claim(&h, &alert).await;
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+        .await
+        .expect("quiet");
+    h.e.remote_upkeep().await;
+    assert!(h.sender.requests().is_empty());
+    assert_eq!(row_state(&h, &alert).await, "quiet");
+}
+
+/// A fresh message never goes beside a first notification that is still being made.
+#[tokio::test]
+async fn a_fresh_message_waits_while_the_first_notification_is_being_made() {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    let alert = approval_alert_id(&h, &d.id).await;
+    let row = hangar_store::Delivery {
+        id: "mid".into(),
+        alert_id: alert.clone(),
+        channel: ChannelKind::Telegram,
+        kind: Kind::Approval,
+        state: "offering".into(),
+        attempts: 0,
+        code: 0,
+        at: chrono::Utc::now(),
+        next_try: None,
+        automation: None,
+    };
+    h.e.store().open_slot(row, "someone-live", false).await.expect("claimed");
+    h.e.offer_fresh(&d.id).await;
+    assert!(h.fake.calls("sendMessage").is_empty());
+    assert_eq!(row_state(&h, &alert).await, "offering");
+}
+
+/// A draft with no recorded alert has no notification to make an offer of: the check does nothing for it.
+#[tokio::test]
+async fn the_delivery_check_of_a_draft_with_no_alert_offers_nothing() {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    let mut lone = h.e.store().get_draft(&d.id).await.expect("draft");
+    lone.id = "no-alert".into();
+    h.e.store().save_draft(lone).await.expect("saved");
+    h.e.offer_checked("no-alert").await;
+    assert!(h.fake.calls("sendMessage").is_empty());
+}
+
+/// A live offer made as a fresh message when the hours ended is the held row's notification: the release settles the row as
+/// offered and sends nothing folded.
+#[tokio::test]
+async fn a_release_that_finds_a_live_offer_settles_its_row_as_offered() {
+    let (h, d, alert) = held_row().await;
+    h.e.offer_fresh(&d.id).await;
+    offers_posted(&h.e, &d.id, 1).await;
+    assert_eq!(row_state(&h, &alert).await, "quiet", "a fresh message is not the row's claim");
+    run(&h, Step::Release, &d).await;
+    assert_eq!(row_state(&h, &alert).await, "offered");
+    assert_eq!(told(&h, 0), 1);
+}
+
+/// Another message holds the buttons' claim while the check offers a held row: the check gives the row back and delivers nothing.
+#[tokio::test]
+async fn a_check_that_loses_the_buttons_claim_gives_its_row_back() {
+    let (h, d, alert) = held_row().await;
+    h.e.offer_fresh(&d.id).await;
+    offers_posted(&h.e, &d.id, 1).await;
+    let open = h.e.store().offers_for(&d.id).await.expect("offers").remove(0);
+    h.e.store().set_offer_message(&open.id, "").await.expect("unposted");
+    h.e.offer_checked(&d.id).await;
+    assert_eq!(row_state(&h, &alert).await, "quiet", "given back, not lost and not delivered");
+    assert_eq!(h.fake.calls("sendMessage").len(), 1);
+    assert!(h.sender.requests().is_empty());
+}

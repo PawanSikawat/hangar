@@ -1142,3 +1142,47 @@ async fn the_chats_a_snooze_closed_are_settled_one_by_one_and_the_snooze_when_no
     s.set_snooze(a).await.expect("again");
     assert!(s.reoffer_state("draft:a").await.expect("state").on.is_empty());
 }
+
+#[tokio::test]
+async fn one_row_per_alert_and_channel_moves_only_by_its_holder() {
+    use hangar_core::alerts::{ChannelKind, Kind};
+    use hangar_store::{Delivery, Slot};
+    let s = Store::in_memory().expect("store");
+    let row = |id: &str, state: &str| Delivery {
+        id: id.into(),
+        alert_id: "a".into(),
+        channel: ChannelKind::Slack,
+        kind: Kind::Approval,
+        state: state.into(),
+        attempts: 0,
+        code: 0,
+        at: Utc::now(),
+        next_try: None,
+        automation: None,
+    };
+    assert!(matches!(s.open_slot(row("r1", "offering"), "me", false).await.expect("won"), Slot::Won(_)));
+    match s.open_slot(row("r2", "pending"), "you", false).await.expect("taken") {
+        Slot::Taken(n) => assert_eq!((n.delivery.id.as_str(), n.holder.as_deref()), ("r1", Some("me"))),
+        Slot::Won(_) => panic!("a second row for the same alert and channel"),
+    }
+    // Only the holder settles, and only from the state it claimed.
+    assert!(!s.step("r1", "you", "offering", "dropped", true).await.expect("not yours"));
+    assert!(!s.offered("r1", "you", "m").await.expect("not yours"));
+    assert!(!s.settle("r1", "me", "sent", 1, 200).await.expect("not pending"));
+    assert!(s.bind_offer("r1", "me", "o1").await.expect("bound"));
+    assert!(s.step("r1", "me", "offering", "pending", false).await.expect("moved on"));
+    assert!(!s.give_back("r1", "you", "pending").await.expect("not yours"));
+    assert!(s.settle("r1", "me", "sent", 1, 200).await.expect("settled"));
+    assert!(!s.settle("r1", "me", "failed", 1, 500).await.expect("once"));
+    // A claim past its lease goes to the sweeper that gets it first, once.
+    assert!(s.take("r1", &["sent"], "offering", "me", None).await.expect("upgrade"));
+    s.touch_batch("none", "me").await.expect("touch");
+    let cutoff = Utc::now() + chrono::Duration::minutes(1);
+    assert_eq!(s.take_stale(&["offering"], Utc::now() - chrono::Duration::minutes(1), "x").await.expect("young").len(), 0);
+    let taken = s.take_stale(&["offering"], cutoff, "sweeper").await.expect("stale");
+    assert_eq!((taken.len(), taken[0].holder.as_deref(), taken[0].was.as_deref()), (1, Some("sweeper"), Some("sent")));
+    assert!(s.give_back("r1", "sweeper", "offering").await.expect("back"));
+    assert_eq!(s.notification("a", ChannelKind::Slack).await.expect("row").map(|n| n.delivery.state).as_deref(), Some("sent"));
+    assert_eq!(s.notification("none", ChannelKind::Slack).await.expect("row"), None);
+    assert_eq!(s.approval_alert_of("d").await.expect("none"), None);
+}
