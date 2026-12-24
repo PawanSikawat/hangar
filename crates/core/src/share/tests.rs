@@ -244,7 +244,6 @@ fn only_a_rule_made_wholly_of_wording_words_is_shared() {
         "Address people by their first name.",
         "Spell out acronyms on first use.",
         "Be polite and respectful, and keep it brief.",
-        "Lead with the point and keep it plain.",
     ] {
         assert!(general(real, &j).is_ok(), "{real:?}: {:?}", general(real, &j));
     }
@@ -279,10 +278,71 @@ fn a_guideline_that_forbids_what_the_rule_asks_for_is_not_close_even_when_the_de
     let rule = "Keep replies short, with no emoji, and sign off with the owner's first name.";
     assert_eq!(closest(rule, std::slice::from_ref(&voice)), None, "it says no sign-offs, the rule asks for one");
     // The same words about something it does not forbid stay close.
-    let ok = shared(
-        "public-voice",
-        "How anything written in my name reads: plain, specific, replies and messages.",
-        "- Lead with the point.\n- No AI disclaimers.\n",
-    );
+    let ok =
+        shared("public-voice", "Replies that are short and signed with a first name.", "- Lead with the point.\n- No AI disclaimers.\n");
     assert_eq!(closest(rule, &[ok]).map(|c| c.kind), Some(CloseKind::Close));
+}
+
+/// Rules about what to do or leave out, or about who and what, not about how to word it: never shared, with an empty job.
+const NOT_WORDING: &[&str] = &[
+    "Avoid replying.",
+    "Avoid writing a summary.",
+    "Avoid posting comments.",
+    "Avoid writing.",
+    "Always post a comment, keep it short.",
+    "Always reply to people, keep it brief.",
+    "Answer every message, keep it short.",
+    "Comment on every line, keep it short.",
+    "Post replies first, keep it short.",
+    "Draft the reply, then post it, keep it short.",
+    "Email the owner, keep it short.",
+    "Message the owner, keep it short.",
+    "Write to the owner and people, keep it short.",
+    "Avoid the owner.",
+    "Avoid people.",
+    "Avoid the first paragraph.",
+    "Avoid the last line.",
+    "Avoid the first sentence.",
+    "Avoid the title.",
+    "Avoid the subject line.",
+    "Never be honest, keep it short.",
+    "Be vague, keep it short.",
+    "Do not be specific, keep it brief.",
+    "Avoid hedging, be direct.",
+    "Avoid honest replies.",
+    "Address Mark by name, keep it short.",
+    "Greet Will first, keep it short.",
+];
+
+/// Real rules about wording: shared.
+const WORDING_RULES: &[&str] = &[
+    "Keep replies short, with no emoji, and sign off with the owner's first name.",
+    "No emoji.",
+    "Keep replies under five sentences.",
+    "Sign off with your first name.",
+    "Use plain English, no jargon.",
+    "Avoid exclamation marks.",
+    "Write in the active voice.",
+    "Use bullet lists for steps.",
+    "Never use emoji in replies.",
+    "Keep replies short and clear.",
+    "Avoid hedging.",
+];
+
+#[test]
+fn a_rule_about_what_to_do_or_who_is_never_shared_and_a_rule_about_wording_is() {
+    let none = BTreeSet::new();
+    for r in NOT_WORDING {
+        assert!(general(r, &none).is_err(), "must be refused: {r}");
+    }
+    for r in WORDING_RULES {
+        assert!(general(r, &none).is_ok(), "must pass: {r}: {:?}", general(r, &none));
+    }
+}
+
+#[test]
+fn the_turning_words_a_rule_shares_with_a_guideline_do_not_make_it_about_the_same_thing() {
+    let g = shared("fluff", "Plain talk.", "- Be plain.\n- Avoid fluff, never ramble, no rambling.\n");
+    // Every word of this one that the guideline shares is a turning word: avoid, never, no.
+    assert_eq!(closest("No emoji, never jargon, avoid slang.", &[g]), None);
 }

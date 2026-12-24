@@ -82,8 +82,6 @@ const CUES: &[&str] = &[
     "respectful",
     "professional",
     "humble",
-    "direct",
-    "avoid",
     "opening",
     "closing",
     "salutation",
@@ -116,7 +114,6 @@ const CUES: &[&str] = &[
     "idiom",
     "filler",
     "hedge",
-    "vague",
     "readable",
     "scannable",
     "emphasis",
@@ -170,13 +167,8 @@ const WORDING: &[&str] = &[
     "ending",
     "start",
     "begin",
-    "open",
-    "close",
     "owner",
     "address",
-    "people",
-    "point",
-    "points",
     "first",
     "second",
     "third",
@@ -212,17 +204,12 @@ const WORDING: &[&str] = &[
     "filler",
     "hedge",
     "hedging",
-    "vague",
-    "specific",
-    "lead",
     "sarcasm",
     "polite",
     "politely",
     "kindly",
     "gentle",
     "gently",
-    "honest",
-    "honestly",
     "personal",
     "impersonal",
     "subject",
@@ -241,11 +228,27 @@ const WORDING: &[&str] = &[
     "address",
     "emphasise",
     "emphasize",
-    "stop",
     "using",
     "wording",
     "words",
     "word",
+    "avoid",
+    "people",
+    "point",
+    "points",
+    "under",
+    "than",
+    "least",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "step",
+    "steps",
 ];
 
 /// Words every kind of automation uses about its output, so sharing a rule about them says nothing about one job.
@@ -417,11 +420,158 @@ const TRIGGER_WORDS: &[&str] = &[
     "ticket",
     "channel",
     "action",
-    "step",
     "finding",
     "run",
     "automation",
 ];
+
+/// Verbs that are also the names of what an automation writes. A rule about wording speaks of them as things ("replies",
+/// "a short comment"), never as something to do ("reply to people", "post a comment", "avoid writing").
+const VERBISH: &[&str] = &["reply", "message", "comment", "draft", "answer", "email", "post", "write", "note", "text"];
+
+/// What may come before a single one of them to make it a thing: "the reply", "a short comment".
+const BEFORE_NOUN: &[&str] = &[
+    "a",
+    "an",
+    "the",
+    "your",
+    "my",
+    "our",
+    "this",
+    "that",
+    "its",
+    "their",
+    "short",
+    "brief",
+    "concise",
+    "long",
+    "polite",
+    "friendly",
+    "warm",
+    "formal",
+    "casual",
+    "plain",
+    "simple",
+    "clear",
+    "kind",
+    "calm",
+    "neutral",
+    "professional",
+    "courteous",
+    "respectful",
+];
+
+/// What a manner of writing begins with: "write in plain English", "write with a warm tone".
+const MANNER: &[&str] = &["in", "with", "plainly", "clearly", "briefly", "politely", "warmly", "kindly", "simply", "formally", "casually"];
+
+/// The things a rule may turn away from: a way of writing, never a part of the message, a person or an action.
+const NEGATABLE: &[&str] = &[
+    "emoji",
+    "exclamation",
+    "jargon",
+    "acronym",
+    "abbreviation",
+    "contraction",
+    "slang",
+    "idiom",
+    "filler",
+    "hedge",
+    "hedging",
+    "humor",
+    "humour",
+    "sarcasm",
+    "wordy",
+    "verbose",
+    "uppercase",
+    "capital",
+    "lowercase",
+    "bold",
+    "italic",
+    "dash",
+    "hyphen",
+    "comma",
+    "bullet",
+    "heading",
+    "format",
+    "formatting",
+    "sign",
+    "signoff",
+    "signature",
+    "greeting",
+    "thank",
+    "thanks",
+    "apolog",
+    "apology",
+    "long",
+    "longer",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "few",
+    "fewer",
+    "less",
+    "more",
+    "repetition",
+    "repeating",
+];
+
+/// What a rule about wording is built of, beyond its words: things, not actions or people; a way of writing to turn away
+/// from, not a part of the message; no "every" with a thing. "Avoid replying", "Always post a comment", "Email the owner" and
+/// "Avoid the first paragraph" are about what to do or leave out, not about how to word it.
+fn structure(rule: &str) -> Result<(), String> {
+    let toks = words(rule);
+    let verbish = stems_of(VERBISH);
+    let negatable = stems_of(NEGATABLE);
+    let manner: Vec<&str> = MANNER.to_vec();
+    for (i, w) in toks.iter().enumerate() {
+        let st = stem(w);
+        let prev = i.checked_sub(1).map(|j| toks[j].as_str());
+        if matches!(prev, Some("every" | "each")) && (verbish.contains(&st) || stems_of(GENERIC).contains(&st)) {
+            return Err(format!(
+                "it says `{} {w}`, which asks for something to be done to each one, not how to word it",
+                prev.unwrap_or("")
+            ));
+        }
+        if st == stem("owner")
+            && !(toks.get(i + 1).is_some_and(|n| n == "s")
+                && toks.get(i + 2).is_some_and(|n| ["first", "name", "surname"].contains(&n.as_str())))
+        {
+            return Err("it names the owner, which is not a matter of wording".into());
+        }
+        if w == "people" && prev != Some("address") {
+            return Err("it speaks of people, which is a matter of who, not of how to word it".into());
+        }
+        if st == stem("point") && prev != Some("bullet") {
+            return Err("it speaks of a point, which is a matter of what is said, not of wording".into());
+        }
+        if verbish.contains(&st) && !STOP.contains(&w.as_str()) {
+            let n = w.chars().count();
+            let ing_or_ed = n > 4 && (w.ends_with("ing") || w.ends_with("ed"));
+            let plural = !ing_or_ed && n > 3 && w.ends_with('s') && !w.ends_with("ss");
+            let thing = plural || (!ing_or_ed && prev.is_some_and(|p| BEFORE_NOUN.contains(&p)));
+            let writes = st == stem("write");
+            let how = writes && toks.get(i + 1).is_some_and(|n| manner.contains(&n.as_str()));
+            if !thing && !how {
+                return Err(format!("it uses `{w}` to ask for something to be done, which is not a matter of wording"));
+            }
+        }
+        if NEGATIONS.contains(&w.as_str()) && w != "always" {
+            let target =
+                toks[i + 1..].iter().find(|t| !STOP.contains(&t.as_str()) && !NEGATIONS.contains(&t.as_str()) && t.chars().count() > 1);
+            match target {
+                Some(t) if negatable.contains(&stem(t)) => {}
+                Some(t) => return Err(format!("`{w}` is said of `{t}`, which is a part of the message or a person, not a way of writing")),
+                None => return Err(format!("`{w}` turns away from nothing a rule about wording can name")),
+            }
+        }
+    }
+    Ok(())
+}
 
 /// The rule as it would be written, if Hangar finds nothing specific to the job in it; or why not.
 pub fn general(rule: &str, job: &BTreeSet<String>) -> Result<String, String> {
@@ -437,7 +587,7 @@ pub fn general(rule: &str, job: &BTreeSet<String>) -> Result<String, String> {
     let mut start = true;
     for w in r.split_whitespace() {
         let plain = w.trim_matches(|c: char| !c.is_alphabetic());
-        if !start && plain != "I" && plain.chars().next().is_some_and(char::is_uppercase) && !allowed.contains(&stem(plain)) {
+        if !start && plain != "I" && plain != "English" && plain.chars().next().is_some_and(char::is_uppercase) {
             return Err(format!("it names `{plain}`, which may be one job's"));
         }
         start = w.ends_with(['.', '!', '?']);
@@ -452,6 +602,7 @@ pub fn general(rule: &str, job: &BTreeSet<String>) -> Result<String, String> {
     if let Some(w) = words(&r).into_iter().find(|w| !allowed.contains(&stem(w))) {
         return Err(format!("it uses `{w}`, which is not a word about how something is written, so it is not shared"));
     }
+    structure(&r)?;
     let cues = stems_of(CUES);
     if !stems.iter().any(|s| cues.contains(s)) {
         return Err("it does not say how something is written (a length, a tone, a sign-off, a format)".into());
@@ -550,7 +701,9 @@ pub fn closest(rule: &str, shared: &[Shared]) -> Option<Close> {
             .filter(|(j, n, l)| *j >= CLOSE_JACCARD && *n >= 2 && negations(l) == mine_neg)
             .max_by(|a, b| a.0.total_cmp(&b.0));
         let about = content(&format!("{} {} {} {}", g.name, g.description, g.tags.join(" "), lines_of(&g.text).join(" ")));
-        let shared_words = mine.intersection(&about).count();
+        // The turning words are no part of what a rule is about: not in what it shares, not in what it is compared with.
+        let neg_stems: BTreeSet<String> = NEGATIONS.iter().map(|w| stem(w)).collect();
+        let shared_words = mine.intersection(&about).filter(|w| !neg_stems.contains(*w)).count();
         // A line that says the opposite (the same words, turned round) makes it no match at all.
         let contradicts = lines_of(&g.text).iter().any(|l| {
             let theirs = content(l);
@@ -558,7 +711,6 @@ pub fn closest(rule: &str, shared: &[Shared]) -> Option<Close> {
             let turned = negated(l).symmetric_difference(&mine_turned).any(|w| mine.contains(w) && theirs.contains(w));
             shared >= 2 && ((jaccard(&mine, &theirs) >= CLOSE_JACCARD && negations(l) != mine_neg) || turned)
         });
-        let neg_stems: BTreeSet<String> = NEGATIONS.iter().map(|w| stem(w)).collect();
         let topic = mine.difference(&neg_stems).count().max(1);
         let topical = shared_words >= 3 && shared_words as f64 / topic as f64 >= 0.4 && !contradicts;
         let (score, line) = match (line_score, topical) {

@@ -1811,6 +1811,8 @@ await step("change-still-waiting", async () => {
 const openExample = async () => {
   await go("#/automations");
   await b.click("[data-describe]");
+  // The dialog's tabs are drawn a moment after it opens, and a live redraw can replace the page under the click.
+  await b.until("!!document.querySelector('.dialog [data-act=\"mode-example\"]')", 8000);
   await b.click('.dialog [data-act="mode-example"]');
   await b.until("document.querySelector('.dialog textarea[name=text]')");
 };
@@ -2736,6 +2738,9 @@ await step("automations-drops", async () => {
     // Leave its page first: a page still showing the automation keeps asking for it, and the 404 that follows its removal
     // would be counted against the next step.
     await go("#/automations").catch(() => {});
+    // The redraw the move causes has to finish before the automation goes, or the page asks for it once more.
+    await b.until("!!document.querySelector('[data-describe]') && !document.querySelector('#drops-card')", 8000).catch(() => {});
+    await sleep(1500);
     rmSync(dir, { recursive: true, force: true });
     await waitUntil(async () => !(await api("GET", "/automations")).some((x) => x.id === "findings-review"), "the seeded automation is gone").catch(() => {});
   }

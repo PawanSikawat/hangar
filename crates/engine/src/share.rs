@@ -643,16 +643,18 @@ impl<S: crate::Scope> Engine<S> {
         let files = self.read_many(rels).await?;
         let file = |rel: &str| files.get(rel).cloned().flatten();
         let (same, shared_before) = if extending {
-            // Reaching the automations that already use it: none held, the rule about none of them.
-            if let Some(why) = self.users_problem(&scan, &reg, &rule, target).await? {
-                return Err(EngineError::Conflict(format!("it cannot be added to {guideline}: {why}. Share it as a new guideline")));
-            }
             let (raw, lf, shape) = file(&gfile).ok_or_else(|| EngineError::Conflict(format!("{gfile} is gone, so nothing was changed")))?;
             change_core::front_extras(&lf)
                 .ok()
                 .filter(Vec::is_empty)
                 .ok_or_else(|| EngineError::Invalid(format!("{gfile} has more than words in its front matter, so extend it by hand")))?;
-            (core::rules_of(&lf).iter().any(|r| core::normalise(r) == norm), Some((gfile.clone(), raw, lf, shape)))
+            let same = core::rules_of(&lf).iter().any(|r| core::normalise(r) == norm);
+            // Adding a line reaches the automations that already use it: none held, the rule about none of them. A guideline
+            // that already says it gets only links, so nobody who uses it reads anything new.
+            if !same && let Some(why) = self.users_problem(&scan, &reg, &rule, target).await? {
+                return Err(EngineError::Conflict(format!("it cannot be added to {guideline}: {why}. Share it as a new guideline")));
+            }
+            (same, Some((gfile.clone(), raw, lf, shape)))
         } else {
             if reg.guidelines.contains_key(&guideline) || file(&gfile).is_some() {
                 return Err(EngineError::Conflict(format!("a guideline {guideline} exists now, so nothing was changed: preview again")));
@@ -920,6 +922,28 @@ impl Engine {
                     "{} was held after a possible prompt injection while this was being prepared, so nothing was written",
                     c.name
                 )));
+            }
+        }
+        // The same for the automations that already use a guideline this adds a line to: they read it too.
+        if plan.extending && !plan.same {
+            let (reg, scan) = (self.registry(), self.scan().await);
+            let problem = match scan {
+                Ok(scan) => self.users_problem(&scan, &reg, &plan.rule, &plan.guideline).await,
+                Err(e) => Err(e),
+            };
+            match problem {
+                Ok(None) => {}
+                Ok(Some(why)) => {
+                    let _ = self.inner.store.roll_back_change(&id, None).await;
+                    return Err(EngineError::Conflict(format!(
+                        "it cannot be added to {} any more: {why}, so nothing was written",
+                        plan.guideline
+                    )));
+                }
+                Err(e) => {
+                    let _ = self.inner.store.roll_back_change(&id, None).await;
+                    return Err(e);
+                }
             }
         }
         let edits = plan.edits.clone();
@@ -1955,6 +1979,27 @@ mod tests {
         assert!(matches!(&err, EngineError::Conflict(m) if m.contains("held") && m.contains("nothing was written")), "{err}");
         assert!(e.inner.store.applying_changes().await.expect("rows").is_empty(), "nothing is left journalled");
         assert!(!dir.path().join("guidelines").exists());
+    }
+
+    /// A held user of the guideline a line is added to, held after the preview and before the first file, stops the write too:
+    /// it would read the new line.
+    #[tokio::test]
+    async fn a_user_of_the_extended_guideline_held_just_before_the_write_gets_nothing_written() {
+        let dir = tempfile::tempdir().expect("dir");
+        put(dir.path(), "guidelines/g.md", "---\nname: G\ndescription: How replies read.\n---\n\n- Be kind.\n");
+        put(dir.path(), "automations/a/automation.yaml", "name: A\nsteps: []\n");
+        put(dir.path(), "automations/user/automation.yaml", "name: User\nguidelines: [g]\nsteps: []\n");
+        let e = engine_at(dir.path(), crate::Clock::manual());
+        e.reload();
+        e.inner.store.trip("user", "r-1").await.expect("trips");
+        let mut plan = plan_for("g", &["a"]);
+        plan.extending = true;
+        let err = e.write_plan(&plan, "change", None).await.expect_err("refused");
+        assert!(
+            matches!(&err, EngineError::Conflict(m) if m.contains("User") && m.contains("held") && m.contains("nothing was written")),
+            "{err}"
+        );
+        assert!(e.inner.store.applying_changes().await.expect("rows").is_empty(), "nothing is left journalled");
     }
 
     /// A stale suggestion holds the rule back for a week, not a day; the words are compared, not the line.

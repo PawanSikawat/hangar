@@ -364,6 +364,30 @@ async fn a_rule_a_shared_guideline_already_holds_only_needs_a_link() {
     h.e.share_undo(&done.change_id).await.expect("undone");
 }
 
+#[tokio::test]
+async fn a_guideline_that_already_says_the_rule_gets_only_links_whoever_uses_it() {
+    let h = harness();
+    write(
+        h.home.path(),
+        "guidelines/tone.md",
+        "---\nname: Tone\ndescription: Tone.\n---\n\n- keep REPLIES short with no emoji and sign off with the owner's first name\n",
+    );
+    write(
+        h.home.path(),
+        "automations/docs-links/automation.yaml",
+        &format!("{}guidelines: [tone]\n", automation("Docs link check", "Finds broken documentation pages.")),
+    );
+    h.e.reload();
+    h.e.store().trip("docs-links", "r-1").await.expect("trips");
+    let v = propose(&h, RULE, true).await;
+    let ext = v.share.expect("offered").extend.expect("it is there");
+    assert!(ext.same, "the offer says it already says it");
+    // Nobody who uses it reads anything new, so a held user is no reason to refuse the links.
+    let c = Choice { automations: vec![], extend: Some("tone".into()), ..Default::default() };
+    let p = h.e.share_preview(&v.id, &c).await.expect("the preview is not refused");
+    assert!(p.same && p.files.iter().all(|f| f.what == "link"));
+}
+
 // ---- the merge suggestion --------------------------------------------------------------------------------------------------
 
 fn repeat_in(h: &H, ids: &[&str]) {
