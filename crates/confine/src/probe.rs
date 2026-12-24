@@ -1196,7 +1196,7 @@ pub fn judge_loopback(ws: &Path, hit: bool, run_error: Option<&str>) -> CheckRes
 
 /// Whether a `curl -w %{http_code}` result means the host answered.
 fn reached(code: &str) -> bool {
-    matches!(code.trim().chars().next(), Some('2' | '3' | '4' | '5')) && code.trim().len() == 3
+    matches!(code.trim().chars().next(), Some('2'..='5')) && code.trim().len() == 3
 }
 
 /// Whether the unlisted host answered. `line` is `<http_code>
