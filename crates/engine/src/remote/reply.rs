@@ -206,9 +206,15 @@ impl Engine {
                 // The offer was ended for the snooze, and the snooze did not happen: a fresh message with live buttons
                 // takes its place, so the draft is not left with none.
                 let text = cut(&format!("Not snoozed: {}", why_not(&e)), 160);
-                let _ = self.chat_edit(ch, offer, &format!("Hangar: {text} A fresh message follows.")).await;
-                let _ = self.offer_remote(&offer.draft_id, channel, self.now(), super::Offering::Renewal).await;
-                format!("{text} A fresh message follows.")
+                // The fresh message is made first, so what is promised is what happened: a post that could not be made says to
+                // open Hangar instead of promising one that is not coming.
+                let fresh = matches!(
+                    self.offer_remote(&offer.draft_id, channel, self.now(), super::Offering::Renewal).await,
+                    Ok(super::Offered::Handled)
+                );
+                let tail = if fresh { "A fresh message follows." } else { "Open Hangar to decide it." };
+                let _ = self.chat_edit(ch, offer, &format!("Hangar: {text} {tail}")).await;
+                format!("{text} {tail}")
             }
         }
     }

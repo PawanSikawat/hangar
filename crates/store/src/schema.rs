@@ -818,8 +818,9 @@ const MIGRATIONS: &[&str] = &[
     // folded message; each with its `holder` and `claimed_at`, and `was`, the state to return to), then `sent`, `offered`
     // (the offer's `message_ref` and `offer_id`), `failed`, `dropped`, `folded` or `digested`. `remote_offers` keeps only
     // what a posted message needs (its buttons' tokens, expiry and decision). Every path is a compare-and-set on the row.
-    // The tables as they were are kept as `*_pre68` for one release (a later migration drops them): the backfill changes
-    // states in place, and a copy is what lets a bad one be undone by hand.
+    // The tables as they were are kept as `*_pre68` for 30 days: the backfill changes states in place, and a copy is what lets a
+    // bad one be compared by hand. They hold chat ids and message references, so Hangar drops them itself once they are old
+    // (`kept_copies`, read at each start by `Store::drop_expired_copies`).
     r#"
     CREATE TABLE IF NOT EXISTS alert_deliveries_pre68 AS SELECT * FROM alert_deliveries;
     CREATE TABLE IF NOT EXISTS remote_offers_pre68 AS SELECT * FROM remote_offers;
@@ -832,8 +833,12 @@ const MIGRATIONS: &[&str] = &[
     -- A plain message given because no offer was tried (the draft was still being checked): the delivery check may upgrade it.
     ALTER TABLE alert_deliveries ADD COLUMN unoffered INTEGER NOT NULL DEFAULT 0;
     CREATE UNIQUE INDEX IF NOT EXISTS alert_deliveries_slot ON alert_deliveries (slot);
-    CREATE INDEX IF NOT EXISTS alert_deliveries_claimed ON alert_deliveries (claimed_at) WHERE state IN ('pending', 'offering', 'digesting');
-    CREATE INDEX IF NOT EXISTS alert_deliveries_offer ON alert_deliveries (offer_id) WHERE offer_id IS NOT NULL;
+    -- The delivery check finds a draft's approval alert by its link.
+    CREATE INDEX IF NOT EXISTS alerts_by_approval_link ON alerts (link, at) WHERE kind = 'approval';
+    CREATE TABLE IF NOT EXISTS kept_copies (name TEXT PRIMARY KEY, drop_after TEXT NOT NULL);
+    INSERT OR IGNORE INTO kept_copies (name, drop_after) VALUES
+        ('alert_deliveries_pre68', strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', '+30 days')),
+        ('remote_offers_pre68', strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', '+30 days'));
     -- BACKFILL 54: the data half. It is written to be run again with no further effect: a copy is kept once, a statement
     -- changes only what has not been changed, and an insert does nothing where its slot is taken.
     -- A held row whose alert went out through a twin row (a promotion that stopped between the send and the settling
@@ -869,6 +874,15 @@ const MIGRATIONS: &[&str] = &[
            AND NOT EXISTS (SELECT 1 FROM alert_deliveries d WHERE d.offer_id = v.offer_id)
          ORDER BY v.created_at
         ON CONFLICT(slot) DO NOTHING;
+    -- A claim with no message over a row that was dropped (its channel was removed, say): the old sweep sent the plain message
+    -- there, so the dropped row becomes the claim and the sweep finishes it as before. Over any other row nothing was owed.
+    UPDATE alert_deliveries SET state = 'offering', holder = 'before-68', claimed_at = (SELECT v.created_at FROM offer_alert_68 v
+         WHERE v.alert_id = alert_deliveries.alert_id AND v.channel = alert_deliveries.channel AND v.message_ref = '' LIMIT 1),
+        offer_id = (SELECT v.offer_id FROM offer_alert_68 v
+         WHERE v.alert_id = alert_deliveries.alert_id AND v.channel = alert_deliveries.channel AND v.message_ref = '' LIMIT 1)
+     WHERE state = 'dropped' AND slot IS NOT NULL AND EXISTS (
+        SELECT 1 FROM offer_alert_68 v JOIN remote_offers o ON o.id = v.offer_id
+         WHERE o.state = 'open' AND v.message_ref = '' AND v.alert_id = alert_deliveries.alert_id AND v.channel = alert_deliveries.channel);
     -- A row that already existed for the alert (it was plain-sent, folded, held...) learns its posted offer: delivered
     -- ones become `offered`, so a later check does not offer again; waiting ones stay waiting and are told by the offer.
     UPDATE alert_deliveries SET
@@ -883,6 +897,7 @@ const MIGRATIONS: &[&str] = &[
     -- says what is still to be delivered, and its buttons were never posted.
     UPDATE remote_tokens SET used_at = COALESCE(used_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
      WHERE offer_id IN (SELECT o.id FROM remote_offers o WHERE o.state = 'open' AND o.message_ref = ''
+                           AND o.channel <> 'desktop' AND o.draft_id NOT LIKE 'test-%'
                            AND o.id NOT IN (SELECT offer_id FROM alert_deliveries WHERE offer_id IS NOT NULL AND state = 'offering'));
     UPDATE remote_offers SET state = 'closed'
      WHERE state = 'open' AND message_ref = '' AND channel <> 'desktop' AND draft_id NOT LIKE 'test-%'

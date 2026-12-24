@@ -515,6 +515,12 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
+    /// A token for one claim of a row: this engine's id and a fresh one, so a sweeper in this very engine is told from the holder it
+    /// takes over from, and "this engine's" is still a prefix away.
+    pub(crate) fn claim_token(&self) -> String {
+        format!("{}:{}", self.inner.holder, new_id())
+    }
+
     /// The row of this alert and channel as a new delivery in `state`.
     fn delivery_of(&self, alert_id: &str, a: &Alert, channel: ChannelKind, state: &str) -> Delivery {
         Delivery {
@@ -536,7 +542,7 @@ impl<S: crate::Scope> Engine<S> {
     /// database so a restart loses none. True when this call made the row.
     async fn hold(&self, alert_id: &str, a: &Alert, channel: ChannelKind, state: &str) -> bool {
         matches!(
-            self.inner.store.open_slot(self.delivery_of(alert_id, a, channel, state), &self.inner.holder, false).await,
+            self.inner.store.open_slot(self.delivery_of(alert_id, a, channel, state), &self.claim_token(), false).await,
             Ok(hangar_store::Slot::Won(_))
         )
     }
@@ -553,18 +559,19 @@ impl<S: crate::Scope> Engine<S> {
     /// `pending` (claimed by this engine) or `suppressed`, and only the call that made it sends. True when it did.
     async fn deliver_new(&self, alert_id: &str, a: &Alert, channel: ChannelKind, secret: &Secret, unoffered: bool) -> bool {
         let store = &self.inner.store;
+        let token = self.claim_token();
         let d = {
             let _gate = self.inner.alert_gate.lock().await;
             let state = if self.capped(a, channel).await { "suppressed" } else { "pending" };
             let d = self.delivery_of(alert_id, a, channel, state);
-            match store.open_slot(d.clone(), &self.inner.holder, unoffered).await {
+            match store.open_slot(d.clone(), &token, unoffered).await {
                 Ok(hangar_store::Slot::Won(_)) if state == "pending" => d,
                 Ok(hangar_store::Slot::Won(_)) => return true,
                 _ => return false,
             }
         };
         let held = store.held_back(channel, a.kind).await.unwrap_or(0);
-        self.attempt(d, a, secret, held).await;
+        self.attempt(d, a, secret, held, &token).await;
         true
     }
 
@@ -580,8 +587,9 @@ impl<S: crate::Scope> Engine<S> {
         channel: ChannelKind,
         ch: &Channel,
         route: core::Route,
+        me: &str,
     ) {
-        let (store, me) = (&self.inner.store, self.inner.holder.as_str());
+        let store = &self.inner.store;
         match route {
             core::Route::Now => {
                 let _gate = self.inner.alert_gate.lock().await;
@@ -606,13 +614,13 @@ impl<S: crate::Scope> Engine<S> {
         let held = store.held_back(channel, a.kind).await.unwrap_or(0);
         let mut d = self.delivery_of(alert_id, a, channel, "pending");
         d.id = row.to_string();
-        self.attempt(d, a, &ch.secret, held).await;
+        self.attempt(d, a, &ch.secret, held, me).await;
     }
 
     /// Send one delivery, with retries; record the outcome and the channel's
     /// status. `held`: the alerts of this kind the cap held back, told here
     /// and marked told only once this one is sent. The row is `pending` under this engine's claim: only this call settles it.
-    async fn attempt(&self, mut d: Delivery, a: &Alert, secret: &Secret, held: usize) {
+    async fn attempt(&self, mut d: Delivery, a: &Alert, secret: &Secret, held: usize, token: &str) {
         let (url, body) = secret.request(a, &self.alert_base(), &self.now().to_rfc3339(), held);
         let req = SendRequest { host: secret.host(), url, body };
         let mut code = 0u16;
@@ -648,7 +656,7 @@ impl<S: crate::Scope> Engine<S> {
         } else {
             "failed"
         };
-        let _ = self.inner.store.settle(&d.id, &self.inner.holder, state, d.attempts, u32::from(code)).await;
+        let _ = self.inner.store.settle(&d.id, token, state, d.attempts, u32::from(code)).await;
         if gone {
             return;
         }
@@ -727,6 +735,8 @@ impl<S: crate::Scope> Engine<S> {
         channels.extend(store.channels_low().await.unwrap_or_default());
         channels.extend(store.channels_quiet().await.unwrap_or_default());
         let base = self.alert_base();
+        // One token for the whole pass: its claims renew together, and a row it offers stays its own.
+        let pass = self.claim_token();
         self.away_upkeep(now_utc).await;
         // After being away every channel has one message to say the owner is back, also with nothing held.
         channels.extend(
@@ -770,7 +780,7 @@ impl<S: crate::Scope> Engine<S> {
             let batch = format!("{}:{}", if claim_day { "day" } else { "nod" }, new_id());
             let rows = {
                 let _gate = self.inner.alert_gate.lock().await;
-                store.claim_held_by(ch, &batch, &states, claim_day.then(|| now.date_naive()), &self.inner.holder).await.unwrap_or_default()
+                store.claim_held_by(ch, &batch, &states, claim_day.then(|| now.date_naive()), &pass).await.unwrap_or_default()
             };
             if rows.is_empty() && back.is_none() {
                 continue; // nothing that day: nothing is sent
@@ -782,18 +792,21 @@ impl<S: crate::Scope> Engine<S> {
                     && !self.held_applies(row).await
                 {
                     // Not said any more (decided, expired, snoozed): settled as dropped by its claimer, not as told.
-                    let _ = store.step(&r.id, &self.inner.holder, "digesting", "dropped", true).await;
+                    let _ = store.step(&r.id, &pass, "digesting", "dropped", true).await;
                     continue;
                 }
                 // A draft that still waits is offered fresh in a chat that can decide, once (`offer_remote` keeps one
                 // live offer per draft): that message is its notification, so it is left out of the folded one.
-                if r.kind == AlertKind::Approval && c.interactive.is_some() && self.reoffer(row.as_ref(), &r.id, ch, now_utc).await {
+                if r.kind == AlertKind::Approval && c.interactive.is_some() && self.reoffer(row.as_ref(), &r.id, &pass, ch, now_utc).await {
                     continue;
                 }
                 keep.push(r.clone());
             }
             claims.push(Claim { ch, c: c.clone(), st, batch, rows: keep, back });
         }
+
+        // The pass has claimed everything it will send: its leases start again before the first send.
+        let _ = store.touch_held(&pass).await;
 
         // The Mac's rows are read once, by id, under the same checks.
         let mac = self.read_mac_held(&settings, now).await;
@@ -825,8 +838,9 @@ impl<S: crate::Scope> Engine<S> {
                 if digest { all.values().cloned().collect() } else { cl.rows.iter().map(|r| (r.kind, r.automation.clone())).collect() };
             let counts = core::digest_counts(&rows);
             let nothing = cl.rows.is_empty() && cl.back.is_none();
-            // Each channel's send starts its claim's lease again: a pass over several channels may outlast one lease.
-            let _ = store.touch_batch(&cl.batch, &self.inner.holder).await;
+            // Every claim of the pass starts its lease again before each channel's send and after it: a pass over several
+            // channels may outlast one lease.
+            let _ = store.touch_held(&pass).await;
             let mut code = 200;
             if !nothing {
                 let since = cl.st.at.map(|t| hangar_core::why::since_text(&t.with_timezone(&chrono::Local), &now));
@@ -854,6 +868,7 @@ impl<S: crate::Scope> Engine<S> {
                 hangar_store::DigestOutcome::Retry(now_utc + wait)
             };
             let _ = store.finish_batch(cl.ch, &cl.batch, outcome, self.now(), digest).await;
+            let _ = store.touch_held(&pass).await;
             if let Some(episode) = cl.back.as_deref() {
                 // Sent (or refused for good), or due again for the next pass when the post failed and the rows are back.
                 self.finish_back(episode, cl.ch.as_str(), ok || refused).await;
@@ -934,24 +949,25 @@ impl<S: crate::Scope> Engine<S> {
             }
             // The held row itself is claimed and sent: one record, one send (a stop in between leaves it `pending`, which the
             // start or the sweep sends again; never a second row that the release would send as well).
-            if !store.take(&delivery, &["digest", "low", "quiet"], "pending", &self.inner.holder, None).await.unwrap_or(false) {
+            let token = self.claim_token();
+            if !store.take(&delivery, &["digest", "low", "quiet"], "pending", &token, None).await.unwrap_or(false) {
                 continue;
             }
             let mut d = self.delivery_of(&alert_id, &alert, ch, "pending");
             d.id = delivery;
             let held = store.held_back(ch, alert.kind).await.unwrap_or(0);
-            self.attempt(d, &alert, &c.secret, held).await;
+            self.attempt(d, &alert, &c.secret, held, &token).await;
         }
     }
 
     /// Offer a draft whose alert quiet hours held, fresh, in the chat (it is still pending, is not snoozed and the
     /// chat can carry the decision), on the row this pass claimed; true when it is offered now or already was.
-    async fn reoffer(&self, row: Option<&AlertRow>, delivery: &str, channel: ChannelKind, at: chrono::DateTime<Utc>) -> bool {
+    async fn reoffer(&self, row: Option<&AlertRow>, delivery: &str, token: &str, channel: ChannelKind, at: chrono::DateTime<Utc>) -> bool {
         let Some(draft) = row.and_then(|r| r.link.as_deref()).and_then(|l| l.strip_prefix("inbox/")) else { return false };
         // A failed post leaves the row in the pass (`false`): the folded message carries it. Lost: the row was not this
         // pass's any more, and stays where it is.
         matches!(
-            self.offer_remote(draft, channel, at, crate::remote::Offering::Release { row: delivery }).await,
+            self.offer_remote(draft, channel, at, crate::remote::Offering::Release { row: delivery, token }).await,
             Ok(crate::remote::Offered::Handled)
         )
     }
@@ -1152,6 +1168,8 @@ impl<S: crate::Scope> Engine<S> {
         let _ = self.inner.store.reset_away_back().await;
         // A recap a stopped process was sending may or may not have gone: it is tried again.
         self.reset_recaps().await;
+        // The pre-#68 copies of the delivery tables go once they are 30 days old.
+        let _ = self.inner.store.drop_expired_copies().await;
     }
 
     /// [`Self::prepare_alerts`], then send what is waiting: the whole of a start, for a caller that has no scheduler
@@ -1161,15 +1179,21 @@ impl<S: crate::Scope> Engine<S> {
         self.send_pending_alerts().await
     }
 
-    /// Send what a stopped Hangar left waiting for a channel. Touches no claim of a live holder: [`Self::prepare_alerts`]
-    /// has run first, and a claim is taken over by compare-and-set.
+    /// Send what a stopped Hangar left waiting for a channel: every plain send claimed and never settled, except one this engine is
+    /// making now (its token starts with this engine's id, so a resumer never takes it and sends it twice).
+    ///
+    /// The resets of [`Self::prepare_alerts`] and this one take claims whatever their age, which is safe because they run at a
+    /// start, before the scheduler's first pass and under the home's lock, so no live claim of this home's server exists. The one
+    /// narrow case it does not close: a foreground command (`hangar run`) on the same home that holds a `pending` claim at the very
+    /// moment `serve` starts has that send taken over and made again (at-least-once, never lost); every later sweep takes only
+    /// claims past their lease.
     pub async fn send_pending_alerts(&self) -> usize {
-        self.resend_pending(self.now() + chrono::Duration::hours(1)).await
+        self.resend_pending(self.now() + chrono::Duration::hours(1), Some(&self.inner.holder)).await
     }
 
-    /// Send again the plain messages claimed before `cutoff` and never settled: each row is taken over by a compare-and-set
-    /// on its holder and claim time, so of two senders only one sends it.
-    pub(crate) async fn resend_pending(&self, cutoff: chrono::DateTime<Utc>) -> usize {
+    /// Send again the plain messages claimed before `cutoff` and never settled, except claims whose token starts with
+    /// `not_held_by`: each row is taken over by a compare-and-set on its holder and claim time, so of two senders only one sends it.
+    pub(crate) async fn resend_pending(&self, cutoff: chrono::DateTime<Utc>, not_held_by: Option<&str>) -> usize {
         // A settings file that cannot be read says nothing about the channels:
         // what waits stays waiting for the next start, instead of being
         // dropped as if its channel were gone (#40 Y3-F10).
@@ -1181,18 +1205,19 @@ impl<S: crate::Scope> Engine<S> {
             }
         };
         let store = &self.inner.store;
-        let pending = store.take_stale(&["pending"], cutoff, &self.inner.holder).await.unwrap_or_default();
+        let token = self.claim_token();
+        let pending = store.take_stale(&["pending"], cutoff, &token, not_held_by).await.unwrap_or_default();
         let mut n = 0;
         for taken in pending {
             let d = taken.delivery;
             let row = store.get_alert(&d.alert_id).await.ok().flatten();
             let (Some(ch), Some(row)) = (settings.channels.get(&d.channel), row) else {
-                let _ = store.settle(&d.id, &self.inner.holder, "dropped", d.attempts, d.code).await;
+                let _ = store.settle(&d.id, &token, "dropped", d.attempts, d.code).await;
                 continue;
             };
             let a = Alert { kind: row.kind, automation: row.automation, link: row.link, count: row.count, usd: None, rules: row.rules };
             let secret = ch.secret.clone();
-            self.attempt(Delivery { attempts: 0, ..d }, &a, &secret, 0).await;
+            self.attempt(Delivery { attempts: 0, ..d }, &a, &secret, 0, &token).await;
             n += 1;
         }
         n

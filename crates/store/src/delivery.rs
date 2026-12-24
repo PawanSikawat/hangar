@@ -3,19 +3,26 @@
 //! hours held, the digest, the sweep) is a compare-and-set on it:
 //!
 //! ```text
-//!   (none) --open_slot--> pending | offering | digest | low | quiet | suppressed     (the slot, a unique index, decides who)
-//!   digest | low | quiet --take--> offering (a release or a check offers it) | pending (a critical one is sent now)
-//!   sent | failed | folded | digested --take--> offering   (the delivery check upgrades a plain message to an offer)
-//!   offering --offered--> offered                  (posted: the message is the notification)
-//!   offering --step--> pending | digest | ...      (the post failed: the claimer delivers or re-holds it under the same claim)
-//!   offering --step--> `was`                       (a claim that took a settled or held row gives it back)
+//!   (none) --open_slot--> pending | offering | digest | low | quiet | suppressed | offered   (the slot, a unique index, decides who)
+//!   digest | low | quiet | failed | dropped --take--> offering   (a release, or the delivery check, offers it)
+//!   sent (only when `unoffered`: no offer was tried) --take--> offering   (the delivery check upgrades it; `folded` and
+//!                                                                          `digested` are told and never upgraded)
+//!   digest | low | quiet --take--> pending            (a critical one is sent now)
+//!   digesting --take--> offering --step--> digesting   (the pass offers a row it claimed; a refused post leaves it in the pass)
+//!   offering --offered--> offered                     (posted: the message is the notification)
+//!   offering --step--> pending | digest | low | quiet | suppressed | dropped
+//!                                                      (the post failed: the claimer delivers or re-holds it under its claim)
+//!   offering --give_back--> `was`                      (a claim that took an existing row gives it back; refused for a fresh one)
 //!   pending --settle--> sent | failed | dropped
-//!   digesting --finish_batch--> digested | held | failed
-//!   pending | offering | digesting --take_stale--> the sweeper, once, when `claimed_at` is past the lease
+//!   digesting --finish_batch--> digested | held again | failed      (by the pass's batch id)
+//!   pending | offering | digesting --take_stale / reset_stale_digesting--> the sweeper, when `claimed_at` is past the lease
 //! ```
 //!
-//! Only the holder settles a row it claimed (`holder` is part of every settling statement), and a statement that
-//! changed no row says it lost: the caller then delivers nothing and settles nothing.
+//! Every claim has its own token (`holder`, the engine's id and a fresh one per claim), and the rows of a plain send or an
+//! offer move only while their holder is that token (`step`, `settle`, `offered`, `give_back`, `bind_offer`): a statement that
+//! changed no row says it lost, and the caller then delivers nothing and settles nothing. The rows of a digest pass are
+//! claimed together under one token and a per-pass batch id, and settle by that batch id (`finish_batch`), which no other
+//! claim shares; a sweep takes them back only by lease.
 
 use chrono::{DateTime, Duration, Utc};
 use hangar_core::alerts::ChannelKind;
@@ -26,7 +33,7 @@ use crate::{AlertRow, Result, Store};
 
 /// How long a claim may stand with nothing settled before its holder is taken to have died: the longest a holder is
 /// busy with one row (three attempts with their waits, a slow chat) with a wide margin; a digest pass touches its claims
-/// before each channel's send.
+/// after claiming and after each channel's send.
 pub const CLAIM_LEASE_MINUTES: i64 = 15;
 
 /// The states in which someone is finishing the row.
@@ -163,7 +170,7 @@ impl Store {
         self.call(move |c| {
             let n = if release {
                 c.execute(
-                    "UPDATE alert_deliveries SET state = ?4, holder = NULL, claimed_at = NULL, held_as = CASE WHEN ?4 IN ('digest', 'low', 'quiet') THEN ?4 ELSE held_as END
+                    "UPDATE alert_deliveries SET state = ?4, holder = NULL, claimed_at = NULL, was = NULL, held_as = CASE WHEN ?4 IN ('digest', 'low', 'quiet') THEN ?4 ELSE held_as END
                       WHERE id = ?1 AND state = ?3 AND holder = ?2",
                     params![id, holder, from, to],
                 )?
@@ -179,13 +186,13 @@ impl Store {
     }
 
     /// Give a claimed row back to the state it was claimed from (`was`), when the holder could not do what it claimed it
-    /// for; false when the holder no longer holds it.
+    /// for; false when the holder no longer holds it, or the row was made by this claim (it was nothing before).
     pub async fn give_back(&self, id: &str, holder: &str, from: &str) -> Result<bool> {
         let (id, holder, from) = (id.to_string(), holder.to_string(), from.to_string());
         self.call(move |c| {
             Ok(c.execute(
-                "UPDATE alert_deliveries SET state = coalesce(was, 'sent'), was = NULL, holder = NULL, claimed_at = NULL
-                  WHERE id = ?1 AND state = ?3 AND holder = ?2",
+                "UPDATE alert_deliveries SET state = was, was = NULL, holder = NULL, claimed_at = NULL
+                  WHERE id = ?1 AND state = ?3 AND holder = ?2 AND was IS NOT NULL",
                 params![id, holder, from],
             )? == 1)
         })
@@ -197,7 +204,7 @@ impl Store {
         let (id, holder, to) = (id.to_string(), holder.to_string(), to.to_string());
         self.call(move |c| {
             Ok(c.execute(
-                "UPDATE alert_deliveries SET state = ?3, attempts = ?4, code = ?5, next_try = NULL, claimed_at = NULL
+                "UPDATE alert_deliveries SET state = ?3, attempts = ?4, code = ?5, next_try = NULL, claimed_at = NULL, was = NULL
                   WHERE id = ?1 AND state = 'pending' AND holder = ?2",
                 params![id, holder, to, attempts, code],
             )? == 1)
@@ -231,11 +238,19 @@ impl Store {
         .await
     }
 
-    /// Take over the claims past the lease: rows in `states` claimed before `cutoff` move to `holder` with a fresh
+    /// Take over the claims past the lease (a start passes `cutoff` in the future, and `not_held_by` the engine's own prefix, so it
+    /// never takes a claim this engine is making now): rows in `states` claimed before `cutoff` move to `holder` with a fresh
     /// lease, each by its own compare-and-set on who held it and since when, so of two sweepers only one gets a row.
     /// Returns the rows this call took.
-    pub async fn take_stale(&self, states: &[&str], cutoff: DateTime<Utc>, holder: &str) -> Result<Vec<Notification>> {
+    pub async fn take_stale(
+        &self,
+        states: &[&str],
+        cutoff: DateTime<Utc>,
+        holder: &str,
+        not_held_by: Option<&str>,
+    ) -> Result<Vec<Notification>> {
         let (holder, states) = (holder.to_string(), states.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+        let not_held_by = not_held_by.map(str::to_string);
         let now = self.now();
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -248,7 +263,8 @@ impl Store {
                     )?;
                     q.query_map(params![st], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?
                 };
-                for (id, was_holder, was_at, _) in rows.into_iter().filter(|r| r.3.is_none_or(|at| at < cutoff)) {
+                let mine = |h: &str| not_held_by.as_deref().is_some_and(|p| !p.is_empty() && h.starts_with(p));
+                for (id, was_holder, was_at, _) in rows.into_iter().filter(|r| r.3.is_none_or(|at| at < cutoff) && !mine(&r.1)) {
                     let won = tx.execute(
                         "UPDATE alert_deliveries SET holder = ?2, claimed_at = ?3
                           WHERE id = ?1 AND state = ?4 AND ifnull(holder, '') = ?5 AND ifnull(claimed_at, '') = ?6",
@@ -265,15 +281,12 @@ impl Store {
         .await
     }
 
-    /// A summary claimed for the folded message is still being sent: its lease starts again. Only for its holder.
-    pub async fn touch_batch(&self, batch: &str, holder: &str) -> Result<()> {
-        let (batch, holder) = (batch.to_string(), holder.to_string());
+    /// The summaries a pass claimed under `holder` are still being sent: their lease starts again.
+    pub async fn touch_held(&self, holder: &str) -> Result<()> {
+        let holder = holder.to_string();
         let now = self.now();
         self.call(move |c| {
-            c.execute(
-                "UPDATE alert_deliveries SET claimed_at = ?3 WHERE batch = ?1 AND state = 'digesting' AND holder = ?2",
-                params![batch, holder, now],
-            )?;
+            c.execute("UPDATE alert_deliveries SET claimed_at = ?2 WHERE holder = ?1 AND state = 'digesting'", params![holder, now])?;
             Ok(())
         })
         .await
@@ -296,6 +309,27 @@ impl Store {
             )?;
             tx.commit()?;
             Ok(n)
+        })
+        .await
+    }
+
+    /// Drop the pre-#68 copies of the delivery and offer tables once they are 30 days old (`kept_copies`): they hold chat ids and
+    /// message references that nothing reads. Run at each start. The names come from the table Hangar itself filled, and
+    /// only the two it made are ever dropped.
+    pub async fn drop_expired_copies(&self) -> Result<usize> {
+        let now = self.now();
+        self.call(move |c| {
+            let due: Vec<String> = {
+                let mut q = c.prepare("SELECT name FROM kept_copies WHERE julianday(drop_after) < julianday(?1)")?;
+                q.query_map(params![now], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            let mut dropped = 0;
+            for name in due.into_iter().filter(|n| matches!(n.as_str(), "alert_deliveries_pre68" | "remote_offers_pre68")) {
+                c.execute(&format!("DROP TABLE IF EXISTS {name}"), [])?;
+                c.execute("DELETE FROM kept_copies WHERE name = ?1", params![name])?;
+                dropped += 1;
+            }
+            Ok(dropped)
         })
         .await
     }

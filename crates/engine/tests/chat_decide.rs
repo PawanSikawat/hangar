@@ -1857,8 +1857,10 @@ async fn an_expired_or_abandoned_claim_does_not_block_a_new_offer() {
     let plain = h.sender.requests().len();
     h.e.remote_upkeep().await;
     assert_eq!(h.sender.requests().len(), plain, "nothing is delivered for a fresh message that never posted");
-    b.offer_checked(&d.id).await;
+    // The draft still waits, so the sweep that closed the dead message makes a fresh one at once, with live buttons.
     until(|| sends() == 3).await;
+    b.offer_checked(&d.id).await;
+    assert_eq!(sends(), 3, "once");
     let now_open = open().await;
     assert_eq!(now_open.len(), 1);
     assert_ne!(now_open[0].id, claim.id);
@@ -4316,4 +4318,209 @@ async fn a_check_that_loses_the_buttons_claim_gives_its_row_back() {
     assert_eq!(row_state(&h, &alert).await, "quiet", "given back, not lost and not delivered");
     assert_eq!(h.fake.calls("sendMessage").len(), 1);
     assert!(h.sender.requests().is_empty());
+}
+
+// ---- the review's round 1 (#68) ----------------------------------------------------------------------------------
+
+/// The two ends of a gate: told when the held call arrived, waited on for its release.
+type Gate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+/// An alert sender that holds its first send until told: a plain send that is in flight, claimed by this engine.
+#[derive(Debug, Clone)]
+struct GateSender {
+    inner: RecordingSender,
+    gate: Arc<Mutex<Option<Gate>>>,
+}
+
+impl hangar_engine::alerts::AlertSender for GateSender {
+    fn send(
+        &self,
+        r: hangar_engine::alerts::SendRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u16, String>> + Send + '_>> {
+        Box::pin(async move {
+            let gate = self.gate.lock().expect("lock").take();
+            let code = self.inner.send(r).await;
+            if let Some((arrived, release)) = gate {
+                arrived.notify_one();
+                release.notified().await;
+            }
+            code
+        })
+    }
+}
+
+/// A harness whose alert sender holds its first send.
+async fn harness_gated() -> (H, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let fake = Fake::start().await;
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+    write(r, "actions.yaml", "reply:\n  name: Reply\n  type: manual\n");
+    write(r, "automations/vote/automation.yaml", "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n");
+    let exec = ScriptedExecutor::new();
+    let recording = RecordingSender::answering(200);
+    let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    let gate = GateSender { inner: recording.clone(), gate: Arc::new(Mutex::new(Some((arrived.clone(), release.clone())))) };
+    let notifier = RecordingNotifier::default();
+    let clock = hangar_engine::Clock::system();
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(notifier.clone()))
+        .alert_sender(Arc::new(gate))
+        .chat_kit(ChatKit::local(&fake.http, &fake.http, resolver()))
+        .clock(clock.clone())
+        .build()
+        .expect("engine");
+    e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK_WEBHOOK.into() }), vec![Kind::Approval])
+        .await
+        .expect("channel");
+    (H { home, e, exec, fake, sender: recording, notifier, clock }, arrived, release)
+}
+
+/// E1: a resume at start never takes a plain send this engine is making now (its claim is its own, not a dead one's): the
+/// message goes once.
+#[tokio::test]
+async fn a_resume_never_sends_again_what_this_engine_is_sending_now() {
+    let (h, arrived, release) = harness_gated().await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    arrived.notified().await;
+    let alert = approval_alert_id(&h, &d.id).await;
+    assert_eq!(h.e.send_pending_alerts().await, 0, "a live claim of this engine is nobody's to resume");
+    assert_eq!(h.sender.requests().len(), 1);
+    release.notify_one();
+    for _ in 0..3000 {
+        if h.e.store().notification(&alert, ChannelKind::Slack).await.expect("row").is_some_and(|n| n.delivery.state == "sent") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.sender.requests().len(), 1, "told once");
+    assert_eq!(h.e.store().notification(&alert, ChannelKind::Slack).await.expect("row").map(|n| n.delivery.state).as_deref(), Some("sent"));
+}
+
+/// E4: a claim has its own token, so a sweeper in this very engine can take a claim past its lease from a holder that looks dead,
+/// and the original holder, coming back, settles nothing over it.
+#[tokio::test]
+async fn a_sweeper_in_the_same_engine_takes_a_claim_past_its_lease_and_the_first_holder_settles_nothing() {
+    let (h, arrived, release) = harness_gated().await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    arrived.notified().await;
+    let alert = approval_alert_id(&h, &d.id).await;
+    let before = h.e.store().notification(&alert, ChannelKind::Slack).await.expect("row").expect("there");
+    h.e.store().age_claims(30).await.expect("past its lease");
+    h.e.remote_upkeep().await;
+    let taken = h.e.store().notification(&alert, ChannelKind::Slack).await.expect("row").expect("there");
+    assert_eq!(taken.delivery.state, "sent", "the sweeper sent it again and settled it");
+    assert_ne!(taken.holder, before.holder, "under its own token");
+    assert_eq!(h.sender.requests().len(), 2, "at-least-once: the original holder's send was in flight");
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let after = h.e.store().notification(&alert, ChannelKind::Slack).await.expect("row").expect("there");
+    assert_eq!((after.delivery.state.as_str(), after.holder), ("sent", taken.holder), "the first holder moved nothing");
+}
+
+/// The in-flight offer of a first notification, with the bot then swapped (so its second try starts over): what the second try
+/// finds decides what the claimer does with its row.
+async fn swapped_while_offering() -> (H, Draft, String, tokio::task::JoinHandle<()>, Arc<tokio::sync::Notify>) {
+    let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
+    let alert = approval_alert_id(&h, &d.id).await;
+    let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    h.fake.set(|s| s.send_gate = Some((arrived.clone(), release.clone())));
+    let holder = {
+        let (e, id) = (h.e.clone(), d.id.clone());
+        tokio::spawn(async move { e.offer_checked(&id).await })
+    };
+    arrived.notified().await;
+    let new_token = TOKEN.replace("AAEabc", "AAEzzz");
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: new_token, chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("a new bot, the same chat");
+    (h, d, alert, holder, release)
+}
+
+/// E2: the second try finds the draft decided: the claimer drops its row and delivers nothing.
+#[tokio::test]
+async fn a_claim_whose_second_try_finds_the_draft_decided_is_dropped_not_left_for_the_sweep() {
+    let (h, d, alert, holder, release) = swapped_while_offering().await;
+    let mut decided = h.e.store().get_draft(&d.id).await.expect("draft");
+    decided.status = hangar_core::enums::DraftStatus::Rejected;
+    h.e.store().save_draft(decided).await.expect("rejected");
+    release.notify_one();
+    holder.await.expect("holder");
+    assert_eq!(row_state(&h, &alert).await, "dropped");
+    assert!(h.sender.requests().is_empty(), "{:?}", h.sender.requests());
+}
+
+/// E2: the second try finds the draft snoozed: the row is dropped, as an alert about a snoozed row is never sent.
+#[tokio::test]
+async fn a_claim_whose_second_try_finds_the_draft_snoozed_is_dropped() {
+    use hangar_engine::snooze::SnoozeFor;
+    let (h, d, alert, holder, release) = swapped_while_offering().await;
+    h.e.snooze("draft", &d.id, SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
+    release.notify_one();
+    holder.await.expect("holder");
+    assert_eq!(row_state(&h, &alert).await, "dropped");
+    assert!(h.sender.requests().is_empty(), "{:?}", h.sender.requests());
+}
+
+/// E2: the second try finds the chat no longer carrying decisions: the claimer delivers the plain alert, once, under its claim.
+#[tokio::test]
+async fn a_claim_whose_second_try_finds_decisions_turned_off_delivers_the_plain_alert_once() {
+    let (h, _d, alert, holder, release) = swapped_while_offering().await;
+    h.e.remove_alert_interactive(ChannelKind::Telegram).await.expect("turned off");
+    release.notify_one();
+    holder.await.expect("holder");
+    assert_eq!(h.sender.requests().len(), 1, "{:?}", h.sender.requests());
+    assert_eq!(row_state(&h, &alert).await, "sent");
+    h.e.remote_upkeep().await;
+    assert_eq!(h.sender.requests().len(), 1, "and the sweep has nothing left to finish");
+}
+
+/// E2: a released row whose offer ends at its second try returns to its pass once, and is told in the folded message once.
+#[tokio::test]
+async fn a_released_row_whose_second_try_ends_returns_to_its_pass_and_is_told_once() {
+    use chrono::{Duration as Dur, Local};
+    let (h, d, alert) = held_row().await;
+    let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    h.fake.set(|s| s.send_gate = Some((arrived.clone(), release.clone())));
+    let pass = {
+        let e = h.e.clone();
+        tokio::spawn(async move { e.send_digests_at(Local::now() + Dur::hours(3)).await })
+    };
+    arrived.notified().await;
+    assert_eq!(row_state(&h, &alert).await, "offering");
+    h.e.set_alert_channel(
+        ChannelKind::Telegram,
+        Some(Secret::Telegram { token: TOKEN.replace("AAEabc", "AAEzzz"), chat: OWNER.into() }),
+        vec![Kind::RunFailed, Kind::Approval],
+    )
+    .await
+    .expect("a new bot");
+    h.e.remove_alert_interactive(ChannelKind::Telegram).await.expect("turned off");
+    release.notify_one();
+    pass.await.expect("pass");
+    assert_eq!(h.sender.requests().len(), 1, "the folded message carried it, once: {:?}", h.sender.requests());
+    assert_eq!(row_state(&h, &alert).await, "digested");
+    let _ = d;
+}
+
+/// E3a: a snooze reply that fails does not promise a fresh message that cannot be made.
+#[tokio::test]
+async fn a_snooze_reply_that_fails_does_not_promise_a_message_that_is_not_coming() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = offered(&h, "Re: snooze me").await;
+    let mut decided = h.e.store().get_draft(&d.id).await.expect("draft");
+    decided.status = hangar_core::enums::DraftStatus::Rejected;
+    h.e.store().save_draft(decided).await.expect("decided elsewhere");
+    tg_say(&h, 1, OWNER, OWNER, Some(1), "snooze until monday");
+    until(|| tg_answers(&h).len() == 1).await;
+    let said = text_of(&tg_answers(&h).remove(0));
+    assert!(!said.contains("fresh message follows"), "{said}");
+    assert!(said.contains("Not snoozed") || said.contains("Already decided"), "{said}");
 }

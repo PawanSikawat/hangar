@@ -1176,13 +1176,164 @@ async fn one_row_per_alert_and_channel_moves_only_by_its_holder() {
     assert!(!s.settle("r1", "me", "failed", 1, 500).await.expect("once"));
     // A claim past its lease goes to the sweeper that gets it first, once.
     assert!(s.take("r1", &["sent"], "offering", "me", None).await.expect("upgrade"));
-    s.touch_batch("none", "me").await.expect("touch");
+    s.touch_held("nobody").await.expect("touch");
     let cutoff = Utc::now() + chrono::Duration::minutes(1);
-    assert_eq!(s.take_stale(&["offering"], Utc::now() - chrono::Duration::minutes(1), "x").await.expect("young").len(), 0);
-    let taken = s.take_stale(&["offering"], cutoff, "sweeper").await.expect("stale");
+    assert_eq!(s.take_stale(&["offering"], Utc::now() - chrono::Duration::minutes(1), "x", None).await.expect("young").len(), 0);
+    let taken = s.take_stale(&["offering"], cutoff, "sweeper", None).await.expect("stale");
     assert_eq!((taken.len(), taken[0].holder.as_deref(), taken[0].was.as_deref()), (1, Some("sweeper"), Some("sent")));
     assert!(s.give_back("r1", "sweeper", "offering").await.expect("back"));
     assert_eq!(s.notification("a", ChannelKind::Slack).await.expect("row").map(|n| n.delivery.state).as_deref(), Some("sent"));
     assert_eq!(s.notification("none", ChannelKind::Slack).await.expect("row"), None);
     assert_eq!(s.approval_alert_of("d").await.expect("none"), None);
+}
+
+fn delivery(id: &str, alert: &str, state: &str) -> hangar_store::Delivery {
+    hangar_store::Delivery {
+        id: id.into(),
+        alert_id: alert.into(),
+        channel: hangar_core::alerts::ChannelKind::Slack,
+        kind: hangar_core::alerts::Kind::Approval,
+        state: state.into(),
+        attempts: 0,
+        code: 0,
+        at: Utc::now(),
+        next_try: None,
+        automation: None,
+    }
+}
+
+#[tokio::test]
+async fn a_sweeper_takes_a_claim_past_its_lease_once_whatever_its_state_or_age() {
+    use hangar_core::alerts::ChannelKind;
+    let s = Store::in_memory().expect("store");
+    // A plain send, a summary and a row whose claim time was never written (a row from before): all stale.
+    s.open_slot(delivery("p", "a1", "pending"), "dead", false).await.expect("pending");
+    s.add_delivery(delivery("n", "a2", "pending")).await.expect("no claim time");
+    s.add_delivery(delivery("d", "a3", "digest")).await.expect("held");
+    s.claim_held_by(ChannelKind::Slack, "day:b", &["digest"], None, "pass").await.expect("claimed");
+    let n = s.notification("a3", ChannelKind::Slack).await.expect("row").expect("there");
+    assert_eq!((n.holder.as_deref(), n.was.as_deref(), n.delivery.state.as_str()), (Some("pass"), Some("digest"), "digesting"));
+    assert!(n.claimed_at.is_some());
+    // Two sweepers at once, a lease after the claims were made: the rows go to the one that gets each, and to nobody twice.
+    s.age_claims(30).await.expect("aged");
+    let future = Utc::now() - chrono::Duration::minutes(15);
+    let (a, b) = tokio::join!(
+        s.take_stale(&["pending", "digesting"], future, "x:1", None),
+        s.take_stale(&["pending", "digesting"], future, "y:2", None)
+    );
+    let (a, b) = (a.expect("a"), b.expect("b"));
+    assert_eq!(a.len() + b.len(), 3, "every row once: {} + {}", a.len(), b.len());
+    // This engine's own claims are left alone by a start.
+    let s2 = Store::in_memory().expect("store");
+    s2.open_slot(delivery("m", "a1", "pending"), "engine1:abc", false).await.expect("mine");
+    s2.open_slot(delivery("o", "a2", "pending"), "engine0:zzz", false).await.expect("older");
+    let got = s2.take_stale(&["pending"], Utc::now() + chrono::Duration::hours(1), "engine1:new", Some("engine1")).await.expect("start");
+    assert_eq!(got.iter().map(|n| n.delivery.id.as_str()).collect::<Vec<_>>(), ["o"]);
+}
+
+#[tokio::test]
+async fn a_summary_that_settles_clears_its_claim_and_a_stale_one_waits_again_and_reopens_its_day() {
+    use hangar_core::alerts::ChannelKind;
+    use hangar_store::DigestOutcome;
+    let s = Store::in_memory().expect("store");
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).expect("date");
+    s.add_delivery(delivery("d1", "a1", "digest")).await.expect("held");
+    s.claim_held_by(ChannelKind::Slack, "day:b1", &["digest"], Some(today), "pass").await.expect("claim");
+    s.finish_batch(ChannelKind::Slack, "day:b1", DigestOutcome::Sent, Utc::now(), true).await.expect("sent");
+    let n = s.notification("a1", ChannelKind::Slack).await.expect("row").expect("there");
+    assert_eq!((n.delivery.state.as_str(), n.claimed_at), ("digested", None), "a settled row holds no claim time");
+    // A claim of the day whose holder is gone: past its lease it waits again and the day is reopened.
+    s.add_delivery(delivery("d2", "a2", "digest")).await.expect("held");
+    s.claim_held_by(ChannelKind::Slack, "day:b2", &["digest"], Some(today), "dead").await.expect("claim");
+    assert_eq!(s.reset_stale_digesting(Utc::now() - chrono::Duration::minutes(1)).await.expect("young"), 0);
+    assert_eq!(s.reset_stale_digesting(Utc::now() + chrono::Duration::minutes(1)).await.expect("stale"), 1);
+    assert_eq!(s.digest_state("slack").await.expect("state").on, None, "the day it claimed is open again");
+    assert_eq!(s.digest_waiting(ChannelKind::Slack).await.expect("waiting"), 1);
+    // Renewing a pass's claims moves only its own.
+    s.claim_held_by(ChannelKind::Slack, "nod:b3", &["digest"], None, "live").await.expect("claim");
+    let before = s.notification("a2", ChannelKind::Slack).await.expect("row").expect("there").claimed_at;
+    s.age_claims(10).await.expect("aged");
+    s.touch_held("someone else").await.expect("not theirs");
+    let aged = s.notification("a2", ChannelKind::Slack).await.expect("row").expect("there").claimed_at;
+    assert!(aged < before);
+    s.touch_held("live").await.expect("touched");
+    assert!(s.notification("a2", ChannelKind::Slack).await.expect("row").expect("there").claimed_at > aged);
+}
+
+#[tokio::test]
+async fn a_row_made_by_a_claim_is_not_given_back_to_a_state_it_never_had_and_a_settled_row_keeps_no_was() {
+    use hangar_core::alerts::ChannelKind;
+    let s = Store::in_memory().expect("store");
+    s.open_slot(delivery("fresh", "a1", "offering"), "me", false).await.expect("fresh");
+    assert!(!s.give_back("fresh", "me", "offering").await.expect("nothing to give back to"));
+    assert_eq!(s.notification("a1", ChannelKind::Slack).await.expect("row").map(|n| n.delivery.state).as_deref(), Some("offering"));
+    // A claim that took a held row gives it back; a settled row forgets where it was.
+    s.open_slot(delivery("held", "a2", "quiet"), "me", false).await.expect("held");
+    assert!(s.take("held", &["quiet"], "pending", "me", None).await.expect("taken"));
+    assert!(s.settle("held", "me", "sent", 1, 200).await.expect("settled"));
+    assert_eq!(s.notification("a2", ChannelKind::Slack).await.expect("row").expect("there").was, None);
+    s.open_slot(delivery("up", "a3", "digest"), "me", false).await.expect("held");
+    assert!(s.take("up", &["digest"], "offering", "me", None).await.expect("taken"));
+    assert!(s.step("up", "me", "offering", "dropped", true).await.expect("released"));
+    assert_eq!(s.notification("a3", ChannelKind::Slack).await.expect("row").expect("there").was, None);
+    // A step that goes on holding refreshes the lease.
+    s.open_slot(delivery("go", "a4", "offering"), "me", false).await.expect("claim");
+    s.age_claims(30).await.expect("aged");
+    let old = s.notification("a4", ChannelKind::Slack).await.expect("row").expect("there").claimed_at;
+    assert!(s.step("go", "me", "offering", "pending", false).await.expect("moved on"));
+    assert!(s.notification("a4", ChannelKind::Slack).await.expect("row").expect("there").claimed_at > old);
+}
+
+#[tokio::test]
+async fn unposted_offers_are_closed_past_the_lease_and_a_second_row_for_a_slot_has_none_and_waiting_rows_survive_a_prune() {
+    use hangar_core::alerts::{ChannelKind, Kind};
+    use hangar_core::remote::Verb;
+    let s = Store::in_memory().expect("store");
+    let mut young = offer("young", "d1", ChannelKind::Telegram, 24);
+    young.message_ref = String::new();
+    let mut old = offer("old", "d2", ChannelKind::Telegram, 24);
+    old.message_ref = String::new();
+    old.created_at = Utc::now() - chrono::Duration::minutes(30);
+    s.add_offer(young, vec![("ty".into(), Verb::Approve)]).await.expect("young");
+    s.add_offer(old, vec![("to".into(), Verb::Approve)]).await.expect("old");
+    let closed = s.close_unposted_offers(Utc::now() - chrono::Duration::minutes(15)).await.expect("closed");
+    assert_eq!(closed.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["old"]);
+    assert_eq!(s.use_token("to", Utc::now()).await.expect("dead"), hangar_store::TokenUse::Used);
+    // A second row for one alert and channel is written with no slot: it is no claim.
+    s.add_delivery(delivery("r1", "a", "sent")).await.expect("first");
+    s.add_delivery(delivery("r2", "a", "sent")).await.expect("second");
+    assert_eq!(s.notification("a", ChannelKind::Slack).await.expect("row").map(|n| n.delivery.id).as_deref(), Some("r1"));
+    // The prune that comes with saving an alert leaves a row that is being offered.
+    let mut w = delivery("w", "waiting", "offering");
+    w.at = Utc::now() - chrono::Duration::days(200);
+    s.open_slot(w, "me", false).await.expect("offering");
+    let mut gone = delivery("g", "finished", "sent");
+    gone.at = Utc::now() - chrono::Duration::days(200);
+    s.add_delivery(gone).await.expect("old and settled");
+    s.save_alert(hangar_store::AlertRow {
+        id: "new".into(),
+        at: Utc::now(),
+        kind: Kind::Held,
+        automation: None,
+        link: None,
+        text: "t".into(),
+        sent_to: vec![],
+        rules: hangar_core::alerts::Rules::normal(),
+        count: None,
+    })
+    .await
+    .expect("saved");
+    assert!(s.notification("waiting", ChannelKind::Slack).await.expect("row").is_some(), "a claim is not pruned with the old rows");
+    assert!(s.notification("finished", ChannelKind::Slack).await.expect("row").is_none(), "a settled old one is");
+}
+
+#[tokio::test]
+async fn the_recap_and_away_messages_a_dead_sender_left_are_due_again_past_the_lease() {
+    let s = Store::in_memory().expect("store");
+    let now = Utc::now();
+    assert!(s.claim_recap("2026-W50", "macos", now - chrono::Duration::minutes(40), now, 3).await.expect("claimed"));
+    assert_eq!(s.reset_stale_recaps(now - chrono::Duration::minutes(50)).await.expect("young"), 0);
+    assert_eq!(s.reset_stale_recaps(now - chrono::Duration::minutes(15)).await.expect("stale"), 1);
+    assert_eq!(s.recap_state("2026-W50", "macos").await.expect("state").as_deref(), Some("retry"));
+    assert_eq!(s.reset_stale_away_back(now).await.expect("nothing claimed"), 0);
 }
