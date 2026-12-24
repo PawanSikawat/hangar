@@ -159,6 +159,20 @@ struct Todo {
     busy: usize,
 }
 
+/// A folder being read: dropping it says the reading is over, also when the thread reading it
+/// panicked, so the other threads never wait for it.
+struct Reading<'a> {
+    todo: &'a Mutex<Todo>,
+    more: &'a Condvar,
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.todo.lock().unwrap_or_else(PoisonError::into_inner).busy -= 1;
+        self.more.notify_all();
+    }
+}
+
 /// Threads that read folders at once: a large tree is mostly waiting for the disk.
 const WALKERS: usize = 8;
 
@@ -193,21 +207,22 @@ fn walk(dir: &Path, limit: usize, budget: Duration, lenient: bool) -> Result<(BT
                     t = more.wait(t).unwrap_or_else(PoisonError::into_inner);
                 }
             };
+            let reading = Reading { todo: &todo, more: &more };
             let mut subfolders = Vec::new();
             let result = look_in(&root, &rel, limit, deadline, lenient, &seen, &mut met, &mut subfolders);
-            let mut t = todo.lock().unwrap_or_else(PoisonError::into_inner);
-            t.busy -= 1;
-            t.folders.extend(subfolders);
+            todo.lock().unwrap_or_else(PoisonError::into_inner).folders.extend(subfolders);
             if let Err(why) = result {
                 stopped.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(why);
             }
-            more.notify_all();
+            drop(reading);
         }
     };
-    let parts: Vec<Met> = std::thread::scope(|s| {
+    let parts: Option<Vec<Met>> = std::thread::scope(|s| {
         let threads: Vec<_> = (0..WALKERS).map(|_| s.spawn(work)).collect();
-        threads.into_iter().map(|t| t.join().unwrap_or_default()).collect()
+        threads.into_iter().map(|t| t.join().ok()).collect()
     });
+    // A thread that panicked read only part of its folders: that is never "clean".
+    let Some(parts) = parts else { return Err(Stop::Unreadable) };
     if let Some(why) = *stopped.lock().unwrap_or_else(PoisonError::into_inner) {
         return Err(why);
     }
@@ -849,6 +864,22 @@ mod tests {
         // A smaller cap still means "not looked", with the number it was.
         assert!(escaping_links(&root, 10_000, T).is_none());
         assert_eq!(hard_links_out(&[&root], 10_000, T), HardLinks::Unchecked(root.clone(), Stop::Entries(10_000)));
+    }
+
+    #[test]
+    fn a_reader_that_panics_still_frees_its_place() {
+        let todo = Mutex::new(Todo { folders: Vec::new(), busy: 1 });
+        let more = Condvar::new();
+        let panicked = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _reading = Reading { todo: &todo, more: &more };
+                panic!("a reader fails mid-folder");
+            })
+            .join()
+            .is_err()
+        });
+        assert!(panicked);
+        assert_eq!(todo.lock().unwrap_or_else(PoisonError::into_inner).busy, 0, "no other thread waits for it");
     }
 
     #[test]

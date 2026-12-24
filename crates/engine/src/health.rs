@@ -110,10 +110,10 @@ async fn not_looked_through(store: &Store, id: &str) -> Option<CheckResult> {
     Some(result(
         "start:scan".into(),
         "workspace",
-        "Writable folder too large to look through",
+        "Writable folder could not be looked through",
         CheckStatus::Warn,
         format!("its last run did not start: {error}"),
-        Some("Give the automation a smaller writable folder, or clear out old content in it".into()),
+        Some("Do what the reason above says: a smaller writable folder, old content cleared out, or the folder made readable".into()),
     ))
 }
 
