@@ -642,12 +642,19 @@ async fn a_claim_whose_process_went_away_is_taken_over_after_the_window_and_not_
     // Inside the window (a turn's call, the draft after it, a margin): refused.
     h.clock.advance(Duration::from_secs(7 * 60));
     assert!(matches!(h.e.talk_reply(&v.id, answers(&["c", "d"])).await, Err(EngineError::Conflict(_))));
-    // After it: taken over; the stuck call's late result does not overwrite the new one.
+    // After it: taken over; the stuck call's late result does not overwrite the new one. The stuck call is let go
+    // only once the new one has taken the claim and is asking the tool: let go first, it could stamp a fresh claim
+    // for its next step and be (rightly) still alive when the new one looks.
     h.clock.advance(Duration::from_secs(2 * 60));
     exec.push_json(rough_turn());
+    let (e, id) = (h.e.clone(), v.id.clone());
+    let taking = tokio::spawn(async move { e.talk_reply(&id, answers(&["second", "b"])).await });
+    while exec.requests().len() < 3 && !taking.is_finished() {
+        tokio::task::yield_now().await;
+    }
     exec.release();
     exec.release();
-    let taken = h.e.talk_reply(&v.id, answers(&["second", "b"])).await.expect("taken over");
+    let taken = taking.await.expect("joined").expect("taken over");
     assert_eq!(taken.cap.turns, 2);
     let late = stuck.await.expect("joined");
     assert!(matches!(late, Err(EngineError::Conflict(ref m)) if m.contains("changed while")), "{late:?}");
