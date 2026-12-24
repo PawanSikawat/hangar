@@ -492,12 +492,27 @@ pub fn denials(
     allowed: &[String],
     own_live: Option<&std::path::Path>,
 ) -> Vec<DenyRead> {
+    // Under WSL the Windows drives are mounted below `/mnt`, and their profiles' secrets are denied too (#81).
+    let windows = hangar_core::wsl::detect().is_wsl().then_some(Path::new("/mnt"));
+    denials_on(home, settings, allowed, own_live, windows)
+}
+
+/// [`denials`] with where the Windows drives are mounted (`/mnt` under WSL) given, `None` when they are not.
+pub fn denials_on(
+    home: &std::path::Path,
+    settings: &hangar_core::spec::Settings,
+    allowed: &[String],
+    own_live: Option<&std::path::Path>,
+    windows_mounts: Option<&Path>,
+) -> Vec<DenyRead> {
     use hangar_core::paths::real;
     let home_dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let env: Vec<(String, String)> = hangar_core::secrets::env_vars();
     let allowed: Vec<PathBuf> = allowed.iter().map(|a| real(&hangar_core::paths::resolve(a, &home_dir))).collect();
+    let windows = windows_mounts.map(windows_denials).unwrap_or_default();
     let mut out: Vec<DenyRead> = hangar_core::secrets::secret_paths(&home_dir, &env, &settings.secret_paths_extra)
         .into_iter()
+        .chain(windows)
         .map(|p| real(&p))
         .filter(|p| !allowed.contains(p))
         .map(DenyRead::Path)
@@ -557,6 +572,25 @@ pub fn denials(
     out.extend(temp_denials(&root, &std::env::temp_dir(), Path::exists).into_iter().map(DenyRead::Path));
     out.sort();
     out.dedup();
+    out
+}
+
+/// The secret folders and files of every Windows user profile under `mounts` (`/mnt` on WSL, where drive `C:` is
+/// `/mnt/c`): for each single-letter mount that holds `Users`, each user folder's
+/// [`hangar_core::secrets::windows_profile_secrets`] that exists (#81). Nothing for a machine without those mounts.
+pub fn windows_denials(mounts: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for drive in std::fs::read_dir(mounts).into_iter().flatten().flatten() {
+        let name = drive.file_name();
+        let name = name.to_string_lossy();
+        if name.len() != 1 || !name.chars().all(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        for user in std::fs::read_dir(drive.path().join("Users")).into_iter().flatten().flatten() {
+            out.extend(hangar_core::secrets::windows_profile_secrets(&user.path()).into_iter().filter(|p| p.exists()));
+        }
+    }
+    out.sort();
     out
 }
 
@@ -834,6 +868,77 @@ mod denial_tests {
         let lifted = paths(&denials(home, &settings, &["~/.ssh".into(), "~".into()], None));
         assert!(!lifted.contains(&real(&user.join(".ssh"))));
         assert!(lifted.contains(&real(&user.join(".aws"))), "`~` lifts nothing");
+    }
+
+    /// #81: under WSL, every Windows user's secret folders on every mounted drive are denied; only those that exist,
+    /// and only below single-letter mounts that hold `Users`.
+    #[test]
+    fn windows_profile_secrets_are_denied_for_every_user_on_every_drive() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let mnt = t.path();
+        for d in [
+            "c/Users/sam/.ssh",
+            "c/Users/sam/AppData/Local/Google/Chrome/User Data",
+            "c/Users/sam/AppData/Roaming/Microsoft/Credentials",
+            "c/Users/sam/Documents",
+            "c/Users/kim/AppData/Roaming/Mozilla/Firefox",
+            "d/Users/sam/.aws",
+            // not drives with users, or not a drive's letter
+            "e/Data/sam/.ssh",
+            "wsl/Users/sam/.ssh",
+            "cc/Users/sam/.ssh",
+            "1/Users/sam/.ssh",
+        ] {
+            std::fs::create_dir_all(mnt.join(d)).expect("mkdir");
+        }
+        std::fs::write(mnt.join("c/Users/kim/.npmrc"), "x").expect("file");
+        std::fs::write(mnt.join("c/Users/loose-file"), "x").expect("a file where a user folder would be");
+
+        let got = windows_denials(mnt);
+        let want: Vec<PathBuf> = [
+            "c/Users/kim/.npmrc",
+            "c/Users/kim/AppData/Roaming/Mozilla/Firefox",
+            "c/Users/sam/.ssh",
+            "c/Users/sam/AppData/Local/Google/Chrome/User Data",
+            "c/Users/sam/AppData/Roaming/Microsoft/Credentials",
+            "d/Users/sam/.aws",
+        ]
+        .iter()
+        .map(|p| mnt.join(p))
+        .collect();
+        assert_eq!(got, want);
+        assert!(windows_denials(&mnt.join("nothing-mounted")).is_empty());
+    }
+
+    /// #81: `denials_on` adds those to the denied paths (as exact paths, the form every tool takes), an exact
+    /// `capabilities.secrets` entry lifts one as it does any secret, and with no Windows mounts it is what it was
+    /// before (which is also all `denials` gives off WSL, on macOS and on Linux CI).
+    #[test]
+    fn windows_denials_join_the_denied_paths_only_when_given_and_an_exact_entry_lifts_one() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path().join("Hangar");
+        let mnt = t.path().join("mnt");
+        for d in ["Hangar/state", "mnt/c/Users/sam/.ssh", "mnt/c/Users/sam/AppData/Local/Google/Chrome/User Data"] {
+            std::fs::create_dir_all(t.path().join(d)).expect("mkdir");
+        }
+        let settings = hangar_core::spec::Settings::default();
+        let on = |windows: Option<&Path>, allowed: &[String]| denials_on(&home, &settings, allowed, None, windows);
+        let ssh = DenyRead::Path(real(&mnt.join("c/Users/sam/.ssh")));
+        let chrome = DenyRead::Path(real(&mnt.join("c/Users/sam/AppData/Local/Google/Chrome/User Data")));
+
+        let with = on(Some(&mnt), &[]);
+        assert!(with.contains(&ssh) && with.contains(&chrome));
+        let lifted = on(Some(&mnt), &[mnt.join("c/Users/sam/.ssh").display().to_string()]);
+        assert!(!lifted.contains(&ssh) && lifted.contains(&chrome), "only the one named exactly");
+
+        let without = on(None, &[]);
+        assert!(!without.contains(&ssh) && !without.contains(&chrome));
+        let added: Vec<&DenyRead> = with.iter().filter(|d| !without.contains(d)).collect();
+        assert_eq!(added.len(), 2, "the two that exist, nothing else changes: {added:?}");
+        // `denials` itself is `denials_on` with no mounts unless this is WSL: on any other machine, identical.
+        if !hangar_core::wsl::detect().is_wsl() {
+            assert_eq!(denials(&home, &settings, &[], None), without);
+        }
     }
 
     #[test]

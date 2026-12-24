@@ -130,6 +130,49 @@ pub const SECRET_PATHS: &[&str] = &[
     "Library/WebKit",
 ];
 
+/// Secret paths of a Windows user profile (`C:\Users\<name>`), relative to it (#81): browser profiles,
+/// credential stores and the data of chat and password apps. Under WSL2 they are reachable as
+/// `/mnt/<letter>/Users/<name>/…`.
+pub const WINDOWS_SECRET_PATHS: &[&str] = &[
+    // browsers: profiles hold cookies, saved logins and sessions
+    "AppData/Local/Google/Chrome/User Data",
+    "AppData/Local/Microsoft/Edge/User Data",
+    "AppData/Local/BraveSoftware/Brave-Browser/User Data",
+    "AppData/Local/Vivaldi/User Data",
+    "AppData/Local/Chromium/User Data",
+    "AppData/Local/Mozilla/Firefox",
+    "AppData/Roaming/Mozilla/Firefox",
+    "AppData/Local/Opera Software",
+    "AppData/Roaming/Opera Software",
+    "AppData/Local/Arc",
+    // Windows credential stores and the keys that unlock them
+    "AppData/Roaming/Microsoft/Credentials",
+    "AppData/Local/Microsoft/Credentials",
+    "AppData/Roaming/Microsoft/Protect",
+    "AppData/Roaming/Microsoft/Vault",
+    "AppData/Local/Microsoft/Vault",
+    "AppData/Roaming/Microsoft/SystemCertificates",
+    // password managers, chat and editor apps
+    "AppData/Local/1Password",
+    "AppData/Roaming/1Password",
+    "AppData/Roaming/Bitwarden",
+    "AppData/Roaming/KeePass",
+    "AppData/Roaming/Slack",
+    "AppData/Roaming/discord",
+    "AppData/Roaming/Signal",
+    "AppData/Roaming/Telegram Desktop",
+    "AppData/Roaming/Microsoft/Teams",
+    "AppData/Roaming/Claude",
+    "AppData/Roaming/Code",
+    "AppData/Roaming/Cursor",
+];
+
+/// Every secret path inside one Windows user profile `user_dir` (#81): the same dotfile credentials a Linux or
+/// macOS home has (`.ssh`, `.aws`, `.npmrc`, …; not the macOS `Library` ones) and [`WINDOWS_SECRET_PATHS`].
+pub fn windows_profile_secrets(user_dir: &Path) -> Vec<PathBuf> {
+    SECRET_PATHS.iter().filter(|p| !p.starts_with("Library/")).chain(WINDOWS_SECRET_PATHS).map(|p| user_dir.join(p)).collect()
+}
+
 /// Variables that point a tool at its credentials somewhere else: the place
 /// they name is a secret path too (with the file or folder to add, if any).
 pub const SECRET_LOCATIONS: &[(&str, &str)] = &[
@@ -404,6 +447,26 @@ mod tests {
         assert_eq!(names(Agent::Antigravity, &[]), ["PATH", "HOME"]);
         assert_eq!(names(Agent::Claude, &["MY_VAR".into()]), ["PATH", "HOME", "ANTHROPIC_API_KEY", "MY_VAR"]);
         assert!(looks_secret("GITHUB_TOKEN") && looks_secret("db_password") && !looks_secret("MY_VAR"));
+    }
+
+    /// #81: a Windows profile's secrets are its dotfile credentials and its AppData stores, never macOS's `Library`.
+    #[test]
+    fn a_windows_profile_has_dotfile_credentials_and_appdata_stores_but_no_library() {
+        let paths = windows_profile_secrets(Path::new("/mnt/c/Users/sam"));
+        for p in [
+            ".ssh",
+            ".aws",
+            ".npmrc",
+            "AppData/Local/Google/Chrome/User Data",
+            "AppData/Local/Microsoft/Edge/User Data",
+            "AppData/Roaming/Mozilla/Firefox",
+            "AppData/Roaming/Microsoft/Credentials",
+            "AppData/Roaming/Microsoft/Protect",
+        ] {
+            assert!(paths.contains(&Path::new("/mnt/c/Users/sam").join(p)), "missing {p}");
+        }
+        assert!(!paths.iter().any(|p| p.to_string_lossy().contains("/Library/")), "macOS folders do not exist there");
+        assert!(WINDOWS_SECRET_PATHS.iter().all(|p| p.starts_with("AppData/") && !p.ends_with('/')));
     }
 
     #[test]
