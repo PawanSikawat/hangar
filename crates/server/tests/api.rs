@@ -128,7 +128,7 @@ impl App {
                     .await
                     .and_then(|l| l.as_array()?.iter().find(|n| n["key"] == key.as_str()).map(|n| n["seen"].clone()))
             }
-            ["automations", id, "grants"] if body.is_some_and(|b| b["dry_run"] != json!(true)) => {
+            ["automations", _, "grants" | "read-grants"] | ["settings", "reads"] if body.is_some_and(|b| b["dry_run"] != json!(true)) => {
                 let mut preview = body.cloned().unwrap_or_default();
                 preview["dry_run"] = json!(true);
                 let (s, v) = self.send_seen("POST", uri, Some(preview), None).await;
@@ -1664,6 +1664,78 @@ async fn knowledge_gaps_through_the_api() {
     let (s, after) = a.send("POST", "/api/automations/vote/gaps/k1/dismiss", Some(json!({ "cases": 2 }))).await;
     assert_eq!((s, after["gaps"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)), "{after}");
     assert_eq!(a.send("GET", "/api/automations/nope/gaps", None).await.0, StatusCode::NOT_FOUND);
+}
+
+/// #69: what recent runs read outside their grants, the exact offer and its Undo, and the switch, through the API.
+#[tokio::test]
+async fn reads_granted_is_reported_offered_undone_and_switched_through_the_api() {
+    let a = app();
+    let r = a._home.path();
+    let outside = r.join("elsewhere");
+    write(&outside, "notes.txt", "n");
+    let notes = hangar_core::paths::real(&outside.join("notes.txt")).display().to_string();
+    let call = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "1", "name": "Bash", "input": { "command": format!("cat {notes}") } }] } });
+    a.exec.push_transcript(vec![call.to_string()]);
+    a.exec.push_json(json!({ "summary": "s", "findings": [] }));
+    let (s, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    assert_eq!(s, StatusCode::OK, "{run}");
+    for _ in 0..400 {
+        let (_, v) = a.send("GET", &format!("/api/runs/{}", run["id"].as_str().unwrap_or_default()), None).await;
+        if v["status"] == "succeeded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let report = a.get("/api/health/reads").await;
+    assert_eq!(report["reads"], "open");
+    let vote = report["automations"].as_array().and_then(|l| l.iter().find(|x| x["id"] == "vote")).expect("vote").clone();
+    assert_eq!(vote["outside"][0]["path"], json!(notes), "{report}");
+    // The offer: exact lines first, then written on what was shown, and Undo takes them out.
+    let uri = "/api/automations/vote/read-grants";
+    // `vote` writes `capabilities` in one line, which Hangar does not edit: it says what to add by hand.
+    let (s, refused) = a.send("POST", uri, Some(json!({ "paths": [notes], "dry_run": true }))).await;
+    assert!(s == StatusCode::UNPROCESSABLE_ENTITY && refused["error"].as_str().is_some_and(|m| m.contains("by hand")), "{refused}");
+    write(
+        r,
+        "automations/vote/automation.yaml",
+        "name: Vote\ndescription: Test RCs.\nskills: [verify]\nguidelines: [voice]\nknowledge: [notes]\ncapabilities:\n  connectors: { gmail: read }\n",
+    );
+    a.engine.reload();
+    let (s, dry) = a.send("POST", uri, Some(json!({ "paths": [notes], "dry_run": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{dry}");
+    assert!(dry["diff"].as_str().is_some_and(|d| d.contains(&format!("{notes}: read"))), "{dry}");
+    assert_eq!(
+        a.send_seen("POST", uri, Some(json!({ "paths": [notes] })), None).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a write names what it was shown"
+    );
+    assert_eq!(a.send_seen("POST", uri, Some(json!({ "paths": [notes] })), Some("not it")).await.0, StatusCode::CONFLICT);
+    assert_eq!(a.send("POST", uri, Some(json!({ "paths": ["/etc/passwd"], "dry_run": true }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, done) = a.send("POST", uri, Some(json!({ "paths": [notes] }))).await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    let audit = done["audit"].as_str().expect("audit").to_string();
+    let (s, _) = a.send("POST", "/api/automations/vote/read-grants/undo", Some(json!({ "audit": audit }))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        a.send("POST", "/api/automations/vote/read-grants/undo", Some(json!({ "audit": audit }))).await.0,
+        StatusCode::CONFLICT,
+        "once"
+    );
+    // The switch: previewed (who loses what), refused unseen, written on what was shown, and back.
+    let (s, p) = a.send("POST", "/api/settings/reads", Some(json!({ "to": "granted", "dry_run": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!(p["would_lose"][0]["id"], "vote");
+    assert_eq!(
+        a.send_seen("POST", "/api/settings/reads", Some(json!({ "to": "granted" })), None).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(a.send_seen("POST", "/api/settings/reads", Some(json!({ "to": "granted" })), Some("no")).await.0, StatusCode::CONFLICT);
+    let (s, _) = a.send("POST", "/api/settings/reads", Some(json!({ "to": "granted" }))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(a.get("/api/meta").await["settings"]["reads"], "granted");
+    let (s, _) = a.send("POST", "/api/settings/reads", Some(json!({ "to": "open" }))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(a.get("/api/meta").await["settings"].get("reads").is_none(), "open is left out of the file and the settings");
 }
 
 #[tokio::test]

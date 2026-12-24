@@ -1,0 +1,270 @@
+//! `reads: granted` in the engine (#69): the plan a run's executor is given, what the recent runs read outside
+//! their grants, the offer to grant it (exact, with Undo), the switch, and the gate on a tool that has not shown
+//! it refuses a file no grant names.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hangar_core::enums::{Agent, CheckStatus, Reads};
+use hangar_core::model::CheckResult;
+use hangar_engine::executor::{Executors, ScriptedExecutor};
+use hangar_engine::notify::RecordingNotifier;
+use hangar_engine::runner::StartRun;
+use hangar_engine::{Engine, EngineError};
+use hangar_store::Store;
+use serde_json::{Map, json};
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    std::fs::write(p, text).expect("write");
+}
+
+const SETTINGS: &str = "notifications: false\nclaude_binary: sh\nmin_free_disk_gb: 0\n";
+const AUTO: &str = "name: Digest\nsteps:\n  - { title: Read the notes }\ncapabilities:\n  tools: [cat]\n  paths: { GRANTED: read }\n";
+
+struct H {
+    home: tempfile::TempDir,
+    /// A folder a run read that no grant names, with a file in it.
+    outside: PathBuf,
+    granted: PathBuf,
+    e: Engine,
+    exec: ScriptedExecutor,
+}
+
+fn harness(settings: &str) -> H {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    let outside = r.join("elsewhere");
+    let granted = r.join("granted");
+    for d in [&outside, &granted] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    write(&outside, "notes.txt", "n");
+    write(&granted, "g.txt", "g");
+    write(r, "hangar.yaml", &format!("{SETTINGS}{settings}"));
+    write(r, "automations/digest/automation.yaml", &AUTO.replace("GRANTED", &granted.display().to_string()));
+    write(r, "automations/digest/notes.md", "n");
+    let exec = ScriptedExecutor::new();
+    let e = Engine::builder(r)
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
+    H { home, outside, granted, e, exec }
+}
+
+fn call(id: &str, name: &str, input: serde_json::Value) -> String {
+    json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": name, "input": input }] } }).to_string()
+}
+
+fn failed(id: &str) -> String {
+    json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "is_error": true, "content": "denied" }] } })
+        .to_string()
+}
+
+/// One finished run whose transcript is `lines`.
+async fn run(h: &H, lines: Vec<String>) -> String {
+    h.exec.push_transcript(lines);
+    h.exec.push_json(json!({ "summary": "s", "findings": [] }));
+    let r = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
+    for _ in 0..400 {
+        if h.e.store().get_run(&r.id).await.expect("run").status.is_terminal() && !h.e.is_active(&r.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    r.id
+}
+
+fn real(p: &Path) -> PathBuf {
+    hangar_core::paths::real(p)
+}
+
+#[tokio::test]
+async fn a_granted_home_gives_the_executor_a_read_plan_and_an_open_home_gives_none() {
+    for (settings, granted) in [("", false), ("reads: granted\n", true)] {
+        let h = harness(settings);
+        run(&h, vec![]).await;
+        let reads = h.exec.requests().remove(0).grants.reads;
+        assert_eq!(reads.is_some(), granted, "{settings:?}");
+        if let Some(plan) = reads {
+            assert!(plan.extra.contains(&real(&h.home.path().join("automations/digest"))), "its automation folder: {plan:?}");
+            assert!(!plan.system.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_report_lists_what_recent_runs_read_that_no_grant_covers() {
+    let h = harness(&format!("secret_paths_extra: [{}/vault]\n", "VAULT"));
+    let vault = h.home.path().join("vault");
+    std::fs::create_dir_all(&vault).expect("mkdir");
+    write(&vault, "key.txt", "k");
+    // The setting names the vault by its real place.
+    let settings = std::fs::read_to_string(h.home.path().join("hangar.yaml")).expect("read").replace("VAULT", "vault");
+    drop(settings);
+    let notes = h.outside.join("notes.txt");
+    let again = h.outside.join("more.txt");
+    write(&h.outside, "more.txt", "m");
+    let ok = |n: &str, cmd: String| call(n, "Bash", json!({ "command": cmd }));
+    run(
+        &h,
+        vec![
+            ok("1", format!("cat {}", notes.display())),
+            ok("2", format!("cat '{}' && ls {}", h.granted.join("g.txt").display(), h.home.path().join("nowhere").display())),
+            call("3", "Read", json!({ "file_path": again.display().to_string() })),
+            call("4", "Read", json!({ "file_path": notes.display().to_string(), "content": "never counted" })),
+            failed("4"),
+        ],
+    )
+    .await;
+    run(&h, vec![ok("1", format!("grep x {}", notes.display()))]).await;
+    let report = h.e.reads_report().await.expect("report");
+    assert_eq!(report.reads, Reads::Open);
+    let a = report.automations.iter().find(|a| a.id == "digest").expect("digest");
+    assert_eq!(a.runs_looked_at, 2);
+    let names: Vec<(&str, usize)> = a.outside.iter().map(|o| (o.path.as_str(), o.runs)).collect();
+    // Named in two runs (the failed call does not count twice), once, and never what is granted or absent.
+    assert_eq!(names, [(real(&notes).to_str().expect("utf8"), 2), (real(&again).to_str().expect("utf8"), 1)].map(|(p, n)| (p, n)));
+    assert!(a.outside.iter().all(|o| !o.folder) && a.more == 0 && !report.caveat.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_call_names_nothing_and_a_folder_swallows_the_files_in_it() {
+    let h = harness("");
+    let ok = |n: &str, cmd: String| call(n, "Bash", json!({ "command": cmd }));
+    run(
+        &h,
+        vec![
+            call("1", "Read", json!({ "file_path": h.outside.join("notes.txt").display().to_string() })),
+            failed("1"),
+            ok("2", format!("ls {}", h.outside.display())),
+            ok("3", format!("cat {}/notes.txt", h.outside.display())),
+        ],
+    )
+    .await;
+    let report = h.e.reads_report().await.expect("report");
+    let a = report.automations.iter().find(|a| a.id == "digest").expect("digest");
+    assert_eq!(a.outside.len(), 1, "{a:?}");
+    assert!(a.outside[0].folder && a.outside[0].path.ends_with("elsewhere"), "the folder, not the file inside it: {:?}", a.outside);
+}
+
+#[tokio::test]
+async fn the_offer_writes_exactly_the_lines_shown_and_undo_takes_exactly_them_out() {
+    let h = harness("");
+    let notes = real(&h.outside.join("notes.txt")).display().to_string();
+    run(&h, vec![call("1", "Bash", json!({ "command": format!("cat {notes}") }))]).await;
+    let file = h.home.path().join("automations/digest/automation.yaml");
+    let before = std::fs::read_to_string(&file).expect("read");
+    // A path nothing offered is refused, and so is an empty list.
+    assert!(matches!(h.e.add_read_grants("digest", &["/etc/passwd".into()], true, None).await, Err(EngineError::Invalid(_))));
+    assert!(matches!(h.e.add_read_grants("digest", &[], true, None).await, Err(EngineError::Invalid(_))));
+    assert!(matches!(h.e.add_read_grants("nope", &[notes.clone()], true, None).await, Err(EngineError::NotFound(_))));
+    // The preview writes nothing.
+    let (diff, rel, audit) = h.e.add_read_grants("digest", &[notes.clone()], true, None).await.expect("preview");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), before);
+    assert!(diff.contains(&format!("{notes}: read")) && rel.ends_with("automation.yaml") && audit.is_none(), "{diff}");
+    // A change that is not the one shown is refused.
+    let seen = hangar_core::seen::change(&rel, &diff);
+    assert!(matches!(h.e.add_read_grants("digest", &[notes.clone()], false, Some("not it")).await, Err(EngineError::Conflict(_))));
+    let (_, _, audit) = h.e.add_read_grants("digest", &[notes.clone()], false, Some(&seen)).await.expect("granted");
+    let audit = audit.expect("an audit row, so Undo has something to name");
+    let after = std::fs::read_to_string(&file).expect("read");
+    assert!(after.contains(&format!("{notes}: read")), "{after}");
+    assert!(h.e.registry().resolve("digest").expect("loads").automation.spec.capabilities.paths.contains_key(&notes));
+    // Granted, it is no longer outside, and a second grant of it is refused.
+    let a = h.e.reads_report().await.expect("report").automations.remove(0);
+    assert!(a.outside.is_empty(), "{a:?}");
+    // Undo: once, and only the lines that change wrote.
+    h.e.undo_read_grants("digest", &audit).await.expect("undone");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), before, "back to the byte");
+    assert!(matches!(h.e.undo_read_grants("digest", &audit).await, Err(EngineError::Conflict(_))), "once");
+    assert!(matches!(h.e.undo_read_grants("digest", "nonesuch").await, Err(EngineError::NotFound(_))));
+    // An edit by hand after the change is the owner's: Undo does not touch it.
+    let (_, _, audit) = h.e.add_read_grants("digest", &[notes.clone()], false, None).await.expect("again");
+    let hand = std::fs::read_to_string(&file).expect("read").replace(&format!("{notes}: read"), &format!("{notes}: write"));
+    std::fs::write(&file, hand).expect("edit");
+    assert!(matches!(h.e.undo_read_grants("digest", &audit.expect("audit")).await, Err(EngineError::Conflict(_))));
+}
+
+#[test]
+fn a_grant_that_is_already_there_is_never_written_twice() {
+    let text = "name: A\ncapabilities:\n  paths: { /a: read }\n";
+    let err = hangar_engine::reads::with_grants(text, &["/a".into()], "a.yaml").expect_err("already");
+    assert!(matches!(err, EngineError::Conflict(m) if m.contains("already granted")));
+    let ok = hangar_engine::reads::with_grants(text, &["/b".into(), "/c d".into()], "a.yaml").expect("added");
+    assert!(ok.contains("/b: read") && ok.contains("\"/c d\": read"), "{ok}");
+    assert!(hangar_engine::reads::with_grants("name: A\n", &["/b".into()], "a.yaml").is_ok(), "a file with no capabilities gets them");
+    assert_eq!(hangar_engine::reads::grant_name(Path::new("/h/x/y"), Path::new("/h")), "~/x/y");
+    assert_eq!(hangar_engine::reads::grant_name(Path::new("/h"), Path::new("/h")), "/h", "the home itself is named as it is");
+    assert_eq!(hangar_engine::reads::grant_name(Path::new("/o/x"), Path::new("")), "/o/x");
+}
+
+#[tokio::test]
+async fn the_switch_shows_who_loses_what_writes_one_line_and_open_puts_the_file_back() {
+    let h = harness("");
+    let notes = real(&h.outside.join("notes.txt"));
+    run(&h, vec![call("1", "Bash", json!({ "command": format!("cat {}", notes.display()) }))]).await;
+    let settings = h.home.path().join("hangar.yaml");
+    let before = std::fs::read_to_string(&settings).expect("read");
+    let p = h.e.reads_switch_preview(Reads::Granted).await.expect("preview");
+    assert_eq!((p.from, p.to), (Reads::Open, Reads::Granted));
+    assert!(p.diff.contains("+ reads: granted"), "{}", p.diff);
+    assert_eq!(p.would_lose.len(), 1);
+    assert_eq!(p.would_lose[0].id, "digest");
+    assert!(p.would_lose[0].outside.iter().any(|o| o.path.ends_with("notes.txt")));
+    assert!(p.blocked_tools.iter().any(|t| t.id == "claude"), "an unverified tool cannot run on it yet: {:?}", p.blocked_tools);
+    // Nothing is written on a preview, or on a change that is not the one shown.
+    assert_eq!(std::fs::read_to_string(&settings).expect("read"), before);
+    assert!(matches!(h.e.set_reads(Reads::Granted, None).await, Err(EngineError::Conflict(_))));
+    assert!(matches!(h.e.set_reads(Reads::Granted, Some("no")).await, Err(EngineError::Conflict(_))));
+    h.e.set_reads(Reads::Granted, Some(&p.seen)).await.expect("switched");
+    assert_eq!(std::fs::read_to_string(&settings).expect("read"), format!("{before}reads: granted\n"));
+    assert_eq!(h.e.registry().settings.reads, Reads::Granted);
+    // Going back is not a widening of strictness: no one loses anything, and the file is what it was.
+    let back = h.e.reads_switch_preview(Reads::Open).await.expect("preview");
+    assert!(back.would_lose.is_empty() && back.blocked_tools.is_empty());
+    h.e.set_reads(Reads::Open, Some(&back.seen)).await.expect("back");
+    assert_eq!(std::fs::read_to_string(&settings).expect("read"), before);
+}
+
+#[tokio::test]
+async fn a_tool_that_has_not_shown_it_refuses_an_ungranted_file_is_blocked_on_granted_and_only_there() {
+    for (extra, blocked) in [("", false), ("reads: granted\n", true)] {
+        let t = tempfile::tempdir().expect("tempdir");
+        write(t.path(), "hangar.yaml", &format!("{}{extra}", common::desktop_yaml(t.path(), false)));
+        write(t.path(), "automations/a/automation.yaml", "name: A\n");
+        let e = Engine::builder(t.path())
+            .store(Store::in_memory().expect("store"))
+            .notifier(Arc::new(RecordingNotifier::default()))
+            .build()
+            .expect("engine");
+        common::verified_claude(&e, None).await;
+        let ready = e.agent_ready(Agent::Claude).await;
+        let reads = ready.iter().find(|c| c.id == "agent:reads");
+        assert_eq!(reads.is_some(), blocked, "{ready:?}");
+        if let Some(c) = reads {
+            assert!(c.status == CheckStatus::Fail && c.detail.contains("has not run on this version"), "{c:?}");
+        }
+        // Once the line passed for this version, the home may run it.
+        let mut v = e.agent_verification(Agent::Claude).await.expect("verified");
+        v.checks.push(CheckResult {
+            id: hangar_confine::probe::READS_GRANTED_CHECK.into(),
+            category: "reads".into(),
+            label: "x".into(),
+            status: CheckStatus::Pass,
+            detail: "refused 3 files".into(),
+            remedy: None,
+        });
+        e.save_agent_verification(&v).await.expect("saved");
+        assert!(e.agent_ready(Agent::Claude).await.iter().all(|c| c.id != "agent:reads"));
+        let report = e.reads_report().await.expect("report");
+        assert!(report.tools.iter().any(|t| t.id == "claude" && t.verified), "{:?}", report.tools);
+    }
+}

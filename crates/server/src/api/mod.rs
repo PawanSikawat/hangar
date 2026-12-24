@@ -11,6 +11,7 @@ mod items;
 mod library;
 mod profile;
 mod proposals;
+mod reads;
 mod runs;
 mod setup;
 mod share;
@@ -100,6 +101,11 @@ pub fn routes() -> Router<Engine> {
         .route("/automations/{id}/events", get(automations::events))
         .route("/automations/{id}/events/{eid}/run", post(automations::run_event))
         .route("/automations/{id}/grants", post(automations::grant))
+        // reads: granted (#69)
+        .route("/health/reads", get(reads::report))
+        .route("/automations/{id}/read-grants", post(reads::grant))
+        .route("/automations/{id}/read-grants/undo", post(reads::undo))
+        .route("/settings/reads", post(reads::switch))
         // library: skills, guidelines, knowledge, connectors, actions
         .route("/skills", get(library::skills))
         .route("/skills/{id}", get(library::skill))
