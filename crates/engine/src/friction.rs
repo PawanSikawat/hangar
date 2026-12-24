@@ -440,7 +440,8 @@ impl Engine {
                 "this setting",
             )
             .await?;
-        self.audit("me", "settings.friction_log", "settings".into(), json!({ "on": on, "file": rel })).await;
+        // `since` is Hangar's own clock, which the friction log's times are also on (#76 reads it).
+        self.audit("me", "settings.friction_log", "settings".into(), json!({ "on": on, "file": rel, "since": self.now() })).await;
         Ok(())
     }
 }

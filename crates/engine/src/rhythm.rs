@@ -183,7 +183,9 @@ impl<S: crate::Scope> Engine<S> {
     async fn log_on_since(&self) -> Option<DateTime<Utc>> {
         let filter = hangar_store::AuditFilter { action_prefix: Some("settings.friction_log".into()), ..Default::default() };
         let latest = self.inner.store.list_audit(filter).await.ok()?.into_iter().next()?;
-        (latest.detail.get("on").and_then(serde_json::Value::as_bool) == Some(true)).then_some(latest.at)
+        // The time on Hangar's own clock when the entry has it (the friction log's times are on that clock), else the entry's.
+        let since = latest.detail.get("since").and_then(|v| serde_json::from_value::<DateTime<Utc>>(v.clone()).ok()).unwrap_or(latest.at);
+        (latest.detail.get("on").and_then(serde_json::Value::as_bool) == Some(true)).then_some(since)
     }
 
     /// The owner's own times, from the friction log; nothing else. One read, of only the kinds judged and four columns.
