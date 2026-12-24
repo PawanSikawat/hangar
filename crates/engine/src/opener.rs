@@ -4,7 +4,7 @@
 //! the browser is given a private page that forwards to it). Programs on Windows can read each other's
 //! arguments as local users can on Linux, so under WSL the link must not reach a Windows command line
 //! either, and what is passed on is only the page's own path (a random name, no code in it): `wslview`
-//! (from the `wslu` package) with the Linux path, or `explorer.exe` with the page's Windows path
+//! (from the `wslu` package) with the Linux path, and if that fails `explorer.exe` with the page's Windows path
 //! (`wslpath -w`), both of which hand an `.html` file to the Windows default browser. Never
 //! `cmd.exe /c start <url>`, `powershell Start-Process <url>` or `explorer.exe <url>`, which would carry the link.
 
@@ -25,25 +25,46 @@ pub struct Launch {
     pub any_exit_is_success: bool,
 }
 
-/// The program that opens `page` in the Windows browser: `wslview` with the Linux path when it is installed,
-/// else `explorer.exe` with the page's Windows path (`windows_path`, from `wslpath -w`), else none. `has` says whether
-/// a program is on the `PATH`. The arguments are paths of the page, never the link.
-pub fn wsl_launch(page: &Path, windows_path: Option<&str>, has: impl Fn(&str) -> bool) -> Option<Launch> {
-    if has("wslview") {
-        return Some(Launch { program: "wslview".into(), args: vec![page.display().to_string()], any_exit_is_success: false });
+/// How the page was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    /// Nothing started.
+    No,
+    /// `wslview` said it opened it.
+    Wslview,
+    /// `explorer.exe` was started; it does not say whether a browser opened.
+    Explorer,
+}
+
+impl Opened {
+    /// Whether a program was started that may have opened a browser.
+    pub fn started(self) -> bool {
+        self != Opened::No
     }
+}
+
+/// What to say after `explorer.exe` was started: it cannot tell whether a browser opened.
+pub const EXPLORER_NOTE: &str = "If no browser opened, run `hangar open --print` and paste the link into one.";
+
+/// `wslview` with the page's Linux path, when it is installed (`has` says whether a program is on the `PATH`).
+pub fn wslview_launch(page: &Path, has: impl Fn(&str) -> bool) -> Option<Launch> {
+    has("wslview").then(|| Launch { program: "wslview".into(), args: vec![page.display().to_string()], any_exit_is_success: false })
+}
+
+/// `explorer.exe` with the page's Windows path (from `wslpath -w`), when both exist.
+pub fn explorer_launch(windows_path: Option<&str>, has: impl Fn(&str) -> bool) -> Option<Launch> {
     let windows = windows_path.filter(|p| !p.is_empty())?;
     has("explorer.exe").then(|| Launch { program: "explorer.exe".into(), args: vec![windows.to_string()], any_exit_is_success: true })
 }
 
 /// The command that removes `page` after `secs` seconds: a shell that gets the path as its own argument (never
-/// spliced into the script), so a name with odd characters is only a name. Started detached, it outlives `hangar open`.
-pub fn cleanup_launch(page: &Path, secs: u64) -> Launch {
-    Launch {
-        program: "sh".into(),
-        args: vec!["-c".into(), format!("sleep {secs}; rm -f -- \"$1\""), "hangar-remove-page".into(), page.display().to_string()],
-        any_exit_is_success: true,
-    }
+/// spliced into the script), so a name with odd characters is only a name. It is started in a session of its own
+/// (`setsid`, else `nohup`) so that closing the terminal does not end it; it outlives `hangar open`.
+pub fn cleanup_launch(page: &Path, secs: u64, has: impl Fn(&str) -> bool) -> Launch {
+    let detach = ["setsid", "nohup"].into_iter().find(|p| has(p));
+    let mut args: Vec<String> = detach.iter().map(|_| "sh".to_string()).collect();
+    args.extend(["-c".into(), format!("sleep {secs}; rm -f -- \"$1\""), "hangar-remove-page".into(), page.display().to_string()]);
+    Launch { program: detach.unwrap_or("sh").into(), args, any_exit_is_success: true }
 }
 
 /// `l` as a command with no input and no output, finding programs in `path_var` (this process's `PATH` when `None`).
@@ -54,6 +75,11 @@ fn command(l: &Launch, path_var: Option<&OsStr>) -> tokio::process::Command {
         c.env("PATH", p);
     }
     c
+}
+
+/// Run `l` to its end; whether it counts as having opened the page.
+async fn started(l: &Launch, path_var: &OsStr) -> bool {
+    command(l, Some(path_var)).status().await.is_ok_and(|status| status.success() || l.any_exit_is_success)
 }
 
 /// The Windows path of a WSL path, as `wslpath -w` says it (`\\wsl.localhost\<distribution>\…` for a Linux folder,
@@ -73,18 +99,27 @@ async fn windows_path_of(page: &Path, path_var: &OsStr) -> Option<String> {
     (!text.is_empty() && !text.contains('\n')).then_some(text)
 }
 
-/// Open `page` (made by `redirect_page`) in the Windows browser. `path_var` is the `PATH` to find programs in.
-/// With `remove_after` seconds the page is removed by a detached command after that long (so it also goes when
-/// this process exits first); `None` leaves removing it to the caller. Says whether a browser was started.
-pub async fn open_on_wsl(page: &Path, path_var: &OsStr, remove_after: Option<u64>) -> bool {
+/// Open `page` (made by `redirect_page`) in the Windows browser: `wslview` first, and `explorer.exe` when that is not
+/// installed or fails. `path_var` is the `PATH` to find programs in. With `remove_after` seconds the page is removed by
+/// a detached command after that long (so it also goes when this process exits first); `None` leaves removing it to the
+/// caller.
+pub async fn open_on_wsl(page: &Path, path_var: &OsStr, remove_after: Option<u64>) -> Opened {
     if let Some(secs) = remove_after {
         // Before anything can fail: the page goes whatever happens next.
-        let _ = command(&cleanup_launch(page, secs), None).spawn();
+        let own_path = |name: &str| which::which(name).is_ok();
+        let _ = command(&cleanup_launch(page, secs, own_path), None).spawn();
     }
     let has = |name: &str| which::which_in(name, Some(path_var), "/").is_ok();
-    let windows = if has("wslview") { None } else { windows_path_of(page, path_var).await };
-    let Some(launch) = wsl_launch(page, windows.as_deref(), has) else { return false };
-    command(&launch, Some(path_var)).status().await.is_ok_and(|status| status.success() || launch.any_exit_is_success)
+    if let Some(view) = wslview_launch(page, has) {
+        if started(&view, path_var).await {
+            return Opened::Wslview;
+        }
+    }
+    let windows = if has("explorer.exe") { windows_path_of(page, path_var).await } else { None };
+    match explorer_launch(windows.as_deref(), has) {
+        Some(explorer) if started(&explorer, path_var).await => Opened::Explorer,
+        _ => Opened::No,
+    }
 }
 
 #[cfg(test)]
@@ -103,28 +138,36 @@ mod tests {
         let page = crate::authority::redirect_page(t.path(), url).expect("page");
         let win = r"\\wsl.localhost\Ubuntu\home\sam\Hangar\state\open\0123.html";
 
-        let view = wsl_launch(&page, Some(win), present(&["wslview", "explorer.exe"])).expect("wslview");
+        let view = wslview_launch(&page, present(&["wslview"])).expect("wslview");
         assert_eq!(view, Launch { program: "wslview".into(), args: vec![page.display().to_string()], any_exit_is_success: false });
-        let explorer = wsl_launch(&page, Some(win), present(&["explorer.exe"])).expect("explorer");
+        let explorer = explorer_launch(Some(win), present(&["explorer.exe"])).expect("explorer");
         assert_eq!(explorer, Launch { program: "explorer.exe".into(), args: vec![win.into()], any_exit_is_success: true });
-        for l in [&view, &explorer, &cleanup_launch(&page, PAGE_LIFETIME_SECS)] {
+        for l in [&view, &explorer, &cleanup_launch(&page, PAGE_LIFETIME_SECS, present(&["setsid"]))] {
             let all = format!("{} {}", l.program, l.args.join(" "));
             assert!(!all.contains("sekrettoken") && !all.contains("auth=") && !all.contains("http"), "{all}");
         }
         // The link is in the page, which only its owner can read.
         assert!(std::fs::read_to_string(&page).expect("page").contains("sekrettoken123"));
 
-        assert_eq!(wsl_launch(&page, None, present(&["explorer.exe"])), None, "explorer needs the Windows path");
-        assert_eq!(wsl_launch(&page, Some(""), present(&["explorer.exe"])), None);
-        assert_eq!(wsl_launch(&page, Some(win), present(&[])), None, "no way to open it");
+        assert_eq!(wslview_launch(&page, present(&[])), None);
+        assert_eq!(explorer_launch(None, present(&["explorer.exe"])), None, "explorer needs the Windows path");
+        assert_eq!(explorer_launch(Some(""), present(&["explorer.exe"])), None);
+        assert_eq!(explorer_launch(Some(win), present(&[])), None, "no explorer.exe");
+        assert!(Opened::Wslview.started() && Opened::Explorer.started() && !Opened::No.started());
     }
 
+    /// The page's removal takes the path as an argument, never inside the script, and runs in a session of its own.
     #[test]
-    fn removing_the_page_takes_the_path_as_an_argument_never_inside_the_script() {
-        let l = cleanup_launch(Path::new("/h/state/open/a b'; rm -rf ~; '.html"), 30);
-        assert_eq!(l.program, "sh");
-        assert_eq!(l.args[1], "sleep 30; rm -f -- \"$1\"");
-        assert!(!l.args[1].contains("rm -rf") && l.args[3].contains("a b'; rm -rf ~; '.html"));
+    fn removing_the_page_takes_the_path_as_an_argument_and_runs_in_its_own_session() {
+        let page = Path::new("/h/state/open/a b'; rm -rf ~; '.html");
+        let l = cleanup_launch(page, 30, present(&["setsid", "nohup"]));
+        assert_eq!((l.program.as_str(), l.args[0].as_str(), l.args[1].as_str()), ("setsid", "sh", "-c"));
+        assert_eq!(l.args[2], "sleep 30; rm -f -- \"$1\"");
+        assert!(!l.args[2].contains("rm -rf") && l.args[4].contains("a b'; rm -rf ~; '.html"));
+        let nohup = cleanup_launch(page, 30, present(&["nohup"]));
+        assert_eq!((nohup.program.as_str(), nohup.args[0].as_str()), ("nohup", "sh"));
+        let plain = cleanup_launch(page, 30, present(&[]));
+        assert_eq!((plain.program.as_str(), plain.args[0].as_str(), plain.args.len()), ("sh", "-c", 4));
     }
 
     /// Stand-in `wslview`, `wslpath` and `explorer.exe`: each writes the arguments it was started with.
@@ -151,7 +194,7 @@ mod tests {
         stand_ins(&bin, &["wslview", "explorer.exe", "wslpath"], 1);
         let page = crate::authority::redirect_page(t.path(), "http://127.0.0.1:1/#auth=sekrettoken123").expect("page");
         let path_var = format!("{}:/usr/bin:/bin", bin.display());
-        assert!(open_on_wsl(&page, OsStr::new(&path_var), None).await);
+        assert_eq!(open_on_wsl(&page, OsStr::new(&path_var), None).await, Opened::Wslview);
         let args = std::fs::read_to_string(bin.join("wslview.args")).expect("wslview ran");
         assert_eq!(args.trim(), page.display().to_string());
         assert!(!bin.join("explorer.args").exists() && !bin.join("wslpath.args").exists(), "nothing else was started");
@@ -166,35 +209,45 @@ mod tests {
         stand_ins(&bin, &["explorer.exe", "wslpath"], 1);
         let page = crate::authority::redirect_page(t.path(), "http://127.0.0.1:1/#auth=sekrettoken123").expect("page");
         let path_var = format!("{}:/usr/bin:/bin", bin.display());
-        assert!(open_on_wsl(&page, OsStr::new(&path_var), None).await, "explorer.exe reports 1 when it worked");
+        assert_eq!(open_on_wsl(&page, OsStr::new(&path_var), None).await, Opened::Explorer, "explorer.exe reports 1 when it worked");
         assert_eq!(std::fs::read_to_string(bin.join("wslpath.args")).expect("wslpath").trim(), format!("-w {}", page.display()));
         let args = std::fs::read_to_string(bin.join("explorer.args")).expect("explorer ran");
         assert!(args.trim().ends_with(r"page.html") && !args.contains("sekrettoken") && !args.contains("http"), "{args}");
     }
 
+    /// A `wslview` that fails is not the end: `explorer.exe` is tried with the Windows path.
     #[tokio::test]
-    async fn no_opener_or_no_windows_path_is_no_browser_and_a_failing_wslview_is_too() {
+    async fn a_failing_wslview_falls_back_to_explorer_and_nothing_opens_when_neither_can() {
         let t = tempfile::tempdir().expect("tempdir");
         let page = crate::authority::redirect_page(t.path(), "http://127.0.0.1:1/#auth=x").expect("page");
         let empty = t.path().join("empty");
         std::fs::create_dir_all(&empty).expect("dir");
-        assert!(!open_on_wsl(&page, empty.as_os_str(), None).await, "nothing to open it with");
+        assert_eq!(open_on_wsl(&page, empty.as_os_str(), None).await, Opened::No, "nothing to open it with");
 
         // `explorer.exe` but a `wslpath` that says nothing.
         let bin = t.path().join("bin");
         std::fs::create_dir_all(&bin).expect("bin");
         stand_ins(&bin, &["explorer.exe"], 0);
-        assert!(!open_on_wsl(&page, bin.as_os_str(), None).await, "no wslpath: no Windows path");
+        assert_eq!(open_on_wsl(&page, bin.as_os_str(), None).await, Opened::No, "no wslpath: no Windows path");
 
-        // A `wslview` that fails is a failure, though `explorer.exe`'s status is not read.
-        let failing = t.path().join("failing");
-        std::fs::create_dir_all(&failing).expect("dir");
-        stand_ins(&failing, &["wslview"], 0);
-        std::fs::write(failing.join("wslview"), "#!/bin/sh\nexit 3\n").expect("script");
-        assert!(!open_on_wsl(&page, failing.as_os_str(), None).await);
-        // A program that cannot be started at all.
-        std::fs::write(failing.join("wslview"), "not a program\n").expect("script");
-        assert!(!open_on_wsl(&page, failing.as_os_str(), None).await);
+        // A `wslview` that fails (or cannot start) with an `explorer.exe` that works: explorer opens it.
+        let both = t.path().join("both");
+        std::fs::create_dir_all(&both).expect("dir");
+        stand_ins(&both, &["explorer.exe", "wslpath"], 1);
+        std::fs::write(both.join("wslview"), "#!/bin/sh\nexit 3\n").expect("script");
+        std::fs::set_permissions(both.join("wslview"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+        let path_var = format!("{}:/usr/bin:/bin", both.display());
+        assert_eq!(open_on_wsl(&page, OsStr::new(&path_var), None).await, Opened::Explorer);
+        std::fs::write(both.join("wslview"), "not a program\n").expect("script");
+        std::fs::set_permissions(both.join("wslview"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+        assert_eq!(open_on_wsl(&page, OsStr::new(&path_var), None).await, Opened::Explorer, "one that cannot be started too");
+
+        // A failing `wslview` and no `explorer.exe`: not opened.
+        let only = t.path().join("only");
+        std::fs::create_dir_all(&only).expect("dir");
+        std::fs::write(only.join("wslview"), "#!/bin/sh\nexit 3\n").expect("script");
+        std::fs::set_permissions(only.join("wslview"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+        assert_eq!(open_on_wsl(&page, only.as_os_str(), None).await, Opened::No);
     }
 
     #[tokio::test]
@@ -216,12 +269,13 @@ mod tests {
     async fn the_page_is_removed_by_a_detached_command() {
         let t = tempfile::tempdir().expect("tempdir");
         let page = crate::authority::redirect_page(t.path(), "http://127.0.0.1:1/#auth=x").expect("page");
-        let l = cleanup_launch(&page, 0);
+        // Run to its end here (`sh` alone: no session of its own to wait for).
+        let l = cleanup_launch(&page, 0, present(&[]));
         assert!(command(&l, None).status().await.expect("sh").success());
         assert!(!page.exists());
 
         let page = crate::authority::redirect_page(t.path(), "http://127.0.0.1:1/#auth=y").expect("page");
-        assert!(!open_on_wsl(&page, OsStr::new("/nonexistent"), Some(0)).await);
+        assert_eq!(open_on_wsl(&page, OsStr::new("/nonexistent"), Some(0)).await, Opened::No);
         for _ in 0..500 {
             if !page.exists() {
                 break;

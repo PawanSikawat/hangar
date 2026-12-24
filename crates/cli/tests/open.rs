@@ -87,6 +87,10 @@ fn http(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &s
 
 #[test]
 fn serve_open_signs_the_browser_in_on_the_port_it_bound() {
+    // Inside WSL the opener is the Windows browser's (the next test): this one is for macOS and Linux.
+    if hangar_core::wsl::detect().is_wsl() {
+        return;
+    }
     let t = tempfile::tempdir().expect("tempdir");
     let home = t.path().join("home");
     let init = Command::new(BIN).args(["init", "--home"]).arg(&home).output().expect("init");
@@ -209,6 +213,87 @@ fn serve_open_signs_the_browser_in_on_the_port_it_bound() {
     let modes = std::fs::read_to_string(&modes).expect("modes");
     assert!(modes.lines().any(|l| l.starts_with("-rw-------") && l.contains(".html")), "{modes}");
     assert!(modes.lines().any(|l| l.starts_with("drwx------") && l.ends_with("state/open")), "{modes}");
+
+    let _ = Command::new("kill").args(["-INT", &server.id().to_string()]).status();
+    let _ = server.wait();
+}
+
+/// A stand-in program that records what it was started with, and exits `exit`.
+fn stand_in(dir: &std::path::Path, name: &str, exit: i32, record: &std::path::Path) {
+    stand_in_saying(dir, name, exit, record, "");
+}
+
+/// [`stand_in`] that also prints `says` (what `wslpath` answers).
+fn stand_in_saying(dir: &std::path::Path, name: &str, exit: i32, record: &std::path::Path, says: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = dir.join(name);
+    std::fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\necho \"$0 $*\" >> '{}'\n{}exit {exit}\n",
+            record.display(),
+            if says.is_empty() { String::new() } else { format!("echo '{says}'\n") }
+        ),
+    )
+    .expect("stand-in");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// #81: under WSL (simulated with the debug build's `HANGAR_TEST_WSL_OSRELEASE`) `serve --open` and `hangar open` give the
+/// Windows browser's opener the page's path and nothing else: no link, no code, on any command line. `wslview` first;
+/// when it fails, `explorer.exe` with the Windows path, and `hangar open` says what to do if no browser appeared.
+#[test]
+fn on_wsl_the_windows_browser_is_given_the_pages_path_and_never_the_link() {
+    const WSL: &str = "5.15.0-microsoft-standard-WSL2";
+    let t = tempfile::tempdir().expect("tempdir");
+    let home = t.path().join("home");
+    let init = Command::new(BIN).args(["init", "--home"]).arg(&home).output().expect("init");
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    std::fs::write(home.join("hangar.yaml"), "notifications: false\ndescribe: off\n").expect("settings");
+    let (view, argv) = (t.path().join("view"), t.path().join("argv.txt"));
+    std::fs::create_dir_all(&view).expect("dir");
+    stand_in(&view, "wslview", 0, &argv);
+    let path = format!("{}:/usr/bin:/bin", view.display());
+    let mut server = Command::new(BIN)
+        .arg("--home")
+        .arg(&home)
+        .args(["serve", "--open", "--listen", "127.0.0.1:0"])
+        .env("PATH", &path)
+        .env("HANGAR_TEST_WSL_OSRELEASE", WSL)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("serve");
+    let seen = (0..200)
+        .find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::read_to_string(&argv).ok().filter(|s| s.ends_with('\n'))
+        })
+        .unwrap_or_default();
+    assert!(seen.lines().count() == 1 && seen.contains("/state/open/") && seen.trim_end().ends_with(".html"), "{seen}");
+    assert!(!seen.contains("auth=") && !seen.contains("http") && !has_hex64(&seen), "no link on the command line: {seen}");
+
+    // `hangar open`, with a `wslview` that fails: `explorer.exe` gets the Windows path (from `wslpath`), and since it cannot
+    // say whether a browser opened, the owner is told what to do if none did.
+    let fallback = t.path().join("fallback");
+    std::fs::create_dir_all(&fallback).expect("dir");
+    let argv2 = t.path().join("argv2.txt");
+    stand_in(&fallback, "wslview", 3, &argv2);
+    stand_in(&fallback, "explorer.exe", 1, &argv2);
+    stand_in_saying(&fallback, "wslpath", 0, &argv2, "C:\\x\\page.html");
+    let out = Command::new(BIN)
+        .arg("--home")
+        .arg(&home)
+        .arg("open")
+        .env("PATH", format!("{}:/usr/bin:/bin", fallback.display()))
+        .env("HANGAR_TEST_WSL_OSRELEASE", WSL)
+        .output()
+        .expect("open");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("If no browser opened, run `hangar open --print`"), "{said}");
+    let seen = std::fs::read_to_string(&argv2).expect("argv");
+    assert!(seen.lines().any(|l| l.contains("wslview ")) && seen.lines().any(|l| l.contains("explorer.exe ")), "{seen}");
+    assert!(!seen.contains("auth=") && !seen.contains("http") && !has_hex64(&seen), "no link on any command line: {seen}");
 
     let _ = Command::new("kill").args(["-INT", &server.id().to_string()]).status();
     let _ = server.wait();

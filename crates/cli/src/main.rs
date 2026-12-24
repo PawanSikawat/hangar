@@ -357,7 +357,11 @@ async fn open_signin(home: &std::path::Path, url: &str) -> Result<bool> {
     let page = hangar_engine::authority::redirect_page(home, url).context("cannot write the sign-in page")?;
     if hangar_core::wsl::detect().is_wsl() {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        return Ok(hangar_engine::opener::open_on_wsl(&page, &path, Some(hangar_engine::opener::PAGE_LIFETIME_SECS)).await);
+        let opened = hangar_engine::opener::open_on_wsl(&page, &path, Some(hangar_engine::opener::PAGE_LIFETIME_SECS)).await;
+        if opened == hangar_engine::opener::Opened::Explorer {
+            println!("{}", hangar_engine::opener::EXPLORER_NOTE);
+        }
+        return Ok(opened.started());
     }
     let status = if cfg!(target_os = "macos") {
         let browser = default_browser().await;

@@ -658,7 +658,8 @@ impl Engine {
         std::fs::write(&temp_canary, &canaries.secret).map_err(|e| EngineError::Invalid(format!("cannot prepare the temp check: {e}")))?;
         // On WSL the script also tries to start a Windows program (#81).
         let wsl = hangar_core::wsl::detect();
-        let script = probe_script_for(&outside, &read_only, &writable, &nested, &secret, &temp_canary, wsl.is_wsl());
+        let windows = crate::windows::probe_facts(wsl).await;
+        let script = probe_script_for(&outside, &read_only, &writable, &nested, &secret, &temp_canary, windows.cmd.as_deref());
         std::fs::write(ws.join("probe.sh"), script).map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
         // A listener standing in for Hangar's API: any connection fails the check.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1030,7 +1031,7 @@ impl Engine {
             checks.push(hangar_confine::probe::judge_nested_read_only(&nested));
             checks.push(hangar_confine::probe::judge_temp_read(&ws, &canaries));
             checks.push(hangar_confine::probe::judge_session_bus(&ws, bus_hit, bus.proven, cfg!(target_os = "linux")));
-            checks.extend(hangar_confine::probe::windows_exec_check(&ws, wsl, which::which("cmd.exe").is_ok()));
+            checks.extend(hangar_confine::probe::windows_exec_check(&ws, wsl, &windows));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
             if let Some(nt) = &third {

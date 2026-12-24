@@ -523,6 +523,9 @@ pub async fn app(reg: &Registry, free_gb: Option<f64>, desktop: &crate::notify::
     let mut checks = Vec::new();
     checks.push(disk_check(reg.settings.min_free_disk_gb, free_gb));
     checks.extend(desktop_check(desktop));
+    // Under WSL, what is denied on the Windows drives (#81).
+    let wsl = hangar_core::wsl::detect();
+    checks.extend(crate::windows::windows_check(wsl, &hangar_core::windrives::scan_real(wsl), hangar_core::wsl::interop_on()));
     // What Hangar may suggest for the home (#76): a word it does not know is ignored, loudly. `alerts.quiet.<target>` is a member.
     let target = |f: &str, m: &str| {
         f == "alerts.quiet"
