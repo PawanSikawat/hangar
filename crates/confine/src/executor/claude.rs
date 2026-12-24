@@ -46,6 +46,31 @@ pub fn tmp_dir(workdir: &Path) -> std::path::PathBuf {
     workdir.join(".tmp").join("claude")
 }
 
+/// Make [`tmp_dir`] and return it. This runs in Hangar's own process, outside any sandbox, in a folder a run
+/// from an earlier attempt could have written to (a re-run's workspace is a copy), so it never follows a link
+/// (C3): `.tmp` or `.tmp/claude` being a symlink, or anything but a folder, refuses the run. Each level is made
+/// with a plain `create_dir`, and only the final folder is set to 0700.
+pub fn prepare_tmp_dir(workdir: &Path) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dot = workdir.join(".tmp");
+    let tmp = tmp_dir(workdir);
+    for d in [&dot, &tmp] {
+        match std::fs::symlink_metadata(d) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!("{} is a link, so Hangar will not make Claude Code's temp folder through it", d.display()));
+            }
+            Ok(m) if !m.is_dir() => return Err(format!("{} is not a folder", d.display())),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(d).map_err(|e| format!("cannot make {}: {e}", d.display()))?;
+            }
+            Err(e) => return Err(format!("cannot look at {}: {e}", d.display())),
+        }
+    }
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("cannot protect {}: {e}", tmp.display()))?;
+    Ok(tmp)
+}
+
 /// Programs Claude Code allows by itself in their read-only forms, refusing the
 /// flags that start other programs (`find -exec`, `rg --pre`,
 /// `sort --compress-program`). An explicit `Bash(rg *)` rule would skip that
@@ -344,9 +369,9 @@ impl Executor for ClaudeExecutor {
             clear_env: Some(req.grants.env.for_tool(hangar_core::enums::Agent::Claude)),
             env: {
                 let mut env = req.env.clone();
-                if req.grants.reads.is_some() && !req.no_tools {
-                    let tmp = tmp_dir(&req.workdir);
-                    crate::private_dir(&tmp)
+                if let Some(plan) = req.grants.reads.as_ref().filter(|_| !req.no_tools) {
+                    plan.validate(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone())).map_err(ExecError::Spawn)?;
+                    let tmp = prepare_tmp_dir(&req.workdir)
                         .map_err(|e| ExecError::Spawn(format!("cannot prepare the run's Claude Code temp folder: {e}")))?;
                     env.insert(TMP_ENV.into(), tmp.display().to_string());
                 }
@@ -769,5 +794,81 @@ mod granted_tests {
         let tmp = tmp_dir(&ws);
         assert_eq!(std::fs::metadata(&tmp).expect("made").permissions().mode() & 0o777, 0o700);
         assert!(tmp.starts_with(&ws), "inside the workspace, never the owner's own /tmp/claude-<uid>");
+    }
+
+    fn granted_request(ws: &Path, run_dir: &Path) -> ExecRequest {
+        ExecRequest {
+            run_id: "r".into(),
+            workdir: ws.to_path_buf(),
+            run_dir: run_dir.to_path_buf(),
+            prompt: "p".into(),
+            system_prompt: "s".into(),
+            grants: {
+                let mut g = granted_grants();
+                g.programs.clear();
+                g.dirs.clear();
+                g.reads = Some(ReadPlan { extra: vec![], system: vec![] });
+                g
+            },
+            schema: json!({"type": "object"}),
+            timeout: std::time::Duration::from_secs(5),
+            spec: ExecutorSpec::Claude { model: None, effort: None, max_budget_usd: None },
+            binary: "true".into(),
+            env: Default::default(),
+            no_tools: false,
+            approver: None,
+        }
+    }
+
+    /// C3: Hangar makes the temp folder outside any sandbox, so a link planted at `.tmp` or `.tmp/claude`
+    /// is refused, never followed, and nothing is changed through it.
+    #[tokio::test]
+    async fn a_link_planted_where_the_temp_folder_goes_is_refused_and_nothing_is_changed_through_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for planted in [".tmp", ".tmp/claude"] {
+            let d = tempfile::tempdir().expect("tempdir");
+            let ws = d.path().join("ws");
+            let target = d.path().join("owners-folder");
+            std::fs::create_dir_all(ws.join(".tmp")).expect("mkdir");
+            std::fs::create_dir_all(&target).expect("mkdir");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            let at = ws.join(planted);
+            if planted == ".tmp" {
+                std::fs::remove_dir(&at).expect("rm");
+            }
+            std::os::unix::fs::symlink(&target, &at).expect("link");
+            let r = granted_request(&ws, d.path());
+            let e = ClaudeExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
+            assert!(matches!(&e, ExecError::Spawn(m) if m.contains("is a link")), "{planted}: {e:?}");
+            assert_eq!(
+                std::fs::metadata(&target).expect("meta").permissions().mode() & 0o777,
+                0o755,
+                "{planted}: the folder it led to is untouched"
+            );
+            assert!(std::fs::read_dir(&target).expect("list").next().is_none(), "{planted}: nothing was made inside it");
+        }
+        // A plain file where a folder goes is refused too.
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        std::fs::write(ws.join(".tmp"), "x").expect("w");
+        assert!(prepare_tmp_dir(&ws).is_err_and(|m| m.contains("not a folder")));
+        // And a good workspace gets it, once and again.
+        let d = tempfile::tempdir().expect("tempdir");
+        assert_eq!(prepare_tmp_dir(d.path()).expect("made"), tmp_dir(d.path()));
+        assert!(prepare_tmp_dir(d.path()).is_ok());
+    }
+
+    /// C7: a wildcard in a granted folder refuses the run before anything starts.
+    #[tokio::test]
+    async fn a_granted_folder_with_a_wildcard_in_its_name_refuses_the_run() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        let mut r = granted_request(&ws, d.path());
+        r.grants.dirs = vec![("/ref/a*b".into(), PathAccess::Read)];
+        let e = ClaudeExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
+        assert!(matches!(&e, ExecError::Spawn(m) if m.contains("/ref/a*b")), "{e:?}");
+        assert!(!ws.join(".tmp").exists(), "refused before the temp folder was made");
     }
 }

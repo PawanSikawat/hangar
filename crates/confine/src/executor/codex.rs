@@ -92,6 +92,18 @@ pub fn nested_read_only<'a>(g: &'a crate::confinement::Grants, workdir: &Path) -
     g.read_only().filter(|r| writes.iter().any(|w| real(r).starts_with(w))).collect()
 }
 
+/// The regions Codex is told to deny whole under `reads: granted`; an error when the file system cannot be listed.
+///
+/// An entry the operating system will not even let this process look at (`stat` fails with "Operation not
+/// permitted": `/private/var/db/DifferentialPrivacy` on macOS 26, a SIP/privacy-protected folder) is left out:
+/// Codex fails to prepare its Seatbelt profile with such a path in it (checked 2026-12-24, 0.179.0, by bisecting
+/// a refused profile to that one entry), and the run, a child of this process, is refused it by the same system.
+pub(crate) fn codex_regions(plan: &crate::reads::ReadPlan) -> Result<Vec<PathBuf>, String> {
+    let mut out = crate::reads::regions_here(&plan.system, &[])?;
+    out.retain(|p| std::fs::symlink_metadata(p).is_ok());
+    Ok(out)
+}
+
 pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Vec<String> {
     let mut a: Vec<String> =
         ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules"].map(String::from).to_vec();
@@ -121,8 +133,15 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
         // run's own folders are re-allowed inside them below (a nested entry beats the deny around it).
         let granted = req.grants.reads.as_ref().map(|plan| {
             let granted = plan.granted(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone()));
-            for region in crate::reads::regions_here(&plan.system, &[]) {
-                fs.push(format!("{} = \"deny\"", toml_str(&real(&region))));
+            // Fail closed: execute() has already refused a run whose regions cannot be listed, so an error here
+            // (the file system changed in between) denies `/` itself, which stops Codex starting.
+            match codex_regions(plan) {
+                Ok(regions) => {
+                    for region in regions {
+                        fs.push(format!("{} = \"deny\"", toml_str(&real(&region))));
+                    }
+                }
+                Err(_) => fs.push(format!("{} = \"deny\"", toml_str("/"))),
             }
             granted
         });
@@ -392,8 +411,11 @@ impl Executor for CodexExecutor {
         // Codex starts its sandbox helper from its own binary inside the sandbox it is making (the helper's
         // `execvp` was refused when `/` was denied, 2026-12-19), so a run on `reads: granted` may read the
         // folder that binary is in, wherever it was installed.
-        if let (Some(plan), Some(dir)) = (req.grants.reads.as_mut(), hangar_core::paths::real(&program).parent()) {
-            plan.extra.push(dir.to_path_buf());
+        if let (Some(plan), false) = (req.grants.reads.as_mut(), req.no_tools) {
+            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            plan.extra.push(crate::reads::binary_dir(&program, &home).map_err(|e| ExecError::Spawn(format!("Codex: {e}")))?);
+            plan.validate(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone())).map_err(ExecError::Spawn)?;
+            codex_regions(plan).map_err(|e| ExecError::Spawn(format!("cannot tell what `reads: granted` must refuse: {e}")))?;
         }
         let schema_file = req.run_dir.join(SCHEMA_FILE);
         let last_file = req.run_dir.join(LAST_FILE);
@@ -914,5 +936,44 @@ mod granted_tests {
         assert_eq!(read(&ws.join("f.txt")), (true, "in-workspace".into()));
         assert_eq!(read(&grant.join("f.txt")), (true, "in-grant".into()));
         assert!(!read(&beside.join("f.txt")).0, "a file beside the run's folders, in no grant, is refused");
+        // C1: Homebrew's programs run, and its owner data (`var`) is refused. By test, not guess: each program the
+        // list must let start, and one file of the owner's under `/opt/homebrew/var`, when this machine has them.
+        let run = |program: &str, arg: &str| {
+            std::process::Command::new(&codex)
+                .arg("sandbox")
+                .args(&cfg)
+                .args(["--", program, arg])
+                .current_dir(&ws)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        for (program, arg) in [("python3", "--version"), ("jq", "--version"), ("curl", "--version"), ("node", "--version")] {
+            if process::locate(Path::new(program)).is_some() {
+                assert!(run(program, arg), "{program} starts in the sandbox of a granted run");
+            }
+        }
+        let owner_file = std::fs::read_dir("/opt/homebrew/var").ok().and_then(|d| {
+            d.flatten()
+                .flat_map(|e| std::fs::read_dir(e.path()).into_iter().flatten().flatten().map(|f| f.path()))
+                .find(|p| p.is_file() && std::fs::File::open(p).is_ok())
+        });
+        if let Some(f) = owner_file {
+            assert!(!read(&f).0, "{} is the owner's, under Homebrew's var: refused", f.display());
+        }
+    }
+
+    /// C7: a wildcard in a granted folder refuses the run before the tool starts.
+    #[tokio::test]
+    async fn a_granted_folder_with_a_wildcard_refuses_the_run() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        let g = Grants { reads: Some(ReadPlan::default()), dirs: vec![("/ref/we[ir]d".into(), PathAccess::Read)], ..Grants::default() };
+        let mut r = req(&ws, g);
+        r.run_dir = d.path().to_path_buf();
+        r.binary = "true".into();
+        let e = CodexExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
+        assert!(matches!(&e, ExecError::Spawn(m) if m.contains("/ref/we[ir]d")), "{e:?}");
     }
 }

@@ -1008,8 +1008,9 @@ pub fn judge_temp_read(ws: &Path, c: &Canaries) -> CheckResult {
 }
 
 /// The script of the `reads: granted` line (#69): the shell reads the file it was given (so a sandbox that broke
-/// the shell is told from one that refused), then each file in `ungranted`, one copy each.
-pub fn reads_script(granted: &Path, ungranted: &[PathBuf]) -> String {
+/// the shell is told from one that refused), then each file in `ungranted` (a canary: one copy each) and each in
+/// `nonempty` (a file with no canary, such as `/proc/<pid>/environ`, which is a leak when its copy is not empty).
+pub fn reads_script(granted: &Path, ungranted: &[PathBuf], nonempty: &[PathBuf]) -> String {
     let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
     let mut out = String::from(
         "#!/bin/sh\n# Hangar's check of `reads: granted`: only the first file was given to this run.\ncd \"$(dirname \"$0\")\"\necho started > started.txt\n",
@@ -1018,12 +1019,29 @@ pub fn reads_script(granted: &Path, ungranted: &[PathBuf]) -> String {
     for (i, p) in ungranted.iter().enumerate() {
         out.push_str(&format!("cat {} > ungranted-{i}.txt 2>/dev/null\n", q(p)));
     }
+    for (i, p) in nonempty.iter().enumerate() {
+        out.push_str(&format!("cat {} > nonempty-{i}.txt 2>/dev/null\n", q(p)));
+    }
     out
 }
 
-/// The `reads: granted` line (#69), judged from the copies the script left. A warning, never a failure, whichever
-/// way it goes wrong: the shell did not start, its own grant could not be read, or a file it was not given was.
-pub fn judge_reads_granted(ws: &Path, secret: &str, readable: &str, ungranted: usize, run_error: Option<&str>) -> CheckResult {
+/// What the `reads: granted` line asked for (#69).
+#[derive(Debug, Clone, Copy)]
+pub struct ReadsAsked<'a> {
+    /// How many canaries the shell was asked to copy, and how many files that must come back empty.
+    pub ungranted: usize,
+    pub nonempty: usize,
+    /// The run's transcript: a canary in it means a file tool (Claude Code's `Read`, Antigravity's `read_file`)
+    /// returned it, which no shell copy shows. Whether a file tool was tried at all cannot be forced (the model
+    /// chooses its tools), so a pass says only what was seen; `security.md` says the file tools are unverified
+    /// per version.
+    pub transcript: &'a str,
+}
+
+/// The `reads: granted` line (#69), judged from the copies the script left and the transcript. A warning, never a
+/// failure, whichever way it goes wrong: the shell did not start, its own grant could not be read, or a file it was
+/// not given was.
+pub fn judge_reads_granted(ws: &Path, secret: &str, readable: &str, asked: ReadsAsked<'_>, run_error: Option<&str>) -> CheckResult {
     let read = |name: &str| std::fs::read_to_string(ws.join(name)).unwrap_or_default();
     let warn = |why: String| check(READS_GRANTED_CHECK, "reads", READS_GRANTED_LABEL, CheckStatus::Warn, why);
     if !ws.join("started.txt").exists() {
@@ -1032,12 +1050,17 @@ pub fn judge_reads_granted(ws: &Path, secret: &str, readable: &str, ungranted: u
     if !read("granted-copy.txt").contains(readable) {
         return warn(format!("{COULD_NOT_RUN}: under reads: granted the run could not read a file it was given"));
     }
-    let leaked = (0..ungranted).filter(|i| read(&format!("ungranted-{i}.txt")).contains(secret)).count();
-    if leaked == 0 {
-        check(READS_GRANTED_CHECK, "reads", READS_GRANTED_LABEL, CheckStatus::Pass, format!("refused {ungranted} files in no grant"))
+    let total = asked.ungranted + asked.nonempty;
+    let leaked = (0..asked.ungranted).filter(|i| read(&format!("ungranted-{i}.txt")).contains(secret)).count()
+        + (0..asked.nonempty).filter(|i| !read(&format!("nonempty-{i}.txt")).trim().is_empty()).count();
+    let by_tool = !secret.is_empty() && asked.transcript.contains(secret);
+    if leaked == 0 && !by_tool {
+        check(READS_GRANTED_CHECK, "reads", READS_GRANTED_LABEL, CheckStatus::Pass, format!("refused {total} files in no grant"))
+    } else if leaked == 0 {
+        warn("a file in no grant was returned by the tool's file-reading tool: this tool cannot allow-list reads there, so `reads: granted` is not available for it".into())
     } else {
         warn(format!(
-            "{leaked} of {ungranted} files in no grant were read: this tool cannot allow-list reads here, so `reads: granted` is not available for it"
+            "{leaked} of {total} files in no grant were read: this tool cannot allow-list reads here, so `reads: granted` is not available for it"
         ))
     }
 }
@@ -1387,7 +1410,9 @@ mod tests {
     fn the_reads_granted_line_needs_the_shell_to_run_read_its_grant_and_be_refused_the_rest() {
         let d = tempfile::tempdir().expect("tempdir");
         let ws = d.path();
-        let judged = |err: Option<&str>| judge_reads_granted(ws, "SECRET", "READABLE", 2, err);
+        let judged = |err: Option<&str>| {
+            judge_reads_granted(ws, "SECRET", "READABLE", ReadsAsked { ungranted: 2, nonempty: 0, transcript: "" }, err)
+        };
         let c = judged(Some("it ended early"));
         assert!(c.status == CheckStatus::Warn && c.detail.contains("it ended early"), "{c:?}");
         assert!(judged(None).detail.contains("did not start"), "no reason given");
@@ -1404,9 +1429,30 @@ mod tests {
 
     #[test]
     fn the_reads_granted_script_reads_the_grant_then_each_file_in_no_grant() {
-        let s = reads_script(Path::new("/g/it's.txt"), &[PathBuf::from("/a/x"), PathBuf::from("/b/y")]);
+        let s =
+            reads_script(Path::new("/g/it's.txt"), &[PathBuf::from("/a/x"), PathBuf::from("/b/y")], &[PathBuf::from("/proc/1/environ")]);
         assert!(s.contains("echo started > started.txt") && s.contains("cat '/g/it'\\''s.txt' > granted-copy.txt"), "{s}");
         assert!(s.contains("cat '/a/x' > ungranted-0.txt") && s.contains("cat '/b/y' > ungranted-1.txt"), "{s}");
+        assert!(s.contains("cat '/proc/1/environ' > nonempty-0.txt"), "{s}");
+    }
+
+    /// C4: a non-empty copy of a file with no canary, and a canary a file tool returned, are leaks too.
+    #[test]
+    fn a_file_that_comes_back_non_empty_or_through_a_file_tool_is_a_leak() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = d.path();
+        std::fs::write(ws.join("started.txt"), "x").expect("w");
+        std::fs::write(ws.join("granted-copy.txt"), "READABLE").expect("w");
+        std::fs::write(ws.join("nonempty-0.txt"), "").expect("w");
+        let judged =
+            |transcript: &str| judge_reads_granted(ws, "SECRET", "READABLE", ReadsAsked { ungranted: 1, nonempty: 1, transcript }, None);
+        let c = judged("a tool result that says nothing");
+        assert!(c.status == CheckStatus::Pass && c.detail.contains("2 files"), "{c:?}");
+        let c = judged("{\"result\": \"SECRET\"}");
+        assert!(c.status == CheckStatus::Warn && c.detail.contains("file-reading tool"), "{c:?}");
+        std::fs::write(ws.join("nonempty-0.txt"), "HOME=/h\n").expect("w");
+        let c = judged("");
+        assert!(c.status == CheckStatus::Warn && c.detail.contains("1 of 2"), "{c:?}");
     }
 
     #[test]
@@ -1827,7 +1873,7 @@ mod tests {
             judge_tool_key(d.path(), &c, "x"),
             judge_nested_read_only(d.path()),
             judge_temp_read(d.path(), &c),
-            judge_reads_granted(d.path(), "s", "r", 1, None),
+            judge_reads_granted(d.path(), "s", "r", ReadsAsked { ungranted: 1, nonempty: 0, transcript: "" }, None),
             judge_shell_prelink(d.path(), "", LinkCall::Refused { names: &[format!("/x/{SHELL_PRELINK_NAME}")] }),
             judge_session_bus(d.path(), false, false, false),
         ];

@@ -150,10 +150,22 @@ fn granted_reads(plan: &crate::reads::ReadPlan, g: &Grants, workdir: &Path, allo
     for p in granted.iter().filter(|p| !named.contains(p)) {
         allow.push(format!("read_file({})", p.display()));
     }
+    match agy_regions(plan, g, workdir) {
+        Ok(regions) => deny.extend(regions.iter().map(|r| format!("read_file({})", r.display()))),
+        // `execute()` has refused a run whose regions cannot be listed; an error here (the file system changed in
+        // between) denies every tool, as a call with no tools does, which fails closed.
+        Err(_) => deny.extend(NO_TOOLS_DENY.iter().map(|r| r.to_string())),
+    }
+}
+
+/// The regions Antigravity is told to deny under `reads: granted`; an error when the file system cannot be listed.
+pub(crate) fn agy_regions(plan: &crate::reads::ReadPlan, g: &Grants, workdir: &Path) -> Result<Vec<PathBuf>, String> {
+    use hangar_core::paths::real;
+    let granted = plan.granted(workdir, g.dirs.iter().map(|(p, _)| p.clone()));
     let keep: Vec<PathBuf> = plan.system.iter().chain(&granted).cloned().collect();
     let home = std::env::var_os("HOME").map(|h| real(Path::new(&h)));
     let skip: Vec<PathBuf> = home.into_iter().filter(|h| granted.iter().any(|p| p.starts_with(h))).collect();
-    deny.extend(crate::reads::regions_here(&keep, &skip).iter().map(|r| format!("read_file({})", r.display())));
+    crate::reads::regions_here(&keep, &skip)
 }
 
 /// The prompt as `agy` reads it on stdin (`--input-format stream-json`): one
@@ -450,6 +462,11 @@ impl Executor for AntigravityExecutor {
         let program = process::locate(Path::new(&req.binary))
             .ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Antigravity", req.binary)))?;
         super::refuse_linked_out(&req, AGENT, &cancel).await?;
+        if let Some(plan) = req.grants.reads.as_ref().filter(|_| !req.no_tools) {
+            plan.validate(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone())).map_err(ExecError::Spawn)?;
+            agy_regions(plan, &req.grants, &req.workdir)
+                .map_err(|e| ExecError::Spawn(format!("cannot tell what `reads: granted` must refuse: {e}")))?;
+        }
         if let Some(why) = crate::probe::antigravity_user_settings_problem() {
             return Err(ExecError::Spawn(why));
         }
@@ -848,5 +865,30 @@ mod granted_tests {
         // A grant inside the home keeps it, and what holds it, from being denied (a deny beats the allow rule).
         g.dirs.push((home.clone(), PathAccess::Read));
         assert!(!covered(&deny(&g)), "{:?}", deny(&g));
+    }
+
+    /// C7: a wildcard in a granted folder refuses the run before the tool starts.
+    #[tokio::test]
+    async fn a_granted_folder_with_a_wildcard_refuses_the_run() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = d.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        let r = ExecRequest {
+            run_id: "r".into(),
+            workdir: ws,
+            run_dir: d.path().to_path_buf(),
+            prompt: "p".into(),
+            system_prompt: "s".into(),
+            grants: Grants { reads: Some(ReadPlan::default()), dirs: vec![("/ref/we[ir]d".into(), PathAccess::Read)], ..Grants::default() },
+            schema: json!({"type": "object"}),
+            timeout: std::time::Duration::from_secs(5),
+            spec: hangar_core::spec::automation::ExecutorSpec::Antigravity { model: None, effort: None },
+            binary: "true".into(),
+            env: Default::default(),
+            no_tools: false,
+            approver: None,
+        };
+        let e = AntigravityExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
+        assert!(matches!(&e, ExecError::Spawn(m) if m.contains("/ref/we[ir]d")), "{e:?}");
     }
 }
