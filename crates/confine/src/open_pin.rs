@@ -104,3 +104,144 @@ fn verify_safetys_script_is_pinned() {
     );
     assert_eq!(hash(&script), "4a43bad216df887dd1639dcac8c766e580e44312141fbe589589aa3fc1716773");
 }
+
+// ---- more fixtures (#69 review C8): the other modes `open` sends, each pinned on its own ----
+
+fn with_request(spec: ExecutorSpec, g: Grants, no_tools: bool) -> ExecRequest {
+    let mut r = request(spec);
+    r.grants = g;
+    r.no_tools = no_tools;
+    r
+}
+
+fn claude_spec() -> ExecutorSpec {
+    ExecutorSpec::Claude { model: Some("sonnet".into()), effort: Some("low".into()), max_budget_usd: Some(1.5) }
+}
+
+fn codex_spec() -> ExecutorSpec {
+    ExecutorSpec::Codex { model: Some("m".into()), effort: Some("high".into()) }
+}
+
+fn agy_spec() -> ExecutorSpec {
+    ExecutorSpec::Antigravity { model: Some("m".into()), effort: Some("low".into()) }
+}
+
+fn no_deny() -> Grants {
+    let mut g = grants();
+    g.deny_read.clear();
+    g
+}
+
+fn any_network() -> Grants {
+    let mut g = grants();
+    g.network = Network::Any;
+    g
+}
+
+fn codex_joined(r: &ExecRequest) -> String {
+    codex_args(r, Path::new("/runs/r/s.json"), Path::new("/runs/r/l.json")).join("\u{1}")
+}
+
+fn pin(name: &str, got: String, want: &str) {
+    assert_eq!(hash(&got), want, "{name}: what `reads: open` sends changed");
+}
+
+#[test]
+fn claude_code_with_no_tools_or_an_approver_is_pinned() {
+    let sys = Path::new("/runs/r/system-prompt.md");
+    pin(
+        "claude no_tools",
+        claude_args(&with_request(claude_spec(), grants(), true), sys).join("\u{1}"),
+        "17b4e5e110a199d32ec58ee29bd5904ba1c1a6b294b7eaabb53c7ffffc8041ad",
+    );
+    let mut r = claude();
+    r.approver = Some(crate::executor::Approver {
+        program: "/bin/hangar".into(),
+        expect: "/runs/r/expect.json".into(),
+        log: "/runs/r/approvals.jsonl".into(),
+    });
+    pin("claude approver", claude_args(&r, sys).join("\u{1}"), "522d8a7c36801bcb4c4b0ccd17a292064e17438f31fccc7d2c50eadf7e4800ec");
+}
+
+#[test]
+fn any_network_and_an_empty_deny_list_are_pinned_for_every_tool() {
+    let w = Path::new("/runs/r/workspace");
+    pin(
+        "claude network any",
+        claude_settings(&any_network(), w).to_string(),
+        "ab0945edb39bdd1a9c05804bea68982cb892105a2151b43ea2a9b990ae380172",
+    );
+    pin("claude no deny", claude_settings(&no_deny(), w).to_string(), "6184539a383970cb3742499b044fbebe8d6715a95f8a12f56813b0acd8e327c9");
+    pin(
+        "codex network any",
+        codex_joined(&with_request(codex_spec(), any_network(), false)),
+        "a15dc1d5dc2f2f80e4b696f12e00edeb07678dbe733ae1b77066734b33fba7ad",
+    );
+    pin(
+        "codex no deny",
+        codex_joined(&with_request(codex_spec(), no_deny(), false)),
+        "10c14717c824aaaebf0255d0e49ca12adb26320090afacf32eafe27434dd2aa2",
+    );
+    pin(
+        "codex bare grants",
+        codex_joined(&with_request(codex_spec(), Grants::default(), false)),
+        "a78b4bcde6bb20de1a14450000a52367ba6d40f7d17aaaf7c48f638769327e70",
+    );
+    pin(
+        "antigravity network any",
+        antigravity_settings(&any_network(), w, false).to_string(),
+        "9018d00ec8806875c26550730def5b6d3a0d6b69b179ac268da3d1bfa0b2c144",
+    );
+    pin(
+        "antigravity no deny",
+        antigravity_settings(&no_deny(), w, false).to_string(),
+        "e1340301c86806efb134aa558db4ef21d95ff4a60b3cb83e5583fd6443822c21",
+    );
+}
+
+#[test]
+fn antigravity_with_no_tools_and_codexs_no_tools_denials_are_pinned() {
+    let w = Path::new("/runs/r/workspace");
+    pin(
+        "antigravity no_tools settings",
+        antigravity_settings(&grants(), w, true).to_string(),
+        "9862023d3ffedde1ae84c2014e972738c38b7e24b8b08233a1b9b5bfadc16c3e",
+    );
+    pin(
+        "antigravity no_tools args",
+        antigravity_args(&with_request(agy_spec(), grants(), true)).join("\u{1}"),
+        "090dc2049dd26e2bd9982d8843957cf7fb3a61feb9c8f88cb6b3a8a74c1061a1",
+    );
+    let all = |_: &Path| true;
+    pin(
+        "codex no_tools denials",
+        crate::executor::codex_no_tools_denies(Some(Path::new("/Users/me")), Path::new("/var/folders/ab/T"), all).join("\u{1}"),
+        "21f96b390f8f4b2d116b8698470d2a0fe97355249fed1b5a35d615f16ca490e7",
+    );
+}
+
+#[test]
+fn the_environment_each_tool_starts_with_is_pinned() {
+    use hangar_core::enums::Agent;
+    let plan = EnvPlan {
+        pass: vec!["MY_VAR".into()],
+        parent: Some(vec![
+            ("PATH".into(), "/usr/bin".into()),
+            ("HOME".into(), "/h".into()),
+            ("MY_VAR".into(), "1".into()),
+            ("ANTHROPIC_API_KEY".into(), "k".into()),
+            ("OPENAI_API_KEY".into(), "o".into()),
+            ("GEMINI_API_KEY".into(), "g".into()),
+            ("SECRET_TOKEN".into(), "s".into()),
+        ]),
+    };
+    for (agent, want) in [
+        (Agent::Claude, "9fca5a804789d500a7fca4de0040afd8d2fbf3a2169fba7254b4ad9198f3bde6"),
+        (Agent::Codex, "064180da8d87d79bd8698a4166a44526272a4e852bf00c9c747adc88d3934b73"),
+        (Agent::Antigravity, "3fbdefcee293f06016712220afc7a43d8734d84c7c12183180e987e2102200d2"),
+    ] {
+        let mut env = plan.for_tool(agent);
+        env.sort();
+        pin(&format!("env {agent:?}"), format!("{env:?}"), want);
+    }
+}
