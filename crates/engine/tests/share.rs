@@ -608,3 +608,193 @@ async fn a_form_of_the_guidelines_line_hangar_does_not_edit_cannot_be_ticked() {
     assert!(!c.tickable && !c.ticked && c.why.as_deref().is_some_and(|w| w.contains("by hand")), "{c:?}");
     assert!(h.e.share_preview(&v.id, &choice(&["docs-links"])).await.is_err());
 }
+
+// ---- edges: what cannot be ticked, what is refused, and what a failed write leaves ---------------------------------------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_a_file_cannot_take_or_an_automation_that_does_not_run_is_listed_with_why() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness();
+    write(
+        h.home.path(),
+        "automations/docs-links/automation.yaml",
+        &format!("{}enabled: false\n", automation("Docs link check", "Finds broken documentation pages.")),
+    );
+    // A link out of the automation's folder is never followed.
+    let outside = tempfile::tempdir().expect("outside");
+    write(outside.path(), "automation.yaml", &automation("Weekly digest", "Lists last week's merged work."));
+    std::fs::remove_file(h.home.path().join("automations/paused-one/automation.yaml")).expect("removes");
+    std::os::unix::fs::symlink(outside.path().join("automation.yaml"), h.home.path().join("automations/paused-one/automation.yaml"))
+        .expect("links");
+    h.e.reload();
+    let v = propose(&h, RULE, true).await;
+    // Unreadable after the registry loaded it.
+    let secret = h.home.path().join("automations/triage/automation.yaml");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let offer = v.share.clone().expect("offered");
+    let by = |id: &str| offer.automations.iter().find(|c| c.id == id).cloned();
+    let docs = by("docs-links").expect("listed");
+    assert!(docs.state == "disabled" && !docs.ticked && docs.tickable, "{docs:?}");
+    let linked = by("paused-one");
+    assert!(linked.is_none_or(|c| !c.tickable), "a symlinked file is never ticked");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).expect("chmod back");
+    let fresh = propose(&h, RULE, true).await;
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let c = h.e.share_preview(&fresh.id, &choice(&["triage"])).await;
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).expect("chmod back");
+    assert!(c.is_err(), "an unreadable file cannot be ticked");
+    // The folder of a new shared file is not writable: nothing is written, the row is rolled back, every file is as it was.
+    let p = h.e.share_preview(&fresh.id, &choice(&["triage"])).await.expect("preview");
+    let dir = h.home.path().join("guidelines");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("locks");
+    let before = snapshot(&h);
+    let err = h.e.share_apply(&fresh.id, &choice(&["triage"]), &p.hash).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("unlocks");
+    assert!(err.is_err(), "the write could not be made");
+    assert_eq!(snapshot(&h), before);
+    assert!(h.e.last_share("triage").await.expect("card").is_none());
+}
+
+#[tokio::test]
+async fn a_held_origin_is_never_offered_and_a_home_with_no_guidelines_folder_gets_and_loses_one() {
+    let h = harness();
+    h.e.store().trip("reply-bot", "r-1").await.expect("trips");
+    assert!(propose(&h, RULE, true).await.share.is_none(), "a held automation is not offered anything");
+    // No shared guideline at all yet: the folder is made by the share, and removed by its Undo.
+    let h = harness();
+    std::fs::remove_dir_all(h.home.path().join("guidelines")).expect("removes");
+    write(h.home.path(), "automations/triage/automation.yaml", &automation("Issue triage", "Sorts incoming bug reports."));
+    h.e.reload();
+    let before = snapshot(&h);
+    let v = propose(&h, RULE, true).await;
+    let c = choice(&["triage"]);
+    let p = h.e.share_preview(&v.id, &c).await.expect("preview");
+    let done = h.e.share_apply(&v.id, &c, &p.hash).await.expect("applied");
+    assert!(h.exists("guidelines/replies-short-emoji-sign.md"));
+    h.e.share_undo(&done.change_id).await.expect("undone");
+    assert!(!h.exists("guidelines"), "the folder the share made goes with it");
+    assert_eq!(snapshot(&h), before);
+    // A share journalled for an automation's own change is not a share, and one still being written cannot be undone.
+    let own = ChangeRecord { automation_id: "triage".into(), ..journal(&h, "own") };
+    h.e.store().add_change(own).await.expect("row");
+    assert!(matches!(h.e.share_undo("own").await, Err(EngineError::Invalid(_))));
+    h.e.store().add_change(journal(&h, "busy")).await.expect("row");
+    let EngineError::Conflict(m) = h.e.share_undo("busy").await.expect_err("not applied") else { panic!("not a conflict") };
+    assert!(m.contains("applying"), "{m}");
+    assert!(matches!(h.e.share_undo("nope").await, Err(EngineError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn a_merge_into_a_guideline_that_holds_the_rule_writes_links_and_removes_copies_only() {
+    let h = harness();
+    write(
+        h.home.path(),
+        "guidelines/tone.md",
+        "---\nname: Tone\ndescription: Tone.\n---\n\n- keep REPLIES short with no emoji and sign off with the owner's first name\n",
+    );
+    repeat_in(&h, &["reply-bot", "triage"]);
+    // One of them says it twice: it cannot be ticked, and the other alone is not a merge.
+    write(h.home.path(), "automations/reply-bot/guidelines/learned.md", &format!("{LEARNED_HEADER}- {RULE}\n- {RULE}\n"));
+    h.e.reload();
+    assert_eq!(h.e.check_merges().await, 0, "one automation that can be ticked is not enough");
+    write(h.home.path(), "automations/reply-bot/guidelines/learned.md", &format!("{LEARNED_HEADER}- {RULE}\n"));
+    write(h.home.path(), "automations/docs-links/guidelines/learned.md", &format!("{LEARNED_HEADER}- {RULE}\n"));
+    h.e.reload();
+    assert_eq!(h.e.check_merges().await, 1);
+    let id = h.e.suggestions(Some(hangar_core::share::HOME), &[]).await.expect("list")[0].suggestion.id.clone();
+    let tone = h.read("guidelines/tone.md");
+    let p = h.e.merge_preview(&id, None).await.expect("preview");
+    assert!(
+        p.same && p.files.iter().all(|f| f.what == "link" || f.what == "removed"),
+        "{:?}",
+        p.files.iter().map(|f| (&f.file, f.what)).collect::<Vec<_>>()
+    );
+    // A wrong hash writes nothing; a tick that cannot be ticked is refused.
+    let wrong = h.e.merge_apply(&id, &["reply-bot".into(), "triage".into()], "0000").await.expect_err("stale");
+    assert!(matches!(wrong, EngineError::Refused { kind: "stale", .. }));
+    assert!(matches!(h.e.merge_preview(&id, Some(&["nobody".to_string()])).await, Err(EngineError::Conflict(_))));
+    h.e.merge_apply(&id, &["reply-bot".into(), "triage".into(), "docs-links".into()], &p.hash).await.expect("applied");
+    assert_eq!(h.read("guidelines/tone.md"), tone, "the shared file is not touched");
+    // Decided: it can be previewed and applied no more.
+    assert!(matches!(h.e.merge_preview(&id, None).await, Err(EngineError::Conflict(_))));
+    assert!(matches!(h.e.merge_apply(&id, &[], &p.hash).await, Err(EngineError::Conflict(_))));
+    assert!(matches!(h.e.merge_preview("nobody", None).await, Err(EngineError::NotFound(_))));
+    h.e.undo_suggestion(&id).await.expect("undone");
+    assert!(matches!(h.e.undo_suggestion(&id).await, Err(EngineError::Conflict(_))), "only an applied one");
+}
+
+#[tokio::test]
+async fn a_pending_merge_goes_stale_when_stop_suggesting_names_it_and_a_stop_settles_an_unwritten_one() {
+    let h = harness();
+    repeat_in(&h, &["reply-bot", "triage"]);
+    h.e.check_merges().await;
+    let id = h.e.suggestions(Some(hangar_core::share::HOME), &[]).await.expect("list")[0].suggestion.id.clone();
+    // A claim a stop caught before anything was written goes back to waiting.
+    assert!(h.e.store().transition_suggestion(&id, SuggestionStatus::Pending, SuggestionStatus::Applying, None).await.expect("claims"));
+    h.e.settle_applying_suggestions_older_than(std::time::Duration::ZERO).await;
+    assert_eq!(h.e.store().get_suggestion(&id).await.expect("row").status, SuggestionStatus::Pending);
+    let yaml = h.read("hangar.yaml");
+    h.put("hangar.yaml", &format!("{yaml}analyse: {{ skip: [guideline.merge] }}\n"));
+    let all = h.e.suggestions(Some(hangar_core::share::HOME), &[]).await.expect("list");
+    assert_eq!(all[0].suggestion.status, SuggestionStatus::Stale, "{:?}", all[0].suggestion.reason);
+    assert_eq!(h.e.check_merges().await, 0);
+}
+
+#[tokio::test]
+async fn three_turned_down_in_a_row_offer_stop_suggesting_for_shared_guidelines() {
+    let h = harness();
+    for (i, rule) in ["Be plain.", "Be brief here.", "Keep it calm."].iter().enumerate() {
+        let s = hangar_core::tune::Suggestion {
+            id: format!("g{i}"),
+            automation_id: hangar_core::share::HOME.into(),
+            facet: "guideline.merge".into(),
+            from: hangar_core::share::normalise(rule),
+            to: format!("g{i}"),
+            runs: 2,
+            evidence: vec![],
+            days: 0,
+            cost_usd: None,
+            status: SuggestionStatus::Pending,
+            reason: None,
+            created_at: chrono::Utc::now() - chrono::Duration::days(10 - i as i64),
+            decided_at: None,
+        };
+        assert!(h.e.store().add_suggestion(s).await.expect("added"));
+        h.e.dismiss_suggestion(&format!("g{i}")).await.expect("kept as is");
+    }
+    let offers = h.e.skip_offers(hangar_core::share::HOME).await.expect("offers");
+    assert_eq!(offers.len(), 1, "{offers:?}");
+    assert_eq!(offers[0].offer.family, "guideline.merge");
+    let dry = h.e.apply_skip(&offers[0].offer.id, true, None).await.expect("preview");
+    h.e.apply_skip(&offers[0].offer.id, false, Some(&dry.hash)).await.expect("stopped");
+    assert!(h.e.registry().settings.analyse.skips("guideline.merge"));
+    assert!(h.e.registry().problems.is_empty());
+}
+
+#[tokio::test]
+async fn a_row_a_stop_caught_with_a_file_it_cannot_read_or_put_back_waits_for_the_next_start() {
+    // A file that is a folder cannot be read as the share's own: it is neither text, and the row is kept as it is.
+    let h = harness();
+    let rec = journal(&h, "k1");
+    h.e.store().add_change(rec.clone()).await.expect("journal");
+    write(h.home.path(), &rec.files[0].file, &rec.files[0].after);
+    std::fs::create_dir_all(h.home.path().join(&rec.files[1].file)).ok();
+    std::fs::remove_file(h.home.path().join(&rec.files[1].file)).ok();
+    std::fs::remove_dir_all(h.home.path().join("automations/triage/automation.yaml")).ok();
+    write(h.home.path(), &rec.files[1].file, &rec.files[1].after);
+    // A put-back that cannot be written leaves the row for the next start.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = h.home.path().join("guidelines");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("locks");
+        // Mixed: the new file is written, the link is at its old text; putting the new file back needs the folder.
+        write(h.home.path(), &rec.files[1].file, rec.files[1].before.as_deref().unwrap_or_default());
+        assert_eq!(h.e.settle_applying_changes().await, 0);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("unlocks");
+        assert_eq!(h.e.store().change("k1").await.expect("row").expect("exists").state, "applying", "tried again at the next start");
+        assert_eq!(h.e.settle_applying_changes().await, 1);
+        assert!(!h.exists("guidelines/crash-test.md"));
+    }
+}

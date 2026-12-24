@@ -1462,6 +1462,143 @@ impl<S: crate::Scope> Engine<S> {
 mod tests {
     use super::*;
 
+    fn put(root: &std::path::Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        std::fs::write(p, text).expect("write");
+    }
+
+    fn plan_for(guideline: &str, affected: &[&str]) -> Plan {
+        let cand = |id: &str| Candidate {
+            id: id.into(),
+            name: id.to_uppercase(),
+            state: "ok",
+            why: None,
+            tickable: true,
+            ticked: true,
+            origin: false,
+            uses: 0,
+        };
+        Plan {
+            rule: "Keep it short.".into(),
+            guideline: guideline.into(),
+            extending: false,
+            same: false,
+            edits: vec![],
+            hash: String::new(),
+            affected: affected.iter().map(|a| cand(a)).collect(),
+            users: vec![],
+            candidates: vec![],
+        }
+    }
+
+    /// What the home is after a write is judged against what it was: a guideline that does not load, an automation that is gone,
+    /// one that does not link it, or one with a problem it did not have, is a reason to put every file back.
+    #[test]
+    fn a_home_that_is_worse_after_a_write_is_named_before_it_is_kept() {
+        let dir = tempfile::tempdir().expect("dir");
+        let r = dir.path();
+        put(r, "automations/a/automation.yaml", "name: A\nsteps: []\n");
+        put(r, "automations/b/automation.yaml", "name: B\nsteps: []\n");
+        let before = Registry::load(r);
+        let plan = plan_for("keep-short", &["a", "b"]);
+        // The guideline does not load (and says why), then it loads but a is gone, b does not link it, then all is well.
+        put(r, "guidelines/keep-short.md", "---\nname: [broken\n---\n");
+        let after = Registry::load(r);
+        let EngineError::Invalid(m) = load_problem(&before, &after, &plan).expect("worse") else { panic!("invalid") };
+        assert!(m.contains("keep-short.md"), "{m}");
+        let gone = Registry::load(dir.path().join("elsewhere"));
+        assert!(load_problem(&before, &gone, &plan).is_some_and(|e| e.to_string().contains("does not load")));
+        put(r, "guidelines/keep-short.md", "---\nname: Keep short\ndescription: d\n---\n\n- Keep it short.\n");
+        std::fs::remove_file(r.join("automations/a/automation.yaml")).expect("removes");
+        let after = Registry::load(r);
+        assert!(load_problem(&before, &after, &plan).expect("gone").to_string().contains("A no longer loads"));
+        put(r, "automations/a/automation.yaml", "name: A\nguidelines: [keep-short]\nsteps: []\n");
+        let after = Registry::load(r);
+        assert!(load_problem(&before, &after, &plan).expect("no link").to_string().contains("B does not link it"));
+        put(r, "automations/b/automation.yaml", "name: B\nguidelines: [keep-short]\nsteps: []\n");
+        assert!(load_problem(&before, &Registry::load(r), &plan).is_none());
+        // A problem under an affected automation that it did not have before.
+        put(r, "automations/b/automation.yaml", "name: B\nguidelines: [keep-short]\nsteps: []\nsurprise: [1\n");
+        assert!(load_problem(&before, &Registry::load(r), &plan).is_some());
+    }
+
+    #[test]
+    fn what_a_change_did_is_read_back_from_its_files() {
+        let rec = |files: Vec<ChangeFile>| ChangeRecord {
+            id: "c".into(),
+            automation_id: HOME.into(),
+            applied_at: Utc::now(),
+            reverted_at: None,
+            state: "applied".into(),
+            sentence: "s".into(),
+            files,
+            included: 1,
+            total: 1,
+            widening_offered: 1,
+            widening_ticked: 1,
+            checked: "change".into(),
+            cost_usd: None,
+        };
+        let link = ChangeFile {
+            file: "automations/a/automation.yaml".into(),
+            before: Some("name: A\nsteps: []\n".into()),
+            after: "name: A\nguidelines: [tone]\nsteps: []\n".into(),
+        };
+        // A share that wrote only a link (the guideline already held the rule): the id is in the link.
+        let only_link = rec(vec![link.clone()]);
+        assert_eq!(guideline_of(&only_link).as_deref(), Some("tone"));
+        assert_eq!(link_added("name: A\n", "name: A\nguidelines: [x, y]\n").as_deref(), Some("x"));
+        assert_eq!(link_added("name: A\n", "name: A\n"), None);
+        let none =
+            rec(vec![ChangeFile { file: "automations/a/guidelines/learned.md".into(), before: Some("a".into()), after: String::new() }]);
+        assert_eq!(guideline_of(&none), None);
+        assert_eq!(automations_of(&only_link), ["a"]);
+    }
+
+    /// A state that cannot be written together with its audit rows is written alone, and the rows are tried again.
+    #[tokio::test]
+    async fn the_state_moves_alone_when_its_audit_rows_cannot_be_written() {
+        let dir = tempfile::tempdir().expect("dir");
+        put(dir.path(), "hangar.yaml", "notifications: false\n");
+        let e = Engine::builder(dir.path())
+            .store(hangar_store::Store::in_memory().expect("store"))
+            .executors(crate::executor::Executors::default())
+            .notifier(std::sync::Arc::new(crate::notify::RecordingNotifier::default()))
+            .build()
+            .expect("engine");
+        let calls = std::sync::Mutex::new(Vec::<usize>::new());
+        let moved = e
+            .settle_with_audits(vec![AuditEntry::new("me", "change.shared", "automation:a", json!({}))], |rows| {
+                calls.lock().expect("lock").push(rows.len());
+                let fail = !rows.is_empty();
+                async move { if fail { Err(hangar_store::StoreError::NotFound("audit".into())) } else { Ok(true) } }
+            })
+            .await
+            .expect("settled");
+        assert!(moved);
+        assert_eq!(*calls.lock().expect("lock"), [1, 0], "with its rows first, then alone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_put_back_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let sub = dir.path().join("made");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        let file = sub.join("a.md");
+        std::fs::write(&file, "new").expect("write");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).expect("locks");
+        let stuck = put_back_all(&[(file.clone(), None, "new".into())], Some(&sub));
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).expect("unlocks");
+        assert_eq!(stuck.len(), 1);
+        assert!(stuck[0].contains("a.md"), "{stuck:?}");
+        // Unlocked it goes, and the folder the write made goes with it.
+        assert!(put_back_all(&[(file, None, "new".into())], Some(&sub)).is_empty());
+        assert!(!sub.exists());
+    }
+
     #[test]
     fn the_rule_a_change_added_is_found_only_when_nothing_else_moved() {
         let old = "---\nname: L\n---\n\n- Keep it short.\n";

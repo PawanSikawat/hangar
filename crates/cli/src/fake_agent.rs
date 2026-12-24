@@ -1388,6 +1388,20 @@ pub fn run_agy(args: &[String]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// The demo's Change… answer for #87: a general line of wording, and one about the job, for the walk and the scenarios.
+    #[test]
+    fn the_fake_proposes_a_general_line_and_a_line_about_the_job_for_sharing() {
+        let rule_of = |prompt: &str| {
+            let a = super::change(prompt);
+            let c = &a.output["changes"][0];
+            assert_eq!(c["general"], true, "{c}");
+            assert_eq!(c["edits"][0]["file"], "guidelines/learned.md");
+            c["edits"][0]["new"].as_str().expect("text").to_string()
+        };
+        assert!(rule_of("[share] Keep replies short.").contains("- Keep replies short, with no emoji"));
+        assert!(rule_of("[share-job] Mention the release.").contains("- Mention the release number"));
+    }
+
     /// The fakes read the run's title and the delivery's text from their
     /// data fences, as Hangar now writes them (#40 X2-F04).
     #[test]

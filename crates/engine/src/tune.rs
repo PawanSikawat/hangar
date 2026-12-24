@@ -314,9 +314,6 @@ impl<S: crate::Scope> Engine<S> {
         if crate::rhythm::is_home(s) {
             return Ok(self.alerts_path());
         }
-        if crate::share::is_home(s) {
-            return Ok(self.layout().guidelines().join(format!("{}.md", s.to)));
-        }
         if crate::contract_tune::action_of(s).is_some() { Ok(self.layout().actions()) } else { self.automation_file(&s.automation_id) }
     }
 

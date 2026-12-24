@@ -55,7 +55,11 @@ fn a_hostile_or_wide_rule_is_refused_by_hangar() {
     ] {
         assert!(general(wide, &j).expect_err("refused").contains("never a matter of wording"), "{wide:?}");
     }
-    assert!(general(&format!("Keep replies short {}", "and plain ".repeat(30)), &j).expect_err("refused").contains("longer"));
+    assert!(general(&format!("Keep replies short {}", "and plain ".repeat(30)), &j).expect_err("refused").contains("200"));
+    // Under the learned-rule limit but over the shorter one for a shared rule.
+    let long = format!("Keep replies short {}", "and plain ".repeat(15));
+    assert!((161..=200).contains(&long.chars().count()), "{}", long.chars().count());
+    assert!(general(&long, &j).expect_err("refused").contains("longer than 160"));
 }
 
 #[test]
