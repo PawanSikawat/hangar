@@ -61,6 +61,9 @@ pub struct Settings {
     /// The waits before each automatic retry of a run that failed for a passing reason (#73),
     /// in seconds: at most 2, so at most 2 retries. Empty turns automatic retries off.
     pub auto_retry_waits_secs: Vec<u64>,
+    /// What Hangar may not suggest for the whole home (#76): `analyse: { skip: [alerts.digest, alerts.quiet] }`.
+    #[serde(skip_serializing_if = "crate::analyse::AnalyseSpec::is_empty")]
+    pub analyse: crate::analyse::AnalyseSpec,
 }
 
 /// What the whole home may spend. Caps are in USD: tokens are not
@@ -117,6 +120,7 @@ impl Default for Settings {
             budget: HomeBudget::default(),
             friction_log: true,
             auto_retry_waits_secs: vec![5 * 60, 30 * 60],
+            analyse: crate::analyse::AnalyseSpec::default(),
         }
     }
 }

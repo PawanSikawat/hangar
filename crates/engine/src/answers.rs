@@ -111,6 +111,7 @@ impl<S: crate::Scope> Engine<S> {
         match element.split_once(':') {
             Some(("automation", id)) => reg.automations.get(id).map_or_else(|| id.to_string(), |a| a.spec.name.clone()),
             Some(("action", id)) => reg.actions.get(id).map_or_else(|| id.to_string(), |a| a.name.clone()),
+            Some(("home", _)) => "Alerts".to_string(),
             _ => element.to_string(),
         }
     }
@@ -121,6 +122,7 @@ impl<S: crate::Scope> Engine<S> {
         match element.split_once(':') {
             Some(("automation", id)) => reg.automations.contains_key(id),
             Some(("action", id)) => reg.actions.contains_key(id),
+            Some(("home", id)) => id == "alerts",
             _ => false,
         }
     }
@@ -215,7 +217,13 @@ impl<S: crate::Scope> Engine<S> {
         }
         let ds = self.inner.store.answers(self.now() - Duration::days(core::TALLY_DAYS)).await?;
         for family in STREAK_FAMILIES {
-            let fits = if element.starts_with("action:") { *family == "action.contract" } else { *family != "action.contract" };
+            let fits = if element.starts_with("action:") {
+                *family == "action.contract"
+            } else if element == hangar_core::rhythm::HOME {
+                family.starts_with("alerts.")
+            } else {
+                *family != "action.contract" && !family.starts_with("alerts.")
+            };
             if fits && let Some(upto) = streak(&ds, element, family, last(family)) {
                 found.push((family, upto));
             }
@@ -285,6 +293,7 @@ impl<S: crate::Scope> Engine<S> {
                 Ok((a.dir.join(layout::AUTOMATION_FILE), id.to_string()))
             }
             Some(("action", id)) if reg.actions.contains_key(id) => Ok((self.layout().actions(), id.to_string())),
+            Some(("home", "alerts")) => Ok((self.layout().settings(), "alerts".to_string())),
             _ => Err(EngineError::NotFound(format!("{element} no longer exists"))),
         }
     }

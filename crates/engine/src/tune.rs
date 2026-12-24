@@ -112,6 +112,8 @@ pub struct SuggestionView {
     pub send_after: Option<crate::send_after::SendAfterView>,
     /// For a schedule offered for a routine (#77): runs and cost a month, the cap, and a run it usually follows.
     pub routine: Option<hangar_core::routine::Facts>,
+    /// For the digest's time or a target's quiet hours (#76): the evidence in words.
+    pub rhythm: Option<crate::rhythm::Facts>,
     /// What deciding it asks, with Hangar's recommendation (#46); pending ones only.
     pub question: Option<hangar_core::question::Question>,
     /// The fingerprint of what this shows (#62): a decision on it sends it back.
@@ -244,6 +246,9 @@ fn rewrite_facet(s: &Suggestion, text: &str, from: &str, to: &str, rel: &str) ->
 
 /// The facet's value a file's text holds.
 fn value_in(s: &Suggestion, text: &str) -> Option<String> {
+    if crate::rhythm::is_home(s) {
+        return crate::rhythm::value_in(s, text);
+    }
     let facet = s.facet.as_str();
     if let Some(action) = crate::contract_tune::action_of(s) {
         crate::contract_tune::value_in(action, facet, text, &s.to)
@@ -270,7 +275,9 @@ fn value_in(s: &Suggestion, text: &str) -> Option<String> {
 
 /// A value in words: a schedule, a reminder or a model.
 fn words(facet: &str, value: &str) -> String {
-    if facet.starts_with(crate::contract_tune::FACET) {
+    if facet.starts_with("alerts.") {
+        hangar_core::rhythm::value_words(facet, value)
+    } else if facet.starts_with(crate::contract_tune::FACET) {
         crate::contract_tune::words(facet, value)
     } else if facet.starts_with(hangar_core::send_after::FACET) {
         crate::send_after::words(value)
@@ -304,6 +311,9 @@ fn per_day(cron: &str, now: DateTime<Utc>) -> f64 {
 impl<S: crate::Scope> Engine<S> {
     /// The file a suggestion changes: `actions.yaml` for a contract rule.
     fn suggestion_file(&self, s: &Suggestion) -> Result<PathBuf> {
+        if crate::rhythm::is_home(s) {
+            return Ok(self.alerts_path());
+        }
         if crate::contract_tune::action_of(s).is_some() { Ok(self.layout().actions()) } else { self.automation_file(&s.automation_id) }
     }
 
@@ -341,7 +351,7 @@ impl Engine {
             }
             self.check_limits(&id).await;
         }
-        made + self.check_contracts().await + self.check_autopilots().await + self.check_send_afters().await
+        made + self.check_contracts().await + self.check_autopilots().await + self.check_send_afters().await + self.check_rhythm().await
     }
 }
 
@@ -596,6 +606,9 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     async fn view_without_question(&self, s: Suggestion) -> Result<SuggestionView> {
+        if crate::rhythm::is_home(&s) {
+            return Ok(self.rhythm_card(s));
+        }
         if let Some(action) = crate::contract_tune::action_of(&s) {
             let contract = self.contract_view(&s).await;
             return Ok(SuggestionView {
@@ -611,6 +624,7 @@ impl<S: crate::Scope> Engine<S> {
                 autopilot: None,
                 send_after: None,
                 routine: None,
+                rhythm: None,
                 question: None,
                 seen: String::new(),
                 suggestion: s,
@@ -633,6 +647,7 @@ impl<S: crate::Scope> Engine<S> {
                 autopilot: None,
                 send_after,
                 routine: None,
+                rhythm: None,
                 question: None,
                 seen: String::new(),
                 suggestion: s,
@@ -655,6 +670,7 @@ impl<S: crate::Scope> Engine<S> {
                 autopilot,
                 send_after: None,
                 routine: None,
+                rhythm: None,
                 question: None,
                 seen: String::new(),
                 suggestion: s,
@@ -684,6 +700,7 @@ impl<S: crate::Scope> Engine<S> {
             autopilot: None,
             send_after: None,
             routine: if s.facet == TRIGGER_ROUTINE.id { self.routine_facts(&s).await } else { None },
+            rhythm: None,
             question: None,
             seen: String::new(),
             grant_measure: if s.status == SuggestionStatus::Applied { self.grant_measure(&s).await } else { None },
@@ -695,6 +712,9 @@ impl<S: crate::Scope> Engine<S> {
     async fn no_longer(&self, s: &Suggestion) -> Option<String> {
         if self.skipped(&s.automation_id, &s.facet) {
             return Some(crate::analyse::SKIPPED.into());
+        }
+        if crate::rhythm::is_home(s) {
+            return self.rhythm_no_longer(s).await;
         }
         if s.facet == TRIGGER_ROUTINE.id {
             return self.routine_no_longer(s).await;
@@ -782,6 +802,9 @@ impl Engine {
         let s = self.suggestion(id).await?.suggestion;
         if s.status != SuggestionStatus::Pending {
             return Err(EngineError::Conflict(format!("this suggestion is {}", s.status)));
+        }
+        if crate::rhythm::is_home(&s) {
+            return self.apply_rhythm(s, hash, dry_run).await;
         }
         let path = self.suggestion_file(&s)?;
         let rel = self.layout().relative(&path);
@@ -885,6 +908,9 @@ impl Engine {
         let s = self.inner.store.get_suggestion(id).await?;
         if s.status != SuggestionStatus::Applied {
             return Err(EngineError::Conflict(format!("only an applied change can be undone; this one is {}", s.status)));
+        }
+        if crate::rhythm::is_home(&s) {
+            return self.undo_rhythm(s).await;
         }
         let path = self.suggestion_file(&s)?;
         let rel = self.layout().relative(&path);

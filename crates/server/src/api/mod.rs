@@ -180,6 +180,8 @@ pub fn routes() -> Router<Engine> {
         .route("/alerts/macos/decide", put(alerts::set_desktop_decide))
         .route("/alerts/quiet/{target}", put(alerts::set_quiet))
         .route("/alerts/digest", put(alerts::set_digest))
+        .route("/alerts/rhythm", get(alerts::rhythm))
+        .route("/alerts/history", get(alerts::history))
         .route("/snoozes", get(alerts::snoozed).post(alerts::snooze))
         .route("/snoozes/{kind}/{id}", axum::routing::delete(alerts::unsnooze))
         .route("/alerts/channels/{ch}", put(alerts::set_channel).delete(alerts::remove_channel))

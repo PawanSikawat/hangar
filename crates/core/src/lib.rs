@@ -57,6 +57,7 @@ pub mod registry;
 pub mod remote;
 pub mod reply;
 pub mod result;
+pub mod rhythm;
 pub mod routine;
 pub mod scope;
 pub mod secrets;

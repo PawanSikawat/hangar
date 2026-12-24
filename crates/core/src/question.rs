@@ -149,6 +149,10 @@ pub enum Setting {
     SendAfter,
     /// A schedule for an automation the owner starts by hand every day (#77): runs then start without the owner.
     Routine,
+    /// The digest's time, from when the owner first decides things (#76).
+    Digest,
+    /// A target's quiet hours, from the hours the owner never acts in (#76).
+    Quiet,
     /// A facet this version does not know.
     Other,
 }
@@ -509,6 +513,22 @@ fn suggestion(setting: Setting, name: &str, basis: usize, days: u32, from: &str,
             ),
             format!("you started it by hand on {} in the last 3 weeks, at about the same time", plural(days as usize, "day", "days")),
         ),
+        Setting::Digest => (
+            choice(
+                "change",
+                "Change",
+                format!("Moves the digest from {from} to {to}. A critical alert is never held for it. Undo puts {from} back."),
+            ),
+            format!("on {basis} of {} you first decided something within two hours of {to}", plural(days as usize, "day", "days")),
+        ),
+        Setting::Quiet => (
+            choice("change", "Change", format!("{name}: {to}. A critical alert still comes through at once. Undo puts it back to {from}.")),
+            format!(
+                "you did nothing in Hangar then on {}, and {} arrived in it",
+                plural(days as usize, "night", "nights"),
+                plural(basis, "notification", "notifications")
+            ),
+        ),
         Setting::Other => (choice("change", "Change", "Shows the exact change first."), String::new()),
     };
     let q = Question::new(QuestionKind::Suggestion, vec![change, keep]);
@@ -752,6 +772,8 @@ mod tests {
             (Setting::Autopilot, true),
             (Setting::SendAfter, true),
             (Setting::Routine, true),
+            (Setting::Digest, false),
+            (Setting::Quiet, false),
             (Setting::Other, false),
         ] {
             let q =

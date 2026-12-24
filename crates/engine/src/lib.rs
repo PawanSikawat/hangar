@@ -80,6 +80,7 @@ pub mod question;
 pub mod quiet;
 pub mod remote;
 pub mod resolve;
+pub mod rhythm;
 pub mod routine;
 pub mod runner;
 pub mod scope;
@@ -101,6 +102,8 @@ pub mod workspace;
 mod away_tests;
 #[cfg(test)]
 mod quiet_tests;
+#[cfg(test)]
+mod rhythm_tests;
 
 pub use clock::{Clock, Elapsed, Mono};
 pub use context::RunContext;

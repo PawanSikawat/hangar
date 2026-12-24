@@ -136,6 +136,24 @@ pub const GUIDELINE_TEXT: Facet = Facet {
     metric: "drafts approved as written",
 };
 
+/// The digest's time (#76): where the owner first decides things on most days,
+/// from the owner's own decision times in the friction log
+/// (`crate::rhythm`). It only moves when low alerts are gathered; a critical
+/// alert is sent at once whatever it says.
+pub const ALERTS_DIGEST: Facet =
+    Facet { id: crate::rhythm::DIGEST_FACET, kind: "home", signals: &[], risk: Risk::Low, metric: "digests that wait for you to start" };
+
+/// A target's quiet hours (#76): the hours the owner never acts in, with
+/// notifications arriving in them. The window always lets critical alerts
+/// through.
+pub const ALERTS_QUIET: Facet = Facet {
+    id: crate::rhythm::QUIET_FACET,
+    kind: "home",
+    signals: &[],
+    risk: Risk::Low,
+    metric: "notifications you would have met in your own quiet hours",
+};
+
 /// A schedule for an automation the owner starts by hand at about the same
 /// time on most days (#77; the evidence is only the owner's own manual
 /// starts, `crate::routine`). A schedule starts runs without the owner, so
@@ -206,6 +224,8 @@ pub const FACETS: &[Facet] = &[
     GUIDELINE_TEXT,
     TRIGGER_SCHEDULE,
     TRIGGER_ROUTINE,
+    ALERTS_DIGEST,
+    ALERTS_QUIET,
     LIFECYCLE_STALE,
     EXECUTOR_MODEL,
     AUTOMATION_STEPS,
@@ -414,11 +434,14 @@ pub const AUTOMATION_SKIPPABLE: &[&str] = &[
     "autopilot",
     "send_after",
 ];
+/// What the home may skip (`analyse: { skip: [...] }` in `hangar.yaml`); quiet hours also take one target
+/// (`alerts.quiet.slack`).
+pub const HOME_SKIPPABLE: &[&str] = &["alerts.digest", "alerts.quiet"];
 /// What an action may skip (also one rule: `action.contract.links`).
 pub const ACTION_SKIPPABLE: &[&str] = &["action.contract"];
 /// The contract rules Hangar can suggest (the members of `action.contract`).
 pub const CONTRACT_KEYS: &[&str] = &["links", "max_chars", "must_not_contain", "only_for"];
-const FAMILIES: &[&str] = &["capabilities.connectors", "action.contract", "send_after"];
+const FAMILIES: &[&str] = &["capabilities.connectors", "action.contract", "send_after", "alerts.quiet"];
 /// The range `min_signals` may take, and its default.
 pub const MIN_SIGNALS: std::ops::RangeInclusive<u32> = 3..=20;
 pub const DEFAULT_MIN_SIGNALS: usize = 3;

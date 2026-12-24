@@ -30,7 +30,11 @@ fn offer(r: &Row<'_>) -> rusqlite::Result<SkipOffer> {
 
 /// `automation:<id>` for a suggestion's plain automation id; `action:<id>` stays.
 fn element_of(id: &str) -> String {
-    if id.starts_with("action:") || id.starts_with("automation:") { id.to_string() } else { format!("automation:{id}") }
+    if id.starts_with("action:") || id.starts_with("automation:") || id.starts_with("home:") {
+        id.to_string()
+    } else {
+        format!("automation:{id}")
+    }
 }
 
 impl Store {

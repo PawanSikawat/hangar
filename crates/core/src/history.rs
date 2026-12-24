@@ -54,7 +54,11 @@ pub enum Owner {
 
 /// `automation:<id>` for a plain id; `automation:` and `action:` ids stay.
 pub fn element(id: &str) -> String {
-    if id.starts_with("automation:") || id.starts_with("action:") { id.to_string() } else { format!("automation:{id}") }
+    if id.starts_with("automation:") || id.starts_with("action:") || id.starts_with("home:") {
+        id.to_string()
+    } else {
+        format!("automation:{id}")
+    }
 }
 
 /// The automation a home-relative file belongs to, by path segment.
@@ -123,6 +127,7 @@ fn facet_words(f: &str) -> String {
     match f {
         "trigger.schedule" => "Schedule".into(),
         "trigger.routine" => "Schedule (from your routine)".into(),
+        "alerts.digest" => "Digest time".into(),
         "lifecycle.stale_after_days" => "Case reminder (days)".into(),
         "executor.model" => "Model".into(),
         "executor.max_budget_usd" => "Run cap".into(),
@@ -131,6 +136,9 @@ fn facet_words(f: &str) -> String {
         "limits.time.soft" => "Soft time limit".into(),
         _ => match f.strip_prefix("capabilities.connectors.") {
             Some(c) => format!("Connector level: {c}"),
+            None if f.starts_with("alerts.quiet") => {
+                format!("Quiet hours{}", crate::rhythm::target_of(f).map_or_else(String::new, |t| format!(": {t}")))
+            }
             None => match f.strip_prefix("action.contract.") {
                 Some(k) => format!("Contract rule {k}"),
                 None => f.to_string(),
@@ -155,6 +163,10 @@ fn from_to_of(d: &Value) -> String {
             Some(cron) => crate::routine::words(cron),
             None => "started by hand".to_string(),
         };
+        return format!("{} → {}", side("from"), side("to"));
+    }
+    if let Some(facet) = text(d, "facet").filter(|f| f.starts_with("alerts.")) {
+        let side = |k: &str| crate::rhythm::value_words(facet, text(d, k).unwrap_or(""));
         return format!("{} → {}", side("from"), side("to"));
     }
     let as_words = |k: &str| d.get(k).and_then(|v| v.as_str()?.parse::<u64>().ok());

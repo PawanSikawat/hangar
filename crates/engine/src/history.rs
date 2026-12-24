@@ -93,6 +93,7 @@ impl<S: crate::Scope> Engine<S> {
             _ if element == core::ALL_ACTIONS => hangar_core::layout::ACTIONS_FILE.to_string(),
             Some(("automation", id)) => reg.automations.get(id).map_or_else(|| id.to_string(), |a| a.spec.name.clone()),
             Some(("action", id)) => reg.actions.get(id).map_or_else(|| id.to_string(), |a| a.name.clone()),
+            Some(("home", _)) => "Alerts".to_string(),
             _ => element.to_string(),
         }
     }

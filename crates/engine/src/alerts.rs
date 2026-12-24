@@ -312,7 +312,7 @@ pub struct AlertsView {
 }
 
 impl<S: crate::Scope> Engine<S> {
-    fn alerts_path(&self) -> PathBuf {
+    pub(crate) fn alerts_path(&self) -> PathBuf {
         self.layout().root().join(hangar_core::layout::STATE_DIR).join(FILE)
     }
 

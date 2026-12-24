@@ -33,6 +33,23 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<AlertQuery>) -> ApiRe
     Ok(Json(e.store().list_alerts(kind, q.automation.filter(|a| !a.is_empty()), 200).await.map_err(hangar_engine::EngineError::from)?))
 }
 
+/// Whether Hangar suggests the digest time and quiet hours from the owner's own times (#76), and how much evidence there is.
+pub async fn rhythm(State(e): State<Engine>) -> ApiResult<hangar_engine::rhythm::Status> {
+    Ok(Json(e.rhythm_status().await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct HistoryQuery {
+    /// The last row the owner saw (its id): the page after it.
+    before: Option<String>,
+}
+
+/// The changes Hangar's suggestions made to the alert settings (#76), newest first.
+pub async fn history(State(e): State<Engine>, Query(q): Query<HistoryQuery>) -> ApiResult<hangar_engine::history::History> {
+    Ok(Json(e.history(hangar_core::rhythm::HOME, q.before.as_deref()).await?))
+}
+
 pub async fn settings(State(e): State<Engine>) -> ApiResult<AlertsView> {
     Ok(Json(e.alerts_view().await))
 }
