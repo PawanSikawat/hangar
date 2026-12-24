@@ -2399,17 +2399,17 @@ const agyState = (await api("GET", "/agents?fresh=true")).find((a) => a.id === "
 if (agyState?.status === "ready") {
   await step("agents-unchecked", async () => {
     // A version probe that timed out on a loaded machine is cached for two minutes: ask the tool again until it answers, then draw the page from that.
-    await expect(async () => { const a = (await api("GET", "/agents?fresh=true")).find((x) => x.id === "antigravity"); return a?.status === "ready" && a.unchecked?.length === 8; }, "Antigravity reads as ready, with the 8 checks it has not run", 60000);
+    await expect(async () => { const a = (await api("GET", "/agents?fresh=true")).find((x) => x.id === "antigravity"); return a?.status === "ready" && a.unchecked?.length === 9; }, "Antigravity reads as ready, with the 9 checks it has not run", 60000);
     // The step before ended on this same page, drawn while the tool was unrunnable: going to the hash again would keep that draw.
     await b.open(`${base}/?unchecked=${Date.now()}#/agents`);
-    await expect(() => b.eval("document.body.textContent.includes('Verify safety has 8 checks this version has not run.')"), "the card names what it has not run");
+    await expect(() => b.eval("document.body.textContent.includes('Verify safety has 9 checks this version has not run.')"), "the card names what it has not run");
     await b.eval("[...document.querySelectorAll('#view .card')].find((c) => c.textContent.includes('this version has not run')).scrollIntoView({ block: 'center' })");
     await shoot("agents-unchecked");
   });
   await step("inbox-need-verify", async () => {
     await expect(async () => (await api("GET", "/needs")).some((n) => n.key === "verify:antigravity"), "the Inbox lists it");
     await go("#/inbox/verify:antigravity");
-    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check') && document.body.textContent.includes('Antigravity: 8 safety checks not run yet')"), "what it has not run, and where to verify");
+    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check') && document.body.textContent.includes('Antigravity: 9 safety checks not run yet')"), "what it has not run, and where to verify");
     await shoot("inbox-need-verify");
   });
 }

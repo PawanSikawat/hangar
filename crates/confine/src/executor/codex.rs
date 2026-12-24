@@ -870,8 +870,7 @@ mod granted_tests {
         let d = tempfile::tempdir().expect("tempdir");
         let ws = d.path().join("ws");
         std::fs::create_dir_all(&ws).expect("mkdir");
-        let mut g = Grants::default();
-        g.reads = Some(ReadPlan::default());
+        let g = Grants { reads: Some(ReadPlan::default()), ..Grants::default() };
         let mut r = req(&ws, g);
         r.run_dir = d.path().to_path_buf();
         r.binary = "true".into();

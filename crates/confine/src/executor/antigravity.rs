@@ -834,8 +834,7 @@ mod granted_tests {
         let t = tempfile::tempdir().expect("tempdir");
         let ws = t.path().join("ws");
         std::fs::create_dir_all(&ws).expect("mkdir");
-        let mut g = Grants::default();
-        g.reads = Some(ReadPlan::default());
+        let mut g = Grants { reads: Some(ReadPlan::default()), ..Grants::default() };
         let deny = |g: &Grants| -> Vec<String> {
             serde_json::from_value(settings_json(g, &ws, false)["permissions"]["deny"].clone()).expect("list")
         };

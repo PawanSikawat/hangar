@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// (file relative to `crates/`, how many lines, why a script is the thing under test)
 const ALLOWED: &[(&str, usize, &str)] = &[
     ("cli/src/demo.rs", 1, "shipped, not a test: the offline demo's own wrapper around the demo tool"),
-    ("confine/src/probe.rs", 2, "shipped, not a test: scripts the safety check runs inside the confinement it probes"),
+    ("confine/src/probe.rs", 3, "shipped, not a test: scripts the safety check runs inside the confinement it probes"),
     ("core/src/exposed.rs", 13, "parses the first line of a script to find its interpreter: the shebang text is the input"),
     ("cli/tests/run.rs", 3, "the script is an automation's own `run.sh` step, and the test is what the owner's terminal sees of it"),
     ("cli/tests/eval.rs", 1, "an automation's own `run.sh` step that a stop must kill"),

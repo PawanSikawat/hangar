@@ -274,6 +274,8 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
             "A read-only folder inside a write grant cannot be written",
             // Added for #40 Y5-F02.
             "The system temp folders cannot be read",
+            // Added for #69.
+            "Under reads: granted, a run cannot read a file it was not given",
             // Added for #40 Y5-F08.
             // Added for #40 Z3-F03.
             "The tool's shell cannot write through a hard link that already exists in its folder",
@@ -285,11 +287,11 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
     assert_eq!(keys(&needs), ["verify:claude"]);
     let n = &needs[0];
     assert!(!n.critical && n.kind == NeedKind::Verify && n.href == "#/agents" && n.since.is_some());
-    assert!(n.title == "Claude Code: 8 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
+    assert!(n.title == "Claude Code: 9 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
     let vq = n.question.as_ref().expect("a question");
     assert_eq!(
         (vq.kind, vq.recommended, vq.reason.as_deref()),
-        (hangar_core::question::QuestionKind::Verify, Some("open"), Some("8 safety checks not run yet"))
+        (hangar_core::question::QuestionKind::Verify, Some("open"), Some("9 safety checks not run yet"))
     );
     // A verify that ran them clears it; one that failed says more on its own.
     let all: Vec<CheckResult> = [
@@ -300,6 +302,7 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
         "env-tool-key",
         "write-nested-read-only",
         "temp-read",
+        "reads-granted",
         "tool-shell-hardlink",
         "tool-shell-existing-hardlink",
         "session-bus",

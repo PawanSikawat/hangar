@@ -165,15 +165,18 @@ async fn the_offer_writes_exactly_the_lines_shown_and_undo_takes_exactly_them_ou
     // A path nothing offered is refused, and so is an empty list.
     assert!(matches!(h.e.add_read_grants("digest", &["/etc/passwd".into()], true, None).await, Err(EngineError::Invalid(_))));
     assert!(matches!(h.e.add_read_grants("digest", &[], true, None).await, Err(EngineError::Invalid(_))));
-    assert!(matches!(h.e.add_read_grants("nope", &[notes.clone()], true, None).await, Err(EngineError::NotFound(_))));
+    assert!(matches!(h.e.add_read_grants("nope", std::slice::from_ref(&notes), true, None).await, Err(EngineError::NotFound(_))));
     // The preview writes nothing.
-    let (diff, rel, audit) = h.e.add_read_grants("digest", &[notes.clone()], true, None).await.expect("preview");
+    let (diff, rel, audit) = h.e.add_read_grants("digest", std::slice::from_ref(&notes), true, None).await.expect("preview");
     assert_eq!(std::fs::read_to_string(&file).expect("read"), before);
     assert!(diff.contains(&format!("{notes}: read")) && rel.ends_with("automation.yaml") && audit.is_none(), "{diff}");
     // A change that is not the one shown is refused.
     let seen = hangar_core::seen::change(&rel, &diff);
-    assert!(matches!(h.e.add_read_grants("digest", &[notes.clone()], false, Some("not it")).await, Err(EngineError::Conflict(_))));
-    let (_, _, audit) = h.e.add_read_grants("digest", &[notes.clone()], false, Some(&seen)).await.expect("granted");
+    assert!(matches!(
+        h.e.add_read_grants("digest", std::slice::from_ref(&notes), false, Some("not it")).await,
+        Err(EngineError::Conflict(_))
+    ));
+    let (_, _, audit) = h.e.add_read_grants("digest", std::slice::from_ref(&notes), false, Some(&seen)).await.expect("granted");
     let audit = audit.expect("an audit row, so Undo has something to name");
     let after = std::fs::read_to_string(&file).expect("read");
     assert!(after.contains(&format!("{notes}: read")), "{after}");
@@ -187,7 +190,7 @@ async fn the_offer_writes_exactly_the_lines_shown_and_undo_takes_exactly_them_ou
     assert!(matches!(h.e.undo_read_grants("digest", &audit).await, Err(EngineError::Conflict(_))), "once");
     assert!(matches!(h.e.undo_read_grants("digest", "nonesuch").await, Err(EngineError::NotFound(_))));
     // An edit by hand after the change is the owner's: Undo does not touch it.
-    let (_, _, audit) = h.e.add_read_grants("digest", &[notes.clone()], false, None).await.expect("again");
+    let (_, _, audit) = h.e.add_read_grants("digest", std::slice::from_ref(&notes), false, None).await.expect("again");
     let hand = std::fs::read_to_string(&file).expect("read").replace(&format!("{notes}: read"), &format!("{notes}: write"));
     std::fs::write(&file, hand).expect("edit");
     assert!(matches!(h.e.undo_read_grants("digest", &audit.expect("audit")).await, Err(EngineError::Conflict(_))));

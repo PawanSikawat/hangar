@@ -116,7 +116,7 @@ pub fn tool_dirs(path_var: &str, home: &Path) -> Vec<PathBuf> {
 pub fn regions(keep: &[PathBuf], skip: &[PathBuf], list: &dyn Fn(&Path) -> Vec<PathBuf>) -> Vec<PathBuf> {
     fn walk(dir: &Path, keep: &[PathBuf], skip: &[PathBuf], list: &dyn Fn(&Path) -> Vec<PathBuf>, out: &mut Vec<PathBuf>, depth: usize) {
         for e in list(dir) {
-            if keep.iter().any(|k| e.starts_with(k)) || skip.iter().any(|s| *s == e) {
+            if keep.iter().any(|k| e.starts_with(k)) || skip.contains(&e) {
                 continue;
             }
             // An entry above something allowed is looked into (to a sane depth); any other is denied whole.
