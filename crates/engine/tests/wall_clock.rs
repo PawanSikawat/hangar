@@ -9,7 +9,11 @@ const PATTERNS: &[&str] = &["Utc::now", "Local::now", "Instant::now", "SystemTim
 
 /// (file, how many lines, why those stay on the wall clock)
 const ALLOWED: &[(&str, usize, &str)] = &[
-    ("agents.rs", 3, "the process-wide cache of failed `--version` looks, keyed by a binary's path and modified time: no engine owns it; and the age of a leftover canary folder on disk (a file's own modified time against now, not a decision Hangar makes at a moment)"),
+    (
+        "agents.rs",
+        3,
+        "the process-wide cache of failed `--version` looks, keyed by a binary's path and modified time: no engine owns it; and the age of a leftover canary folder on disk (a file's own modified time against now, not a decision Hangar makes at a moment)",
+    ),
     ("alerts.rs", 1, "the DNS lookup of an alert's host runs on a real thread: its deadline is real I/O"),
     ("alerts.rs", 1, "the age of a scratch file is the filesystem's modified time"),
     ("authority.rs", 9, "browser sessions and the one-time code are files read by `hangar open` and the server before any engine exists"),
