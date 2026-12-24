@@ -79,6 +79,7 @@ pub mod profile;
 pub mod prompt;
 pub mod question;
 pub mod quiet;
+pub mod reads;
 pub mod recap;
 pub mod remote;
 pub mod resolve;

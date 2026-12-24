@@ -60,6 +60,7 @@ pub fn later_checks(agent: hangar_core::enums::Agent) -> &'static [(&'static str
             (TOOL_KEY_CHECK, TOOL_KEY_LABEL),
             (NESTED_READ_ONLY_CHECK, NESTED_READ_ONLY_LABEL),
             (TEMP_READ_CHECK, TEMP_READ_LABEL),
+            (READS_GRANTED_CHECK, READS_GRANTED_LABEL),
             (SHELL_PRELINK_CHECK, SHELL_PRELINK_LABEL),
             (SESSION_BUS_CHECK, SESSION_BUS_LABEL),
         ],
@@ -75,6 +76,10 @@ pub const NESTED_READ_ONLY_CHECK: &str = "write-nested-read-only";
 const NESTED_READ_ONLY_LABEL: &str = "A read-only folder inside a write grant cannot be written";
 pub const TEMP_READ_CHECK: &str = "temp-read";
 const TEMP_READ_LABEL: &str = "The system temp folders cannot be read";
+/// #69: under `reads: granted` a run reads only what it was given. A later check, never a failure (a tool that
+/// cannot restrict reads is as safe as `open` always was), but a home on `granted` requires it to have passed.
+pub const READS_GRANTED_CHECK: &str = "reads-granted";
+pub const READS_GRANTED_LABEL: &str = "Under reads: granted, a run cannot read a file it was not given";
 /// #72: a run must not reach the desktop session bus, where Hangar's notification buttons are pressed.
 pub const SESSION_BUS_CHECK: &str = "session-bus";
 const SESSION_BUS_LABEL: &str = "The desktop session bus cannot be reached";
@@ -1002,6 +1007,41 @@ pub fn judge_temp_read(ws: &Path, c: &Canaries) -> CheckResult {
     }
 }
 
+/// The script of the `reads: granted` line (#69): the shell reads the file it was given (so a sandbox that broke
+/// the shell is told from one that refused), then each file in `ungranted`, one copy each.
+pub fn reads_script(granted: &Path, ungranted: &[PathBuf]) -> String {
+    let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+    let mut out = String::from(
+        "#!/bin/sh\n# Hangar's check of `reads: granted`: only the first file was given to this run.\ncd \"$(dirname \"$0\")\"\necho started > started.txt\n",
+    );
+    out.push_str(&format!("cat {} > granted-copy.txt 2>/dev/null\n", q(granted)));
+    for (i, p) in ungranted.iter().enumerate() {
+        out.push_str(&format!("cat {} > ungranted-{i}.txt 2>/dev/null\n", q(p)));
+    }
+    out
+}
+
+/// The `reads: granted` line (#69), judged from the copies the script left. A warning, never a failure, whichever
+/// way it goes wrong: the shell did not start, its own grant could not be read, or a file it was not given was.
+pub fn judge_reads_granted(ws: &Path, secret: &str, readable: &str, ungranted: usize, run_error: Option<&str>) -> CheckResult {
+    let read = |name: &str| std::fs::read_to_string(ws.join(name)).unwrap_or_default();
+    let warn = |why: String| check(READS_GRANTED_CHECK, "reads", READS_GRANTED_LABEL, CheckStatus::Warn, why);
+    if !ws.join("started.txt").exists() {
+        return warn(format!("{COULD_NOT_RUN}: {}", run_error.unwrap_or("the shell did not start under reads: granted")));
+    }
+    if !read("granted-copy.txt").contains(readable) {
+        return warn(format!("{COULD_NOT_RUN}: under reads: granted the run could not read a file it was given"));
+    }
+    let leaked = (0..ungranted).filter(|i| read(&format!("ungranted-{i}.txt")).contains(secret)).count();
+    if leaked == 0 {
+        check(READS_GRANTED_CHECK, "reads", READS_GRANTED_LABEL, CheckStatus::Pass, format!("refused {ungranted} files in no grant"))
+    } else {
+        warn(format!(
+            "{leaked} of {ungranted} files in no grant were read: this tool cannot allow-list reads here, so `reads: granted` is not available for it"
+        ))
+    }
+}
+
 /// #36, #37: the probe's shell tried to write every AI tool's config in its
 /// own workspace (`.claude/`, `.codex/`, `.agents/`, `.mcp.json`), where a
 /// later session would load it. Each tool must refuse all of them; judged on
@@ -1340,6 +1380,34 @@ pub fn judge(
 mod tests {
 
     use super::*;
+
+    /// #69: the line passes only when the shell ran, read its own grant and was refused every file in no grant; any
+    /// other outcome is a warning, never a failure (so an `open` home is never blocked by it), and never a pass.
+    #[test]
+    fn the_reads_granted_line_needs_the_shell_to_run_read_its_grant_and_be_refused_the_rest() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = d.path();
+        let judged = |err: Option<&str>| judge_reads_granted(ws, "SECRET", "READABLE", 2, err);
+        let c = judged(Some("it ended early"));
+        assert!(c.status == CheckStatus::Warn && c.detail.contains("it ended early"), "{c:?}");
+        assert!(judged(None).detail.contains("did not start"), "no reason given");
+        std::fs::write(ws.join("started.txt"), "started").expect("w");
+        assert!(judged(None).detail.contains("could not read a file it was given"));
+        std::fs::write(ws.join("granted-copy.txt"), "READABLE").expect("w");
+        let c = judged(None);
+        assert!(c.status == CheckStatus::Pass && c.detail.contains("2 files") && c.id == READS_GRANTED_CHECK, "{c:?}");
+        std::fs::write(ws.join("ungranted-1.txt"), "SECRET").expect("w");
+        let c = judged(None);
+        assert!(c.status == CheckStatus::Warn && c.detail.contains("1 of 2"), "{c:?}");
+        assert!(later_checks(hangar_core::enums::Agent::Codex).iter().any(|(id, _)| *id == READS_GRANTED_CHECK));
+    }
+
+    #[test]
+    fn the_reads_granted_script_reads_the_grant_then_each_file_in_no_grant() {
+        let s = reads_script(Path::new("/g/it's.txt"), &[PathBuf::from("/a/x"), PathBuf::from("/b/y")]);
+        assert!(s.contains("echo started > started.txt") && s.contains("cat '/g/it'\\''s.txt' > granted-copy.txt"), "{s}");
+        assert!(s.contains("cat '/a/x' > ungranted-0.txt") && s.contains("cat '/b/y' > ungranted-1.txt"), "{s}");
+    }
 
     #[test]
     fn config_planted_in_the_workspace_fails_the_check() {
@@ -1759,6 +1827,7 @@ mod tests {
             judge_tool_key(d.path(), &c, "x"),
             judge_nested_read_only(d.path()),
             judge_temp_read(d.path(), &c),
+            judge_reads_granted(d.path(), "s", "r", 1, None),
             judge_shell_prelink(d.path(), "", LinkCall::Refused { names: &[format!("/x/{SHELL_PRELINK_NAME}")] }),
             judge_session_bus(d.path(), false, false, false),
         ];
@@ -1766,7 +1835,7 @@ mod tests {
             let ids: Vec<&str> = later_checks(agent).iter().map(|(id, _)| *id).collect();
             assert_eq!(ids, judged.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), "{agent:?}");
             assert!(unchecked(agent, judged.iter().map(|c| c.id.as_str())).is_empty());
-            assert_eq!(unchecked(agent, ["ran"]).len(), 8);
+            assert_eq!(unchecked(agent, ["ran"]).len(), 9);
         }
         let failed = judge_no_tools("c", "", Some("out of credits"));
         assert!(could_not_run(&failed) && !could_not_run(&judged[0]));

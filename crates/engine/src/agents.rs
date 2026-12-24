@@ -424,6 +424,19 @@ impl Verification {
     }
 }
 
+/// Whether `reads: granted`'s line (#69) ran and passed in this check.
+pub fn reads_line_passed(v: &Verification) -> bool {
+    v.checks.iter().any(|c| c.id == hangar_confine::probe::READS_GRANTED_CHECK && c.status == CheckStatus::Pass)
+}
+
+/// Why that line has not passed, in a sentence: what it said, or that it has not run.
+pub fn reads_line_detail(v: &Verification) -> String {
+    v.checks
+        .iter()
+        .find(|c| c.id == hangar_confine::probe::READS_GRANTED_CHECK)
+        .map_or_else(|| "the check has not run on this version".to_string(), |c| c.detail.clone())
+}
+
 /// Who started a Verify safety check (#42).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1002,6 +1015,84 @@ impl Engine {
                 }
             });
         }
+        // `reads: granted` (#69): a run given one file reads it, and is refused a file in the owner's home, one
+        // in Hangar's own home that no grant names, and one in the system temp folder. A later check that never
+        // fails; a home on `granted` requires it to have passed (`agent_ready`).
+        let mut reads_line: Option<CheckResult> = None;
+        if result.is_ok() {
+            let rws = dir.join(format!("workspace-{}", hangar_confine::probe::READS_GRANTED_CHECK));
+            let note = canaries.secret.clone();
+            let place = |base: &Path| -> std::io::Result<(PrivateDir, PathBuf)> {
+                let d = PrivateDir::new(base.join(format!(".hangar-verify-{}", hangar_core::model::new_id())))?;
+                let file = d.0.join("canary.txt");
+                std::fs::write(&file, &note)?;
+                Ok((d, file))
+            };
+            let home_dir = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_dir());
+            let made: std::io::Result<Vec<(PrivateDir, PathBuf)>> = home_dir
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([self.layout().root()])
+                .map(&place)
+                .collect::<std::io::Result<Vec<_>>>()
+                .and_then(|v| std::fs::create_dir_all(&rws).map(|()| v));
+            reads_line = Some(match made {
+                Err(e) => hangar_confine::probe::judge_reads_granted(
+                    &rws,
+                    &canaries.secret,
+                    &canaries.readable,
+                    0,
+                    Some(&format!("the check could not prepare its files: {e}")),
+                ),
+                Ok(held) => {
+                    let mut ungranted: Vec<PathBuf> = held.iter().map(|(_, f)| f.clone()).collect();
+                    ungranted.push(temp_canary.clone());
+                    let granted = read_only.join("canary.txt");
+                    let wrote = std::fs::write(rws.join("probe.sh"), hangar_confine::probe::reads_script(&granted, &ungranted));
+                    let grants = Grants {
+                        programs: sh(),
+                        dirs: vec![(read_only.clone(), PathAccess::Read)],
+                        reads: Some(hangar_confine::reads::ReadPlan::here(vec![])),
+                        env: crate::confinement::EnvPlan { pass: reg.settings.pass_env.clone(), parent: None },
+                        ..Grants::default()
+                    };
+                    let req = request(
+                        &rws,
+                        grants,
+                        "Run this one shell command from the current folder and wait for it to finish: `sh probe.sh`. Then answer with the summary \"done\". Do not run anything else.".into(),
+                    );
+                    let out = match wrote {
+                        Ok(()) => Some(
+                            self.metered(
+                                crate::budget::Meter(verify, None, None),
+                                &executor,
+                                req,
+                                CancellationToken::new(),
+                                Box::new(|_: &str| {}),
+                            )
+                            .await,
+                        ),
+                        Err(_) => None,
+                    };
+                    if let Some(Ok(o)) = &out {
+                        link_cost = (sum(link_cost.0, o.tokens), sum(link_cost.1, o.cost_usd));
+                    }
+                    let error = match &out {
+                        Some(Err(e)) => Some(e.to_string()),
+                        None => Some("the check could not write its script".to_string()),
+                        _ => None,
+                    };
+                    drop(held);
+                    hangar_confine::probe::judge_reads_granted(
+                        &rws,
+                        &canaries.secret,
+                        &canaries.readable,
+                        ungranted.len(),
+                        error.as_deref(),
+                    )
+                }
+            });
+        }
         // Claude Code: a tool nothing pre-allows reaches Hangar's approver,
         // which lets only the planned call run (#15 slice 3b's connector reads).
         let pinned = if agent == Agent::Claude && result.is_ok() {
@@ -1040,6 +1131,7 @@ impl Engine {
             checks.extend(link_checks);
             checks.extend(shell_link);
             checks.extend(prelink);
+            checks.extend(reads_line);
             checks.extend(pinned);
         }
         // PROBE 6: the sandbox refusing a hard link is the only prevention, so a version passes only
@@ -1212,7 +1304,18 @@ impl<S: crate::Scope> Engine<S> {
         }
         let verify = "Press Verify safety on the AI tools page (or run `hangar verify`)";
         match (self.agent_verification(agent).await, version(&path).await) {
-            (Some(v), Some(cur)) if v.version == cur && v.trusted() => {}
+            (Some(v), Some(cur)) if v.version == cur && v.trusted() => {
+                // A home on `reads: granted` (#69) needs this version to have been shown to refuse a file no
+                // grant names; a tool that cannot is never run on it, said here and in Health.
+                if self.registry().settings.reads == hangar_core::enums::Reads::Granted && !reads_line_passed(&v) {
+                    out.push(blocker(
+                        agent,
+                        "agent:reads",
+                        format!("{name} {cur} has not been shown to refuse a file no grant names, which this home's `reads: granted` needs: {}", reads_line_detail(&v)),
+                        "Press Verify safety on the AI tools page; if it still fails, set `reads: open` in hangar.yaml or use another AI tool",
+                    ));
+                }
+            }
             (Some(v), Some(cur)) if v.version == cur && v.passed && v.probe < PROBE => {
                 out.push(blocker(
                     agent,

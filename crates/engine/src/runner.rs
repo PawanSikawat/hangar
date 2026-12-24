@@ -929,6 +929,7 @@ impl RunEngine {
                     crate::confinement::read_only_connectors(&mut g, &r);
                 }
                 g.deny_read = denials;
+                g.reads = crate::reads::plan_for(&reg.settings, &r);
                 g.env.pass = reg.settings.pass_env.clone();
                 let hangar_tools: Vec<&hangar_core::hangar_tool::HangarTool> =
                     r.automation.spec.capabilities.tools.iter().filter_map(|t| t.hangar()).collect();
