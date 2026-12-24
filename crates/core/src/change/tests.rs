@@ -19,6 +19,7 @@ fn change(id: &str, evidence: &[&str], edits: Vec<Edit>) -> AnswerChange {
         evidence: evidence.iter().map(|s| s.to_string()).collect(),
         depends_on: vec![],
         edits,
+        general: false,
     }
 }
 

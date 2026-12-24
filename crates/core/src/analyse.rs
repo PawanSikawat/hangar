@@ -219,6 +219,17 @@ pub const AUTOMATION_FINDINGS: Facet = Facet {
     metric: "items of that kind you create by hand",
 };
 
+/// A rule of wording that two or more automations repeat in their own guidelines (#87): one shared guideline instead.
+/// Found from the words alone; a shared guideline changes other automations, so it is a widening and only the owner's
+/// click writes it, with an exact Undo.
+pub const GUIDELINE_MERGE: Facet = Facet {
+    id: crate::share::FACET,
+    kind: "home",
+    signals: &[],
+    risk: Risk::Medium,
+    metric: "automations that read the rule from one place",
+};
+
 /// Every facet Hangar can evolve today.
 pub const FACETS: &[Facet] = &[
     GUIDELINE_TEXT,
@@ -226,6 +237,7 @@ pub const FACETS: &[Facet] = &[
     TRIGGER_ROUTINE,
     ALERTS_DIGEST,
     ALERTS_QUIET,
+    GUIDELINE_MERGE,
     LIFECYCLE_STALE,
     EXECUTOR_MODEL,
     AUTOMATION_STEPS,
@@ -436,7 +448,7 @@ pub const AUTOMATION_SKIPPABLE: &[&str] = &[
 ];
 /// What the home may skip (`analyse: { skip: [...] }` in `hangar.yaml`); quiet hours also take one target
 /// (`alerts.quiet.slack`).
-pub const HOME_SKIPPABLE: &[&str] = &["alerts.digest", "alerts.quiet"];
+pub const HOME_SKIPPABLE: &[&str] = &["alerts.digest", "alerts.quiet", "guideline.merge"];
 /// What an action may skip (also one rule: `action.contract.links`).
 pub const ACTION_SKIPPABLE: &[&str] = &["action.contract"];
 /// The contract rules Hangar can suggest (the members of `action.contract`).

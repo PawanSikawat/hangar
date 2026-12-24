@@ -153,6 +153,8 @@ pub enum Setting {
     Digest,
     /// A target's quiet hours, from the hours the owner never acts in (#76).
     Quiet,
+    /// One shared guideline for a rule several automations repeat (#87): other automations change with it.
+    Share,
     /// A facet this version does not know.
     Other,
 }
@@ -533,6 +535,16 @@ fn suggestion(setting: Setting, name: &str, basis: usize, days: u32, from: &str,
                 plural(basis, "notification", "notifications")
             ),
         ),
+        Setting::Share => (
+            widening(
+                "change",
+                "Change…",
+                format!(
+                    "{name}: writes the rule once as a shared guideline ({to}), links it from {basis} automations and removes their local copies; Undo puts every file back."
+                ),
+            ),
+            format!("the same line is in the local guidelines of {}", plural(basis, "automation", "automations")),
+        ),
         Setting::Other => (choice("change", "Change", "Shows the exact change first."), String::new()),
     };
     let q = Question::new(QuestionKind::Suggestion, vec![change, keep]);
@@ -778,6 +790,7 @@ mod tests {
             (Setting::Routine, true),
             (Setting::Digest, false),
             (Setting::Quiet, false),
+            (Setting::Share, true),
             (Setting::Other, false),
         ] {
             let q =

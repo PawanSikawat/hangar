@@ -65,6 +65,7 @@ pub mod secrets;
 pub mod seen;
 pub mod send_after;
 pub mod setup;
+pub mod share;
 pub mod skip_edit;
 pub mod slug;
 pub mod spec;

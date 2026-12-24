@@ -13,6 +13,7 @@ mod profile;
 mod proposals;
 mod runs;
 mod setup;
+mod share;
 mod suggestions;
 mod system;
 mod talk;
@@ -83,6 +84,12 @@ pub fn routes() -> Router<Engine> {
         .route("/change/{id}/try", post(change::try_it))
         .route("/change/{id}/apply", post(change::apply))
         .route("/change/{id}/undo", post(change::undo))
+        .route("/change/{id}/share/preview", post(share::change_preview))
+        .route("/change/{id}/share/apply", post(share::change_apply))
+        .route("/automations/{id}/share/last", get(share::last))
+        .route("/share/{id}/undo", post(share::undo))
+        .route("/suggestions/{id}/share/preview", post(share::merge_preview))
+        .route("/suggestions/{id}/share/apply", post(share::merge_apply))
         .route("/automations/{id}", get(automations::detail))
         .route("/automations/{id}/runs", post(automations::start))
         .route("/automations/{id}/health", post(automations::health))

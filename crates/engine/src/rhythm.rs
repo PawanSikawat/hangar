@@ -443,6 +443,7 @@ impl<S: crate::Scope> Engine<S> {
             send_after: None,
             routine: None,
             rhythm: facts,
+            share: None,
             question: None,
             seen: String::new(),
             suggestion: s,

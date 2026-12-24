@@ -89,6 +89,7 @@ pub mod scope;
 pub mod seen;
 pub mod send_after;
 pub mod setup;
+pub mod share;
 pub mod snooze;
 pub mod sources;
 pub mod steps;

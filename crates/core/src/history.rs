@@ -29,6 +29,8 @@ pub const SHOWN: &[&str] = &[
     "change.applied",
     "change.reverted",
     "change.rolled_back",
+    "change.shared",
+    "change.unshared",
     "send_after.changed",
     "send_after.undone",
 ];
@@ -210,6 +212,17 @@ pub fn words(e: &AuditEntry) -> String {
             return format!("Change rolled back after a stop; kept because you had edited them: {kept}");
         }
         "change.reverted" => return format!("Change undone: “{}”; the files are as before", s("sentence")),
+        "change.shared" => {
+            let (g, others) = (s("guideline"), n("automations").saturating_sub(1));
+            let verb = if d.get("extended").and_then(Value::as_bool) == Some(true) { "added to the shared guideline" } else { "shared as" };
+            let who = if others == 0 {
+                String::new()
+            } else {
+                format!(" · {others} other automation{} use it too", if others == 1 { "" } else { "s" })
+            };
+            return format!("Shared guideline: “{}” {verb} {g}; this automation uses it now{who}", s("sentence"));
+        }
+        "change.unshared" => return format!("Share undone: “{}”; every file is as before", s("sentence")),
         "send_after.changed" | "send_after.undone" => {
             let undone = e.action == "send_after.undone";
             let delay = |k: &str| d.get(k).and_then(Value::as_u64).map(crate::limits::duration_words);

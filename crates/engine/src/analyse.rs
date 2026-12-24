@@ -316,7 +316,7 @@ impl<S: crate::Scope> Engine<S> {
     /// automation id, or `action:<id>`) (#14 slice 13).
     pub(crate) fn skipped(&self, element: &str, facet: &str) -> bool {
         let reg = self.registry();
-        if element == hangar_core::rhythm::HOME {
+        if element.starts_with("home:") {
             return reg.settings.analyse.skips(facet);
         }
         match element.strip_prefix(crate::contract_tune::PREFIX) {

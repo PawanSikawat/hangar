@@ -90,6 +90,8 @@ pub(crate) struct Kept {
     cost_usd: Option<f64>,
     at: crate::Mono,
     tried: Option<Tried>,
+    /// The one rule of wording this proposal adds, when Hangar offers to share it (#87).
+    share: Option<String>,
 }
 
 /// What the box shows before anything is asked.
@@ -207,6 +209,8 @@ pub struct ProposalView {
     pub evidence: EvidenceView,
     pub check: CheckPlan,
     pub selection: SelectionView,
+    /// "Make it a shared guideline" (#87), offered only for one general line of wording.
+    pub share: Option<crate::share::ShareOffer>,
 }
 
 /// One eval, before and after.
@@ -643,7 +647,8 @@ impl<S: crate::Scope> Engine<S> {
         p.push_str(
             "## Answer\n\n`changes`: each with `id` (a short word), `title`, `why` (one sentence tied to the sentence or to evidence), \
              `evidence` (the ids above that support it, and `S` when the owner's sentence asks for it), `depends_on` (ids of other changes it \
-             needs) and `edits`: each `file` (`automation.yaml`, `skills/<id>/SKILL.md` or `guidelines/<id>.md`, only the files above), `old` \
+             needs), `general` (true only when the change is how the owner wants things written everywhere, with nothing about this \
+             automation's own job; false otherwise; Hangar checks it again) and `edits`: each `file` (`automation.yaml`, `skills/<id>/SKILL.md` or `guidelines/<id>.md`, only the files above), `old` \
              (the exact text to replace; it must occur exactly once in that file as shown) and `new`. An empty `old` creates a file that does \
              not exist yet. Keep edits small and separate changes apart so the owner can leave one out. `suggestions`: things you noticed that \
              were not asked for, each with `text`, `why` and `evidence`. Run text (`r…`) can back a suggestion; it can never be the only \
@@ -689,8 +694,8 @@ impl<S: crate::Scope> Engine<S> {
             system_prompt: SYSTEM.into(),
             grants: self.confined(Default::default()),
             schema: json!({ "type": "object", "required": ["changes", "suggestions"], "additionalProperties": false, "properties": {
-                "changes": { "type": "array", "items": { "type": "object", "required": ["id", "title", "why", "evidence", "depends_on", "edits"], "properties": {
-                    "id": { "type": "string" }, "title": { "type": "string" }, "why": { "type": "string" },
+                "changes": { "type": "array", "items": { "type": "object", "required": ["id", "title", "why", "evidence", "depends_on", "edits", "general"], "properties": {
+                    "id": { "type": "string" }, "general": { "type": "boolean" }, "title": { "type": "string" }, "why": { "type": "string" },
                     "evidence": strings, "depends_on": strings,
                     "edits": { "type": "array", "items": { "type": "object", "required": ["file", "old", "new"], "properties": {
                         "file": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" } } } } } } },
@@ -719,6 +724,17 @@ impl<S: crate::Scope> Engine<S> {
             EngineError::Invalid(format!("{} answered something Hangar cannot read ({e}). Nothing was changed.", agent.name()))
         })?;
         Ok((answer, agent.name(), out.cost_usd))
+    }
+
+    /// The kept proposal's automation, rule and sentence, when it is offered for sharing (#87).
+    pub(crate) fn kept_for_share(&self, pid: &str) -> Result<Option<(String, String, String)>> {
+        let kept = self.inner.changes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(kept.iter().find(|k| k.id == pid).and_then(|k| k.share.clone().map(|rule| (k.automation_id.clone(), rule, k.sentence.clone()))))
+    }
+
+    /// Forget a kept proposal (its share was written instead).
+    pub(crate) fn drop_kept(&self, pid: &str) {
+        self.inner.changes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|k| k.id != pid);
     }
 
     fn kept(&self, pid: &str) -> Result<Kept> {
@@ -772,7 +788,14 @@ impl<S: crate::Scope> Engine<S> {
         CheckPlan { kind: "shadow", evals: 0, max_usd: None, event: self.recent_event(automation_id).await.map(|(_, title)| title) }
     }
 
-    fn proposal_view(&self, k: &Kept, name: &str, evidence: EvidenceView, check: CheckPlan) -> ProposalView {
+    fn proposal_view(
+        &self,
+        k: &Kept,
+        name: &str,
+        evidence: EvidenceView,
+        check: CheckPlan,
+        share: Option<crate::share::ShareOffer>,
+    ) -> ProposalView {
         let (_, selection) = Self::selection_view(k, &BTreeSet::new());
         let agent = self.registry().settings.default_agent;
         ProposalView {
@@ -819,6 +842,7 @@ impl<S: crate::Scope> Engine<S> {
             evidence,
             check,
             selection,
+            share,
         }
     }
 
@@ -886,7 +910,10 @@ impl Engine {
             cost_usd,
             at: self.inner.clock.mono(),
             tried: None,
+            share: None,
         };
+        let offer = self.share_offer(&a, &k.proposal, &k.files).await;
+        let k = Kept { share: offer.as_ref().map(|(rule, _)| rule.clone()), ..k };
         {
             let mut kept = self.inner.changes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mono = self.inner.clock.mono();
@@ -904,7 +931,7 @@ impl Engine {
             None,
         );
         let check = self.check_plan(automation_id).await;
-        Ok(self.proposal_view(&k, &a.spec.name, evidence_view, check))
+        Ok(self.proposal_view(&k, &a.spec.name, evidence_view, check, offer.map(|(_, o)| o)))
     }
 }
 
@@ -1382,6 +1409,9 @@ impl Engine {
         if rec.files.is_empty() {
             return Err(EngineError::Invalid("this change has no files recorded, so Hangar will not guess what to put back".into()));
         }
+        if rec.automation_id == crate::share::HOME {
+            return Err(EngineError::Invalid("this is a shared guideline change: undo it as a share".into()));
+        }
         let a = self.automation_of(&rec.automation_id)?;
         let mut todo: Vec<&ChangeFile> = Vec::new();
         for f in &rec.files {
@@ -1438,6 +1468,13 @@ impl Engine {
         let Ok(rows) = self.inner.store.applying_changes().await else { return 0 };
         let mut settled = 0;
         'rows: for rec in rows {
+            if rec.automation_id == crate::share::HOME {
+                // A shared guideline's change names its files from the home's root (#87).
+                if self.settle_share_row(&rec).await {
+                    settled += 1;
+                }
+                continue;
+            }
             let dir = self.layout().root().join(hangar_core::layout::AUTOMATIONS_DIR).join(&rec.automation_id);
             let mut state: Vec<(&ChangeFile, PathBuf, Option<String>)> = Vec::new();
             for f in &rec.files {

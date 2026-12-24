@@ -111,6 +111,7 @@ impl<S: crate::Scope> Engine<S> {
         match element.split_once(':') {
             Some(("automation", id)) => reg.automations.get(id).map_or_else(|| id.to_string(), |a| a.spec.name.clone()),
             Some(("action", id)) => reg.actions.get(id).map_or_else(|| id.to_string(), |a| a.name.clone()),
+            Some(("home", "guidelines")) => "Guidelines".to_string(),
             Some(("home", _)) => "Alerts".to_string(),
             _ => element.to_string(),
         }
@@ -122,7 +123,7 @@ impl<S: crate::Scope> Engine<S> {
         match element.split_once(':') {
             Some(("automation", id)) => reg.automations.contains_key(id),
             Some(("action", id)) => reg.actions.contains_key(id),
-            Some(("home", id)) => id == "alerts",
+            Some(("home", id)) => id == "alerts" || id == "guidelines",
             _ => false,
         }
     }
@@ -221,8 +222,10 @@ impl<S: crate::Scope> Engine<S> {
                 *family == "action.contract"
             } else if element == hangar_core::rhythm::HOME {
                 family.starts_with("alerts.")
+            } else if element == hangar_core::share::HOME {
+                *family == hangar_core::share::FACET
             } else {
-                *family != "action.contract" && !family.starts_with("alerts.")
+                *family != "action.contract" && !family.starts_with("alerts.") && *family != hangar_core::share::FACET
             };
             if fits && let Some(upto) = streak(&ds, element, family, last(family)) {
                 found.push((family, upto));
@@ -303,6 +306,7 @@ impl<S: crate::Scope> Engine<S> {
             }
             Some(("action", id)) if reg.actions.contains_key(id) => Ok((self.layout().actions(), id.to_string())),
             Some(("home", "alerts")) => Ok((self.layout().settings(), "alerts".to_string())),
+            Some(("home", "guidelines")) => Ok((self.layout().settings(), "guidelines".to_string())),
             _ => Err(EngineError::NotFound(format!("{element} no longer exists"))),
         }
     }

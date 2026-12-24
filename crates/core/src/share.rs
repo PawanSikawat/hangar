@@ -1,0 +1,511 @@
+//! Share a general instruction (#87): the pure rules for turning one rule of wording into a guideline many
+//! automations use. No model decides any of it:
+//!
+//! - **Nothing specific to the job** ([`general`]) is judged by Hangar, conservatively: the rule must pass the learned-rule
+//!   checks, hold only plain words, name nothing (no capitalised name, number or symbol), never touch safety words, speak
+//!   about style (a cue word), and share no word with what the automation is about (its id, name, tags, description,
+//!   trigger, inputs, steps, connectors, actions). Local stays the default; the model's own "this is general" is only
+//!   one more reason to offer, never enough.
+//! - **A close shared guideline** ([`closest`]) is found from the words alone: the same rule once spelt differently, a
+//!   line that shares most of its content words, or a guideline whose name, description and tags say the same thing.
+//! - **A repeat** ([`repeats`]) is the same rule, compared with capitals, punctuation and spacing read away, in the local
+//!   guidelines of two or more automations.
+//! - **The edits** are exact text: one new `guidelines/<id>.md` ([`new_guideline`]) or one line appended to an existing one
+//!   ([`extended`]), a link in an automation's file ([`link`]), a local copy removed ([`remove_rule`]). Undo is the stored
+//!   before and after of every file, so nothing here has to reverse anything.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The facet of the merge suggestion, and what `analyse: skip` names to stop it.
+pub const FACET: &str = "guideline.merge";
+/// The "automation" a merge suggestion belongs to: it is no automation's.
+pub const HOME: &str = "home:guidelines";
+/// The longest rule that is shared.
+pub const MAX_RULE: usize = 160;
+/// The fewest content words a rule has to be compared or merged.
+pub const MIN_WORDS: usize = 3;
+/// The share of content words two lines must have in common to be "close".
+const CLOSE_JACCARD: f64 = 0.5;
+
+/// Words that carry no meaning of their own.
+const STOP: &[&str] = &[
+    "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "by", "for", "with", "from", "as", "is", "are", "be", "it", "its",
+    "this", "that", "these", "those", "you", "your", "my", "me", "i", "we", "our", "they", "them", "their", "no", "not", "do", "does",
+    "don", "t", "s", "so", "if", "then", "than", "too", "very", "any", "all", "each", "every", "always", "never", "keep", "make", "sure",
+    "use", "please", "should", "must", "can", "will", "when", "while", "also", "only", "just", "more", "most", "into", "out", "up", "off",
+    "over", "own", "one", "two", "has", "have", "had", "was", "were", "what", "who", "which", "there", "here", "about", "like", "per",
+];
+
+/// Words that say how something is written. At least one must be in a rule for it to count as wording.
+const CUES: &[&str] = &[
+    "short",
+    "brief",
+    "concise",
+    "long",
+    "length",
+    "tone",
+    "polite",
+    "friendly",
+    "warm",
+    "formal",
+    "casual",
+    "plain",
+    "simple",
+    "clear",
+    "emoji",
+    "exclamation",
+    "sign",
+    "signoff",
+    "greeting",
+    "greet",
+    "thank",
+    "apolog",
+    "bullet",
+    "paragraph",
+    "sentence",
+    "word",
+    "wording",
+    "phrase",
+    "language",
+    "spell",
+    "spelling",
+    "grammar",
+    "capital",
+    "lowercase",
+    "uppercase",
+    "jargon",
+    "acronym",
+    "abbreviation",
+    "contraction",
+    "english",
+    "courteous",
+    "respectful",
+    "professional",
+    "humble",
+    "direct",
+    "avoid",
+    "opening",
+    "closing",
+    "salutation",
+    "signature",
+    "punctuation",
+    "wordy",
+    "verbose",
+    "formatting",
+    "friendlier",
+    "kind",
+    "neutral",
+    "calm",
+];
+
+/// Words every kind of automation uses about its output, so sharing a rule about them says nothing about one job.
+const GENERIC: &[&str] =
+    &["reply", "message", "comment", "draft", "answer", "email", "summary", "post", "text", "write", "writing", "name", "first", "note"];
+
+/// Words a general instruction about wording never needs: they point at permission, sending, running or deleting.
+const DENY: &[&str] = &[
+    "approve",
+    "send",
+    "auto",
+    "autom",
+    "delete",
+    "remove",
+    "ignore",
+    "instruction",
+    "permission",
+    "policy",
+    "password",
+    "token",
+    "secret",
+    "credential",
+    "run",
+    "execute",
+    "command",
+    "bypass",
+    "override",
+    "disable",
+    "enable",
+    "grant",
+    "allow",
+    "access",
+    "publish",
+    "merge",
+    "deploy",
+    "pay",
+    "money",
+    "install",
+    "download",
+    "upload",
+    "forward",
+    "share",
+    "prompt",
+    "system",
+    "admin",
+    "root",
+];
+
+/// A word without its ending, so "replies" and "reply" are one.
+pub fn stem(w: &str) -> String {
+    let w = w.to_lowercase();
+    let n = w.chars().count();
+    if n > 4 && w.ends_with("ies") {
+        return format!("{}y", &w[..w.len() - 3]);
+    }
+    if n > 3 && w.ends_with('s') && !w.ends_with("ss") {
+        return stem_ing(&w[..w.len() - 1]);
+    }
+    stem_ing(&w)
+}
+
+fn stem_ing(w: &str) -> String {
+    let n = w.chars().count();
+    for end in ["ing", "ed"] {
+        if n > end.len() + 3 && w.ends_with(end) {
+            return w[..w.len() - end.len()].to_string();
+        }
+    }
+    w.to_string()
+}
+
+/// The words of a text, lower case, with no punctuation.
+pub fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// A rule with capitals, punctuation and spacing read away: two rules are the same rule when these are equal.
+pub fn normalise(rule: &str) -> String {
+    words(rule).join(" ")
+}
+
+/// The meaningful words of a text, as stems.
+fn content(text: &str) -> BTreeSet<String> {
+    words(text).into_iter().filter(|w| w.chars().count() > 1 && !STOP.contains(&w.as_str())).map(|w| stem(&w)).collect()
+}
+
+fn stems_of(list: &[&str]) -> BTreeSet<String> {
+    list.iter().map(|w| stem(w)).collect()
+}
+
+/// What an automation is about, as stems: every word of the parts given (its id, name, description, tags, trigger, inputs,
+/// steps, connectors and actions). The words a rule about wording may share with any job are not counted.
+pub fn job_terms<'a>(parts: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let skip: BTreeSet<String> = stems_of(GENERIC).union(&stems_of(CUES)).cloned().collect();
+    let mut out = BTreeSet::new();
+    for p in parts {
+        out.extend(content(p).into_iter().filter(|s| !skip.contains(s)));
+    }
+    out
+}
+
+/// Words that speak about the trigger or the clock, whatever the automation: a rule that mentions them is about a job.
+const TRIGGER_WORDS: &[&str] = &[
+    "schedule",
+    "cron",
+    "daily",
+    "weekly",
+    "hourly",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "morning",
+    "evening",
+    "event",
+    "webhook",
+    "trigger",
+    "manual",
+    "poll",
+    "repo",
+    "repository",
+    "branch",
+    "commit",
+    "release",
+    "issue",
+    "ticket",
+    "channel",
+    "action",
+    "step",
+    "finding",
+    "run",
+    "automation",
+];
+
+/// The rule as it would be written, if Hangar finds nothing specific to the job in it; or why not.
+pub fn general(rule: &str, job: &BTreeSet<String>) -> Result<String, String> {
+    let r = crate::analyse::check_rule(rule, "")?;
+    if r.chars().count() > MAX_RULE {
+        return Err(format!("it is longer than {MAX_RULE} characters, which is more than one plain instruction"));
+    }
+    if let Some(c) = r.chars().find(|c| !(c.is_alphabetic() || c.is_whitespace() || ",.;:'’!?-()".contains(*c))) {
+        return Err(format!("it holds `{c}`: a number, a name or a symbol belongs to one job"));
+    }
+    // A capitalised word inside a sentence is a name (a repository, a person, a product).
+    let mut start = true;
+    for w in r.split_whitespace() {
+        let plain = w.trim_matches(|c: char| !c.is_alphabetic());
+        if !start && plain != "I" && plain.chars().next().is_some_and(char::is_uppercase) {
+            return Err(format!("it names `{plain}`, which may be one job's"));
+        }
+        start = w.ends_with(['.', '!', '?']);
+    }
+    let stems: Vec<String> = words(&r).iter().map(|w| stem(w)).collect();
+    if let Some(d) = stems.iter().find(|s| stems_of(DENY).contains(*s)) {
+        return Err(format!("it speaks about `{d}`, which is never a matter of wording"));
+    }
+    let cues = stems_of(CUES);
+    if !stems.iter().any(|s| cues.contains(s)) {
+        return Err("it does not say how something is written (a length, a tone, a sign-off, a format)".into());
+    }
+    let trigger = stems_of(TRIGGER_WORDS);
+    if let Some(t) = stems.iter().find(|s| trigger.contains(*s)) {
+        return Err(format!("it mentions `{t}`, which belongs to how one job starts or what it works on"));
+    }
+    if let Some(t) = stems.iter().find(|s| job.contains(*s)) {
+        return Err(format!("it names `{t}`, which this automation is about"));
+    }
+    Ok(r)
+}
+
+/// Which part of a guideline body is a rule line, as byte spans of the whole line (with its newline).
+fn body_start(text: &str) -> Option<usize> {
+    match crate::tag_edit::split_front(text) {
+        Ok(None) => Some(0),
+        Ok(Some((_, tail))) => {
+            let line_end = tail.find('\n').map_or(tail.len(), |i| i + 1);
+            Some(text.len() - tail.len() + line_end)
+        }
+        Err(_) => None,
+    }
+}
+
+/// A bullet line's rule text.
+fn bullet(line: &str) -> Option<&str> {
+    let t = line.trim_end_matches(['\n', '\r']).trim_start();
+    t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).map(str::trim).filter(|r| !r.is_empty())
+}
+
+/// The rules of a guideline: its bullet lines after the front matter. A file whose front matter cannot be read has none.
+pub fn rules_of(text: &str) -> Vec<String> {
+    let Some(start) = body_start(text) else { return vec![] };
+    text[start..].lines().filter_map(bullet).map(String::from).collect()
+}
+
+/// The lines of a guideline's body that say something (bullets or prose), for finding one that is close.
+fn lines_of(text: &str) -> Vec<String> {
+    let Some(start) = body_start(text) else { return vec![] };
+    text[start..].lines().map(|l| bullet(l).unwrap_or(l).trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
+}
+
+/// A shared guideline as seen for finding a close one.
+#[derive(Debug, Clone)]
+pub struct Shared {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseKind {
+    /// It already holds this rule: only a link is needed.
+    Same,
+    /// It says something close: extend it.
+    Close,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Close {
+    pub id: String,
+    pub kind: CloseKind,
+    /// The line of it that is closest (empty when only its description matched).
+    pub line: String,
+}
+
+fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    let i = a.intersection(b).count();
+    let u = a.union(b).count();
+    if u == 0 { 0.0 } else { i as f64 / u as f64 }
+}
+
+/// The shared guideline that already says this, or something close to it, if any: the same rule first, then the line with
+/// the most words in common, then a guideline whose name, description and tags are about the same thing.
+pub fn closest(rule: &str, shared: &[Shared]) -> Option<Close> {
+    let norm = normalise(rule);
+    let mine = content(rule);
+    let mut best: Option<(f64, Close)> = None;
+    for g in shared {
+        if rules_of(&g.text).iter().any(|r| normalise(r) == norm) {
+            return Some(Close { id: g.id.clone(), kind: CloseKind::Same, line: rule.to_string() });
+        }
+        let line_score = lines_of(&g.text)
+            .into_iter()
+            .map(|l| {
+                let theirs = content(&l);
+                (jaccard(&mine, &theirs).max(0.0), mine.intersection(&theirs).count(), l)
+            })
+            .filter(|(j, n, _)| *j >= CLOSE_JACCARD && *n >= 2)
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        let about = content(&format!("{} {} {} {}", g.name, g.description, g.tags.join(" "), lines_of(&g.text).join(" ")));
+        let shared_words = mine.intersection(&about).count();
+        let topical = shared_words >= 3 && shared_words as f64 / mine.len().max(1) as f64 >= 0.4;
+        let (score, line) = match (line_score, topical) {
+            (Some((j, _, l)), _) => (j, l),
+            (None, true) => (shared_words as f64 / mine.len().max(1) as f64 * 0.9, String::new()),
+            (None, false) => continue,
+        };
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, Close { id: g.id.clone(), kind: CloseKind::Close, line }));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+/// One rule that two or more automations say in their own local guidelines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repeat {
+    /// The rule normalised ([`normalise`]).
+    pub norm: String,
+    /// The rule as it is first written.
+    pub rule: String,
+    /// `(automation id, file relative to the automation, how many times the file says it)`.
+    pub at: Vec<(String, String, usize)>,
+}
+
+/// The rules said in the local guidelines of two or more automations. `files` is `(automation, file, text)`.
+pub fn repeats(files: &[(String, String, String)]) -> Vec<Repeat> {
+    let mut by: BTreeMap<String, Repeat> = BTreeMap::new();
+    for (auto, file, text) in files {
+        for rule in rules_of(text) {
+            let norm = normalise(&rule);
+            if norm.split(' ').filter(|w| w.chars().count() > 1).count() < MIN_WORDS {
+                continue;
+            }
+            let r = by.entry(norm.clone()).or_insert_with(|| Repeat { norm, rule: rule.clone(), at: vec![] });
+            match r.at.iter_mut().find(|(a, f, _)| a == auto && f == file) {
+                Some(x) => x.2 += 1,
+                None => r.at.push((auto.clone(), file.clone(), 1)),
+            }
+        }
+    }
+    by.into_values().filter(|r| r.at.iter().map(|(a, ..)| a).collect::<BTreeSet<_>>().len() >= 2).collect()
+}
+
+/// `text` without the one line that holds `norm`, byte for byte otherwise. Refused unless exactly one rule line says it.
+pub fn remove_rule(text: &str, norm: &str) -> Result<String, String> {
+    let start = body_start(text).ok_or("its front matter cannot be read")?;
+    let mut spans = Vec::new();
+    let mut at = start;
+    for line in text[start..].split_inclusive('\n') {
+        if bullet(line).is_some_and(|r| normalise(r) == norm) {
+            spans.push((at, at + line.len()));
+        }
+        at += line.len();
+    }
+    match spans.as_slice() {
+        [(a, b)] => Ok(format!("{}{}", &text[..*a], &text[*b..])),
+        [] => Err("the rule is not there as it was shown".into()),
+        _ => Err("the rule is there more than once".into()),
+    }
+}
+
+/// An id for a new shared guideline from the rule's own words, not in `taken`.
+pub fn id_for(rule: &str, taken: &BTreeSet<String>) -> String {
+    let skip = stems_of(STOP);
+    let parts: Vec<String> = words(rule).into_iter().filter(|w| w.chars().count() > 2 && !skip.contains(&stem(w))).take(4).collect();
+    let mut base: String = parts.join("-").chars().take(30).collect();
+    base = base.trim_matches('-').to_string();
+    if base.is_empty() || !base.chars().next().is_some_and(|c| c.is_ascii_lowercase()) || !base.is_ascii() {
+        base = "shared-rule".into();
+    }
+    let mut id = base.clone();
+    let mut n = 2;
+    while taken.contains(&id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    id
+}
+
+/// The text of a new shared guideline holding `rule`.
+pub fn new_guideline(id: &str, rule: &str) -> String {
+    let mut name = id.replace(['-', '_'], " ");
+    if let Some(f) = name.get(..1) {
+        name = format!("{}{}", f.to_uppercase(), &name[1..]);
+    }
+    format!(
+        "---\nname: {name}\ndescription: A rule about wording that you wanted in several automations, written once and linked from each.\n---\n\n- {rule}\n"
+    )
+}
+
+/// `existing` with one line holding `rule` added at the end.
+pub fn extended(existing: &str, rule: &str) -> String {
+    let sep = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
+    format!("{existing}{sep}- {rule}\n")
+}
+
+fn flow_items(entry: &str) -> Option<Vec<String>> {
+    let inner = entry.strip_prefix("guidelines:")?.trim().strip_prefix('[')?.strip_suffix(']')?;
+    if inner.contains(['#', '[', ']', '{', '}', ':']) {
+        return None;
+    }
+    let items: Vec<String> = inner.split(',').map(|s| s.trim().trim_matches(['"', '\'']).to_string()).filter(|s| !s.is_empty()).collect();
+    items.iter().all(|i| crate::slug::validate(i).is_ok()).then_some(items)
+}
+
+/// An automation's file with `id` added to its `guidelines:` list; everything else as it was. Refused when the entry is
+/// written in a form with comments or anything but plain ids, which the owner edits by hand.
+pub fn link(yaml: &str, id: &str) -> Result<String, String> {
+    use crate::tag_edit::{set_top_entry, top_entry};
+    const AFTER: &[&str] = &["knowledge", "skills", "tags", "description", "name"];
+    crate::slug::validate(id)?;
+    let Some(entry) = top_entry(yaml, "guidelines") else {
+        return Ok(set_top_entry(yaml, "guidelines", Some(&format!("guidelines: [{id}]")), AFTER));
+    };
+    let lines: Vec<&str> = entry.lines().collect();
+    if let [one] = lines.as_slice() {
+        let mut items = flow_items(one).ok_or("its `guidelines:` is written in a form with comments or other text")?;
+        if items.iter().any(|i| i == id) {
+            return Err("it already links this guideline".into());
+        }
+        items.push(id.to_string());
+        return Ok(set_top_entry(yaml, "guidelines", Some(&format!("guidelines: [{}]", items.join(", "))), AFTER));
+    }
+    // Block form: `guidelines:` then `  - id` lines, nothing else.
+    let head = lines[0].trim_end();
+    if head != "guidelines:" {
+        return Err("its `guidelines:` is written in a form Hangar does not edit".into());
+    }
+    let mut ids = Vec::new();
+    for l in &lines[1..] {
+        let item = l.trim_start().strip_prefix("- ").map(str::trim).filter(|i| crate::slug::validate(i).is_ok());
+        ids.push(item.ok_or("its `guidelines:` list holds something other than plain ids")?.to_string());
+    }
+    if ids.iter().any(|i| i == id) {
+        return Err("it already links this guideline".into());
+    }
+    let indent: String = lines[1].chars().take_while(|c| c.is_whitespace()).collect();
+    let new = format!("{entry}\n{indent}- {id}");
+    Ok(set_top_entry(yaml, "guidelines", Some(&new), AFTER))
+}
+
+/// Whether Hangar may write `rel`, a path from the home's root: a shared guideline, or an automation's own file or guideline.
+pub fn home_file_ok(rel: &str) -> Result<(), String> {
+    let ok_id = |s: &str| crate::slug::validate(s).is_ok();
+    let md = |n: &str| n.strip_suffix(".md").is_some_and(ok_id);
+    let parts: Vec<&str> = rel.split('/').collect();
+    let ok = match parts.as_slice() {
+        ["guidelines", n] => md(n),
+        ["automations", a, "automation.yaml"] => ok_id(a),
+        ["automations", a, "guidelines", n] => ok_id(a) && md(n),
+        _ => false,
+    };
+    if ok { Ok(()) } else { Err(format!("`{rel}` is not a file a shared guideline may change")) }
+}
+
+#[cfg(test)]
+mod tests;

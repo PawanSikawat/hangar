@@ -99,6 +99,10 @@ pub struct AnswerChange {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub edits: Vec<Edit>,
+    /// The model says this is how the owner wants things written everywhere, nothing about this job (#87). Only one
+    /// more reason to offer sharing: Hangar judges the text itself.
+    #[serde(default)]
+    pub general: bool,
 }
 
 /// What the model answers for one suggestion.
@@ -163,6 +167,8 @@ pub struct Change {
     pub depends_on: Vec<String>,
     pub edits: Vec<Edit>,
     pub widening: Vec<Widen>,
+    /// What the model said about it being general (#87).
+    pub general: bool,
 }
 
 /// A thing noticed, not part of the diff.
@@ -439,6 +445,7 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
             depends_on,
             edits: c.edits.clone(),
             widening: vec![],
+            general: c.general,
         };
         // Alone on the files as they are: it must apply, and what it writes must load.
         let alone = match apply(files, &[&change]) {

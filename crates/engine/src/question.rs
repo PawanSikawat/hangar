@@ -169,6 +169,8 @@ impl<S: crate::Scope> Engine<S> {
             (Setting::Model, evals, s.days)
         } else if s.facet == TRIGGER_ROUTINE.id {
             (Setting::Routine, runs, s.days)
+        } else if crate::share::is_home(s) {
+            (Setting::Share, runs, 0)
         } else if s.facet == hangar_core::rhythm::DIGEST_FACET {
             (Setting::Digest, runs, s.days)
         } else if s.facet.starts_with(hangar_core::rhythm::QUIET_FACET) {

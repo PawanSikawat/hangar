@@ -170,6 +170,87 @@ impl Store {
         })
         .await
     }
+
+    /// [`Store::move_change`] with one audit entry per automation a shared change touched (#87), all in the one transaction.
+    pub async fn move_change_audits(&self, id: &str, from: &str, to: &str, audits: Vec<AuditEntry>) -> Result<bool> {
+        let (id, from, to) = (id.to_string(), from.to_string(), to.to_string());
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let did = tx.execute("UPDATE changes SET state = ?3 WHERE id = ?1 AND state = ?2", params![id, from, to])? == 1;
+            if did {
+                for e in &audits {
+                    crate::audit::append(&tx, e)?;
+                }
+            }
+            tx.commit()?;
+            Ok(did)
+        })
+        .await
+    }
+
+    /// [`Store::revert_change`] with several audit entries (#87).
+    pub async fn revert_change_audits(&self, id: &str, at: DateTime<Utc>, audits: Vec<AuditEntry>) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let did = tx
+                .execute("UPDATE changes SET state = 'reverted', reverted_at = ?2 WHERE id = ?1 AND state = 'applied'", params![id, at])?
+                == 1;
+            if did {
+                for e in &audits {
+                    crate::audit::append(&tx, e)?;
+                }
+            }
+            tx.commit()?;
+            Ok(did)
+        })
+        .await
+    }
+
+    /// [`Store::roll_back_change`] with several audit entries (#87).
+    pub async fn roll_back_change_audits(&self, id: &str, audits: Vec<AuditEntry>) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let did = tx
+                .execute("UPDATE changes SET state = 'rolled_back', files = '[]' WHERE id = ?1 AND state = 'applying'", params![id])?
+                == 1;
+            if did {
+                for e in &audits {
+                    crate::audit::append(&tx, e)?;
+                }
+            }
+            tx.commit()?;
+            Ok(did)
+        })
+        .await
+    }
+
+    /// The finished changes of one `automation_id` row whose `checked` is exactly `checked`, newest first: how a shared
+    /// change made for a suggestion is found again (#87).
+    pub async fn changes_checked(&self, automation_id: &str, checked: &str) -> Result<Vec<ChangeRecord>> {
+        let (a, k) = (automation_id.to_string(), checked.to_string());
+        self.call(move |c| {
+            let mut q = c.prepare(
+                "SELECT * FROM changes WHERE automation_id = ?1 AND checked = ?2 AND state IN ('applied', 'reverted') ORDER BY applied_at DESC, id DESC",
+            )?;
+            Ok(q.query_map(params![a, k], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// The finished changes recorded under `home` (a shared change, whose files are named from the home's root) that touched
+    /// a file under `prefix`, newest first (#87). The text match is a first cut; the caller reads the files.
+    pub async fn changes_touching(&self, home: &str, prefix: &str, limit: usize) -> Result<Vec<ChangeRecord>> {
+        let (h, like, n) = (home.to_string(), format!("%\"file\":\"{prefix}%"), i64::try_from(limit).unwrap_or(i64::MAX));
+        self.call(move |c| {
+            let mut q = c.prepare(
+                "SELECT * FROM changes WHERE automation_id = ?1 AND files LIKE ?2 AND state IN ('applied', 'reverted') ORDER BY applied_at DESC, id DESC LIMIT ?3",
+            )?;
+            Ok(q.query_map(params![h, like, n], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

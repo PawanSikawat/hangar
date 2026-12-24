@@ -114,6 +114,8 @@ pub struct SuggestionView {
     pub routine: Option<hangar_core::routine::Facts>,
     /// For the digest's time or a target's quiet hours (#76): the evidence in words.
     pub rhythm: Option<crate::rhythm::Facts>,
+    /// For a rule that several automations repeat (#87): the rule, who says it and what sharing would write.
+    pub share: Option<crate::share::Facts>,
     /// What deciding it asks, with Hangar's recommendation (#46); pending ones only.
     pub question: Option<hangar_core::question::Question>,
     /// The fingerprint of what this shows (#62): a decision on it sends it back.
@@ -312,6 +314,9 @@ impl<S: crate::Scope> Engine<S> {
         if crate::rhythm::is_home(s) {
             return Ok(self.alerts_path());
         }
+        if crate::share::is_home(s) {
+            return Ok(self.layout().guidelines().join(format!("{}.md", s.to)));
+        }
         if crate::contract_tune::action_of(s).is_some() { Ok(self.layout().actions()) } else { self.automation_file(&s.automation_id) }
     }
 
@@ -349,7 +354,11 @@ impl Engine {
             }
             self.check_limits(&id).await;
         }
-        made + self.check_contracts().await + self.check_autopilots().await + self.check_send_afters().await + self.check_rhythm().await
+        made + self.check_contracts().await
+            + self.check_autopilots().await
+            + self.check_send_afters().await
+            + self.check_rhythm().await
+            + self.check_merges().await
     }
 }
 
@@ -607,6 +616,9 @@ impl<S: crate::Scope> Engine<S> {
         if crate::rhythm::is_home(&s) {
             return Ok(self.rhythm_card(s));
         }
+        if crate::share::is_home(&s) {
+            return Ok(self.share_card(s).await);
+        }
         if let Some(action) = crate::contract_tune::action_of(&s) {
             let contract = self.contract_view(&s).await;
             return Ok(SuggestionView {
@@ -623,6 +635,7 @@ impl<S: crate::Scope> Engine<S> {
                 send_after: None,
                 routine: None,
                 rhythm: None,
+                share: None,
                 question: None,
                 seen: String::new(),
                 suggestion: s,
@@ -646,6 +659,7 @@ impl<S: crate::Scope> Engine<S> {
                 send_after,
                 routine: None,
                 rhythm: None,
+                share: None,
                 question: None,
                 seen: String::new(),
                 suggestion: s,
@@ -669,6 +683,7 @@ impl<S: crate::Scope> Engine<S> {
                 send_after: None,
                 routine: None,
                 rhythm: None,
+                share: None,
                 question: None,
                 seen: String::new(),
                 suggestion: s,
@@ -699,6 +714,7 @@ impl<S: crate::Scope> Engine<S> {
             send_after: None,
             routine: if s.facet == TRIGGER_ROUTINE.id { self.routine_facts(&s).await } else { None },
             rhythm: None,
+            share: None,
             question: None,
             seen: String::new(),
             grant_measure: if s.status == SuggestionStatus::Applied { self.grant_measure(&s).await } else { None },
@@ -713,6 +729,9 @@ impl<S: crate::Scope> Engine<S> {
         }
         if crate::rhythm::is_home(s) {
             return self.rhythm_no_longer(s).await;
+        }
+        if crate::share::is_home(s) {
+            return self.share_no_longer(s).await;
         }
         if s.facet == TRIGGER_ROUTINE.id {
             return self.routine_no_longer(s).await;
@@ -803,6 +822,9 @@ impl Engine {
         }
         if crate::rhythm::is_home(&s) {
             return self.apply_rhythm(s, hash, dry_run).await;
+        }
+        if crate::share::is_home(&s) {
+            return self.apply_share_suggestion(s, hash, dry_run).await;
         }
         let path = self.suggestion_file(&s)?;
         let rel = self.layout().relative(&path);
@@ -910,6 +932,9 @@ impl Engine {
         if crate::rhythm::is_home(&s) {
             return self.undo_rhythm(s).await;
         }
+        if crate::share::is_home(&s) {
+            return self.undo_share_suggestion(s).await;
+        }
         let path = self.suggestion_file(&s)?;
         let rel = self.layout().relative(&path);
         let what = if s.facet.starts_with(crate::contract_tune::FACET) {
@@ -964,7 +989,7 @@ impl<S: crate::Scope> Engine<S> {
         let cutoff = self.now() - chrono::Duration::from_std(grace).unwrap_or_default();
         let mut applying = self.inner.store.suggestions(None, &[SuggestionStatus::Applying]).await.unwrap_or_default();
         applying.retain(|s| s.decided_at.is_none_or(|d| d <= cutoff));
-        for s in &applying {
+        for s in applying.iter().filter(|s| !crate::share::is_home(s)) {
             let text = self.suggestion_file(s).ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
             let written = value_in(s, &hangar_core::endings::normalized(&text)).as_deref() == Some(s.to.as_str());
             let to = if written { SuggestionStatus::Applied } else { SuggestionStatus::Pending };
@@ -986,7 +1011,7 @@ impl<S: crate::Scope> Engine<S> {
                 .await;
             }
         }
-        applying.len() + self.settle_rhythm_undone(cutoff).await
+        applying.len() + self.settle_rhythm_undone(cutoff).await + self.settle_share_suggestions(cutoff).await
     }
 }
 
