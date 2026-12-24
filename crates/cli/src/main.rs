@@ -72,6 +72,9 @@ enum Command {
         /// With `--fix`: also apply fixes that touch more than wording.
         #[arg(long, requires = "fix")]
         yes: bool,
+        /// Print the result as JSON (for editors, scripts and CI). Not with `--fix`.
+        #[arg(long, conflicts_with = "fix")]
+        json: bool,
     },
     /// Show the AI tools and what each enforces; with a tool, run its safety
     /// check (one short run in a scratch folder, about a cent).
@@ -253,8 +256,8 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Serve { listen, open } => serve(home, listen, open).await,
         Command::Open { print, rotate } => open(&home, print, rotate).await,
-        Command::Init { yes, no_setup } => init(&home, yes, no_setup).await,
-        Command::Check { fix, yes } => check(home, fix, yes).await,
+        Command::Init => init(&home),
+        Command::Check { fix, yes, json } => check(home, fix, yes, json).await,
         Command::Verify { tool } => verify(home, tool).await,
         Command::Catalog { json } => catalog(home, json).await,
         Command::Run { automation, inputs } => run(home, &automation, inputs).await,
@@ -613,12 +616,45 @@ async fn init(home: &std::path::Path, yes: bool, no_setup: bool) -> Result<()> {
     first_run::run(&engine, &mut std::io::stdin().lock(), &mut std::io::stdout(), yes).await
 }
 
-async fn check(home: PathBuf, fix: bool, yes: bool) -> Result<()> {
+async fn check(home: PathBuf, fix: bool, yes: bool, json: bool) -> Result<()> {
     let engine = Engine::builder(&home).build()?;
     if fix {
         fix_definitions(&engine, yes).await;
     }
     let reg = engine.registry();
+    let problems = engine.problem_views(None);
+    let reports = engine.health_all().await;
+    let worst = reports.iter().fold(CheckStatus::Pass, |worst, report| worst.max(report.status));
+    if json {
+        // The same data as the text below, from the same calls, so the two can never disagree.
+        let problems: Vec<Value> = problems
+            .iter()
+            .map(|p| {
+                let mut o = serde_json::json!({ "file": &p.problem.file, "message": &p.problem.message });
+                if let Some(f) = &p.fix {
+                    o["fix"] = serde_json::json!(f);
+                }
+                o
+            })
+            .collect();
+        let out = serde_json::json!({
+            "counts": {
+                "automations": reg.automations.len(),
+                "skills": reg.skills.len(),
+                "guidelines": reg.guidelines.len(),
+                "knowledge_packs": reg.knowledge.len(),
+                "connectors": reg.connectors.len(),
+                "actions": reg.actions.len(),
+            },
+            "problems": problems,
+            "health": reports,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        if worst == CheckStatus::Fail || !reg.problems.is_empty() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     println!("Hangar home: {}", home.display());
     println!(
         "{} automation(s), {} skill(s), {} guideline(s), {} knowledge pack(s), {} connector(s), {} action(s)",
@@ -631,15 +667,14 @@ async fn check(home: PathBuf, fix: bool, yes: bool) -> Result<()> {
     );
     if !reg.problems.is_empty() {
         println!("\nProblems:");
-        for p in engine.problem_views(None) {
+        for p in &problems {
             println!("  ✗ {}: {}", plain(&p.problem.file), plain(&p.problem.message));
             if let Some(f) = &p.fix {
                 println!("      fix: {} (hangar check --fix applies it)", plain(f));
             }
         }
     }
-    let mut worst = CheckStatus::Pass;
-    for report in engine.health_all().await {
+    for report in &reports {
         println!("\n{} — {}", report.subject, report.status);
         for c in &report.checks {
             let mark = match c.status {
@@ -653,7 +688,6 @@ async fn check(home: PathBuf, fix: bool, yes: bool) -> Result<()> {
                 println!("      fix: {}", plain(r));
             }
         }
-        worst = worst.max(report.status);
     }
     if worst == CheckStatus::Fail || !reg.problems.is_empty() {
         std::process::exit(1);

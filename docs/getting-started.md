@@ -49,8 +49,8 @@ It creates a demo home in a new temporary folder and plays a whole story through
 ## Your own home
 
 ```sh
-hangar init            # example definitions in ~/Hangar (keeps existing files), then find, check and try (below)
-hangar check           # validate definitions and run every health check (--fix applies Hangar's own fixes)
+hangar init            # example definitions in ~/Hangar (keeps existing files)
+hangar check           # validate definitions and run every health check (--fix applies Hangar's own fixes; --json prints it for editors and CI)
 hangar serve --open    # the app, at http://127.0.0.1:7878
 ```
 
@@ -82,9 +82,12 @@ hangar friction export --csv|--json [--out FILE]  # the friction log (time, clic
 hangar docs [topic]                     # the format of automations, skills, knowledge, … for this version
 hangar verify [tool]                    # what each AI tool enforces; with a tool, its safety check
 hangar catalog [--json]                 # every definition with what it is for (to see what to reuse)
+hangar check [--json]                   # validate definitions and run every health check; --json for editors, scripts and CI
 hangar skills install                   # agent skills for writing definitions, for every AI tool
 HANGAR_HOME=/path/to/home hangar serve  # use another home
 ```
+
+`hangar check --json` prints the same result as one JSON object: `counts` (automations, skills, guidelines, knowledge packs, connectors and actions), `problems` (each definition problem with its `file`, `message` and, when Hangar has one, `fix`) and `health` (each report's `subject`, `status` and `checks`, each check with its `label`, `detail`, `status` and `remedy`). The exit code does not change: 1 when a health check fails or a definition has a problem. `--json` cannot be combined with `--fix`.
 
 ## Writing definitions with your AI tool
 
