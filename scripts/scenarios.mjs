@@ -10,7 +10,7 @@
 // connector of your Claude account, Hangar's approver and the read-back. It
 // sends one email to HANGAR_SCENARIO_MAIL (your own address) and is skipped
 // without it. Options: --bin <hangar> (default target/release/hangar),
-// --port <first port> (default 7891; uses five).
+// --port <first port> (default 7891; uses five). Scenario 33 reads the demo's database with `node:sqlite`, so Node 22.13 or newer.
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -1124,9 +1124,40 @@ await scenario(33, "Notification timing from your habits: the digest time sugges
     check(hist.rows[0]?.what === "Digest time: 09:00 → 08:00" && hist.rows[0].by === "you", "a History row", JSON.stringify(hist.rows[0]));
     check((await s.api("POST", `/suggestions/${offer.id}/undo`)).status === 200 && readFileSync(alertsFile, "utf8") === before, "Undo puts the file back exactly");
     check(!(await s.get("/suggestions?status=pending")).some((x) => x.automation_id === "home:alerts"), "an undone value is not offered again");
-    // The friction log off: nothing new is suggested, and the page says so.
+    // Quiet hours for a channel: 25 days of work from 08:00 to 21:00 and Slack's alerts at 23:00.
     db.exec("DELETE FROM suggestions WHERE automation_id = 'home:alerts'");
+    check((await s.api("PUT", "/alerts/channels/slack", { secret: { type: "slack", url: "https://hooks.slack.com/services/T0/B0/s33" }, kinds: ["run_failed"] })).status === 200, "a Slack channel is set up");
+    const beforeQuiet = readFileSync(alertsFile, "utf8");
+    for (let d = 1; d <= 25; d++) {
+      for (let h = 8; h <= 21; h++) add.run("click", null, at(d, h, 0));
+      add.run("notification.sent", "slack.run_failed", at(d, 23, 0));
+    }
+    await s.get("/alerts/rhythm");
+    const quiet = (await s.get("/suggestions?status=pending")).find((x) => x.facet === "alerts.quiet.slack");
+    check(quiet && quiet.to_words === "21:30 to 08:00 every night" && quiet.from_words === "off", "quiet hours are suggested for Slack", JSON.stringify(quiet));
+    check(readFileSync(alertsFile, "utf8") === beforeQuiet, "nothing is written without the click");
+    // Keep as is writes nothing, and the same window is not offered again.
+    check((await s.api("POST", `/suggestions/${quiet.id}/dismiss`)).status === 200 && readFileSync(alertsFile, "utf8") === beforeQuiet, "Keep as is writes nothing");
+    await s.get("/alerts/rhythm");
+    check(!(await s.get("/suggestions?status=pending")).some((x) => x.facet === "alerts.quiet.slack"), "a kept-as-is window is not offered again");
+    // Offered afresh (the record of the refusal removed), written on the click, with critical alerts let through.
+    db.exec("DELETE FROM suggestions WHERE automation_id = 'home:alerts'");
+    await s.get("/alerts/rhythm");
+    const again = (await s.get("/suggestions?status=pending")).find((x) => x.facet === "alerts.quiet.slack");
+    const dryQ = await s.api("POST", `/suggestions/${again.id}/apply`, { dry_run: true });
+    check(dryQ.json.diff === "- slack_quiet: off\n+ slack_quiet: 21:30 to 08:00 every night", "the exact change first", JSON.stringify(dryQ.json));
+    check((await s.api("POST", `/suggestions/${again.id}/apply`, { hash: dryQ.json.hash })).status === 200, "written on the click");
+    const written = (await s.get("/alerts/settings")).channels.find((c) => c.channel === "slack").quiet;
+    check(written.critical_through === true && written.days.length === 7 && written.start === "21:30" && written.end === "08:00", "a window that lets critical alerts through", JSON.stringify(written));
+    check((await s.api("POST", `/suggestions/${again.id}/undo`)).status === 200 && readFileSync(alertsFile, "utf8") === beforeQuiet, "Undo puts the file back exactly");
+    // An offer left pending goes stale when the friction log is turned off, and nothing new is suggested.
+    db.exec("DELETE FROM suggestions WHERE automation_id = 'home:alerts'");
+    await s.get("/alerts/rhythm");
+    const left = (await s.get("/suggestions?status=pending")).find((x) => x.automation_id === "home:alerts");
+    check(!!left, "an offer is waiting");
     check((await s.api("PUT", "/friction/setting", { on: false })).status === 200, "the log is turned off");
+    const gone = await s.get(`/suggestions/${left.id}`);
+    check(gone.status === "stale" && gone.reason === "the friction log is off", "the waiting offer goes stale", JSON.stringify(gone));
     r = await s.get("/alerts/rhythm");
     check(!r.log_on && r.have === null, "the page says the log is off", JSON.stringify(r));
     check(!(await s.get("/suggestions?status=pending")).some((x) => x.automation_id === "home:alerts"), "nothing is suggested with the log off");

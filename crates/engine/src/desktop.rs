@@ -193,7 +193,7 @@ impl<S: crate::Scope> Engine<S> {
         // A new notification went out (the held one was counted as held when it was raised): counted here and not in
         // `offer_desktop`, so an offer made at once is not counted twice.
         if handled && !had {
-            self.friction_notification("macos", AlertKind::Approval.as_str(), row.link.as_deref(), false);
+            self.friction_notification("macos", AlertKind::Approval.as_str(), row.link.as_deref(), false, false);
         }
         handled
     }

@@ -18,7 +18,7 @@ import { needHandlers } from "../need-handlers.js";
 import { copyText } from "../utils.js";
 import { noteBatch } from "../friction.js";
 import { questionOf } from "../question.js";
-import { rhythmTitle, rhythmLines } from "../rhythm.js";
+import { rhythmTitle, rhythmLines, canUndo, rhythmBack, NOTHING_TO_UNDO } from "../rhythm.js";
 import { bindQuestion } from "../question-bind.js";
 import { snoozeRow, snoozedBlock, wireSnoozed, backNote, loadSnoozed, keyOf } from "../snooze.js";
 import { when, chatName } from "../quiet.js";
@@ -634,11 +634,11 @@ export async function renderInbox(host, params) {
     const quiet = x.rhythm?.kind === "quiet";
     detail.innerHTML = v(html`
       ${dhead(html`${pill(pending ? "suggested setting" : label(x.status), pending ? "info" : x.status === "applied" ? "ok" : "")}<span class="muted">from your own times · low risk, it never holds a critical alert</span>`,
-        x.status === "applied" ? btn("Undo", { icon: "refresh", data: { undo: "1" } }) : "",
+        canUndo(x) ? btn("Undo", { icon: "refresh", data: { undo: "1" } }) : "",
         { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(title, [lnk("Alerts", "#/alerts"), x.rhythm?.reason || "", html`suggested ${ago(x.created_at, " ago")}`])}
       ${pending ? questionOf(x.question, settingHandlers(x)) : ""}
-      ${x.status === "applied" ? alert(`Changed: ${quiet ? `${x.rhythm.target_name} has quiet hours ${x.to_words}` : `the digest is at ${x.to}`}.`, html`Undo it here or from ${lnk("the Alerts page", "#/alerts")} while the setting still says so; ${quiet ? x.from_words : x.from} goes back exactly.`, "ok") : ""}
+      ${x.status === "applied" ? alert(`Changed: ${quiet ? `${x.rhythm.target_name} has quiet hours ${x.to_words}` : `the digest is at ${x.to}`}.`, canUndo(x) ? html`Undo it here or from ${lnk("the Alerts page", "#/alerts")} while the setting still says so: it puts ${rhythmBack(x)}, exactly.` : `It was ${NOTHING_TO_UNDO}.`, "ok") : ""}
       ${x.status === "stale" ? alert("No longer suggested.", `${x.reason ? `${x.reason[0].toUpperCase()}${x.reason.slice(1)}. ` : ""}Nothing was changed.`, "warn") : ""}
       ${x.status === "dismissed" ? alert("Kept as is.", `Hangar will not suggest ${quiet ? x.to_words : x.to} again.`) : ""}
       ${x.status === "undone" ? alert(`Undone: ${quiet ? `${x.rhythm.target_name} has quiet hours ${x.from_words} again` : `the digest is at ${x.from} again`}.`, "The old value is back exactly. Hangar will not suggest this again.") : ""}
@@ -646,7 +646,7 @@ export async function renderInbox(host, params) {
         body: html`<div class="pad">${diff(rhythmLines(x))}</div>`,
         note: html`Only ${quiet ? "this target's quiet hours" : "the digest's time"} change${quiet ? "" : "s"}, when you click Change. <b>A critical alert goes at once whatever it says</b>${quiet ? ", and a window Hangar writes always lets critical alerts through" : ""}. Times are your local time, as for every schedule.` })}
       ${alert("Why:", `${x.rhythm?.reason ? `${x.rhythm.reason[0].toUpperCase()}${x.rhythm.reason.slice(1)}. ` : ""}Only your own times count, from the friction log on this machine: your draft decisions and what you click or type in the app, never anything a run, an event or an automation wrote.`)}`);
-    if (x.status === "applied") detail.querySelector("[data-undo]").onclick = async () => { if (await undoSetting(x)) { await refresh(); await showDetail(); } };
+    if (canUndo(x)) detail.querySelector("[data-undo]").onclick = async (e) => { e.currentTarget.disabled = true; if (await undoSetting(x)) { await refresh(); await showDetail(); } else e.currentTarget.disabled = false; };
     if (!pending) return;
     bindSetting(x);
   }

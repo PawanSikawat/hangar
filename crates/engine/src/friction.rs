@@ -198,9 +198,12 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     /// A notification went to a channel (or was held for its summary).
-    pub(crate) fn friction_notification(&self, channel: &str, alert_kind: &str, link: Option<&str>, held: bool) {
+    /// `critical`: the alert was critical, which quiet hours never hold (#76): `flag` says so, so what a quiet window
+    /// would hold can be counted without it.
+    pub(crate) fn friction_notification(&self, channel: &str, alert_kind: &str, link: Option<&str>, held: bool, critical: bool) {
         let kind = if held { Kind::NotificationHeld } else { Kind::NotificationSent };
         self.friction(kind, |e| {
+            e.flag = Some(critical);
             e.element = tag(&format!("{channel}.{alert_kind}"));
             // `inbox/<draft id>` links name the draft the notification is about.
             e.entity = link.and_then(|l| l.strip_prefix("inbox/")).and_then(tag);

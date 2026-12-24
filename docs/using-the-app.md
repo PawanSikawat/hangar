@@ -45,7 +45,12 @@ A run's **closure** follows from its items: it stays `open` while a required ite
 
 ## The digest time and quiet hours from your own times
 
-Once you have used Hangar for a couple of weeks, the Alerts page may suggest moving the digest to where you first decide things on most days ("on 14 of 18 days you first decided something between 08:00 and 10:00"), and quiet hours for a channel (or this Mac) in the hours you never act in while notifications arrive. It shows the exact line, writes it only when you click Change, and Undo puts back exactly what was there. A critical alert is never delayed by it. Only your own times count, from the friction log on this computer: with the log off, or with too little of your own times, nothing is suggested, and the page says why. Keep as is is remembered, and after three turned down in a row Hangar offers to stop suggesting it.
+The Alerts page's **From your own times** card, and the Inbox (the same suggestion is a row there, with its own detail, Change and Keep as is), may suggest two things from when you actually decide, as the "Interrupt only when it is worth it" paragraph above describes the settings they change (#50):
+
+- **The digest time**, only once you have set one: moved to where you first decide something on most days ("on 14 of 18 days you first decided something between 08:00 and 10:00"). It needs 8 days on which you decided a draft.
+- **Quiet hours for a channel (or this Mac)**, only for a target that has none (a window you set is never replaced): the hours you never act in while notifications arrive. It needs 14 days of use and 30 things you did.
+
+Each shows the exact line, is written only when you click Change, and Undo (here, or on the suggestion in the Inbox) puts back exactly what was there, while the setting still says what Hangar wrote. A critical alert is never delayed by either. Only your own times count, from the friction log on this machine: with the log off, or with too little of your own times, nothing is suggested, and the page says why and how much is missing; turning the log back on starts the evidence afresh. Keep as is is remembered, and after three turned down in a row Hangar offers to **Stop suggesting** it, which writes `analyse: { skip: [alerts.digest] }` (or `alerts.quiet`, or `alerts.quiet.slack` for one channel) to `hangar.yaml`; Undo removes exactly those words.
 
 ## A schedule from your own starts
 

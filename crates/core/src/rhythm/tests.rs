@@ -63,7 +63,7 @@ fn new_york(t: DateTime<Utc>) -> NaiveDateTime {
 }
 
 #[test]
-fn a_daylight_saving_change_moves_no_time_because_the_wall_clock_is_read() {
+fn a_digest_is_read_on_the_wall_clock_the_local_mapping_gives_so_an_offset_that_changes_moves_no_time() {
     // The owner decides at 08:30 on the wall clock every day, before and after the clocks go forward on 2026-03-08.
     let today = NaiveDate::from_ymd_opt(2026, 3, 20).expect("date");
     let ds: Vec<_> = (0..20)
@@ -111,9 +111,12 @@ fn quiet_hours_need_data_a_sensible_length_and_something_to_hold() {
     assert!(judge_quiet(&busy, &notes(4, 23, 0), today(), &utc).is_none(), "nothing arrives in the window to hold");
     assert!(judge_quiet(&busy, &notes(25, 12, 0), today(), &utc).is_none(), "notifications in the day are not held");
     assert!(judge_quiet(&busy, &[], today(), &utc).is_none());
-    // A window longer than 12 hours is no quiet hours: the owner acts only in a short stretch.
+    // A quiet stretch longer than 12 hours (the owner acts only from 10:00 to 13:00) gives its best 12 hours, the ones
+    // that end where the owner usually starts to act.
     let short_day: Vec<_> = (1..=25).flat_map(|d| (10..=12).map(move |h| at(d, h, 0))).collect();
-    assert!(judge_quiet(&short_day, &n, today(), &utc).is_none());
+    let p = judge_quiet(&short_day, &n, today(), &utc).expect("the best 12 hours");
+    assert_eq!((p.quiet.start.as_str(), p.quiet.end.as_str()), ("22:00", "10:00"));
+    assert!(judge_quiet(&short_day, &notes(25, 15, 0), today(), &utc).is_none(), "and nothing arrives in them");
     // One shorter than 4 hours is not either: round-the-clock use with a 2-hour gap.
     let round: Vec<_> =
         (1..=25).flat_map(|d| (0..24).filter(|h| !(1..3).contains(h)).flat_map(move |h| [at(d, h, 0), at(d, h, 30)])).collect();
@@ -147,7 +150,7 @@ fn a_weekday_that_was_not_quiet_is_left_out_of_the_days_and_a_night_belongs_to_t
 }
 
 #[test]
-fn a_window_inside_one_day_and_the_daylight_saving_change() {
+fn a_window_inside_one_day_and_a_night_read_on_a_wall_clock_whose_offset_changes() {
     // Nobody acts 12:00 to 17:00: a window that does not cross midnight.
     let acts: Vec<_> = (1..=25).flat_map(|d| (0..=11).chain(17..=23).map(move |h| at(d, h, 0))).collect();
     let p = judge_quiet(&acts, &notes(25, 14, 0), today(), &utc).expect("an afternoon");

@@ -20,7 +20,7 @@ function rowsOf(h, named) {
 }
 
 /** Fill `slot` with the History fold for `path` (`/automations/<id>/history` or `/actions/history`). */
-export async function showHistory(slot, path, { named = false, aside = "changes made through Hangar, newest first" } = {}) {
+export async function showHistory(slot, path, { named = false, aside = "changes made through Hangar, newest first", open = false } = {}) {
   if (!slot) return;
   let h;
   try { h = await api(path); } catch (e) {
@@ -31,7 +31,7 @@ export async function showHistory(slot, path, { named = false, aside = "changes 
   const body = h.rows.length
     ? html`${h.chain_broken ? html`<div class="pad">${alert("The audit log's chain is broken.", "This history may not be trustworthy: see Health.", "bad")}</div>` : ""}${tbl(["By", "Change", "Since"], rows)}<div class="pad">${h.more ? btn("Older…", { cls: "sm", data: { older: "1" } }) : ""} <span class="muted">Edits you make in an editor are not recorded here. Undo and Revert stay on their own cards.</span></div>`
     : html`<div class="empty-line">No changes made through Hangar yet. Edits you make in an editor are not recorded here.</div>`;
-  slot.innerHTML = v(html`<details class="card fold" id="history-card"><summary class="h">${FOLD}<b>History</b><span class="muted">${aside}</span></summary>${body}</details>`);
+  slot.innerHTML = v(html`<details class="card fold" id="history-card" ${open ? "open" : ""}><summary class="h">${FOLD}<b>History</b><span class="muted">${aside}</span></summary>${body}</details>`);
   // A fix of Fix all safe (#74) can be undone from its row while it is still applied: the file goes back exactly, or is kept and named.
   // Delegated, so rows added by "Older…" work too; `onclick` is replaced on each draw, never stacked.
   slot.onclick = async (e) => {
@@ -45,7 +45,7 @@ export async function showHistory(slot, path, { named = false, aside = "changes 
         if (u.kept) toast(`Kept as it is: ${u.results.find((r) => !r.undone)?.why || "the file changed since the fix"}`, "warn");
         else toast("Undone: the file is as before", "ok");
       } catch (e) { toast(e.status ? `Not undone: ${e.message}` : "Could not confirm what was undone: the row below shows where it stands.", e.status ? "bad" : "warn"); }
-      await showHistory(slot, path, { named, aside });
+      await showHistory(slot, path, { named, aside, open: slot.querySelector("details")?.open });
     });
   };
   const older = slot.querySelector("[data-older]");

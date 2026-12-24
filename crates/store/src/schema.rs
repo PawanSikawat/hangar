@@ -776,6 +776,11 @@ const MIGRATIONS: &[&str] = &[
     r#"
     CREATE INDEX runs_by_finished ON runs (finished_at) WHERE finished_at IS NOT NULL;
     "#,
+    // 51: The digest time and quiet hours from the owner's own times (#76). They read a few kinds of friction event over
+    // 28 days; this index keeps that a range over the kinds asked for, not a scan of a log of up to 200,000 events.
+    r#"
+    CREATE INDEX friction_by_kind ON friction (kind, at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -803,6 +808,10 @@ mod tests {
             ("SELECT action FROM drafts WHERE automation_id = 'a' AND created_at >= '2026'", "drafts_by_automation"),
             ("SELECT subject FROM audit WHERE action IN ('run.tripped', 'run.flagged') AND at >= '2026'", "audit_by_action"),
             ("SELECT id FROM audit WHERE action >= 'definition.' AND action < 'definition/' ORDER BY at DESC", "audit_by_action"),
+            (
+                "SELECT kind, element, flag, at FROM friction WHERE kind IN ('click', 'key') AND at >= '2026' ORDER BY at, id",
+                "friction_by_kind",
+            ),
             (
                 "SELECT automation_id, finished_at FROM runs WHERE kind = 'real' AND automation_id <> 'a' AND finished_at >= '2026' AND finished_at <= '2027'",
                 "runs_by_finished",

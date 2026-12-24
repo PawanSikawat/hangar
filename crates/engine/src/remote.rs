@@ -600,7 +600,7 @@ impl<S: crate::Scope> Engine<S> {
                     self.note_delivered(draft_id, channel.as_str(), Some(&shown)).await;
                 }
                 self.close_if_decided_meanwhile(draft_id).await;
-                self.friction_notification(channel.as_str(), AlertKind::Approval.as_str(), Some(&format!("inbox/{}", d.id)), false);
+                self.friction_notification(channel.as_str(), AlertKind::Approval.as_str(), Some(&format!("inbox/{}", d.id)), false, false);
                 self.audit(
                     "hangar",
                     "remote.offered",

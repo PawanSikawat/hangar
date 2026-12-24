@@ -7,7 +7,7 @@ import { html, btn, diff } from "./components.js";
 import { dialog, toast } from "./page.js";
 import { questionOf } from "./question.js";
 import { bindQuestion } from "./question-bind.js";
-import { isRhythm, rhythmTitle } from "./rhythm.js";
+import { isRhythm, rhythmTitle, rhythmBack } from "./rhythm.js";
 
 /** #14 slice 6: a later case reminder, rather than a slower schedule. */
 export const isReminder = (x) => x.facet === "lifecycle.stale_after_days";
@@ -83,7 +83,7 @@ export async function changeSetting(x) {
   const perRun = routinePerRun(x);
   const critical = "A critical alert is sent at once, whatever this says.";
   const after = isRhythm(x)
-    ? html`<div class="muted">${x.rhythm?.kind === "quiet" ? `Normal alerts for ${x.rhythm.target_name} are then held ${x.to_words} and sent as one message when the hours end. ${critical} ` : `Low alerts then wait for ${x.to} instead of ${x.from}. ${critical} `}The time is your local time, as for every schedule. Undo puts ${x.rhythm?.kind === "quiet" ? x.from_words : x.from} back exactly, from the Alerts page.</div>`
+    ? html`<div class="muted">${x.rhythm?.kind === "quiet" ? `Normal alerts for ${x.rhythm.target_name} are then held ${x.to_words} and sent as one message when the hours end. ${critical} ` : `Low alerts then wait for ${x.to} instead of ${x.from}. ${critical} `}The time is your local time, as for every schedule. Undo puts ${rhythmBack(x)}, exactly, from the Alerts page or from this suggestion in the Inbox.</div>`
     : isRoutine(x)
     ? html`<div class="muted"><b>This starts runs without you:</b> ${routineCost(x)}${perRun != null ? ` (from its recent runs, $${perRun.toFixed(2)} a run)` : ""}. The time is your local time, as for every schedule. It runs only while Hangar does; a run missed while it was off is skipped. Undo puts the old line back exactly, from the automation's Learning card.${routineCap(x) ? ` ${routineCap(x)}` : ""}</div>`
     : isSendAfter(x)

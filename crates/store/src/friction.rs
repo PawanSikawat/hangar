@@ -41,6 +41,15 @@ fn event(r: &Row<'_>) -> rusqlite::Result<Option<Event>> {
     }))
 }
 
+/// The part of an event that judging a habit reads (#76).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Light {
+    pub kind: Kind,
+    pub element: Option<Tag>,
+    pub flag: Option<bool>,
+    pub at: DateTime<Utc>,
+}
+
 const COLUMNS: &str = "session, kind, element, entity, automation, action, how, bucket, count, duration_ms, flag, mono_ms, at";
 
 impl Store {
@@ -93,6 +102,26 @@ impl Store {
         self.call(move |c| {
             let mut st = c.prepare(&format!("SELECT {COLUMNS} FROM friction WHERE at >= ?1 ORDER BY at, id"))?;
             let rows = st.query_map(params![stamp(since)], event)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().collect())
+        })
+        .await
+    }
+
+    /// Only what judging a habit needs of the events of `kinds` at or after `since`, oldest first: the kind, element, flag
+    /// and time, no other column (#76).
+    pub async fn friction_kinds_since(&self, since: DateTime<Utc>, kinds: &[Kind]) -> Result<Vec<Light>> {
+        let kinds: Vec<String> = kinds.iter().map(|k| k.as_str().to_string()).collect();
+        self.call(move |c| {
+            let marks = kinds.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            let mut st =
+                c.prepare(&format!("SELECT kind, element, flag, at FROM friction WHERE kind IN ({marks}) AND at >= ? ORDER BY at, id"))?;
+            let mut args: Vec<rusqlite::types::Value> = kinds.into_iter().map(rusqlite::types::Value::Text).collect();
+            args.push(rusqlite::types::Value::Text(stamp(since)));
+            let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
+                let (kind, at): (String, String) = (r.get(0)?, r.get(3)?);
+                let (Ok(kind), Ok(at)) = (kind.parse::<Kind>(), DateTime::parse_from_rfc3339(&at)) else { return Ok(None) };
+                Ok(Some(Light { kind, element: tag(r, 1)?, flag: r.get::<_, Option<i64>>(2)?.map(|n| n != 0), at: at.with_timezone(&Utc) }))
+            })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().collect())
         })
         .await
@@ -181,6 +210,33 @@ mod tests {
         assert!(!s.has_friction(Kind::DraftDecided, "other").await.expect("has"));
         assert!(s.first_friction(Kind::Click).await.expect("first").is_some());
         assert!(s.first_friction(Kind::Retry).await.expect("first").is_none());
+    }
+
+    #[tokio::test]
+    async fn only_the_kinds_asked_for_are_read_and_only_four_columns_of_them() {
+        let s = Store::in_memory().expect("store");
+        let now = Utc::now();
+        let mut n = Event::new(&tag("s1"), Kind::NotificationSent, now);
+        n.element = Some(tag("slack.run_failed"));
+        n.flag = Some(true);
+        n.entity = Some(tag("d1"));
+        s.add_friction(vec![n, click(1, now), Event::new(&tag("s1"), Kind::Key, now - Duration::days(3))]).await.expect("add");
+        let got = s.friction_kinds_since(now - Duration::days(1), &[Kind::NotificationSent, Kind::Key]).await.expect("read");
+        assert_eq!(got.len(), 1, "a click is not asked for, a key is too old");
+        assert_eq!(
+            (got[0].kind, got[0].flag, got[0].element.as_ref().map(Tag::as_str)),
+            (Kind::NotificationSent, Some(true), Some("slack.run_failed"))
+        );
+        assert!(s.friction_kinds_since(now - Duration::days(1), &[]).await.expect("none").is_empty());
+        // The query is a range over the kind and time index.
+        let plan: Vec<String> = s
+            .call(|c| {
+                let mut st = c.prepare("EXPLAIN QUERY PLAN SELECT kind, element, flag, at FROM friction WHERE kind IN ('click', 'key') AND at >= '2026' ORDER BY at, id")?;
+                Ok(st.query_map([], |r| r.get::<_, String>(3))?.collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+            .expect("plan");
+        assert!(plan.iter().any(|p| p.contains("friction_by_kind")), "{plan:?}");
     }
 
     #[tokio::test]

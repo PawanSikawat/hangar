@@ -191,8 +191,11 @@ async fn a_pending_offer_goes_stale_when_the_log_goes_off_the_setting_changes_or
     h.e.set_digest_at(Some("08:00".into())).await.expect("by hand");
     let v = h.e.suggestion(&id).await.expect("suggestion");
     assert_eq!((v.suggestion.status, v.suggestion.reason.as_deref()), (SuggestionStatus::Stale, Some("it was changed since")));
-    // A stale offer is not a turned-down one: back at 09:00 the same habit is offered again.
+    // A stale offer is not a turned-down one: back at 09:00 the same habit is offered again, after a day.
     h.e.set_digest_at(Some("09:00".into())).await.expect("back");
+    assert!(h.e.suggest_rhythm().await.expect("judged").is_empty(), "not at once");
+    h.clock.advance(std::time::Duration::from_secs(25 * 3600));
+    decide(&h, 12, 8).await;
     assert_eq!(h.e.suggest_rhythm().await.expect("judged").len(), 1);
 
     // The log turned off.
@@ -544,4 +547,226 @@ async fn an_offer_made_twice_is_made_once() {
     assert!(first.expect("first").is_some());
     let second = h.e.rhythm_offer("alerts.digest", "09:00".into(), "08:00".into(), 10, 12, "Move the digest?", "body").await;
     assert!(second.expect("second").is_none(), "one open offer per facet, the database decides");
+}
+
+/// A friction row with the flag set (a notification's "was critical").
+async fn log_flagged(h: &H, kind: Kind, element: &str, flag: bool, when: DateTime<Utc>) {
+    let mut e = Event::new(&Tag::new("s1").expect("tag"), kind, when);
+    e.element = Tag::new(element).ok();
+    e.flag = Some(flag);
+    h.e.store().add_friction(vec![e]).await.expect("log");
+}
+
+fn probe(h: &H) -> crate::quiet_tests::H {
+    crate::quiet_tests::H { e: h.e.clone(), clock: h.clock.clone(), notes: RecordingNotifier::default(), sender: h.sender.clone() }
+}
+
+#[tokio::test]
+async fn only_a_release_the_owner_made_is_an_act_and_a_critical_alert_is_nothing_to_hold() {
+    let h = engine("");
+    work_days(&h, 25).await;
+    // Hangar's own safety check releases a run at 03:10 every night: it is not the owner, and breaks no window.
+    for d in 1..=25 {
+        log(&h, Kind::HoldReleased, Some("verify"), at(&h, d, 3, 10)).await;
+    }
+    slack(&probe(&h), vec![AlertKind::RunFailed]).await;
+    notify(&h, "slack", 25).await;
+    let made = h.e.suggest_rhythm().await.expect("judged");
+    assert_eq!(made.len(), 1, "a release by verify is not an act at 03:10");
+    let q: Quiet = serde_json::from_str(&made[0].to).expect("quiet");
+    assert_eq!((q.start.as_str(), q.end.as_str()), ("21:30", "08:00"));
+
+    // The owner's own release (no element) at 03:10 on enough nights breaks the window up.
+    let h = engine("");
+    work_days(&h, 25).await;
+    for d in 1..=25 {
+        log(&h, Kind::HoldReleased, None, at(&h, d, 3, 10)).await;
+    }
+    slack(&probe(&h), vec![AlertKind::RunFailed]).await;
+    notify(&h, "slack", 25).await;
+    let made = h.e.suggest_rhythm().await.expect("judged");
+    let q: Quiet = serde_json::from_str(&made[0].to).expect("quiet");
+    assert_eq!((q.start.as_str(), q.end.as_str()), ("21:30", "03:00"), "the owner was up at 03:10: the window ends before it");
+
+    // Notifications that were critical are not what a window would hold.
+    let h = engine("");
+    work_days(&h, 25).await;
+    slack(&probe(&h), vec![AlertKind::RunFailed, AlertKind::Held]).await;
+    for d in 1..=25 {
+        log_flagged(&h, Kind::NotificationSent, "slack.held", true, at(&h, d, 23, 0)).await;
+    }
+    assert!(h.e.suggest_rhythm().await.expect("judged").is_empty(), "critical ones only: nothing for quiet hours to hold");
+    for d in 1..=25 {
+        log_flagged(&h, Kind::NotificationSent, "slack.run_failed", false, at(&h, d, 23, 0)).await;
+    }
+    assert_eq!(h.e.suggest_rhythm().await.expect("judged").len(), 1, "normal ones are");
+}
+
+#[tokio::test]
+async fn the_engine_records_whether_a_notification_was_critical() {
+    let h = engine("");
+    slack(&probe(&h), vec![AlertKind::RunFailed, AlertKind::Held]).await;
+    h.e.store().trip("vote", "r1").await.expect("held");
+    raise(&probe(&h), AlertKind::Held).await;
+    raise(&probe(&h), AlertKind::RunFailed).await;
+    h.e.friction_flush().await;
+    let events = h.e.store().friction_kinds_since(h.clock.now() - Dur::days(1), &[Kind::NotificationSent]).await.expect("log");
+    let flag = |element: &str| events.iter().find(|e| e.element.as_ref().is_some_and(|t| t.as_str() == element)).and_then(|e| e.flag);
+    assert_eq!((flag("slack.held"), flag("slack.run_failed")), (Some(true), Some(false)));
+}
+
+#[tokio::test]
+async fn an_offer_that_went_stale_on_a_passing_error_is_not_made_again_at_once() {
+    let h = engine("");
+    h.e.set_digest_at(Some("09:00".into())).await.expect("digest");
+    decide(&h, 12, 8).await;
+    let id = h.e.suggest_rhythm().await.expect("judged")[0].id.clone();
+    let good = std::fs::read_to_string(h.home.path().join("state/alerts.json")).expect("file");
+    std::fs::write(h.home.path().join("state/alerts.json"), "not json").expect("broken");
+    assert_eq!(h.e.suggestion(&id).await.expect("s").suggestion.status, SuggestionStatus::Stale, "a read error");
+    std::fs::write(h.home.path().join("state/alerts.json"), good).expect("fixed");
+    assert!(h.e.suggest_rhythm().await.expect("judged").is_empty(), "held back for a day");
+    h.clock.advance(std::time::Duration::from_secs(25 * 3600));
+    decide(&h, 12, 8).await;
+    assert_eq!(h.e.suggest_rhythm().await.expect("judged").len(), 1, "and then offered again");
+}
+
+#[tokio::test]
+async fn an_undo_cut_short_between_the_write_and_the_record_is_settled_at_the_next_start() {
+    let h = engine("");
+    h.e.set_digest_at(Some("09:00".into())).await.expect("digest");
+    decide(&h, 12, 8).await;
+    let s = h.e.suggest_rhythm().await.expect("judged").remove(0);
+    let seal = h.e.apply_suggestion(&s.id, None, true).await.expect("preview").hash;
+    h.e.apply_suggestion(&s.id, Some(&seal), false).await.expect("applied");
+    // The undo wrote the old value and the process stopped before it recorded: the row still says applied.
+    h.e.set_digest_at(Some("09:00".into())).await.expect("written back");
+    assert_eq!(h.e.store().get_suggestion(&s.id).await.expect("s").status, SuggestionStatus::Applied);
+    h.clock.advance(std::time::Duration::from_secs(120));
+    assert_eq!(h.e.settle_applying_suggestions_older_than(std::time::Duration::from_secs(60)).await, 1);
+    assert_eq!(h.e.store().get_suggestion(&s.id).await.expect("s").status, SuggestionStatus::Undone);
+    assert_eq!(h.e.settle_applying_suggestions_older_than(std::time::Duration::from_secs(60)).await, 0, "settled once");
+
+    // An applied one whose setting still holds what Hangar wrote is left alone.
+    let h = engine("");
+    h.e.set_digest_at(Some("09:00".into())).await.expect("digest");
+    decide(&h, 12, 8).await;
+    let s = h.e.suggest_rhythm().await.expect("judged").remove(0);
+    let seal = h.e.apply_suggestion(&s.id, None, true).await.expect("preview").hash;
+    h.e.apply_suggestion(&s.id, Some(&seal), false).await.expect("applied");
+    h.clock.advance(std::time::Duration::from_secs(120));
+    assert_eq!(h.e.settle_applying_suggestions_older_than(std::time::Duration::from_secs(60)).await, 0);
+    assert_eq!(h.e.store().get_suggestion(&s.id).await.expect("s").status, SuggestionStatus::Applied);
+}
+
+fn pending_digest(id: &str, to: &str, created: DateTime<Utc>) -> hangar_core::tune::Suggestion {
+    hangar_core::tune::Suggestion {
+        id: id.into(),
+        automation_id: "home:alerts".into(),
+        facet: "alerts.digest".into(),
+        from: "09:00".into(),
+        to: to.into(),
+        runs: 10,
+        evidence: vec![],
+        days: 12,
+        cost_usd: None,
+        status: SuggestionStatus::Pending,
+        reason: None,
+        created_at: created,
+        decided_at: None,
+    }
+}
+
+#[tokio::test]
+async fn stop_suggesting_works_on_a_home_with_no_settings_file_and_the_value_written_is_checked() {
+    let h = engine("");
+    h.e.set_digest_at(Some("09:00".into())).await.expect("digest");
+    for (i, to) in ["06:00", "07:00", "07:30"].iter().enumerate() {
+        assert!(
+            h.e.store()
+                .add_suggestion(pending_digest(&format!("s{i}"), to, h.clock.now() - Dur::days(10 - i as i64)))
+                .await
+                .expect("added")
+        );
+        h.e.dismiss_suggestion(&format!("s{i}")).await.expect("kept");
+        h.clock.advance(std::time::Duration::from_secs(3600));
+    }
+    std::fs::remove_file(h.home.path().join("hangar.yaml")).expect("no settings file");
+    let offer = h.e.skip_offers("home:alerts").await.expect("offers").remove(0).offer;
+    let dry = h.e.apply_skip(&offer.id, true, None).await.expect("preview");
+    assert_eq!(dry.file, "hangar.yaml");
+    h.e.apply_skip(&offer.id, false, Some(&dry.hash)).await.expect("stopped");
+    assert!(std::fs::read_to_string(h.home.path().join("hangar.yaml")).expect("written").contains("alerts.digest"));
+    assert!(h.e.skipped("home:alerts", "alerts.digest"));
+    h.e.undo_skip(&offer.id).await.expect("undone");
+    assert!(!h.e.skipped("home:alerts", "alerts.digest"));
+
+    // A value that is not a time of day, or a window that does not validate, is never written.
+    let window = |start: &str, days: &str| format!(r#"{{"days":{days},"start":"{start}","end":"07:00","critical_through":true}}"#);
+    for (n, (facet, to)) in
+        [("alerts.digest", "25:99".to_string()), ("alerts.digest", "8:00".into()), ("alerts.quiet.macos", window("late", "[1]"))]
+            .into_iter()
+            .enumerate()
+    {
+        let mut s = pending_digest(&format!("v{n}"), &to, h.clock.now());
+        s.facet = facet.into();
+        let refused = h.e.apply_rhythm(s, None, true).await;
+        assert!(matches!(refused, Err(EngineError::Invalid(_))), "{to}: {refused:?}");
+    }
+}
+
+#[tokio::test]
+async fn evidence_starts_when_the_log_was_turned_back_on_and_a_hand_edited_settings_file_is_not_written_over() {
+    // Rows written before the log was turned off and on again are not read.
+    let h = engine("");
+    h.e.set_digest_at(Some("09:00".into())).await.expect("digest");
+    decide(&h, 12, 8).await;
+    h.e.set_friction_log(false).await.expect("off");
+    assert!(h.e.suggest_rhythm().await.expect("judged").is_empty());
+    h.e.set_friction_log(true).await.expect("on");
+    assert!(h.e.suggest_rhythm().await.expect("judged").is_empty(), "the 12 days before it was off are not evidence");
+    assert_eq!(h.e.rhythm_status().await.expect("status").have.expect("have").decision_days, 0);
+    // Turned on, a decision made now is.
+    h.clock.advance(std::time::Duration::from_secs(60));
+    log(&h, Kind::DraftDecided, Some("inbox"), h.clock.now()).await;
+    assert_eq!(h.e.rhythm_status().await.expect("status").have.expect("have").decision_days, 1);
+
+    // A digest time written by hand that is not a time is no digest set; a window with days written by hand is theirs.
+    let h = engine("");
+    decide(&h, 12, 8).await;
+    std::fs::create_dir_all(h.home.path().join("state")).expect("state");
+    std::fs::write(
+        h.home.path().join("state/alerts.json"),
+        r#"{"digest_at":"99:99","macos_quiet":{"days":[1],"start":"late","end":"07:00"}}"#,
+    )
+    .expect("hand edited");
+    assert!(h.e.suggest_rhythm().await.expect("judged").is_empty(), "no digest to move");
+    work_days(&h, 25).await;
+    notify(&h, "macos", 25).await;
+    assert!(h.e.suggest_rhythm().await.expect("judged").is_empty(), "a quiet window written by hand, even a broken one, is not replaced");
+    assert!(!h.e.rhythm_status().await.expect("status").digest_set);
+}
+
+#[tokio::test]
+async fn a_misspelt_skip_word_for_the_home_shows_in_health_and_a_real_target_does_not() {
+    let h = engine("analyse: { skip: [alerts.dgest, alerts.quiet.pager, alerts.quiet.slack, alerts.quiet.macos, alerts.digest] }\n");
+    let report = h.e.health_all().await.remove(0);
+    let said: Vec<&str> = report.checks.iter().filter(|c| c.label == "analyse:").map(|c| c.detail.as_str()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().any(|d| d.contains("alerts.dgest")) && said.iter().any(|d| d.contains("alerts.quiet.pager")), "{said:?}");
+    assert!(report.checks.iter().filter(|c| c.label == "analyse:").all(|c| c.status == hangar_core::enums::CheckStatus::Warn));
+}
+
+#[tokio::test]
+async fn an_applied_row_says_whether_its_setting_still_holds_what_was_written() {
+    let h = engine("");
+    h.e.set_digest_at(Some("09:00".into())).await.expect("digest");
+    decide(&h, 12, 8).await;
+    let s = h.e.suggest_rhythm().await.expect("judged").remove(0);
+    let seal = h.e.apply_suggestion(&s.id, None, true).await.expect("preview").hash;
+    assert_eq!(h.e.suggestion(&s.id).await.expect("s").rhythm.expect("facts").holds, None, "only an applied one says");
+    h.e.apply_suggestion(&s.id, Some(&seal), false).await.expect("applied");
+    assert_eq!(h.e.suggestion(&s.id).await.expect("s").rhythm.expect("facts").holds, Some(true));
+    h.e.set_digest_at(Some("08:15".into())).await.expect("by hand");
+    assert_eq!(h.e.suggestion(&s.id).await.expect("s").rhythm.expect("facts").holds, Some(false), "nothing to undo any more");
 }

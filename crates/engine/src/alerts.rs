@@ -370,6 +370,7 @@ impl<S: crate::Scope> Engine<S> {
         };
         let now = self.now();
         let urgency = core::urgency(&a, now);
+        let critical = urgency == core::Urgency::Critical;
         let shown = !settings.macos_muted.contains(&a.kind);
         let mac_route = self.route_for(urgency, &settings.macos_when, &settings.macos_quiet, now);
         // A daily Mac (#31) shows a non-critical alert in its summary instead; quiet hours and low
@@ -446,7 +447,7 @@ impl<S: crate::Scope> Engine<S> {
             };
             let id = row.id.clone();
             if mac {
-                e.friction_notification("macos", a.kind.as_str(), a.link.as_deref(), mac_route != core::Route::Now);
+                e.friction_notification("macos", a.kind.as_str(), a.link.as_deref(), mac_route != core::Route::Now, critical);
             }
             // A waiting draft is offered in the chats set up to decide (#43), in
             // place of the plain alert there; that message is the notification, counted
@@ -458,7 +459,7 @@ impl<S: crate::Scope> Engine<S> {
             };
             for (channel, ch, route) in &routed {
                 if !offers(ch, *route) {
-                    e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), *route != core::Route::Now);
+                    e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), *route != core::Route::Now, critical);
                 }
             }
             // Recorded first, so a delivery left waiting can be resumed; a
@@ -477,7 +478,7 @@ impl<S: crate::Scope> Engine<S> {
                         continue;
                     }
                     // Not offered at all: the plain alert is the notification.
-                    e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), route != core::Route::Now);
+                    e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), route != core::Route::Now, critical);
                 }
                 e.deliver_route(&id, &a, channel, &ch.secret, route).await;
             }
@@ -509,7 +510,13 @@ impl<S: crate::Scope> Engine<S> {
         if self.inner.store.delivered_to(id, channel).await.unwrap_or(false) {
             return;
         }
-        self.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), route != core::Route::Now);
+        self.friction_notification(
+            channel.as_str(),
+            a.kind.as_str(),
+            a.link.as_deref(),
+            route != core::Route::Now,
+            core::urgency(a, self.now()) == core::Urgency::Critical,
+        );
         self.deliver_route(id, a, channel, &ch.secret, route).await;
     }
 

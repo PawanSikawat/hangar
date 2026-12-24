@@ -523,6 +523,22 @@ pub async fn app(reg: &Registry, free_gb: Option<f64>, desktop: &crate::notify::
     let mut checks = Vec::new();
     checks.push(disk_check(reg.settings.min_free_disk_gb, free_gb));
     checks.extend(desktop_check(desktop));
+    // What Hangar may suggest for the home (#76): a word it does not know is ignored, loudly. `alerts.quiet.<target>` is a member.
+    let target = |f: &str, m: &str| {
+        f == "alerts.quiet"
+            && (m == "macos"
+                || m.parse::<hangar_core::alerts::ChannelKind>().is_ok_and(|k| hangar_core::alerts::ChannelKind::targets().any(|t| t == k)))
+    };
+    for (i, w) in reg.settings.analyse.warnings(hangar_core::analyse::HOME_SKIPPABLE, target).into_iter().enumerate() {
+        checks.push(result(
+            format!("home-analyse:{i}"),
+            "settings",
+            "analyse:",
+            CheckStatus::Warn,
+            w,
+            Some("Fix the analyse: block in hangar.yaml".into()),
+        ));
+    }
     let passed: Vec<&str> = reg.settings.pass_env.iter().map(String::as_str).filter(|v| hangar_core::secrets::looks_secret(v)).collect();
     if !passed.is_empty() {
         checks.push(result(

@@ -199,9 +199,13 @@ pub fn judge_quiet(actions: &[DateTime<Utc>], notes: &[DateTime<Utc>], today: Na
     }
     let (s0, len) = longest_run(&quiet)?;
     let slots_per_hour = (60 / SLOT) as usize;
-    if !(QUIET_MIN_HOURS as usize * slots_per_hour..=QUIET_MAX_HOURS as usize * slots_per_hour).contains(&len) {
+    let (shortest, longest) = (QUIET_MIN_HOURS as usize * slots_per_hour, QUIET_MAX_HOURS as usize * slots_per_hour);
+    if len < shortest {
         return None;
     }
+    // A longer quiet run is not one window: the best part is the longest that is allowed, the one that ends where the
+    // owner usually starts to act, so it is over when they are back.
+    let (s0, len) = if len > longest { ((s0 + len - longest) % SLOTS, longest) } else { (s0, len) };
     let start = s0 as u32 * SLOT;
     let end = (start + len as u32 * SLOT) % (24 * 60);
     let crosses = end <= start;

@@ -284,6 +284,15 @@ impl<S: crate::Scope> Engine<S> {
         Ok(out)
     }
 
+    /// The text of the file a skip is written to. A home with no `hangar.yaml` has none yet, which is an empty one
+    /// (`edit_definition` writes it); any other file must exist.
+    fn read_for_skip(&self, path: &std::path::Path, rel: &str) -> Result<String> {
+        if rel == layout::SETTINGS_FILE && !path.exists() {
+            return Ok(String::new());
+        }
+        crate::definitions::read_lf(path, rel)
+    }
+
     /// The file and the `analyse` owner for an element.
     fn skip_target(&self, element: &str) -> Result<(std::path::PathBuf, String)> {
         let reg = self.registry();
@@ -320,7 +329,7 @@ impl Engine {
             return Err(EngineError::Conflict("the skip list changed since: nothing was written".into()));
         }
         let rel = self.layout().relative(&path);
-        let text = crate::definitions::read_lf(&path, &rel)?;
+        let text = self.read_for_skip(&path, &rel)?;
         let new = skip_edit::add_skip(&text, owner, &o.words).map_err(EngineError::Invalid)?;
         let change = SkipChange { file: rel.clone(), diff: line_diff(&text, &new), hash: sha(&text), words: o.words.clone() };
         if dry_run {

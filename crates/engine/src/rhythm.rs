@@ -30,7 +30,8 @@ use crate::tune::{SuggestionView, TunePreview};
 use crate::{Engine, EngineError, Result};
 
 /// The owner's own acts: what they decided or answered, and what they clicked or typed in the app. A page that is
-/// merely open posts none of them.
+/// merely open posts none of them. A hold released counts only when the owner released it (no element): Hangar's own
+/// safety check releasing a run says `verify`, at any hour.
 const ACTIVITY: &[Kind] = &[
     Kind::DraftDecided,
     Kind::HoldReleased,
@@ -48,6 +49,8 @@ const ACTIVITY: &[Kind] = &[
 
 /// A turned-down offer keeps a setting quiet this long, whatever it would be then (the same value never returns).
 const QUIET_DAYS: i64 = 60;
+/// A stale offer holds the facet back this long (a passing read error is not an offer to repeat at once).
+const STALE_HOLD_HOURS: i64 = 24;
 /// A pending offer is judged again after this long.
 const REJUDGE_HOURS: i64 = 24;
 
@@ -124,13 +127,15 @@ pub struct Facts {
     pub target_name: String,
     /// The evidence, in words, rebuilt from the counts the suggestion keeps.
     pub reason: String,
+    /// For an applied one: whether the setting still holds what Hangar wrote (otherwise there is nothing to undo).
+    pub holds: Option<bool>,
 }
 
 fn facts(s: &Suggestion) -> Option<Facts> {
     if s.facet == core::DIGEST_FACET {
         let at = chrono::NaiveTime::parse_from_str(&s.to, "%H:%M").ok()?;
         let pick = core::DigestPick { at, days: s.days as usize, fit: s.runs as usize };
-        return Some(Facts { kind: "digest", target: None, target_name: "Digest".into(), reason: core::digest_reason(&pick) });
+        return Some(Facts { kind: "digest", target: None, target_name: "Digest".into(), reason: core::digest_reason(&pick), holds: None });
     }
     let target = core::target_of(&s.facet)?;
     let quiet: Quiet = serde_json::from_str(&s.to).ok()?;
@@ -141,6 +146,7 @@ fn facts(s: &Suggestion) -> Option<Facts> {
         target: Some(target.into()),
         target_name: name.clone(),
         reason: core::quiet_reason(&pick, s.runs as usize, &name),
+        holds: None,
     })
 }
 
@@ -172,24 +178,41 @@ struct Evidence {
 }
 
 impl<S: crate::Scope> Engine<S> {
-    /// The owner's own times, from the friction log; nothing else.
+    /// When the friction log was last turned on from the app or the API, if it was turned off and on: what was written
+    /// before is not read (the owner's call: evidence starts from the moment the log was turned back on).
+    async fn log_on_since(&self) -> Option<DateTime<Utc>> {
+        let filter = hangar_store::AuditFilter { action_prefix: Some("settings.friction_log".into()), ..Default::default() };
+        let latest = self.inner.store.list_audit(filter).await.ok()?.into_iter().next()?;
+        (latest.detail.get("on").and_then(serde_json::Value::as_bool) == Some(true)).then_some(latest.at)
+    }
+
+    /// The owner's own times, from the friction log; nothing else. One read, of only the kinds judged and four columns.
     async fn rhythm_evidence(&self) -> Result<Evidence> {
-        let events = self.inner.store.friction_since(self.now() - Duration::days(core::WINDOW_DAYS + 2)).await?;
+        let mut since = self.now() - Duration::days(core::WINDOW_DAYS + 2);
+        if let Some(on) = self.log_on_since().await {
+            since = since.max(on);
+        }
+        let mut kinds = ACTIVITY.to_vec();
+        kinds.extend([Kind::NotificationSent, Kind::NotificationHeld]);
         let mut ev = Evidence { decisions: vec![], actions: vec![], notes: BTreeMap::new() };
-        for e in events {
+        for e in self.inner.store.friction_kinds_since(since, &kinds).await? {
             match e.kind {
                 Kind::NotificationSent | Kind::NotificationHeld => {
+                    // A critical alert is never held by quiet hours: it is nothing for a window to hold.
+                    if e.flag == Some(true) {
+                        continue;
+                    }
                     if let Some(target) = e.element.as_ref().and_then(|t| t.as_str().split('.').next()) {
                         ev.notes.entry(target.to_string()).or_default().push(e.at);
                     }
                 }
-                k if ACTIVITY.contains(&k) => {
+                Kind::HoldReleased if e.element.is_some() => {}
+                k => {
                     ev.actions.push(e.at);
                     if k == Kind::DraftDecided {
                         ev.decisions.push(e.at);
                     }
                 }
-                _ => {}
             }
         }
         Ok(ev)
@@ -214,6 +237,8 @@ impl<S: crate::Scope> Engine<S> {
             SuggestionStatus::Dismissed | SuggestionStatus::Undone => {
                 same(facet, &s.to, to) || s.decided_at.is_none_or(|d| now - d < Duration::days(QUIET_DAYS))
             }
+            // A pending offer that went stale on a passing read error is not offered again at once.
+            SuggestionStatus::Stale => s.decided_at.is_none_or(|d| now - d < Duration::hours(STALE_HOLD_HOURS)),
             _ => false,
         })
     }
@@ -221,6 +246,15 @@ impl<S: crate::Scope> Engine<S> {
     /// Suggest the digest's time and each target's quiet hours where the owner's own times show them.
     pub async fn suggest_rhythm(&self) -> Result<Vec<Suggestion>> {
         // Without the log there is no evidence.
+        if !self.friction_on() {
+            return Ok(vec![]);
+        }
+        let ev = self.rhythm_evidence().await?;
+        self.suggest_with(&ev).await
+    }
+
+    /// [`Engine::suggest_rhythm`] on evidence already read (one read serves the offers and the page's status).
+    async fn suggest_with(&self, ev: &Evidence) -> Result<Vec<Suggestion>> {
         if !self.friction_on() {
             return Ok(vec![]);
         }
@@ -234,14 +268,14 @@ impl<S: crate::Scope> Engine<S> {
             .filter(|t| {
                 !skip(&format!("{}.{t}", core::QUIET_FACET))
                     && current(&settings, &format!("{}.{t}", core::QUIET_FACET))
-                        .is_some_and(|q| !serde_json::from_str::<Quiet>(&q).is_ok_and(|q| q.is_on()))
+                        // Nothing there at all: a window the owner wrote by hand, even a broken one, is theirs.
+                        .is_some_and(|q| serde_json::from_str::<Quiet>(&q).is_ok_and(|q| q.days.is_empty()))
             })
             .collect();
         if digest_wanted.is_none() && targets.is_empty() {
             return Ok(vec![]);
         }
         let past = self.inner.store.suggestions(Some(HOME), &[]).await?;
-        let ev = self.rhythm_evidence().await?;
         let now = self.now();
         let today = local(now).date();
         let mut made = Vec::new();
@@ -328,14 +362,46 @@ impl<S: crate::Scope> Engine<S> {
         Ok(Some(s))
     }
 
+    /// At startup: an applied suggestion whose setting holds the old value again (an Undo that stopped between the write
+    /// and the record, or the owner putting it back by hand) is recorded as undone. Returns how many.
+    pub(crate) async fn settle_rhythm_undone(&self, cutoff: DateTime<Utc>) -> usize {
+        let Ok(applied) = self.inner.store.suggestions(Some(HOME), &[SuggestionStatus::Applied]).await else { return 0 };
+        let Ok(settings) = self.alert_settings() else { return 0 };
+        let mut n = 0;
+        for s in applied.into_iter().filter(|s| s.decided_at.is_none_or(|d| d <= cutoff)) {
+            let Some(now) = current(&settings, &s.facet) else { continue };
+            if same(&s.facet, &now, &s.from) && !same(&s.facet, &now, &s.to) {
+                let note = Some("The old value is back (an Undo that was cut short, or put back by hand).".to_string());
+                if self
+                    .inner
+                    .store
+                    .transition_suggestion(&s.id, SuggestionStatus::Applied, SuggestionStatus::Undone, note)
+                    .await
+                    .unwrap_or(false)
+                {
+                    self.audit(
+                        "hangar",
+                        "definition.untuned",
+                        format!("suggestion:{}", s.id),
+                        json!({ "automation": HOME, "facet": s.facet, "file": core::FILE, "from": s.to, "to": s.from, "after_stop": true }),
+                    )
+                    .await;
+                    self.inner.bus.publish("suggestion", Some(&s.id));
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// The page's view of this: on or off, skipped, and how much evidence there is.
     pub async fn rhythm_status(&self) -> Result<Status> {
         // Read like the Learning card's skip offers: looking at the page is when an offer the times now show is made.
-        let _ = self.suggest_rhythm().await;
         let log_on = self.friction_on();
         let skipped = [core::DIGEST_FACET, core::QUIET_FACET].into_iter().filter(|f| self.skipped(HOME, f)).collect();
         let have = if log_on {
             let ev = self.rhythm_evidence().await?;
+            let _ = self.suggest_with(&ev).await;
             Some(core::have(&ev.decisions, &ev.actions, local(self.now()).date(), &local))
         } else {
             None
@@ -353,7 +419,10 @@ impl<S: crate::Scope> Engine<S> {
 
     /// The card of a pending suggestion of this kind.
     pub(crate) fn rhythm_card(&self, s: Suggestion) -> SuggestionView {
-        let facts = facts(&s);
+        let mut facts = facts(&s);
+        if let (Some(f), SuggestionStatus::Applied) = (facts.as_mut(), s.status) {
+            f.holds = Some(self.alert_settings().ok().and_then(|now| current(&now, &s.facet)).is_some_and(|c| same(&s.facet, &c, &s.to)));
+        }
         let name = match &facts {
             Some(f) if f.kind == "quiet" => format!("Quiet hours for {}", f.target_name),
             _ => "Digest time".into(),
@@ -458,6 +527,15 @@ impl Engine {
 
     /// Change the setting as suggested (see [`Engine::apply_suggestion`]): `dry_run` only shows it.
     pub(crate) async fn apply_rhythm(&self, s: Suggestion, hash: Option<&str>, dry_run: bool) -> Result<TunePreview> {
+        // What is written is checked as it is read back: a time of day, or a window that validates.
+        let valid = if s.facet == core::DIGEST_FACET {
+            s.to.len() == 5 && chrono::NaiveTime::parse_from_str(&s.to, "%H:%M").is_ok()
+        } else {
+            serde_json::from_str::<Quiet>(&s.to).is_ok_and(|q| q.validate().is_ok())
+        };
+        if !valid {
+            return Err(EngineError::Invalid("Hangar writes only a time of day like 08:00, or a quiet window that validates".into()));
+        }
         let settings = self.alert_settings()?;
         let held = current(&settings, &s.facet)
             .ok_or_else(|| EngineError::Conflict("that setting is no longer there, so nothing was changed".into()))?;

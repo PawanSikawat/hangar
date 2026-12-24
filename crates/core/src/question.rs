@@ -522,7 +522,11 @@ fn suggestion(setting: Setting, name: &str, basis: usize, days: u32, from: &str,
             format!("on {basis} of {} you first decided something within two hours of {to}", plural(days as usize, "day", "days")),
         ),
         Setting::Quiet => (
-            choice("change", "Change", format!("{name}: {to}. A critical alert still comes through at once. Undo puts it back to {from}.")),
+            choice(
+                "change",
+                "Change",
+                format!("{name}: {to}. A critical alert still comes through at once. Undo puts quiet hours back to {from}."),
+            ),
             format!(
                 "you did nothing in Hangar then on {}, and {} arrived in it",
                 plural(days as usize, "night", "nights"),

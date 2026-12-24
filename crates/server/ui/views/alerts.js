@@ -6,7 +6,7 @@
 import { api, post, put, del } from "../api.js";
 import { html, v, head, card, tbl, tabs, empty, skelDetail, lnk, btn, pill, alert, field, input, check, toggle, select, checkPill, diff } from "../components.js";
 import { settingQuestion, bindSettings, undoSetting } from "../suggest.js";
-import { rhythmStatus, rhythmTitle, rhythmLines } from "../rhythm.js";
+import { rhythmStatus, rhythmTitle, rhythmLines, rhythmDone, covered, canUndo, NOTHING_TO_UNDO } from "../rhythm.js";
 import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
 import { showHistory } from "../history.js";
 import { layout, load, hashFor, ago, dialog, toast } from "../page.js";
@@ -279,18 +279,28 @@ async function editMutes(view, refresh) {
 }
 
 /** #76: the digest time and quiet hours, suggested from when you decide; what is offered, applied, and why nothing is. */
-function rhythmCard(r, mine, offers) {
+const NOTE = html`Only your own times count, from the friction log on this machine: your draft decisions and what you click or type in the app, never anything a run, an event or an automation writes. A suggestion is written only when you click Change, after showing the exact line, and Undo puts back exactly what was there. <b>It never delays a critical alert:</b> a critical alert goes at once whatever the digest time, and a quiet window Hangar writes lets critical alerts through. Times are your local time, read like a schedule.`;
+const nextDigest = (x) => {
+  const [h, m] = x.to.split(":").map(Number);
+  const now = new Date();
+  return `${now.getHours() * 60 + now.getMinutes() < h * 60 + m ? "today" : "tomorrow"} at ${x.to}`;
+};
+function rhythmCard(r, mine, offers, problem) {
+  const aside = html`<span class="muted">suggested, never applied without you</span>`;
+  if (problem) return card({ icon: "sparkle", title: "From your own times", aside, id: "rhythm-card", body: html`<div class="pad">${alert("Could not read what Hangar suggests from your own times.", `${problem}. Nothing is suggested or changed; open this page again to retry.`, "bad")}</div>`, note: NOTE });
   const pending = mine.filter((x) => x.status === "pending");
   const applied = mine.filter((x) => x.status === "applied").slice(0, 3);
-  const status = rhythmStatus(r, { offered: pending.length + applied.length });
+  const notes = rhythmStatus(r, { covered: covered(mine) });
   const rows = [
-    ...pending.map((x) => [pill("suggested", "info"), html`${lnk(rhythmTitle(x), `#/inbox/${x.id}`)}<div class="sub2">${x.rhythm?.reason || ""} · ${ago(x.created_at, " ago")}</div>${diff(rhythmLines(x))}${settingQuestion(x)}`, ""]),
-    ...applied.map((x) => [pill("applied", "ok"), html`${rhythmTitle(x)}<div class="sub2">was ${x.from_words} · applied ${ago(x.decided_at || x.created_at, " ago")}</div>`, btn("Undo", { cls: "sm", icon: "refresh", data: { undo: x.id } })]),
+    ...pending.map((x) => [pill("suggested", "info"), html`${lnk(rhythmTitle(x), `#/inbox/${x.id}`)}<div class="sub2">${x.rhythm?.reason || ""} · ${ago(x.created_at, " ago")}</div>${diff(rhythmLines(x))}${x.rhythm?.kind === "quiet" ? html`<div class="sub2">${pill("note", "info")} Critical alerts still come through at once.</div>` : ""}${settingQuestion(x)}`, ""]),
+    ...applied.map((x) => [pill("applied", "ok"), html`${rhythmDone(x)}<div class="sub2">was ${x.from_words} · applied ${ago(x.decided_at || x.created_at, " ago")}${x.rhythm?.kind === "digest" && canUndo(x) ? ` · next digest ${nextDigest(x)}` : ""}</div>`,
+      canUndo(x) ? btn("Undo", { cls: "sm", icon: "refresh", data: { undo: x.id } }) : html`<span class="muted">${NOTHING_TO_UNDO}</span>`]),
   ];
-  return card({ icon: "sparkle", title: "From your own times", aside: html`<span class="muted">suggested, never applied without you</span>`, id: "rhythm-card",
-    body: html`${offersBlock(offers)}${status ? html`<div class="pad">${alert(status[1], status[2], status[0])}</div>` : ""}${rows.length ? tbl(["Status", "Setting", ""], rows) : ""}`,
-    note: html`Only your own times count, from the friction log on this machine: your draft decisions and what you click or type in the app, never anything a run, an event or an automation writes. A suggestion is written only when you click Change, after showing the exact line, and Undo puts back exactly what was there. <b>It never delays a critical alert:</b> a critical alert goes at once whatever the digest time, and a quiet window Hangar writes lets critical alerts through. Times are your local time, read like a schedule.` });
+  return card({ icon: "sparkle", title: "From your own times", aside, id: "rhythm-card",
+    body: html`${offersBlock(offers)}${notes.map((n) => (n[0] === "ok" ? html`<div class="pad"><div class="empty-line">${n[1]} ${n[2]}</div></div>` : html`<div class="pad">${alert(n[1], n[2], n[0])}${r.log_on ? "" : html`<div class="sub2">${lnk("Turn the friction log on in Settings", "#/settings/friction")}</div>`}</div>`))}${rows.length ? tbl(["Status", "Setting", ""], rows) : ""}`, note: NOTE });
 }
+
+let historyOpen = false;
 
 export async function renderAlerts(host, params) {
   const { detail } = layout(host, "canvas");
@@ -308,7 +318,7 @@ export async function renderAlerts(host, params) {
       ${view.problem ? alert("Alert settings cannot be read.", `${view.problem}. Channels get nothing until state/alerts.json is fixed or removed; Hangar does not write over it.`, "bad") : ""}
       ${urgencyCard(view)}
       ${quietCard(view)}
-      ${rhythm ? rhythmCard(rhythm, mine, offers) : ""}
+      ${rhythmCard(rhythm, mine, offers, problem)}
       <div id="alerts-history"></div>
       <div class="grid two">${macCard(view)}${view.channels.map(channelCard)}</div>
       ${tabs(FILTERS.map(([l, k]) => [l, null, k]), kind, "", { hrefFor: (k) => hashFor("#/alerts", { kind: k }) })}
@@ -316,11 +326,21 @@ export async function renderAlerts(host, params) {
         ago(a.at, " ago"), html`<span class="mono">${a.kind}</span>`, a.automation ? lnk(a.automation, `#/automations/${a.automation}`) : html`<span class="muted">—</span>`,
         a.link ? lnk(a.text, `#/${a.link}`) : a.text, a.sent_to.map((x) => sentWord(x, W)).join(", ") || html`<span class="muted">nowhere</span>`,
       ])), note: `The links in an alert open this app, so they work on ${W.lower} only.` }) : empty("No alerts yet.", "When Hangar has something to tell you, it is kept here, and sent to the channels you set up.", { icon: "bell" })}`);
-    if (rhythm) {
-      bindSettings(detail, (id) => mine.find((x) => x.id === id), draw);
+    if (rhythm && !problem) {
+      // A decision made here is what the History shows next, so it opens.
+      const decided = () => { historyOpen = true; draw(); };
+      bindSettings(detail, (id) => mine.find((x) => x.id === id), decided);
       wireOffers(detail, offers, draw);
-      detail.querySelectorAll("[data-undo]").forEach((b) => (b.onclick = async () => { if (await undoSetting(mine.find((x) => x.id === b.dataset.undo))) draw(); }));
-      showHistory(detail.querySelector("#alerts-history"), "/alerts/history", { aside: "changes Hangar's suggestions made to the alert settings" });
+      detail.querySelectorAll("[data-undo]").forEach((b) => (b.onclick = async () => {
+        if (b.disabled) return;
+        b.disabled = true;
+        if (await undoSetting(mine.find((x) => x.id === b.dataset.undo))) decided(); else b.disabled = false;
+      }));
+    }
+    if (rhythm) {
+      const slot = detail.querySelector("#alerts-history");
+      await showHistory(slot, "/alerts/history", { aside: "changes Hangar's suggestions made to the alert settings", open: historyOpen });
+      slot.querySelector("details")?.addEventListener("toggle", (e) => { historyOpen = e.target.open; });
     }
     detail.querySelectorAll("[data-setup]").forEach((b) => (b.onclick = () => setUp(b.dataset.setup, view, draw)));
     detail.querySelectorAll("[data-chat]").forEach((b) => (b.onclick = () => approveFromChat(b.dataset.chat, view, draw)));

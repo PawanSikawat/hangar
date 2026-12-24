@@ -986,7 +986,7 @@ impl<S: crate::Scope> Engine<S> {
                 .await;
             }
         }
-        applying.len()
+        applying.len() + self.settle_rhythm_undone(cutoff).await
     }
 }
 
