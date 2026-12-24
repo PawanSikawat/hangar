@@ -4349,14 +4349,21 @@ impl hangar_engine::alerts::AlertSender for GateSender {
     }
 }
 
-/// A harness whose alert sender holds its first send.
+/// A harness whose alert sender holds its first send (a Slack webhook for approvals).
 async fn harness_gated() -> (H, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    harness_gated_with(|_| {}, false).await
+}
+
+/// [`harness_gated`], with `extra` written into the home and, when `telegram`, a chat that decides (its plain alerts go through the
+/// gated sender too).
+async fn harness_gated_with(extra: impl FnOnce(&Path), telegram: bool) -> (H, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
     let fake = Fake::start().await;
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
     write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
     write(r, "actions.yaml", "reply:\n  name: Reply\n  type: manual\n");
     write(r, "automations/vote/automation.yaml", "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n");
+    extra(r);
     let exec = ScriptedExecutor::new();
     let recording = RecordingSender::answering(200);
     let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
@@ -4372,10 +4379,15 @@ async fn harness_gated() -> (H, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notif
         .clock(clock.clone())
         .build()
         .expect("engine");
-    e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK_WEBHOOK.into() }), vec![Kind::Approval])
-        .await
-        .expect("channel");
-    (H { home, e, exec, fake, sender: recording, notifier, clock }, arrived, release)
+    let h = H { home, e, exec, fake, sender: recording, notifier, clock };
+    if telegram {
+        telegram_on(&h).await;
+    } else {
+        h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK_WEBHOOK.into() }), vec![Kind::Approval])
+            .await
+            .expect("channel");
+    }
+    (h, arrived, release)
 }
 
 /// E1: a resume at start never takes a plain send this engine is making now (its claim is its own, not a dead one's): the
@@ -4633,4 +4645,51 @@ async fn a_refused_snooze_reply_beside_a_live_message_does_not_promise_a_new_one
     assert!(said.contains("Not snoozed") && !said.contains("fresh message follows"), "{said}");
     assert!(said.contains("still live in another message"), "{said}");
     assert_eq!(h.fake.calls("sendMessage").iter().filter(|c| c.body.get("reply_markup").is_some()).count(), 1, "no new offer");
+}
+
+/// The delivery check finishes while the alert's plain message is still being sent (the draft was being checked when the alert was
+/// raised, so no offer was tried): the check finds the row claimed and leaves it, and the plain message, once sent, is upgraded to
+/// the offer. Whichever of the two finishes last, the draft is offered once.
+#[tokio::test]
+async fn a_check_that_finishes_while_the_plain_message_is_being_sent_still_gets_its_offer() {
+    let (h, arrived, release) = harness_gated_with(
+        |r| {
+            write(r, "connectors.yaml", "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search, mcp__g__get]\n    write: [mcp__g__reply]\n");
+            write(
+                r,
+                "actions.yaml",
+                "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  verify: mcp__g__get\n  undo_secs: 60\n",
+            );
+        },
+        true,
+    )
+    .await;
+    let message = json!({ "id": "m1", "threadId": "t1", "subject": "[VOTE] 1.0", "sender": "RM <rm@example.org>", "toRecipients": ["dev@example.org"], "viewUrl": "https://mail.example.org/m1" }).to_string();
+    h.exec.push_transcript(vec![]);
+    h.exec.push_transcript(called("mcp__g__get", &message));
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "subject": "Re: [VOTE] 1.0", "body": "+1", "delivery": { "message_id": "m1", "to": ["dev@example.org"] } }] }));
+    let run = h.e.start_run("vote", StartRun::manual(json!({ "rc": "1" }).as_object().cloned().unwrap_or_default())).await.expect("starts");
+    // The plain alert is in flight (and held there); the check then finishes, finds the row claimed, and leaves it.
+    arrived.notified().await;
+    let mut d = None;
+    for _ in 0..3000 {
+        if let Some(found) =
+            h.e.store().list_drafts(DraftFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("drafts").pop()
+            && found.delivery.as_ref().is_some_and(|x| x.resolved.is_some())
+        {
+            d = Some(found);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let d = d.expect("the check finished while the plain message was held");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(h.fake.calls("sendMessage").is_empty(), "nothing is offered while the plain message is being sent");
+    release.notify_one();
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 1, "offered once");
+    assert_eq!(h.sender.requests().len(), 1, "after the one plain message");
+    let alert = approval_alert_id(&h, &d.id).await;
+    assert_eq!(row_state(&h, &alert).await, "offered");
 }

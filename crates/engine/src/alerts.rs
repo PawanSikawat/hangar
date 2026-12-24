@@ -480,6 +480,10 @@ impl<S: crate::Scope> Engine<S> {
                     // Not offered at all: the plain alert is the notification, if this call takes the row for it.
                     if e.deliver_route(&id, &a, channel, &ch.secret, route, true).await {
                         e.friction_notification(channel.as_str(), a.kind.as_str(), a.link.as_deref(), route != core::Route::Now, critical);
+                        // The delivery check may have finished while this message was being sent: it found the row claimed and left it
+                        // (it never waits on a claim). Now that the row is settled the upgrade is asked again, once: it offers if the
+                        // draft is checked by now, and does nothing if it is not (the check then finds the settled row itself).
+                        let _ = e.offer_remote(d, channel, now, crate::remote::Offering::Check).await;
                     }
                     continue;
                 }
