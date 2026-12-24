@@ -1,5 +1,5 @@
 import { questionBlock } from "../question.js";
-import { view, layout, top, html, head, card, btn, tbl, lnk, checkRing, checkPill, stats, skelDetail, toasts, dialog, dialogActions, diff, alert } from "../mock.js";
+import { view, layout, top, html, head, card, btn, tbl, lnk, checkRing, checkPill, stats, skelDetail, toasts, dialog, dialogActions, diff, alert, pill } from "../mock.js";
 
 // #46: a definition problem asks Fix… or Open Health; Hangar's own fix is recommended, a fix it would have to ask a tool for is not.
 const PQ = (rec) => ({ kind: "problem", recommended: rec ? "fix" : null, reason: rec ? "Hangar has a fix: quote the value on line 9" : null,
@@ -79,6 +79,92 @@ function fixDialog(kind) {
   }
 }
 
+
+/* #69 reads: granted. What a run may read, what recent runs read outside their grants, the offer to grant it, the switch.
+   Aligned with crates/server/ui/reads.js: the diff shows only the changed lines (what the server's line diff gives), a refused
+   offer is a toast, the tables are what the real card draws. */
+const RD = {
+  "pr-review": { runs: 12, outside: [["~/src/lumen/CONTRIBUTING.md", 11, false], ["~/notes/review-style.md", 9, false]], denied: [] },
+  "issue-triage": { runs: 20, outside: [["~/work/shared-templates", 18, true]], denied: ["~/.ssh/config"] },
+  "pr-digest": { runs: 9, outside: [], denied: [] },
+};
+const TOOLS = [["Claude Code", "pr-review, issue-triage", true, ""], ["Codex", "pr-digest", true, ""], ["Antigravity", "", false, "this version has not passed Verify safety on this machine yet"]];
+const CAVEAT = "Hangar sees the files and folders a run's calls named. It cannot see what a program reads by itself (git reading ~/.gitconfig, a script reading its config), a path built while it runs, or anything a run never tried. A clean list does not prove a switch is safe.";
+function readsCard({ mode = "open", none = false, noRuns = false, error = false, empty = false, more = false, onlyDenied = false, unreadable = false } = {}) {
+  if (error) {
+    return card({ icon: "shield", title: "What a run may read", body: html`<div class="pad">${alert("What recent runs read could not be worked out.", "storage: database is locked", "bad", btn("Try again", { cls: "sm", icon: "refresh" }))}</div>` });
+  }
+  const granted = mode === "granted";
+  let data = empty ? {} : noRuns ? { ...RD, "new-digest": { runs: 0, outside: [], denied: [] } } : unreadable ? { ...RD, "gone-digest": { runs: 0, gone: 3, outside: [], denied: [] } } : RD;
+  if (onlyDenied) data = { ...data, "docs-sync": { runs: 6, outside: [], denied: ["~/.aws/credentials"] } };
+  if (more) data = { ...data, "issue-triage": { ...data["issue-triage"], more: 3 } };
+  const rows = Object.entries(data).map(([id, r]) => {
+    const out = none ? [] : r.outside;
+    const gone = r.gone ? ` · ${r.gone} runs could not be read` : "";
+    return [html`<b>${id}</b><div class="sub2">${r.runs ? `${r.runs} recent runs looked at` : "no runs to look at"}${gone}</div>`,
+      !r.runs ? html`<span class="muted">${r.gone ? "No run could be read" : "No runs yet"}: nothing is known about what it reads.</span>`
+        : out.length || (r.denied.length && !none) ? html`<div class="rd-list">${r.more ? "" : ""}${out.map(([path, n, folder]) => html`<div><span class="mono">${path}</span> <span class="muted">${folder ? "folder" : "file"} · ${n} of ${r.runs} runs</span></div>`)}${r.more ? html`<div class="muted">and ${r.more} more, offered once these are granted</div>` : ""}${r.denied.length && !none ? html`<div class="muted">Also tried ${r.denied.map((d) => html`<span class="mono">${d}</span> `)}: refused whatever is granted (secrets, Hangar's state).</div>` : ""}</div>` : html`<span class="muted">nothing outside its grants</span>`,
+      out.length ? btn("Add these read grants…", { cls: "sm", icon: "plus" }) : ""];
+  });
+  return card({ icon: "shield", title: "What a run may read", right: html`${pill(granted ? "granted" : "open")}${btn(granted ? "Switch back to open…" : "Switch to granted…", { cls: "sm" })}`,
+    body: html`<div class="pad">${granted
+      ? html`<b>Granted:</b> a run reads only its workspace, its grants, the knowledge it links, its automation folder and what its tool needs. The autopilot print covers what a run is given; the contents of writable grants, the programs and the AI tool's own process are left out on purpose.`
+      : html`<b>Open:</b> a run reads anything Hangar does not deny, so a file no grant names can change what it does without changing the autopilot print. <b>Granted</b> closes that.`}</div>
+      ${rows.length ? tbl(["Automation", granted ? "Read recently, now refused" : "Read recently, outside its grants", ""], rows) : ""}
+      <div class="pad"><b>AI tools</b> ${tbl(["Tool", "Used by", "Can run on granted"], TOOLS.map(([n, u, ok, why]) => [n, u || html`<span class="muted">none</span>`, ok ? pill("verified") : html`<span class="warn">not yet</span> <span class="muted">${why}</span>`]))}</div>`,
+    note: CAVEAT });
+}
+function readsPage(opts) {
+  top(["Govern", "Health"]);
+  const { detail } = layout("canvas");
+  detail(html`${head("Health", ["Checks come from each automation's definition: its executor, tools, paths, connectors, knowledge and extra checks. A failing check blocks runs."])}
+    ${readsCard(opts)}
+    ${card({ icon: "server", title: "Hangar", right: checkPill("pass"), body: checks(APP) })}`);
+}
+function readsDialog(kind) {
+  const ran = (n, m) => html`<div><span class="mono">${n[0]}</span> <span class="muted">· it read this in ${n[1]} of its last ${m} runs</span></div>`;
+  if (kind === "offer") {
+    dialog("Add these read grants to issue-triage?", html`<div class="stack"><span>This changes <span class="mono">automations/issue-triage/automation.yaml</span>. Each line lets its runs read that path, read-only:</span>
+      ${diff([["+", "    ~/work/shared-templates: read"]])}
+      <div class="stack">${ran(RD["issue-triage"].outside[0], 20)}</div><span class="muted">Undo is offered right after.</span></div>`, dialogActions("Add 1 read grant", { icon: "plus" }), { icon: "shield", wide: true });
+  } else if (kind === "offer-two") {
+    dialog("Add these read grants to pr-review?", html`<div class="stack"><span>This changes <span class="mono">automations/pr-review/automation.yaml</span>. Each line lets its runs read that path, read-only:</span>
+      ${diff([["+", "    ~/src/lumen/CONTRIBUTING.md: read"], ["+", "    ~/notes/review-style.md: read"]])}
+      <div class="stack">${RD["pr-review"].outside.map((o) => ran(o, 12))}</div><span class="muted">Undo is offered right after.</span></div>`, dialogActions("Add 2 read grants", { icon: "plus" }), { icon: "shield", wide: true });
+  } else if (kind === "switch") {
+    dialog("Switch this home to reads: granted?", html`<div class="stack"><span>This changes <span class="mono">hangar.yaml</span>:</span>
+      ${diff([["+", "reads: granted"]])}
+      ${alert("2 automations would lose access to what they read recently:", html`<div><b>pr-review</b>: ~/src/lumen/CONTRIBUTING.md, ~/notes/review-style.md</div><div><b>issue-triage</b>: ~/work/shared-templates</div>`, "warn")}
+      <span class="muted">Grant them first (Add these read grants), or accept that their next runs are refused these files. Reads Hangar cannot see (what a program opens itself) are not in this list.</span></div>`, dialogActions("Switch to granted", { icon: "shield" }), { icon: "shield", wide: true });
+  } else if (kind === "switch-blocked") {
+    dialog("Switch this home to reads: granted?", html`<div class="stack"><span>This changes <span class="mono">hangar.yaml</span>:</span>
+      ${diff([["+", "reads: granted"]])}
+      ${alert("Antigravity cannot run on granted yet:", html`<div>Antigravity: this version has not passed Verify safety on this machine yet</div><div>Its automations are blocked until it has passed (AI tools, Verify safety); nothing runs with less confinement.</div>`, "warn")}
+      <span class="muted">No automation with runs loses a read Hangar can see. Reads Hangar cannot see (what a program opens itself) are not in this check.</span></div>`, dialogActions("Switch to granted", { icon: "shield" }), { icon: "shield", wide: true });
+  } else if (kind === "switch-clean") {
+    dialog("Switch this home to reads: granted?", html`<div class="stack"><span>This changes <span class="mono">hangar.yaml</span>:</span>
+      ${diff([["+", "reads: granted"]])}
+      <div class="sub2 ok">No recent run read anything outside its grants, and every AI tool in use passed Verify safety's reads line.</div>
+      <span class="muted">Reads Hangar cannot see (what a program opens itself) are not in this check.</span></div>`, dialogActions("Switch to granted", { icon: "shield" }), { icon: "shield", wide: true });
+  } else if (kind === "switch-norun") {
+    dialog("Switch this home to reads: granted?", html`<div class="stack"><span>This changes <span class="mono">hangar.yaml</span>:</span>
+      ${diff([["+", "reads: granted"]])}
+      ${alert("new-digest has not run yet:", "nothing is known about what they read, so this cannot say what they would lose.", "warn")}
+      <span class="muted">No automation with runs loses a read Hangar can see. Reads Hangar cannot see (what a program opens itself) are not in this check.</span></div>`, dialogActions("Switch to granted", { icon: "shield" }), { icon: "shield", wide: true });
+  } else if (kind === "switch-everything") {
+    dialog("Switch this home to reads: granted?", html`<div class="stack"><span>This changes <span class="mono">hangar.yaml</span>:</span>
+      ${diff([["+", "reads: granted"]])}
+      ${alert("1 automation would lose access to what they read recently:", html`<div><b>issue-triage</b>: ~/work/shared-templates</div>`, "warn")}
+      ${alert("Antigravity cannot run on granted yet:", html`<div>Antigravity: this version has not passed Verify safety on this machine yet</div><div>Its automations are blocked until it has passed (AI tools, Verify safety); nothing runs with less confinement.</div>`, "warn")}
+      ${alert("new-digest has not run yet:", "nothing is known about what they read, so this cannot say what they would lose.", "warn")}
+      <span class="muted">Grant them first (Add these read grants), or accept that their next runs are refused these files. Reads Hangar cannot see (what a program opens itself) are not in this list.</span></div>`, dialogActions("Switch to granted", { icon: "shield" }), { icon: "shield", wide: true });
+  } else if (kind === "switch-back") {
+    dialog("Switch this home back to reads: open?", html`<div class="stack"><span>This changes <span class="mono">hangar.yaml</span>:</span>
+      ${diff([["-", "reads: granted"]])}
+      <span class="muted">Runs read anything not denied again, as before.</span></div>`, dialogActions("Switch to open", { icon: "shield" }), { icon: "shield", wide: true });
+  }
+}
+
 view("health", {
   label: "Health", icon: "pulse", shape: "canvas", summary: "Can each automation run right now? Every failing check comes with its fix.",
   states: {
@@ -93,6 +179,27 @@ view("health", {
     "fix-refused": { label: "Fix…: the tool's answer changed too much", sel: true, covers: ["refused answers", "nothing written"], render: () => { page({ problems: true }); fixDialog("refused"); } },
     "fix-changed": { label: "Fix…: the file changed since the preview", sel: true, covers: ["hash check"], render: () => { page({ problems: true }); fixDialog("changed"); } },
     fixed: { label: "Fixed: the file loads, audited", sel: true, render: () => { page({ allGood: true }); toasts([[html`Fixed · automations/release-notes/automation.yaml loads again`, "ok"]]); } },
+    "reads": { label: "#69 What a run may read: open, with the offers", sel: true, covers: ["GET /health/reads", "per-automation reads outside grants", "per-tool standing"], render: () => readsPage({}) },
+    "reads-none": { label: "#69 Open, nothing read outside grants", render: () => readsPage({ none: true }) },
+    "reads-norun": { label: "#69 An automation with no runs yet: nothing known", render: () => readsPage({ noRuns: true }) },
+    "reads-more": { label: "#69 More than twelve paths: the rest wait", render: () => readsPage({ more: true }) },
+    "reads-only-denied": { label: "#69 Nothing to grant, but a refused path was tried", covers: ["stays_denied"], render: () => readsPage({ onlyDenied: true }) },
+    "reads-unreadable": { label: "#69 Runs whose transcript could not be read", covers: ["unreadable"], render: () => readsPage({ unreadable: true }) },
+    "reads-granted-norun": { label: "#69 Granted: an automation with no runs", render: () => readsPage({ mode: "granted", noRuns: true }) },
+    "reads-switch-everything": { label: "#69 Switch to granted: who loses what, a blocked tool and an automation with no runs", sel: true, render: () => { readsPage({ noRuns: true }); readsDialog("switch-everything"); } },
+    "reads-empty": { label: "#69 No AI-tool automation: no rows", render: () => readsPage({ empty: true }) },
+    "reads-error": { label: "#69 The report could not be made: said, with Try again", sel: true, covers: ["GET /health/reads fails"], render: () => readsPage({ error: true }) },
+    "reads-granted": { label: "#69 Granted: what is refused now", covers: ["reads: granted"], render: () => readsPage({ mode: "granted" }) },
+    "reads-offer": { label: "#69 Add these read grants: the exact line", sel: true, covers: ["POST /automations/{id}/read-grants dry run"], render: () => { readsPage({}); readsDialog("offer"); } },
+    "reads-offer-two": { label: "#69 Add these read grants: two files", sel: true, render: () => { readsPage({}); readsDialog("offer-two"); } },
+    "reads-offer-done": { label: "#69 Added, with Undo", sel: true, covers: ["audit row", "Undo"], render: () => { readsPage({ none: true }); toasts([[html`Saved to automations/issue-triage/automation.yaml; the next run can read it`, "ok", "Undo"]]); } },
+    "reads-offer-changed": { label: "#69 The file changed since it was shown: a toast, nothing written", sel: true, render: () => { readsPage({}); toasts([["No change made: The file or its problem changed since this was shown.", "bad"]]); } },
+    "reads-undo-failed": { label: "#69 Undo refused: the file was edited since", sel: true, covers: ["POST .../undo 409"], render: () => { readsPage({ none: true }); toasts([["Not undone: automations/issue-triage/automation.yaml is no longer as that change left it (it was edited since), so nothing was undone", "bad"]]); } },
+    "reads-switch": { label: "#69 Switch to granted: who loses what", sel: true, covers: ["POST /settings/reads dry run", "would_lose"], render: () => { readsPage({}); readsDialog("switch"); } },
+    "reads-switch-blocked": { label: "#69 Switch to granted: a tool cannot run on it yet", sel: true, covers: ["blocked_tools"], render: () => { readsPage({ none: true }); readsDialog("switch-blocked"); } },
+    "reads-switch-norun": { label: "#69 Switch to granted: an automation has no runs, so no green line", sel: true, covers: ["no_runs"], render: () => { readsPage({ none: true, noRuns: true }); readsDialog("switch-norun"); } },
+    "reads-switch-clean": { label: "#69 Switch to granted: nothing to lose", sel: true, render: () => { readsPage({ none: true }); readsDialog("switch-clean"); } },
+    "reads-switch-back": { label: "#69 Switch back to open", sel: true, render: () => { readsPage({ mode: "granted" }); readsDialog("switch-back"); } },
     healthy: { label: "All healthy", badges: { health: 0 }, render: () => page({ allGood: true, checked: true }) },
     checking: { label: "Re-checking", render: () => page({ loading: true }) },
   },

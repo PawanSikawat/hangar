@@ -197,3 +197,7 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .share-row .check:has(input:disabled) { cursor: not-allowed; }
 .share-row .check:has(input:disabled) i { opacity: .45; }
 .share-note { padding: 8px 12px; border-left: 3px solid var(--line-soft); }
+
+/* #69 reads: granted: the Health card and its offers */
+.rd-list { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.rd-list .muted { font-size: var(--fs-sm, 12px); }

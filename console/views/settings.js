@@ -112,7 +112,7 @@ const awayModel = ({ on = false, critical = true, error = "", deadlines = AWAY_D
   on, episode: on ? "e-1" : "", critical, critical_through: critical, until_when: "Friday 18:00", started_when: "today 08:41", held: on ? "4 alerts are" : "", error, formError, deadlines, preset, at, words: desktopWords(os),
 });
 
-function page({ paused = false, reloaded = false, profile = {}, triage = null, analyse = null, away = null } = {}) {
+function page({ paused = false, reloaded = false, profile = {}, triage = null, analyse = null, away = null, reads = "open" } = {}) {
   top(["App", "Settings"]);
   layout("canvas").detail(html`
     ${head("Settings", [html`<span class="mono">~/Hangar</span>`, "v0.1.0"], "Hangar is local-first: definitions are files in this folder (keep it in a local git repository if you like), and everything it records stays on this machine.")}
@@ -121,6 +121,7 @@ function page({ paused = false, reloaded = false, profile = {}, triage = null, a
     ${card({ icon: "server", title: "hangar.yaml", aside: "edit the file to change these", body: grid(4, [
       kv("Listens on", html`<span class="mono">127.0.0.1:7878</span>`), kv("Runs at once", 2), kv("AI tools", html`Claude Code (default), Codex · ${lnk("manage", "#")}`), kv("Triage", "Claude Code · haiku"),
       kv("Notifications", "on"), kv("Scheduler tick", "15 s"), kv("Disk warning below", "10 GB"), kv("Shell tools every run gets", "ls, cat, head, tail, wc, grep, find, diff, jq"),
+      kv("A run may read", reads === "granted" ? html`only what it is given <span class="muted">(granted)</span> · ${lnk("see what it reads", "#")}` : html`anything not denied <span class="muted">(open)</span> · ${lnk("switch to granted…", "#")}`),
     ]) })}
     ${profileCard(profile)}
     ${triageCard(triage || "default")}
@@ -145,6 +146,9 @@ view("settings", {
     "away-linux": { label: "On Linux: the desktop target is 'this computer' in the switch and the messages (#51)", covers: ["GET /meta os", "words only"], render: () => page({ away: awayModel({ os: "linux" }) }) },
     "away-conflict": { label: "Away changed elsewhere: the request is refused and the page shows it as it is now", covers: ["PUT /away names the period it was drawn from", "409 → redraw"], render: () => { page({ away: awayModel({ on: true }) }); toasts([["Away changed elsewhere: showing it as it is now.", "warn"]]); } },
     "away-back-now": { label: "Back now: what happens next", covers: ["DELETE /away", "held alerts go out as one message per channel"], render: () => { page({ away: awayModel() }); toasts([[html`Welcome back. <b>4 held alerts</b> go out as one message on each channel.`, "ok", "Open Today"]]); } },
+    /* #69 reads: granted: the setting is shown here, the switch and its report are on Health */
+    "reads-open": { label: "#69 A run may read: open (the default), with the way to switch", covers: ["reads in hangar.yaml", "the switch is on Health"], render: () => page({ reads: "open" }) },
+    "reads-granted": { label: "#69 A run may read: only what it is given", covers: ["reads: granted"], render: () => page({ reads: "granted" }) },
     profile: { label: "Profile: your named values and what uses each", covers: ["GET /profile", "used by: definition and field", "type"], render: () => page() },
     "profile-edit": { label: "Editing a profile value in place", covers: ["PUT /profile/:key", "validated by type before writing", "atomic, reloaded"], render: () => page({ profile: { editing: "name" } }) },
     "profile-saved": { label: "Saved: every definition that uses it changes at once", render: () => { page(); toasts([[html`<b>name</b> saved · profile.yaml · used by 1 definition`, "ok"]]); } },
