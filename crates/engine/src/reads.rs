@@ -118,7 +118,7 @@ pub fn named_paths(transcript: &str, home: &Path, exists: &dyn Fn(&Path) -> bool
             continue;
         }
         for s in strings {
-            for w in words(s) {
+            for w in words(&s.replace("${HOME}", "$HOME")) {
                 if let Some(p) = absolute(w, home).map(|p| real(&p)).filter(|p| exists(p)) {
                     out.insert(p);
                 }
@@ -543,5 +543,45 @@ impl Engine {
         .await;
         self.inner.bus.publish("registry", None);
         Ok(preview)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(id: &str, input: Value) -> String {
+        json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": input }] } })
+            .to_string()
+    }
+
+    #[test]
+    fn a_command_names_the_paths_it_spells_in_any_of_the_forms_a_shell_takes() {
+        let home = Path::new("/h");
+        let line =
+            call("1", json!({ "command": "cat ~/a.txt $HOME/b.txt \"${HOME}/c.txt\" '/d/e f' /g/h.; ls //host/x / https://x.org/y" }));
+        let got = named_paths(&line, home, &|_| true);
+        let names: Vec<&str> = got.iter().filter_map(|p| p.to_str()).collect();
+        for want in ["/h/a.txt", "/h/b.txt", "/h/c.txt", "/d/e", "/g/h"] {
+            assert!(names.contains(&want), "{want} in {names:?}");
+        }
+        assert!(!names.iter().any(|n| n.contains("host") || *n == "/" || n.contains("x.org")), "{names:?}");
+        // A path that is not there, a failed call and a write's own text name nothing.
+        assert!(named_paths(&line, home, &|_| false).is_empty());
+        let failed =
+            format!("{line}\n{}", json!({ "message": { "content": [{ "type": "tool_result", "tool_use_id": "1", "is_error": true }] } }));
+        assert!(named_paths(&failed, home, &|_| true).is_empty());
+        let write = call("2", json!({ "file_path": "/w/x", "content": "see /private/text", "new_string": "/also/text" }));
+        assert_eq!(named_paths(&write, home, &|_| true), [PathBuf::from("/w/x")]);
+        assert!(named_paths("not json\n{}", home, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn a_grant_is_named_under_the_home_and_quoted_only_when_it_has_to_be() {
+        assert_eq!(grant_name(Path::new("/h/x"), Path::new("/h")), "~/x");
+        assert_eq!(grant_key("~/a-b_c.d/e"), "~/a-b_c.d/e");
+        assert_eq!(grant_key("/a b"), "\"/a b\"");
+        assert_eq!(fixed_part("/h/runs/*/workspace/**"), PathBuf::from("/h/runs"));
+        assert_eq!(fixed_part("/plain/file"), PathBuf::from("/plain/file"));
     }
 }

@@ -12,7 +12,7 @@
 // without it. Options: --bin <hangar> (default target/release/hangar),
 // --port <first port> (default 7891; uses five). Scenario 33 reads the demo's database with `node:sqlite`, so Node 22.13 or newer.
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync, realpathSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
@@ -89,9 +89,10 @@ class Server {
     if (!token) throw new Error(`could not sign in to ${this.base}`);
     return token;
   }
-  async api(method, path, body) {
-    // A decision names what the page drew (#62): the item's current `seen`, as the page would hold it.
-    const seen = await drawnSeen((p) => this.get(p), method, path, body);
+  async api(method, path, body, shown) {
+    // A decision names what the page drew (#62): the item's current `seen`, as the page would hold it. A change
+    // the owner was shown as a diff (a grant, #69) names that diff's `seen`, which the preview returned.
+    const seen = shown ?? (await drawnSeen((p) => this.get(p), method, path, body));
     const r = await fetch(`${this.base}/api${path}`, { method, headers: { "content-type": "application/json", "x-hangar": "1", "x-hangar-token": this.token, ...(seen ? { "x-hangar-seen": seen } : {}) }, body: body ? JSON.stringify(body) : undefined });
     const text = await r.text();
     let json; try { json = JSON.parse(text); } catch { json = text; }
@@ -1310,6 +1311,57 @@ await scenario(79, "The weekly recap: off until a day is picked, counted from yo
     const off = await s.api("PUT", "/alerts/recap", { day: null, channel: null });
     check(off.status === 200 && off.json.on === false && !readFileSync(alertsFile, "utf8").includes("recap"), "off leaves nothing in the file");
   } finally { db.close(); await s.kill(); }
+});
+
+await scenario(69, "Reads: what recent runs read outside their grants is listed, granted exactly and undone exactly; granted is switched on what was shown, and a tool that has not shown it refuses an ungranted file is not run", async () => {
+  const s = demo;
+  const dir = join(ROOT, "reads-69");
+  const notes = join(dir, "notes.txt");
+  const auto = join(demoDir, "automations/reads-scn");
+  const yaml = join(demoDir, "hangar.yaml");
+  const yamlBefore = readFileSync(yaml, "utf8");
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(notes, "notes\n");
+    mkdirSync(auto, { recursive: true });
+    writeFileSync(join(auto, "automation.yaml"), "name: Reads scenario\ncapabilities:\n  tools: [cat]\nlifecycle: single\n");
+    check((await s.api("POST", "/reload")).status === 200, "the automation loads");
+    const started = await s.api("POST", "/automations/reads-scn/runs", { inputs: {} });
+    const run = await runDone(s, started.json.id);
+    const real = realpathSync(notes);
+    appendFileSync(join(demoDir, "runs", run.id, "transcript.jsonl"), `${JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "scn-reads", name: "Bash", input: { command: `cat ${real}` } }] } })}\n`);
+    // What it read outside its grants, and what Hangar cannot see, said with it.
+    const report = await s.get("/health/reads");
+    const mine = report.automations.find((a) => a.id === "reads-scn");
+    check(report.reads === "open" && mine?.outside.length === 1 && mine.outside[0].path === real && mine.outside[0].runs === 1, "the file it read is listed, on an open home", JSON.stringify(mine));
+    check(/cannot see what a program reads by itself/.test(report.caveat), "and the report says what it cannot see", report.caveat);
+    // The offer: the exact line first, written on what was shown, undone to the byte.
+    const before = readFileSync(join(auto, "automation.yaml"), "utf8");
+    const dry = await s.api("POST", "/automations/reads-scn/read-grants", { paths: [real], dry_run: true });
+    check(dry.status === 200 && dry.json.diff.includes(`${real}: read`), "the exact line first", JSON.stringify(dry.json));
+    check((await s.api("POST", "/automations/reads-scn/read-grants", { paths: ["/etc/hosts"], dry_run: true })).status === 422, "a path nothing offered is refused");
+    const done = await s.api("POST", "/automations/reads-scn/read-grants", { paths: [real] }, dry.json.seen);
+    check(done.status === 200 && readFileSync(join(auto, "automation.yaml"), "utf8").includes(`${real}: read`), "written as shown", JSON.stringify(done.json));
+    check(!(await s.get("/health/reads")).automations.find((a) => a.id === "reads-scn").outside.length, "granted, it is no longer outside");
+    check((await s.api("POST", "/automations/reads-scn/read-grants/undo", { audit: done.json.audit })).status === 200 && readFileSync(join(auto, "automation.yaml"), "utf8") === before, "Undo puts the file back exactly");
+    // The switch: previewed with who loses what, written on what was shown, and a tool that has not shown it is not run.
+    const p = await s.api("POST", "/settings/reads", { to: "granted", dry_run: true });
+    check(p.status === 200 && p.json.would_lose.some((a) => a.id === "reads-scn") && p.json.diff.includes("reads: granted"), "the switch names who would lose access", JSON.stringify(p.json).slice(0, 300));
+    check((await s.api("POST", "/settings/reads", { to: "granted" }, "not-what-was-shown")).status === 409, "a change that is not the one shown is refused");
+    check(readFileSync(yaml, "utf8") === yamlBefore, "nothing is written until it is confirmed");
+    check((await s.api("POST", "/settings/reads", { to: "granted" }, p.json.seen)).status === 200 && /^reads: granted$/m.test(readFileSync(yaml, "utf8")), "granted is one line in hangar.yaml");
+    const blocked = await s.api("POST", "/automations/reads-scn/runs", { inputs: {} });
+    const after = blocked.status === 200 ? await runDone(s, blocked.json.id).catch(() => null) : null;
+    const why = JSON.stringify([blocked.json, after?.status, after?.summary]).slice(0, 400);
+    check(blocked.status !== 200 || (after && after.status !== "succeeded") || /reads/.test(why), "a tool that has not shown it refuses an ungranted file is not run on granted", why);
+    const back = await s.api("POST", "/settings/reads", { to: "open", dry_run: true });
+    check((await s.api("POST", "/settings/reads", { to: "open" }, back.json.seen)).status === 200 && readFileSync(yaml, "utf8") === yamlBefore, "back to open, hangar.yaml as it was to the byte");
+  } finally {
+    writeFileSync(yaml, yamlBefore);
+    rmSync(auto, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+    await s.api("POST", "/reload").catch(() => {});
+  }
 });
 
 await scenario(10, "Real end to end: Claude Code + Gmail + Hangar's approver + read-back (to HANGAR_SCENARIO_MAIL)", async () => {

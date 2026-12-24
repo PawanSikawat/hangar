@@ -145,6 +145,15 @@ health:                                # extra preflight checks
 - **Wherever Hangar's environment points tools instead,** such as `GH_CONFIG_DIR`, `KUBECONFIG` or `CODEX_HOME`.
 - **Hangar's own records:** `state/`, and other runs' prompts, transcripts, events and workspaces.
 
+**What a run may read: `reads` (#69).** `reads: open` in `hangar.yaml` (the default, and what every existing home is) lets a run read anything not denied above, so a file no grant names can change what it does. `reads: granted` allow-lists reads for runs on every AI tool: a run reads only
+
+- its workspace and its path grants (`capabilities.paths`, and the folders of knowledge sources it links);
+- its automation folder and the folders of the knowledge packs it links;
+- the folders on `PATH` its programs are found in (never `/`, your home or one that holds it), and the folder its AI tool's own binary is in where the tool needs it;
+- the system paths a program needs to start (`/usr`, `/bin`, `/etc`, Homebrew's folder, the developer tools; on macOS not `/Library` as a whole).
+
+Reading a file anywhere else, in your home, in the Hangar home, in a temp folder or on another drive, is refused by the tool's own sandbox, and the run still starts and works. The denials above still win over every grant. The autopilot print (#44, #65) then covers everything a run can read: a file that changes the run's behaviour is either in its print or unreadable to it. It still leaves out, on purpose: the contents of **writable** grants (the run changes them itself, so the print would move on every run), the **programs** found on `PATH` (the print has Hangar's version and the tool, model and effort, not the OS's programs), and what the AI **tool itself** reads (its own settings, login and cache: its process is not sandboxed by any of the three). A tool that cannot allow-list reads on this machine has its automations blocked on `granted`, with the reason in Health and on the AI tools page, until it passes Verify safety's `reads-granted` line; nothing runs with less confinement. Move a home over safely: Health → **What a run may read** lists, for each automation, the paths its recent runs named outside their grants (what Hangar can see: not what a program reads by itself) with **Add these read grants…**, which shows the exact `capabilities.paths` lines first and can be undone; **Switch to granted…** names the automations that would lose access. New homes from `hangar init` start on `open`, so nothing that works breaks; the switch is yours.
+
 A run works in `live/slot-<n>/<run>/` (one slot per run that can go at once), which moves to `runs/<run>/workspace` when it ends. Other runs can read neither, including runs that start later; slots are shared by every Hangar process on the home (`serve` and a foreground `hangar run`), and a run that finds none free is blocked. `hangar serve` does not start while a foreground `hangar run` or `hangar eval` is working; Ctrl+C stops those and their tool. A re-run gets a copy of the earlier workspace in `previous/`.
 
 `hangar.yaml` `secret_paths_extra` adds paths; the built-in ones cannot be removed. On WSL (Windows through WSL2, #81) the secret folders of every Windows user profile on a mounted drive (`/mnt/<letter>/Users/<name>/`: browser profiles, Windows credential stores and password-manager, chat and editor data under `AppData`, and the credential dotfiles above) are denied too, whether or not they exist yet, and a `Users` folder that cannot be listed is denied whole and named by Health; best effort until checked per tool on a real machine (the drives ignore letter case). Only an automation's `capabilities.secrets`, naming one exactly, lets its runs read it anyway. A grant of a folder that merely contains one does not. Health always warns about it.
@@ -1474,6 +1483,7 @@ baseline_tools: [ls, cat, head, tail, wc, grep, rg, find, diff, sort, uniq, pwd,
                  cd, mkdir, cp, mv, touch, tee, printf, test, tr, cut, basename, dirname, realpath]
 pass_env: []                           # more of Hangar's environment variables AI tools get (warned if they look secret); a proxy named here keeps its password
 secret_paths_extra: [~/notes/private]  # more paths no run may read (the built-in ones always apply)
+reads: open                            # open (default: a run reads anything not denied) | granted: only its workspace, grants, linked knowledge, automation folder and what its tool needs (#69)
 budget: { monthly_usd: 50, per_run_usd: 2 }  # USD caps: every AI-tool call per month; Claude Code runs' default per-run cap
                                        # every Claude Code run; none can start another program
 ```

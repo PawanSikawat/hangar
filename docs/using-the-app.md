@@ -47,6 +47,15 @@ Everywhere: `⌘K` go to anything, `c` capture an action item, `j` / `k` move, `
 
 A run's **closure** follows from its items: it stays `open` while a required item is unresolved, becomes `closed_with_open_items` when only recommended items remain, and is `closed` otherwise. Failed and blocked runs get a required "investigate" item, so they never silently disappear.
 
+## What a run may read, and moving a home to `reads: granted`
+
+Health's first card, **What a run may read**, says whether the home is `open` (the default: a run reads anything Hangar does not deny, so a file no grant names can change what it does without changing the autopilot print) or `granted` (a run reads only its workspace, its grants, the knowledge it links, its automation folder and what its tool needs). Settings shows the same value. To move a home over safely:
+
+1. Read the card. For each automation it lists the files and folders its recent runs' calls named that no grant covers (up to 20 runs in 30 days). It cannot see what a program reads by itself (git reading `~/.gitconfig`, a script reading its config), paths built while a run goes, or what a run never tried, so a clean list is never proof; the card says so.
+2. Press **Add these read grants…** on each automation that needs them. The dialog shows the exact `capabilities.paths` lines (each `read`), nothing is written until you confirm, the toast offers **Undo**, and Undo puts the file back exactly while it is still as that change left it. A path that is a secret (`~/.ssh`, Hangar's state) is listed as refused whatever is granted.
+3. Check the AI tools table on the card: a tool that has not passed Verify safety's `reads-granted` line on this machine cannot run on `granted` (its automations are blocked with the reason, never run with less confinement). Press Verify safety on the AI tools page.
+4. Press **Switch to granted…**. The dialog shows the one line it adds to `hangar.yaml`, names the automations that would lose access to what they read recently, and the tools that cannot run on it yet. Confirm, and watch the first runs. **Switch back to open…** removes the line again.
+
 ## The digest time and quiet hours from your own times
 
 The Alerts page's **From your own times** card, and the Inbox (the same suggestion is a row there, with its own detail, Change and Keep as is), may suggest two things from when you actually decide, as the "Interrupt only when it is worth it" paragraph above describes the settings they change (#50):

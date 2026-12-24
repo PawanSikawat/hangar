@@ -13,7 +13,7 @@
 // database with `node:sqlite`, so it needs Node 22.13 or newer.
 
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
@@ -2181,6 +2181,54 @@ await step("settings-default", async () => {
   await go("#/settings");
   await expect(() => b.eval("document.getElementById('sessions')?.textContent.includes('this one') && document.getElementById('sessions').textContent.includes('Sign out everywhere')"), "the Sessions card, marking this browser");
   await shoot("settings-default");
+});
+// What a run may read (#69). Seeds its own automation, run and file; leaves nothing behind, and never leaves the home on granted.
+await step("health-reads", async () => {
+  const dir = join(dirname(home), "reads-walk");
+  const notes = join(dir, "notes.txt");
+  const auto = join(home, "automations/reads-walk");
+  const hangarYaml = readFileSync(join(home, "hangar.yaml"), "utf8");
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(notes, "notes\n");
+    mkdirSync(auto, { recursive: true });
+    writeFileSync(join(auto, "automation.yaml"), "name: Reads walk\ncapabilities:\n  tools: [cat]\nlifecycle: single\n");
+    await api("POST", "/reload");
+    const started = await api("POST", "/automations/reads-walk/runs", { inputs: {} });
+    for (let i = 0; i < 100 && ["queued", "running"].includes((await api("GET", `/runs/${started.id}`)).status); i++) await sleep(200);
+    const real = realpathSync(notes);
+    appendFileSync(join(home, "runs", started.id, "transcript.jsonl"), `${JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "walk-reads", name: "Bash", input: { command: `cat ${real}` } }] } })}\n`);
+    await go("#/health");
+    await expect(() => b.eval("!!document.querySelector('[data-read-grants=\"reads-walk\"]')"), "the offer for the automation that read outside its grants");
+    await expect(() => b.eval(`document.getElementById('reads-card').textContent.includes(${JSON.stringify(real)}) && document.getElementById('reads-card').textContent.includes('open')`), "the path it read, on an open home");
+    await shoot("health-reads");
+    // The exact lines first; confirming writes them; Undo takes them out again.
+    await b.click('[data-read-grants="reads-walk"]');
+    await b.until("document.querySelector('.dialog')?.textContent.includes('Add these read grants to reads-walk')");
+    await expect(() => b.eval(`document.querySelector('.dialog').textContent.includes(${JSON.stringify(`${real}: read`)})`), "the exact line");
+    await shoot("health-reads-offer");
+    await b.click('.dialog [data-act="yes"]');
+    await expect(async () => readFileSync(join(auto, "automation.yaml"), "utf8").includes(`${real}: read`), "the line is written");
+    await expect(() => b.eval("[...document.querySelectorAll('.toast a')].some((a) => a.textContent === 'Undo')"), "the toast offers Undo");
+    await shoot("health-reads-offer-done");
+    await b.eval("[...document.querySelectorAll('.toast a')].find((a) => a.textContent === 'Undo').click(); true");
+    await expect(async () => !readFileSync(join(auto, "automation.yaml"), "utf8").includes("notes.txt"), "Undo puts the file back");
+    await expect(() => b.eval("!!document.querySelector('[data-read-grants=\"reads-walk\"]')"), "the offer is back after Undo");
+    // The switch names who would lose access, and writes nothing until confirmed.
+    await b.click('[data-reads-switch="granted"]');
+    await b.until("document.querySelector('.dialog')?.textContent.includes('would lose access')");
+    await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('reads-walk')"), "the automation named");
+    await shoot("health-reads-switch");
+    if (readFileSync(join(home, "hangar.yaml"), "utf8") !== hangarYaml) throw new Error("the preview wrote the file");
+    await b.click('.dialog [data-act="no"]');
+    if (readFileSync(join(home, "hangar.yaml"), "utf8") !== hangarYaml) throw new Error("Cancel wrote the file");
+  } finally {
+    await b.key("Escape").catch(() => {});
+    writeFileSync(join(home, "hangar.yaml"), hangarYaml);
+    rmSync(auto, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+    await api("POST", "/reload");
+  }
 });
 // The profile (#17): named values that definitions use as {{profile.key}}.
 await step("settings-profile", async () => {
