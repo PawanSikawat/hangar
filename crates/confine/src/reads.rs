@@ -158,7 +158,15 @@ impl ReadPlan {
     /// naming the path and why.
     pub fn validate(&self, workdir: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Result<(), String> {
         home_folder()?;
-        match self.granted(workdir, dirs).iter().find_map(|p| unmatchable(p).map(|why| (p, why))) {
+        let granted = self.granted(workdir, dirs);
+        // Claude Code's `Read` rules match without regard to letter case on macOS, so granting `Proj` would also let the
+        // file tool read a sibling `proj` (F-B).
+        if cfg!(target_os = "macos") {
+            if let Some(clash) = granted.iter().find_map(|p| case_clash(p, &|d| list_names(d))) {
+                return Err(clash);
+            }
+        }
+        match granted.iter().find_map(|p| unmatchable(p).map(|why| (p, why))) {
             Some((p, why)) => Err(format!(
                 "`{}` has {why} in its name, which `reads: granted` cannot match literally for every AI tool; rename the folder, or set `reads: open`",
                 p.display()
@@ -211,6 +219,32 @@ pub fn binary_dir(program: &Path, home: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// The names in a folder (empty when it cannot be read: such a folder has no sibling to clash with that Hangar can see).
+fn list_names(dir: &Path) -> Vec<std::ffi::OsString> {
+    std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default()
+}
+
+/// A message when some folder on `path` has a sibling whose name differs from its own only in letter case (`Proj` and
+/// `proj`), naming both; `list` reads one folder. Only meaningful where a tool matches names without regard to case.
+pub fn case_clash(path: &Path, list: &dyn Fn(&Path) -> Vec<std::ffi::OsString>) -> Option<String> {
+    let mut parent = PathBuf::new();
+    for c in path.components() {
+        if let std::path::Component::Normal(n) = c {
+            let mine = n.to_string_lossy().to_lowercase();
+            let other = list(&parent).into_iter().find(|o| o != n && o.to_string_lossy().to_lowercase() == mine);
+            if let Some(o) = other {
+                return Some(format!(
+                    "`{}` and `{}` differ only in letter case, and Claude Code's file rules match without regard to case here, so granting one would grant both; rename one of them, or set `reads: open`",
+                    parent.join(n).display(),
+                    parent.join(o).display()
+                ));
+            }
+        }
+        parent.push(c);
+    }
+    None
+}
+
 /// Characters that make a path a pattern for Claude Code's `Read(...)` rule and Codex's profile keys.
 pub const GLOB_CHARS: &[char] = &['*', '?', '[', ']', '{', '}'];
 
@@ -225,7 +259,11 @@ pub fn first_glob(paths: &[PathBuf]) -> Option<String> {
 /// 2026-12-24 on 2.1.332, review CF3). Fails closed with the reason in a phrase.
 pub fn unmatchable(path: &Path) -> Option<&'static str> {
     path.components().find_map(|c| match c {
-        std::path::Component::Normal(n) => name_problem(&n.to_string_lossy()),
+        // A name that is not UTF-8 would be written lossily (`caf\u{FFFD}`) into a rule for another folder (F-A).
+        std::path::Component::Normal(n) => match n.to_str() {
+            Some(name) => name_problem(name),
+            None => Some("a name that is not valid UTF-8"),
+        },
         _ => None,
     })
 }
@@ -257,6 +295,10 @@ pub fn name_problem(name: &str) -> Option<&'static str> {
     if name.chars().any(is_format_char) {
         return Some("an invisible formatting character");
     }
+    // Claude Code's own path check refuses a name that ends in a dot, even named exactly (F-C).
+    if name.ends_with('.') {
+        return Some("a name that ends with a dot (Claude Code refuses it)");
+    }
     let space = |c: char| c.is_whitespace() || c == '\u{FEFF}';
     if name.chars().next().is_some_and(space) || name.chars().next_back().is_some_and(space) {
         return Some("a name that starts or ends with a space");
@@ -270,7 +312,7 @@ pub fn name_problem(name: &str) -> Option<&'static str> {
 pub fn check_region_names(regions: &[PathBuf]) -> Result<(), String> {
     match regions.iter().find_map(|r| unmatchable(r).map(|why| (r, why))) {
         Some((r, why)) => Err(format!(
-            "`{}` has {why} in its name, so `reads: granted` cannot deny it literally for this AI tool; rename it, or set `reads: open`",
+            "`{}` has {why} in its name, so `reads: granted` cannot deny it literally for this AI tool; rename it, move the grant somewhere else, or set `reads: open`",
             r.display()
         )),
         None => Ok(()),
@@ -285,7 +327,7 @@ pub fn home_folder() -> Result<PathBuf, String> {
 }
 
 fn home_problem(home: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
-    match home.map(PathBuf::from).filter(|h| h.is_absolute() && h.is_dir()) {
+    match home.map(PathBuf::from).filter(|h| h.is_absolute() && h.parent().is_some() && h.is_dir()) {
         Some(h) => Ok(h),
         None => {
             Err("HOME is not set to a folder, so `reads: granted` cannot tell which folders must stay closed; set HOME, or `reads: open`"
@@ -692,5 +734,55 @@ mod tests {
         }
         let path = std::env::join_paths([odd.as_path(), fine.as_path()]).expect("joined");
         assert_eq!(tool_dirs(path.to_str().expect("utf8"), Path::new("/nowhere-home")), [hangar_core::paths::real(&fine)]);
+    }
+
+    /// F-A: a name that is not UTF-8 refuses (it would be written lossily into another folder's rule).
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = Path::new("/x").join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        assert_eq!(unmatchable(&odd), Some("a name that is not valid UTF-8"));
+        assert!(check_region_names(std::slice::from_ref(&odd)).is_err());
+        assert!(ReadPlan { extra: vec![odd], system: vec![] }.validate(Path::new("/w"), []).is_err());
+        let t = tempfile::tempdir().expect("tempdir");
+        let dir = t.path().join(std::ffi::OsStr::from_bytes(b"bin\xe9"));
+        // macOS's file system refuses such a name; where it exists (Linux), a PATH folder with it is left out.
+        if std::fs::create_dir(&dir).is_ok() {
+            let path = std::env::join_paths([dir.as_path()]).expect("joined");
+            assert!(tool_dirs(path.to_str().expect("utf8"), Path::new("/nowhere-home")).is_empty(), "left out");
+        }
+    }
+
+    /// F-B: two folders that differ only in case are a clash; others are not.
+    #[test]
+    fn a_granted_folder_with_a_sibling_that_differs_only_in_case_is_refused() {
+        let lister = |d: &Path| -> Vec<std::ffi::OsString> {
+            match d.to_str().unwrap_or_default() {
+                "" | "/" => vec!["x".into()],
+                "/x" => vec!["Proj".into(), "proj".into(), "other".into()],
+                "/x/other" => vec!["a".into()],
+                _ => vec![],
+            }
+        };
+        let err = case_clash(Path::new("/x/Proj/sub"), &lister).expect("clash");
+        assert!(err.contains("/x/Proj") && err.contains("/x/proj") && err.contains("reads: open"), "{err}");
+        assert!(case_clash(Path::new("/x/other/a"), &lister).is_none());
+        // On the real file system, a folder with no such sibling passes.
+        let t = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(t.path().join("Only")).expect("mkdir");
+        assert!(case_clash(&t.path().join("Only"), &|d| list_names(d)).is_none());
+    }
+
+    /// F-C, F-D and the root as a home.
+    #[test]
+    fn a_name_ending_in_a_dot_and_a_root_home_are_refused_with_what_to_do() {
+        assert!(name_problem("dir.").is_some_and(|w| w.contains("dot")));
+        assert_eq!(name_problem(".hidden"), None);
+        assert_eq!(name_problem("a.b"), None);
+        assert!(ReadPlan { extra: vec![p("/x/dir.")], system: vec![] }.validate(Path::new("/w"), []).is_err());
+        let err = check_region_names(&[p("/Volumes/D/Movies [1080p]")]).expect_err("odd sibling");
+        assert!(err.contains("rename it") && err.contains("move the grant") && err.contains("reads: open"), "{err}");
+        assert!(home_problem(Some("/".into())).is_err(), "/ is not a home");
     }
 }
