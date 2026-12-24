@@ -342,3 +342,29 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .chg.out { opacity: .6; }
 .chg.out .diff { text-decoration: line-through; text-decoration-color: var(--line-strong); }
 .apply-link { margin-right: auto; align-self: center; }
+
+/* #86 Talk it through */
+.talk { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 16px; align-items: start; }
+.talk-main { display: grid; gap: 8px; min-width: 0; }
+.talk-scroll { display: grid; gap: 10px; max-height: 60vh; overflow: auto; padding-right: 4px; }
+.bubble { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); background: var(--panel); }
+.bubble.me { justify-self: end; max-width: 80%; background: transparent; border-color: var(--line-strong); }
+.bubble .who { color: var(--muted); font-size: var(--fs-sm); }
+.bubble p { margin: 0; }
+.confirm, .extends { display: grid; gap: 6px; padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); }
+.ask { display: grid; gap: 4px; }
+.ask > label { font-weight: 600; }
+.sentence-echo { padding: 8px 12px; border-left: 2px solid var(--accent); background: var(--panel); }
+.cap-line { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: var(--fs-sm); padding-top: 6px; border-top: 1px solid var(--line-soft); }
+.cap-line.reached { color: var(--warn); }
+.checklist { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); }
+.cl-head { display: flex; justify-content: space-between; gap: 8px; }
+.cl-row { display: grid; gap: 2px; padding: 6px 0; border-top: 1px solid var(--line-soft); }
+.cl-top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cl-note { color: var(--muted); font-size: var(--fs-sm); }
+.grounded { display: grid; gap: 4px; font-size: var(--fs-sm); }
+.grounded .bad { color: var(--bad); }
+.summary { display: grid; gap: 4px; padding: 10px 12px; border-left: 2px solid var(--accent); background: var(--panel); }
+.summary p { margin: 0; }
+.resume { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+@media (max-width: 760px) { .talk { grid-template-columns: 1fr; } }

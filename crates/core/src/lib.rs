@@ -68,6 +68,7 @@ pub mod skip_edit;
 pub mod slug;
 pub mod spec;
 pub mod tag_edit;
+pub mod talk;
 pub mod triage;
 pub mod trial;
 pub mod tune;

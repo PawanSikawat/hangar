@@ -781,6 +781,17 @@ const MIGRATIONS: &[&str] = &[
     r#"
     CREATE INDEX friction_by_kind ON friction (kind, at);
     "#,
+    // 52: Talk it through (#86). One row per half-finished conversation, kept so the owner can pick it up later; the engine's
+    // own JSON in `state`. Deleted at Save, at Discard and after a week untouched.
+    r#"
+    CREATE TABLE conversations (
+        id         TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        state      TEXT NOT NULL
+    );
+    CREATE INDEX conversations_updated ON conversations (updated_at);
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

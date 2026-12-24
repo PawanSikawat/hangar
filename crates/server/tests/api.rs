@@ -497,6 +497,68 @@ async fn describe_it_drafts_and_saves_a_paused_automation() {
 }
 
 #[tokio::test]
+async fn talk_it_through_asks_keeps_resumes_drafts_and_saves_paused() {
+    let a = app();
+    let (s, _) = a.send("POST", "/api/automations/talk", Some(json!({ "text": " " }))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let part = |k: &str, st: &str| json!({ "key": k, "state": st, "note": format!("{k} {st}") });
+    let keys = ["starts", "case", "first", "updates", "outward", "done", "stalls"];
+    a.exec.push_json(json!({
+        "message": "Here is what I understood.",
+        "parts": keys.iter().map(|k| part(k, if *k == "updates" { "open" } else { "clear" })).collect::<Vec<_>>(),
+        "confirm": ["It reads GitHub."],
+        "questions": [{ "ask": "What happens when someone replies?", "suggested": "Tell me" }],
+        "needs": [{ "kind": "connector", "id": "slack" }]
+    }));
+    let (s, v) = a.send("POST", "/api/automations/talk", Some(json!({ "text": "A daily report of my reviews.", "talk": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["status"].as_str(), v["cap"]["kind"].as_str(), v["questions"][0]["suggested"].as_str()),
+        (Some("asking"), Some("dollars"), Some("Tell me"))
+    );
+    assert_eq!(v["grounded"][0]["state"], "missing", "{v}");
+    let id = v["id"].as_str().expect("id").to_string();
+    let list = a.get("/api/automations/talk").await;
+    assert_eq!((list[0]["id"].as_str(), list[0]["turns"].as_u64()), (Some(id.as_str()), Some(1)));
+    assert_eq!(a.get(&format!("/api/automations/talk/{id}")).await["transcript"].as_array().map(Vec::len), Some(2));
+    let (s, _) = a.send("POST", &format!("/api/automations/talk/{id}/reply"), Some(json!({}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "an empty answer");
+    let (s, _) = a.send("POST", "/api/automations/talk/nope/reply", Some(json!({ "say": "x" }))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    a.exec.push_json(json!({ "message": "That covers it.", "parts": keys.iter().map(|k| part(k, "clear")).collect::<Vec<_>>(), "confirm": [], "questions": [], "needs": [] }));
+    a.exec.push_json(json!({
+        "id": "daily-report", "name": "Daily report", "description": "A daily report.",
+        "trigger": { "type": "manual" }, "steps": [{ "title": "Write it", "instructions": "One paragraph." }],
+        "uses": { "actions": ["reply"] }, "asked": {}, "summary": "A report."
+    }));
+    let (s, v) =
+        a.send("POST", &format!("/api/automations/talk/{id}/reply"), Some(json!({ "answers": ["Tell me"], "confirmed": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "drafted");
+    let (s, saved) =
+        a.send("POST", "/api/automations/describe/save", Some(json!({ "draft_id": v["draft"]["draft_id"], "actions": [] }))).await;
+    assert_eq!(s, StatusCode::OK, "{saved}");
+    assert_eq!(a.get("/api/automations/daily-report").await["state"]["paused"], true);
+    assert_eq!(a.get("/api/automations/talk").await, json!([]), "Save forgets the conversation");
+    // Draft now, and Discard.
+    a.exec.push_json(
+        json!({ "message": "Hm.", "parts": [], "confirm": [], "questions": [{ "ask": "Which?", "suggested": "A" }], "needs": [] }),
+    );
+    let (_, v) = a.send("POST", "/api/automations/talk", Some(json!({ "text": "another job" }))).await;
+    let id = v["id"].as_str().expect("id").to_string();
+    a.exec.push_json(json!({
+        "id": "another", "name": "Another", "description": "d", "trigger": { "type": "manual" },
+        "steps": [{ "title": "Do", "instructions": "It." }], "uses": {}, "asked": {}, "summary": "s"
+    }));
+    let (s, v) = a.send("POST", &format!("/api/automations/talk/{id}/draft"), Some(json!({}))).await;
+    assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("drafted")), "{v}");
+    let (s, _) = a.send("DELETE", &format!("/api/automations/talk/{id}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = a.send("DELETE", &format!("/api/automations/talk/{id}"), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_new_automation_from_an_example_drafts_runs_in_shadow_and_saves_with_its_eval() {
     let a = app();
     let route = "/api/automations/describe/example";

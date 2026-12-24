@@ -1232,7 +1232,7 @@ await step("automations-describe", async () => {
   await go("#/automations");
   await b.click("[data-describe]");
   await b.until("document.querySelector('.dialog textarea[name=sentence]')");
-  await b.type("Every Monday at 9, summarise my open pull requests and post a team note.", ".dialog textarea[name=sentence]");
+  await b.type("Every Monday at 9, summarise my open pull requests and post a team note. [complete]", ".dialog textarea[name=sentence]");
   await shoot("automations-describe");
   await b.click('.dialog [data-act="yes"]');
   await b.until("document.querySelector('.dialog')?.textContent.includes('weekly-pr-digest')", 15000);
@@ -1244,6 +1244,97 @@ await step("automations-describe", async () => {
   await shoot("automations-described");
   rmSync(join(home, "automations/weekly-pr-digest"), { recursive: true });
   await api("POST", "/reload");
+});
+// Talk it through (#86): a rough idea starts a conversation; Describe it's checks and defaults still apply at the end.
+const IDEA = "Check my PR reviews every day and send me a report on Slack.";
+const openTalk = async (text, act = "talk") => {
+  await go("#/automations");
+  await b.click("[data-describe]");
+  await b.until("document.querySelector('.dialog textarea[name=sentence]')");
+  await b.type(text, ".dialog textarea[name=sentence]");
+  await b.click(`.dialog [data-act="${act}"]`);
+};
+const forgetTalks = async () => { for (const t of await api("GET", "/automations/talk")) await api("DELETE", `/automations/talk/${t.id}`); };
+await step("automations-talk", async () => {
+  try {
+    await go("#/automations");
+    await b.click("[data-describe]");
+    await b.until("document.querySelector('.dialog textarea[name=sentence]')");
+    await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('At most $0.40 on Claude Code') && document.querySelector('.dialog').textContent.includes('15 minutes')"), "the cap is shown before the conversation starts, for every tool");
+    await shoot("talk-entry");
+    await b.click('.dialog [data-act="no"]');
+    await openTalk(IDEA);
+    await b.until("document.querySelector('.dialog [data-talk]')", 20000);
+    await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.querySelectorAll('[data-part]').length === 7 && d.querySelectorAll('.cl-row.clear').length >= 1 && d.querySelectorAll('.cl-row.assumed').length >= 1 && d.querySelectorAll('.cl-row.open').length >= 1; })()"), "the checklist shows clear, assumed and open parts");
+    await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return d.querySelector('[data-confirm]') && d.querySelectorAll('.ask input[name^=q]').length === 2 && [...d.querySelectorAll('.ask input[name^=q]')].every((i) => i.value); })()"), "the obvious in one batch, two questions, each with a suggested answer");
+    await expect(() => b.eval("(() => { return document.querySelector('[data-grounded=\"connector:slack\"]')?.textContent.includes('There is no connector called slack') && document.querySelector('[data-grounded=\"connector:github\"]')?.textContent.includes('is set up'); })()"), "the home is judged: GitHub is set up, Slack is missing, said plainly");
+    await expect(() => b.eval("!/lifecycle|on_update|capabilities|done_when/.test(document.querySelector('.dialog').textContent)"), "no field name in the chat");
+    await expect(() => b.eval("document.querySelector('.cap-line')?.textContent.includes('of $0.30') && document.querySelector('.cap-line').textContent.includes('turn 1 of 5')"), "the cap line");
+    await shoot("talk-turn");
+    if (readdirSync(join(home, "automations")).includes("weekly-pr-digest")) throw new Error("the conversation wrote to the home before Save");
+    await b.click('.dialog [data-act="send"]');
+    await b.until("document.querySelector('.dialog [data-talk-draft]')", 20000);
+    await expect(() => b.eval("(() => { const t = document.querySelector('.dialog').textContent; return t.includes('weekly-pr-digest') && t.includes('default: never') && t.includes('github: read') && t.includes('Host api.example.org') && t.includes('github at write') && t.includes('notion-page'); })()"), "the end is Describe it's draft: the same defaults, and what it left out");
+    await shoot("talk-summary");
+    if (readdirSync(join(home, "automations")).includes("weekly-pr-digest")) throw new Error("the draft was written before Save");
+    await b.click('.dialog [data-act="yes"]');
+    await b.until("location.hash.startsWith('#/automations/weekly-pr-digest') && document.getElementById('why-line')?.textContent.includes('You paused it')", 10000);
+    if ((await api("GET", "/automations/talk")).length) throw new Error("Save left the conversation kept");
+    await shoot("talk-saved");
+  } finally {
+    rmSync(join(home, "automations/weekly-pr-digest"), { recursive: true, force: true });
+    await forgetTalks();
+    await api("POST", "/reload");
+  }
+});
+await step("automations-talk-resume", async () => {
+  try {
+    await openTalk(IDEA);
+    await b.until("document.querySelector('.dialog [data-talk]')", 20000);
+    await b.eval("document.querySelectorAll('.toast').forEach((t) => t.setAttribute('data-walk-old', '1'))");
+    await b.click('.dialog [data-act="no"]');
+    await b.until("[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes('is kept'))", 5000);
+    const kept = await api("GET", "/automations/talk");
+    if (kept.length !== 1) throw new Error(`expected one kept conversation, got ${kept.length}`);
+    await go("#/automations");
+    await b.click("[data-describe]");
+    await b.until(`document.querySelector('.dialog [data-kept="${kept[0].id}"]')`);
+    await shoot("talk-resume");
+    await b.click(`.dialog [data-act="resume-${kept[0].id}"]`);
+    await b.until(`document.querySelector('.dialog [data-talk="${kept[0].id}"]')`, 10000);
+    await expect(() => b.eval("document.querySelector('.dialog .talk-scroll').textContent.includes('Which Slack channel or person')"), "the conversation came back as it was");
+    await b.click('.dialog [data-act="discard"]');
+    await b.until("!document.querySelector('.dialog')");
+    if ((await api("GET", "/automations/talk")).length) throw new Error("Discard kept the conversation");
+  } finally {
+    await forgetTalks();
+  }
+});
+await step("automations-talk-plain", async () => {
+  try {
+    await openTalk(`${IDEA} [slip]`);
+    await b.until("document.querySelector('.dialog [data-talk]')", 20000);
+    await expect(() => b.eval("document.querySelector('[data-heldback]') && !/lifecycle|on_update|capabilities/.test(document.querySelector('.dialog').textContent.replace(/I held back[^.]*\\./, ''))"), "a reply that uses a field name is held back, not shown");
+    await shoot("talk-held-back");
+    await b.click('.dialog [data-act="discard"]');
+  } finally {
+    await forgetTalks();
+  }
+});
+await step("automations-talk-extend", async () => {
+  try {
+    await openTalk("When someone reviews my PR I want the fixes pushed again. [extend]");
+    await b.until("document.querySelector('.dialog [data-extends=\"pr-review\"]')", 20000);
+    await expect(() => b.eval("document.querySelector('[data-extends]').textContent.includes('Lumen pull-request review') && document.querySelector('[data-extends] .sentence-echo').textContent.includes('Also draft a short note')"), "it offers to change the automation that exists, with one sentence");
+    await shoot("talk-extends");
+    await b.click('.dialog [data-act="extend-yes"]');
+    await b.until("location.hash.startsWith('#/automations/pr-review') && document.querySelector('#change-slot textarea')?.value.includes('Also draft a short note')", 10000);
+    await shoot("talk-extends-change");
+    await b.click("#change-slot [data-cancelbox]");
+    if ((await api("GET", "/automations/talk")).length) throw new Error("the handoff left the conversation kept");
+  } finally {
+    await forgetTalks();
+  }
 });
 // Change… (#83): one sentence in the Definition card, the exact edit proposed, widening ticked one by one, tried, applied, undone.
 const openChange = async (sentence, automation = "team-note") => {

@@ -44,6 +44,9 @@ const kept = {
   set(id, text) { try { sessionStorage.setItem(KEEP + id, text); return true; } catch { return false; } },
   del(id) { try { sessionStorage.removeItem(KEEP + id); } catch { /* nothing kept */ } },
 };
+/** Put a sentence in an automation's Change… box before its page opens (a conversation, #86, hands off with one): the page
+ *  restores it as it does a half-typed one. */
+export const keepSentence = (id, text) => kept.set(id, text);
 /** Whether focus was in an automation's box when it was drawn last: a redraw only puts focus back where it was. */
 const focused = new Set();
 

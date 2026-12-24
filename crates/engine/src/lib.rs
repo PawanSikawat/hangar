@@ -90,6 +90,7 @@ pub mod setup;
 pub mod snooze;
 pub mod sources;
 pub mod steps;
+pub mod talk;
 pub mod today;
 pub mod triage;
 pub mod triggers;

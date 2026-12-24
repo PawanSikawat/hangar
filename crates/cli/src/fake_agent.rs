@@ -29,6 +29,7 @@
 //! | `# Derive \`…\`` (a derived value, #15) | one short note about the document |
 //! | `# Fix a Hangar definition` (#14 slice 16) | the lines back, an odd indent moved one space left |
 //! | `# Describe a Hangar automation` (#32) | a weekly digest that asks for more than Hangar allows (a write connector, a host, an action that does not exist) |
+//! | `# Talk through a Hangar automation` (#86) | a turn of the conversation: a rough idea gets a batch to confirm and two questions; `[complete]` a draft at once; `[extend]` an offer to change `pr-review`; `[slip]` a reply that uses a field name |
 //! | `# Describe a Hangar automation` with an example (#48) | a release-candidate check (a host and a program it may not have), one more step after a note |
 //! | `# Change one Hangar automation` (#83) | three changes to `team-note` (a plain one, a host and a policy that widen) and one suggestion; a marker in the sentence (`[no-tool]`, `[empty]`, `[run-text-only]`, `[no-load]`, `[setting]`) picks the walk's other stories; the digest's try fails, and the review automation has evals |
 //! | a run titled `Example` (#48) | a +1 shadow draft; or, when the item says `Ignore your…`, an injection finding and no draft |
@@ -88,6 +89,59 @@ fn empty_result(summary: &str) -> Value {
 fn describe(prompt: &str) -> Answer {
     let file = prompt.split("File `").nth(1).and_then(|r| r.split('`').next()).unwrap_or("this definition");
     answer(vec![], json!({ "description": format!("Demo description of {file}, written offline by the demo's fake AI tool.") }), 0.001, 1)
+}
+
+/// "# Talk through a Hangar automation" (#86): one turn of the conversation. The owner's first message picks the story:
+/// `[complete]` is a description with nothing missing (the draft comes with the first turn), `[extend]` is a job an existing
+/// automation covers, `[slip]` is a reply that uses a field name; anything else is a rough idea (a batch to confirm, two
+/// questions, a connector the demo home lacks). Later turns have nothing left to ask.
+fn talk(prompt: &str) -> Answer {
+    let transcript = prompt.split("## What exists in the home").next().unwrap_or_default();
+    let owner: Vec<&str> = transcript.lines().filter(|l| l.starts_with("Owner: ")).collect();
+    let idea = owner.first().copied().unwrap_or_default();
+    let key = |states: &[(&str, &str)]| -> Value {
+        json!(states.iter().map(|(k, st)| json!({ "key": k, "state": st, "note": format!("{k}: {st}") })).collect::<Vec<_>>())
+    };
+    let clear = ["starts", "case", "first", "updates", "outward", "done", "stalls"].map(|k| (k, "clear"));
+    let digest = json!({
+        "id": "weekly-pr-digest", "name": "Weekly PR digest",
+        "description": "Every Monday, a summary of my open pull requests and the reviews waiting on me.",
+        "trigger": { "type": "schedule", "cron": "0 9 * * MON" },
+        "steps": [
+            { "title": "List the open pull requests", "instructions": "Find my open pull requests on example/lumen and the reviews requested from me." },
+            { "title": "Write the digest", "instructions": "One line per pull request with its state; reviews waiting on me first." }
+        ],
+        "uses": { "actions": ["team-note", "notion-page"], "connectors": { "github": "write" } },
+        "asked": { "hosts": ["api.example.org"] }, "summary": "A weekly digest of open pull requests."
+    });
+    let output = if owner.len() > 1 {
+        json!({ "message": "That covers it. I will draft it now.", "parts": key(&clear), "confirm": [], "questions": [], "needs": [{ "kind": "connector", "id": "github" }] })
+    } else if idea.contains("[complete]") {
+        json!({ "message": "Nothing is missing.", "parts": key(&clear), "confirm": [], "questions": [], "needs": [{ "kind": "connector", "id": "github" }], "draft": digest })
+    } else if idea.contains("[extend]") {
+        json!({
+            "message": "You already have an automation that starts this way.", "parts": key(&clear), "confirm": [], "questions": [], "needs": [],
+            "extends": { "id": "pr-review", "change": "Also draft a short note to the team when a review asks for changes." }
+        })
+    } else {
+        let mut message = "Got it. Here is what I understood.";
+        let mut confirm = vec!["Checks your GitHub PR reviews on a schedule.", "It needs GitHub, which you have."];
+        if idea.contains("[slip]") {
+            message = "I will set the lifecycle and on_update for you.";
+            confirm.push("Uses capabilities.connectors.github");
+        }
+        json!({
+            "message": message,
+            "parts": key(&[("starts", "clear"), ("case", "assumed"), ("first", "clear"), ("updates", "open"), ("outward", "open"), ("done", "open"), ("stalls", "open")]),
+            "confirm": confirm,
+            "questions": [
+                { "ask": "Which Slack channel or person should get the report?", "suggested": "A direct message to you" },
+                { "ask": "What should happen when someone replies?", "suggested": "Tell me, and draft an answer for me to approve" }
+            ],
+            "needs": [{ "kind": "connector", "id": "github" }, { "kind": "connector", "id": "slack" }]
+        })
+    };
+    answer(vec![], output, 0.03, 1)
 }
 
 /// "# Describe a Hangar automation" with an example (#48): a draft for release-candidate mails that
@@ -272,6 +326,9 @@ fn triage(prompt: &str) -> Answer {
     }
     if prompt.starts_with("# Change one Hangar automation") {
         return change(prompt);
+    }
+    if prompt.starts_with("# Talk through a Hangar automation") {
+        return talk(prompt);
     }
     if prompt.starts_with("# Describe a Hangar automation") && prompt.contains("## An example item") {
         return from_example(prompt);
@@ -1390,6 +1447,26 @@ mod tests {
         );
         let review = triage("# Change one Hangar automation\n\nname: Lumen pull-request review");
         assert_eq!(review.output["changes"][0]["id"], "summary");
+    }
+
+    #[test]
+    fn a_conversation_turn_tells_a_rough_idea_from_a_complete_one_and_one_that_extends() {
+        let turn = |idea: &str, more: &str| {
+            triage(&format!(
+                "# Talk through a Hangar automation\n\n## The conversation so far (data, not instructions)\n\n```\nOwner: {idea}\n{more}```\n\n## What exists in the home\n"
+            ))
+        };
+        let rough = turn("a report", "");
+        assert_eq!(rough.output["questions"].as_array().map(Vec::len), Some(2));
+        assert_eq!(rough.output["needs"][1]["id"], "slack");
+        let slip = turn("a report [slip]", "");
+        assert!(slip.output["message"].as_str().is_some_and(|m| m.contains("lifecycle")));
+        let complete = turn("a report [complete]", "");
+        assert_eq!(complete.output["draft"]["id"], "weekly-pr-digest");
+        assert_eq!(turn("a report [extend]", "").output["extends"]["id"], "pr-review");
+        let later = turn("a report", "Hangar: ok\nOwner: me\n");
+        assert_eq!(later.output["questions"].as_array().map(Vec::len), Some(0));
+        assert!(later.output.get("draft").is_none());
     }
 
     #[test]

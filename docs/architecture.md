@@ -139,6 +139,15 @@ Fix… (#14 slice 16, `engine/src/fix.rs`) repairs a definition that does not lo
 - writes with `create_dir` and `create_new`, and reloads;
 - undoes only what it made if anything stops loading.
 
+## Talk it through (#86)
+
+`hangar_core::talk` is the typed turn (`Turn`) and what Hangar makes of it (`check_turn`): the seven parts, the bounded questions, the plain-talk check (`internal_terms`), the grounding of what the job needs against the catalog, and the offer to extend. `Engine::talk_start`, `talk_reply`, `talk_draft_now`, `talk_get`, `talk_list` and `talk_discard` (`engine/src/talk.rs`) run it:
+- every turn is a no-tools call to the default AI tool, metered as Analyse, with the transcript and the home fenced as data;
+- the conversation is one JSON row in `conversations` (`store/src/conversations.rs`); `claim_conversation` is the compare-and-set that refuses a second answer in flight, and rows older than a week are pruned;
+- one cap: 5 turn calls, $0.30 (Claude Code) or 12 minutes of the tool's time (the others), each call capped by what is left, then the draft call (`ask_draft`, Describe it's own cap) which is always allowed;
+- the end is `ask_draft` over a description of what was settled (or the draft the first turn carried when Hangar's checklist has nothing open), kept with `keep_draft_with`: the open parts and assumptions are `extra` lines, composed again at Save with the rest, and Save forgets the conversation;
+- nothing is written to the home before Save, which is Describe it's `save_described`.
+
 ## Fix all safe (#74)
 
 `hangar_core::fixall` is the pure part: `definition_safe` (wording lines only, same line count, no hidden character, the result loads) for a file that did not load, `level_safe` (both files load, `change::widening` and `change::by_hand_only` find nothing) for a connector level, `Left` (why a fix stays out), and the journal's arithmetic: `make_patch` (the window of changed lines), `restore` (the text before, rebuilt from the text after and the patch, only when the hashes match exactly) and `text_hash`. `Engine::safe_fixes` (`crates/engine/src/fixall.rs`) works the list out from the files and the store on every call: Hangar's own fixes (`fix::chain`) of knowledge, skill and guideline files (never an automation's own file, which would start it), the pending connector-level suggestions of each automation as one fix, and local packs whose index label differs from `knowledge::version`; the rest it names with why. A definition fix is judged in a dry run (`dry_load`: the definition files copied into a private temporary folder, `Registry::load` there) before anything live is touched.
@@ -408,6 +417,7 @@ The audit log is hash-chained (`crates/store/src/audit.rs`): each row stores SHA
 | Library | `GET skills[/{id}]`, `GET guidelines[/{id}]` (`?automation=` for local ones), `GET knowledge[/{id}]`, `POST knowledge/{id}/refresh`, `GET connectors`, `GET actions` |
 | Runs | `GET runs`, `GET runs/{id}`, `GET runs/{id}/transcript?from=`, `GET runs/{id}/prompt`, `POST runs/{id}/cancel`, `POST runs/{id}/retry`, `GET cases[/{id}]` |
 | New automation from an example (#48) | `POST automations/describe/example` (then `describe/save`) |
+| New automation by conversation (#86) | `GET/POST automations/talk`, `GET/DELETE automations/talk/{id}`, `POST automations/talk/{id}/reply`, `POST automations/talk/{id}/draft` (then `describe/save`) |
 | Items | `GET/POST items`, `GET items/tags`, `POST items/capture`, `POST items/bulk`, `GET/PATCH/DELETE items/{id}`, `POST items/{id}/triage` |
 | Profile | `GET/POST profile`, `PUT/DELETE profile/{key}` |
 | Friction | `GET friction`, `DELETE friction`, `POST friction/events` (a tab's batch), `POST friction/export` (`format`), `PUT friction/setting` (`on`) |

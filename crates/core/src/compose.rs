@@ -28,7 +28,7 @@ pub const MONTHLY_USD: f64 = 5.0;
 const MAX_STEPS: usize = 10;
 
 /// What the model answers.
-#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize, Default)]
 #[serde(default)]
 pub struct Answer {
     pub id: String,
@@ -41,7 +41,7 @@ pub struct Answer {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum AnswerTrigger {
     #[default]
@@ -56,14 +56,14 @@ pub enum AnswerTrigger {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(default)]
 pub struct AnswerStep {
     pub title: String,
     pub instructions: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(default)]
 pub struct Uses {
     pub skills: Vec<String>,
@@ -73,7 +73,7 @@ pub struct Uses {
     pub connectors: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(default)]
 pub struct Asked {
     pub programs: Vec<String>,

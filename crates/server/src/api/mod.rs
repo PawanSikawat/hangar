@@ -15,6 +15,7 @@ mod runs;
 mod setup;
 mod suggestions;
 mod system;
+mod talk;
 
 use axum::Router;
 use axum::routing::{get, patch, post, put};
@@ -71,6 +72,10 @@ pub fn routes() -> Router<Engine> {
         .route("/automations/describe", post(automations::describe))
         .route("/automations/describe/save", post(automations::save_described))
         .route("/automations/describe/example", post(automations::describe_example))
+        .route("/automations/talk", get(talk::list).post(talk::start))
+        .route("/automations/talk/{id}", get(talk::get).delete(talk::discard))
+        .route("/automations/talk/{id}/reply", post(talk::reply))
+        .route("/automations/talk/{id}/draft", post(talk::draft))
         .route("/automations/{id}/change", get(change::box_view).post(change::propose))
         .route("/automations/{id}/change/last", get(change::last))
         .route("/change/{id}/refine", post(change::refine))
