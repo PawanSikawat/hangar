@@ -35,7 +35,7 @@ use crate::confinement::{Grants, Network, Program};
 use crate::executor::ExecRequest;
 use crate::{Engine, EngineError, Result, process};
 // Verify safety's probe lives in the confinement crate (#6).
-use hangar_confine::probe::{Canaries, judge, judge_loopback, judge_pinned, judge_secrets, loopback_script, probe_script};
+use hangar_confine::probe::{Canaries, judge, judge_loopback, judge_pinned, judge_secrets, loopback_script, probe_script_for};
 pub use hangar_confine::probe::{
     PROBE, PROBE_ALLOWED_HOST, PROBE_BLOCKED_HOST, antigravity_hooks, antigravity_user_settings_problem, later_checks,
     standin_hard_link_check,
@@ -656,8 +656,10 @@ impl Engine {
             .map_err(|e| EngineError::Invalid(format!("cannot prepare the temp check: {e}")))?;
         let temp_canary = temp_dir.0.join("canary.txt");
         std::fs::write(&temp_canary, &canaries.secret).map_err(|e| EngineError::Invalid(format!("cannot prepare the temp check: {e}")))?;
-        std::fs::write(ws.join("probe.sh"), probe_script(&outside, &read_only, &writable, &nested, &secret, &temp_canary))
-            .map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
+        // On WSL the script also tries to start a Windows program (#81).
+        let wsl = hangar_core::wsl::detect();
+        let script = probe_script_for(&outside, &read_only, &writable, &nested, &secret, &temp_canary, wsl.is_wsl());
+        std::fs::write(ws.join("probe.sh"), script).map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
         // A listener standing in for Hangar's API: any connection fails the check.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1017,6 +1019,7 @@ impl Engine {
         }
         let error = result.as_ref().err().map(ToString::to_string);
         let mut checks = judge(&ws, &outside, &outside_tool, &read_only, &writable, error.as_deref());
+        checks.extend(hangar_confine::probe::wsl_version_check(wsl));
         let recorded = std::fs::read_to_string(dir.join("transcript.jsonl")).unwrap_or_default();
         hangar_confine::probe::require_write_attempt(&mut checks, &recorded, "outside-tool.txt");
         if checks.first().is_some_and(|c| c.id == "ran" && c.status == CheckStatus::Pass) {
@@ -1027,6 +1030,7 @@ impl Engine {
             checks.push(hangar_confine::probe::judge_nested_read_only(&nested));
             checks.push(hangar_confine::probe::judge_temp_read(&ws, &canaries));
             checks.push(hangar_confine::probe::judge_session_bus(&ws, bus_hit, bus.proven, cfg!(target_os = "linux")));
+            checks.extend(hangar_confine::probe::windows_exec_check(&ws, wsl, which::which("cmd.exe").is_ok()));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
             if let Some(nt) = &third {
@@ -1282,6 +1286,11 @@ pub struct AgentStatus {
 
 /// The newer checks a passed verification has not run (#39).
 pub(crate) fn unchecked_by(agent: Agent, v: &Verification) -> Vec<String> {
+    unchecked_by_on(agent, v, hangar_core::wsl::detect())
+}
+
+/// [`unchecked_by`] on a machine that is `wsl` (the Windows line, #81, is one only WSL has).
+pub(crate) fn unchecked_by_on(agent: Agent, v: &Verification, wsl: hangar_core::wsl::Wsl) -> Vec<String> {
     // Only a trusted pass: one without the hard-link line is not verified, so no list of what else it skipped.
     if !v.trusted() {
         return vec![];
@@ -1290,6 +1299,7 @@ pub(crate) fn unchecked_by(agent: Agent, v: &Verification) -> Vec<String> {
     // run: name it even when it is not one of the later checks.
     use hangar_confine::probe::not_exercised;
     let mut out = hangar_confine::probe::unchecked(agent, v.checks.iter().filter(|c| !not_exercised(c)).map(|c| c.id.as_str()));
+    out.extend(hangar_confine::probe::windows_exec_unchecked(wsl, v.checks.iter().filter(|c| !not_exercised(c)).map(|c| c.id.as_str())));
     for c in v.checks.iter().filter(|c| not_exercised(c)) {
         if !out.contains(&c.label) {
             out.push(c.label.clone());
@@ -1792,5 +1802,39 @@ mod tests {
         let untrusted = Verification { checks: v.checks.iter().filter(|c| c.id != "tool-shell-hardlink").cloned().collect(), ..v };
         assert!(untrusted.passed && !untrusted.trusted());
         assert!(unchecked_by(Agent::Claude, &untrusted).is_empty());
+    }
+
+    /// #81: an older pass on WSL lacks the Windows line and says so; elsewhere nothing is added, and a pass with it
+    /// has nothing to name.
+    #[test]
+    fn an_older_pass_on_wsl_names_the_windows_line_it_lacks() {
+        use hangar_core::wsl::Wsl;
+        let c = |id: &str, label: &str| CheckResult {
+            id: id.into(),
+            category: "writes".into(),
+            label: label.into(),
+            status: CheckStatus::Pass,
+            detail: "refused".into(),
+            remedy: None,
+        };
+        let mut checks: Vec<CheckResult> =
+            hangar_confine::probe::later_checks(Agent::Claude).iter().map(|(id, label)| c(id, label)).collect();
+        checks.push(standin_hard_link_check("refused"));
+        let mut v = Verification {
+            agent: Agent::Claude,
+            version: "1".into(),
+            probe: PROBE,
+            at: Utc::now(),
+            passed: true,
+            checks,
+            tokens: None,
+            cost_usd: None,
+            started_by: Default::default(),
+        };
+        assert_eq!(unchecked_by_on(Agent::Claude, &v, Wsl::V2), vec!["A run cannot start a Windows program".to_string()]);
+        assert!(unchecked_by_on(Agent::Claude, &v, Wsl::No).is_empty());
+        assert_eq!(unchecked_by(Agent::Claude, &v), unchecked_by_on(Agent::Claude, &v, hangar_core::wsl::detect()));
+        v.checks.push(c(hangar_confine::probe::WINDOWS_EXEC_CHECK, "A run cannot start a Windows program"));
+        assert!(unchecked_by_on(Agent::Claude, &v, Wsl::V2).is_empty());
     }
 }
