@@ -189,7 +189,7 @@ pub async fn fetch_url(
     .chain([config.display().to_string()])
     .collect();
     let env = vec![
-        ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),
+        ("PATH".to_string(), hangar_core::secrets::path_var().unwrap_or_default()),
         ("HOME".to_string(), scratch.display().to_string()),
         ("LANG".to_string(), "C".to_string()),
     ];
@@ -272,7 +272,7 @@ async fn gh(program: &std::path::Path, endpoint: &str, accept_sha: bool) -> Resu
     args.push(endpoint.to_string());
     let mut env: Vec<(String, String)> = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ"]
         .iter()
-        .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_string(), v)))
+        .filter_map(|k| if *k == "PATH" { hangar_core::secrets::path_var() } else { std::env::var(k).ok() }.map(|v| ((*k).to_string(), v)))
         .collect();
     env.extend(hangar_confine::tools::HARDENING.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())));
     env.push(("GH_HOST".into(), "github.com".into()));

@@ -237,8 +237,35 @@ pub const CREDENTIAL_COMMANDS: &[&str] = &[
 
 /// Hangar's environment as text pairs. A variable whose name or value is not valid Unicode is
 /// left out: `std::env::vars` would panic on it, and nothing Hangar reads or passes on needs one.
+/// `PATH` is the exception: only its entries that are not valid Unicode are left out ([`path_text`]),
+/// so one odd folder does not leave a tool unable to find any program.
 pub fn env_vars() -> Vec<(String, String)> {
-    std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect()
+    env_pairs(std::env::vars_os())
+}
+
+fn env_pairs(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<(String, String)> {
+    vars.filter_map(|(k, v)| {
+        let k = k.into_string().ok()?;
+        let v = if k == "PATH" { path_text(&v)? } else { v.into_string().ok()? };
+        Some((k, v))
+    })
+    .collect()
+}
+
+/// A `PATH` value as text: as it is when it is valid Unicode, else its valid entries joined again (an entry that
+/// is not valid Unicode is left out, not the whole variable). `None` when nothing is left.
+pub fn path_text(raw: &std::ffi::OsStr) -> Option<String> {
+    if let Some(text) = raw.to_str() {
+        return Some(text.to_string());
+    }
+    let kept: Vec<PathBuf> = std::env::split_paths(raw).filter(|p| p.to_str().is_some()).collect();
+    let joined = std::env::join_paths(kept).ok()?.into_string().ok()?;
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// This process's `PATH` as text ([`path_text`]), for a program started in a cleared environment.
+pub fn path_var() -> Option<String> {
+    std::env::var_os("PATH").and_then(|p| path_text(&p))
 }
 
 /// Every secret path for a home folder: the built-ins, the places Hangar's
@@ -392,6 +419,27 @@ pub fn looks_secret(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `PATH` entry that is not valid Unicode is left out, not the whole variable; other such variables are left out
+    /// whole, as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_entry_that_is_not_unicode_is_left_out_and_not_the_whole_path() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::ffi::OsStrExt as _;
+        assert_eq!(path_text(OsStr::new("/usr/bin:/bin")).as_deref(), Some("/usr/bin:/bin"));
+        assert_eq!(path_text(OsStr::new("")).as_deref(), Some(""), "a valid value is kept exactly, even empty");
+        let mixed = OsStr::from_bytes(b"/usr/bin:/opt/caf\xe9/bin:/bin");
+        assert_eq!(path_text(mixed).as_deref(), Some("/usr/bin:/bin"));
+        assert_eq!(path_text(OsStr::from_bytes(b"/caf\xe9:/b\xe9")), None, "nothing valid is left");
+        let vars = [
+            (OsString::from("PATH"), mixed.to_os_string()),
+            (OsString::from("ODD"), OsStr::from_bytes(b"caf\xe9").to_os_string()),
+            (OsString::from("LANG"), OsString::from("C")),
+        ];
+        assert_eq!(env_pairs(vars.into_iter()), [("PATH".to_string(), "/usr/bin:/bin".to_string()), ("LANG".into(), "C".into())]);
+        assert!(path_var().is_some(), "the tests run with a PATH");
+    }
 
     #[test]
     fn proxy_urls_with_credentials_are_named_never_shown() {

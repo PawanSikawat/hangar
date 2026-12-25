@@ -236,7 +236,7 @@ impl CurlSender {
             .chain([config.display().to_string()])
             .collect();
             let env = vec![
-                ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),
+                ("PATH".to_string(), hangar_core::secrets::path_var().unwrap_or_default()),
                 ("HOME".to_string(), dir.display().to_string()),
                 ("LANG".to_string(), "C".to_string()),
             ];
