@@ -324,6 +324,11 @@ async fn harness_clock(extra: impl FnOnce(&Path), clock: hangar_engine::Clock) -
     H { home, e, exec, fake, sender, notifier, clock }
 }
 
+/// Until a gated send says it arrived: a send that never comes fails the test, it does not hang it.
+async fn arrives(arrived: &tokio::sync::Notify) {
+    tokio::time::timeout(Duration::from_secs(30), arrived.notified()).await.expect("the held send arrived");
+}
+
 async fn until(f: impl Fn() -> bool) {
     for _ in 0..3000 {
         if f() {
@@ -1786,7 +1791,7 @@ async fn two_engines_on_one_home_racing_the_same_offer_post_it_once() {
     h.fake.set(|s| s.send_gate = Some((arrived.clone(), release.clone())));
     let run_id = started(&h).await;
     // The first post is on the wire, held there: its offer row is claimed.
-    arrived.notified().await;
+    arrives(&arrived).await;
     let d = draft_of(&h.e, &run_id).await;
     b.offer_checked(&d.id).await;
     assert_eq!(h.fake.calls("sendMessage").len(), 1, "the second engine lost the claim and posted nothing");
@@ -1979,7 +1984,7 @@ async fn a_hold_released_against_a_failing_delivery_check_loses_nothing() {
         let (e, id) = (h.e.clone(), d.id.clone());
         tokio::spawn(async move { e.offer_checked(&id).await })
     };
-    arrived.notified().await;
+    arrives(&arrived).await;
     h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
         .await
         .expect("window back");
@@ -2063,7 +2068,7 @@ async fn the_claim_holder_delivers_the_plain_alert_when_its_post_fails_in_one_en
         let (e, id) = (h.e.clone(), d.id.clone());
         tokio::spawn(async move { e.offer_checked(&id).await })
     };
-    arrived.notified().await;
+    arrives(&arrived).await;
     h.e.offer_checked(&d.id).await;
     assert!(h.sender.requests().is_empty(), "the loser delivers nothing: the holder has not failed yet");
     release.notify_one();
@@ -2085,7 +2090,7 @@ async fn the_claim_holder_delivers_the_plain_alert_when_its_post_fails_across_tw
         let (e, id) = (b.clone(), d.id.clone());
         tokio::spawn(async move { e.offer_checked(&id).await })
     };
-    arrived.notified().await;
+    arrives(&arrived).await;
     h.e.offer_checked(&d.id).await;
     assert!(h.sender.requests().is_empty());
     release.notify_one();
@@ -2228,7 +2233,7 @@ async fn a_bot_changed_while_an_offer_is_in_flight_does_not_leave_a_live_looking
         let (e, id) = (h.e.clone(), d.id.clone());
         tokio::spawn(async move { e.offer_checked(&id).await })
     };
-    arrived.notified().await;
+    arrives(&arrived).await;
     let new_token = TOKEN.replace("AAEabc", "AAEzzz");
     assert_ne!(new_token, TOKEN);
     h.e.set_alert_channel(
@@ -3897,7 +3902,7 @@ async fn a_snooze_that_lands_while_the_offer_is_being_posted_closes_it_when_it_i
     let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
     h.fake.set(|s| s.send_gate = Some((arrived.clone(), release.clone())));
     let d = propose(&h, "reply", "Re: snoozed mid-post", "text").await;
-    arrived.notified().await;
+    arrives(&arrived).await;
     // The message has no id yet: the snooze cannot close it.
     h.e.snooze("draft", &d.id, SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
     release.notify_one();
@@ -3941,7 +3946,7 @@ async fn a_reply_whose_answer_could_not_be_posted_is_read_again_when_delivered_a
         s.fail_gated = true;
     });
     h.fake.push_update(update.clone());
-    arrived.notified().await;
+    arrives(&arrived).await;
     release.notify_one();
     until(|| tg_answers(&h).len() == 1).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -4137,7 +4142,7 @@ async fn a_holder_inside_its_post_is_never_overtaken_by_the_other_paths() {
                 let (e, id) = (h.e.clone(), d.id.clone());
                 tokio::spawn(async move { e.offer_checked(&id).await })
             };
-            arrived.notified().await;
+            arrives(&arrived).await;
             assert_eq!(row_state(&h, &alert).await, "offering");
             for p in &order {
                 run(&h, *p, &d).await;
@@ -4351,12 +4356,16 @@ impl hangar_engine::alerts::AlertSender for GateSender {
 
 /// A harness whose alert sender holds its first send (a Slack webhook for approvals).
 async fn harness_gated() -> (H, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
-    harness_gated_with(|_| {}, false).await
+    harness_gated_with(|_| {}, false, false).await
 }
 
 /// [`harness_gated`], with `extra` written into the home and, when `telegram`, a chat that decides (its plain alerts go through the
 /// gated sender too).
-async fn harness_gated_with(extra: impl FnOnce(&Path), telegram: bool) -> (H, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+async fn harness_gated_with(
+    extra: impl FnOnce(&Path),
+    telegram: bool,
+    holding: bool,
+) -> (H, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
     let fake = Fake::start().await;
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
@@ -4364,7 +4373,7 @@ async fn harness_gated_with(extra: impl FnOnce(&Path), telegram: bool) -> (H, Ar
     write(r, "actions.yaml", "reply:\n  name: Reply\n  type: manual\n");
     write(r, "automations/vote/automation.yaml", "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n");
     extra(r);
-    let exec = ScriptedExecutor::new();
+    let exec = if holding { ScriptedExecutor::holding() } else { ScriptedExecutor::new() };
     let recording = RecordingSender::answering(200);
     let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
     let gate = GateSender { inner: recording.clone(), gate: Arc::new(Mutex::new(Some((arrived.clone(), release.clone())))) };
@@ -4396,7 +4405,7 @@ async fn harness_gated_with(extra: impl FnOnce(&Path), telegram: bool) -> (H, Ar
 async fn a_resume_never_sends_again_what_this_engine_is_sending_now() {
     let (h, arrived, release) = harness_gated().await;
     let d = propose(&h, "reply", "Re: x", "text").await;
-    arrived.notified().await;
+    arrives(&arrived).await;
     let alert = approval_alert_id(&h, &d.id).await;
     assert_eq!(h.e.send_pending_alerts().await, 0, "a live claim of this engine is nobody's to resume");
     assert_eq!(h.sender.requests().len(), 1);
@@ -4417,7 +4426,7 @@ async fn a_resume_never_sends_again_what_this_engine_is_sending_now() {
 async fn a_sweeper_in_the_same_engine_takes_a_claim_past_its_lease_and_the_first_holder_settles_nothing() {
     let (h, arrived, release) = harness_gated().await;
     let d = propose(&h, "reply", "Re: x", "text").await;
-    arrived.notified().await;
+    arrives(&arrived).await;
     let alert = approval_alert_id(&h, &d.id).await;
     let before = h.e.store().notification(&alert, ChannelKind::Slack).await.expect("row").expect("there");
     h.e.store().age_claims(30).await.expect("past its lease");
@@ -4443,7 +4452,7 @@ async fn swapped_while_offering() -> (H, Draft, String, tokio::task::JoinHandle<
         let (e, id) = (h.e.clone(), d.id.clone());
         tokio::spawn(async move { e.offer_checked(&id).await })
     };
-    arrived.notified().await;
+    arrives(&arrived).await;
     let new_token = TOKEN.replace("AAEabc", "AAEzzz");
     h.e.set_alert_channel(
         ChannelKind::Telegram,
@@ -4504,7 +4513,7 @@ async fn a_released_row_whose_second_try_ends_returns_to_its_pass_and_is_told_on
         let e = h.e.clone();
         tokio::spawn(async move { e.send_digests_at(Local::now() + Dur::hours(3)).await })
     };
-    arrived.notified().await;
+    arrives(&arrived).await;
     assert_eq!(row_state(&h, &alert).await, "offering");
     h.e.set_alert_channel(
         ChannelKind::Telegram,
@@ -4568,7 +4577,7 @@ async fn two_bot_swaps_during_one_offer_end_in_one_plain_alert() {
     let (arrived2, release2) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
     h.fake.set(|s| s.send_gate = Some((arrived2.clone(), release2.clone())));
     release1.notify_one();
-    arrived2.notified().await;
+    arrives(&arrived2).await;
     h.e.set_alert_channel(
         ChannelKind::Telegram,
         Some(Secret::Telegram { token: TOKEN.replace("AAEabc", "AAEyyy"), chat: OWNER.into() }),
@@ -4591,7 +4600,7 @@ async fn two_bot_swaps_during_one_offer_over_a_draft_decided_meanwhile_drop_the_
     let (arrived2, release2) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
     h.fake.set(|s| s.send_gate = Some((arrived2.clone(), release2.clone())));
     release1.notify_one();
-    arrived2.notified().await;
+    arrives(&arrived2).await;
     h.e.set_alert_channel(
         ChannelKind::Telegram,
         Some(Secret::Telegram { token: TOKEN.replace("AAEabc", "AAEyyy"), chat: OWNER.into() }),
@@ -4662,15 +4671,21 @@ async fn a_check_that_finishes_while_the_plain_message_is_being_sent_still_gets_
             );
         },
         true,
+        true,
     )
     .await;
     let message = json!({ "id": "m1", "threadId": "t1", "subject": "[VOTE] 1.0", "sender": "RM <rm@example.org>", "toRecipients": ["dev@example.org"], "viewUrl": "https://mail.example.org/m1" }).to_string();
     h.exec.push_transcript(vec![]);
     h.exec.push_transcript(called("mcp__g__get", &message));
     h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "subject": "Re: [VOTE] 1.0", "body": "+1", "delivery": { "message_id": "m1", "to": ["dev@example.org"] } }] }));
+    // The run's own call answers; the check's call is held until the plain alert is in flight, so the order is the one this
+    // test is about on any machine (a check that wins the race offers at once, and no plain message is sent).
+    h.exec.release();
     let run = h.e.start_run("vote", StartRun::manual(json!({ "rc": "1" }).as_object().cloned().unwrap_or_default())).await.expect("starts");
     // The plain alert is in flight (and held there); the check then finishes, finds the row claimed, and leaves it.
-    arrived.notified().await;
+    arrives(&arrived).await;
+    until(|| h.exec.requests().iter().any(|r| r.run_id.starts_with("check-"))).await;
+    h.exec.release();
     let mut d = None;
     for _ in 0..3000 {
         if let Some(found) =
