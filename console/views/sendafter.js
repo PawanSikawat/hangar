@@ -149,6 +149,12 @@ const pausedNoStop = () => detail({
   cards: countdownCard({ bar: 0.9, left: "6 min", sendsAt: "6 min after a Stop is live again", since: "yesterday 14:00", via: "Telegram", paused: "resumes when a Stop is live again, or when you open it here" }),
 });
 
+const pausedConnectionDown = () => detail({
+  pillText: "paused", tone: "warn", buttons: waitingButtons({ stop: true }), proposed: "23h",
+  banner: alert("Paused for the chat connection being down. 6 min left.", html`Hangar's connection to Telegram is down, so a Stop pressed there would not be read. The countdown does not run without a Stop that is read. It counts again when the connection is back and the chat's message still has its Stop, or when you open this draft here; Stop and Send work here now.`, "warn"),
+  cards: countdownCard({ bar: 0.9, left: "6 min", sendsAt: "6 min after the connection is back", since: "yesterday 14:00", via: "Telegram", paused: "resumes when the connection to Telegram is back, or when you open it here" }),
+});
+
 const pausedQuiet = () => detail({
   pillText: "paused", tone: "warn", buttons: waitingButtons({ stop: true }), proposed: "8h",
   banner: alert("Paused for quiet hours until 07:00. 12 min left.", html`The countdown does not run while you cannot be told. It resumes at 07:00 with the 12 minutes it had left, and sends at 07:12 unless you stop it. Stop and Approve work now.`, "warn"),
@@ -373,6 +379,7 @@ view("sendafter", {
     "not-started-held": { label: "Opened during quiet hours: held until they end, not kept, nothing to stop yet", sel: true, tall: true, covers: ["/seen answers started: false, why: quiet", "an open in a quiet window is not kept"], render: page("d9", row1("waiting", "3m"), notStartedHeld) },
     "told-held": { label: "A chat showed it with Stop during quiet hours: not counting yet, Stop works", sel: true, tall: true, covers: ["Stop on an awaiting row with a delivery"], render: page("d9", row1("waiting", "3m"), toldHeld) },
     "paused-no-stop": { label: "Paused: the chat's Stop is gone and could not be replaced", sel: true, tall: true, covers: ["paused_for: stop_gone", "replaced before expiry"], render: page("d9", row1("paused", "23h"), pausedNoStop) },
+    "paused-connection-down": { label: "Paused: the chat connection is down, so a Stop there would not be read", sel: true, tall: true, covers: ["paused_for: stop_gone", "connection_down"], render: page("d9", row1("paused", "23h"), pausedConnectionDown) },
     "paused-quiet": { label: "Paused for quiet hours: the time left is kept", sel: true, tall: true, covers: ["paused, resumes with the time left"], render: page("d9", row1("paused", "8h"), pausedQuiet) },
     "paused-away": { label: "Paused while away: resumes when you are back", sel: true, tall: true, covers: ["away mode (#71) holds the countdown"], render: page("d9", row1("away", "1d"), pausedAway) },
     stopped: { label: "Stopped by you: an ordinary waiting draft", sel: true, tall: true, covers: ["POST /drafts/:id/stop", "compare-and-set once", "no second countdown"], render: page("d9", row1("stopped", "31m"), stopped) },
