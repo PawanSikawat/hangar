@@ -789,13 +789,20 @@ mod tests {
     async fn a_stop_also_ends_what_the_program_started() {
         let t = tempfile::tempdir().expect("tempdir");
         let pidfile = t.path().join("bg.pid");
-        let script = format!("sleep 30 >/dev/null 2>&1 & echo $! > '{}'; sleep 30", pidfile.display());
-        let out = run(sh(&script, 300), None).await.expect("runs");
+        // The pid lands whole (written aside, then renamed), so a stop mid-write leaves no file, never an empty one.
+        let script = format!("sleep 30 >/dev/null 2>&1 & echo $! > '{p}.tmp' && mv '{p}.tmp' '{p}'; sleep 30", p = pidfile.display());
+        // Long enough for the shell to start its helper and write its pid on a loaded machine, before the stop.
+        let out = run(sh(&script, 2000), None).await.expect("runs");
         assert!(out.timed_out);
-        let pid = std::fs::read_to_string(&pidfile).expect("pid").trim().to_string();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let alive = std::process::Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().expect("kill").success();
-        assert!(!alive, "the background sleep was left running");
+        let pid = std::fs::read_to_string(&pidfile).expect("the shell wrote its helper's pid before the stop").trim().to_string();
+        assert!(pid.parse::<u32>().is_ok(), "a pid, not {pid:?}");
+        // Killed, it can still answer `kill -0` until it is reaped: give that a moment on a loaded machine.
+        let alive = || std::process::Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().expect("kill").success();
+        let gone = (0..250).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            !alive()
+        });
+        assert!(gone, "the background sleep was left running");
     }
 
     #[test]
