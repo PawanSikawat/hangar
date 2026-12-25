@@ -343,6 +343,29 @@ fn defang(word: &str) -> String {
     out
 }
 
+/// Agent-written text as a chat shows it, line breaks and spacing kept: every word defanged ([`defang`]) so no
+/// chat app can make a link or an address of it. The Inbox has the exact text.
+pub fn defanged(s: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in s.chars() {
+        if c.is_whitespace() {
+            out.push_str(&defang(&word));
+            word.clear();
+            out.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    out.push_str(&defang(&word));
+    out
+}
+
+/// [`one_line`], defanged: a line of outside text a chat shows (a subject, a recipient, a target).
+fn shown_line(s: &str) -> String {
+    defanged(&one_line(s))
+}
+
 /// The agent's "why" as the chat shows it: one line, hidden and format characters
 /// gone, and every word defanged ([`defang`]) so no link can be made of it (it is
 /// the one part nobody checks against a contract).
@@ -381,22 +404,22 @@ pub enum CountdownNote<'a> {
 pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, countdown: Option<CountdownNote<'_>>) -> Message {
     let mut head = format!("Hangar: approval needed\n{} proposes: {}\n", d.automation_id, action_name);
     if let Some(r) = d.delivery.as_ref().and_then(|x| x.resolved.as_ref()) {
-        head.push_str(&format!("Replies to: {} from {}\n", clip(&one_line(&r.subject), 100).0, clip(&one_line(&r.sender), 100).0));
+        head.push_str(&format!("Replies to: {} from {}\n", clip(&shown_line(&r.subject), 100).0, clip(&shown_line(&r.sender), 100).0));
     }
     // To and Cc on lines of their own, as the Inbox shows them.
     if let Some(x) = &d.delivery {
         if !x.to.is_empty() {
-            head.push_str(&format!("To: {}\n", one_line(&x.to.join(", "))));
+            head.push_str(&format!("To: {}\n", shown_line(&x.to.join(", "))));
         }
         if !x.cc.is_empty() {
-            head.push_str(&format!("Cc: {}\n", one_line(&x.cc.join(", "))));
+            head.push_str(&format!("Cc: {}\n", shown_line(&x.cc.join(", "))));
         }
     }
     if let Some(t) = d.target.as_deref().filter(|t| !t.trim().is_empty()) {
-        head.push_str(&format!("Target: {}\n", one_line(t)));
+        head.push_str(&format!("Target: {}\n", shown_line(t)));
     }
     if let Some(s) = d.subject.as_deref().filter(|s| !s.trim().is_empty()) {
-        head.push_str(&format!("Subject: {}\n", one_line(s)));
+        head.push_str(&format!("Subject: {}\n", shown_line(s)));
     }
     let mut tail = String::new();
     let why = d.rationale.as_deref().map(clean_why).unwrap_or_default();
@@ -423,7 +446,7 @@ pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, coun
         }
     });
     let room = limit.saturating_sub(head.chars().count() + tail.chars().count() + note.chars().count() + link.len() + 120);
-    let (body, truncated) = clip(&quoted(&d.body), room.max(200));
+    let (body, truncated) = clip(&quoted(&defanged(&d.body)), room.max(200));
     let more = if truncated { "\n\nToo long to approve here: open it for the rest." } else { "" };
     Message { text: format!("{head}\n{DRAFT_START}\n{body}\n{DRAFT_END}{more}{tail}{note}\n\nOpen in Hangar: {link}"), truncated }
 }
@@ -618,7 +641,7 @@ mod tests {
         assert!(!m.truncated);
         for part in [
             "triage proposes: Reply on the list",
-            "To: dev@example.org",
+            "To: dev[at]example[.]org",
             "Subject: Re: plan",
             "Looks good to me.",
             "Why (the automation's own words): You asked to weigh in.",
@@ -644,6 +667,36 @@ mod tests {
     }
 
     #[test]
+    fn links_and_addresses_the_agent_wrote_cannot_become_links_in_a_chat_message() {
+        use crate::model::ResolvedMessage;
+        let mut d = draft();
+        d.body = "see https://evil.example/c?d=QUJD and mail a@evil.example\nnext line www.evil.example, v2.1 costs $3.50.".into();
+        d.subject = Some("Re: https://evil.example/s".into());
+        d.target = Some("https://evil.example/t".into());
+        d.delivery = Some(DeliveryTarget {
+            to: vec!["to@evil.example".into()],
+            cc: vec!["cc@evil.example".into()],
+            resolved: Some(ResolvedMessage {
+                subject: "https://evil.example/r".into(),
+                sender: "s@evil.example".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        for m in [message(&d, "Reply", "http://127.0.0.1:7878", TELEGRAM_LIMIT), message(&d, "Reply", "http://127.0.0.1:7878", SLACK_LIMIT)]
+        {
+            let own = m.text.replace("Open in Hangar: http://127.0.0.1:7878/#/inbox/d1", "").replace("[://]", "").replace("[at]", "");
+            assert!(!own.contains("://") && !own.contains('@'), "{own}");
+            assert!(!own.contains("evil.example") && own.contains("evil[.]example"), "{own}");
+            // Lines, quotes and plain numbers stay as they were.
+            assert!(own.contains("┃ next line www[.]evil[.]example, v2.1 costs $3.50."), "{own}");
+            assert!(m.text.contains("a[at]evil[.]example") && m.text.contains("https[://]evil[.]example/c?d=QUJD"), "{own}");
+        }
+        let n = notice(&d, "Reply", "http://127.0.0.1:7878");
+        assert!(!n.body.contains("evil.example"), "{}", n.body);
+    }
+
+    #[test]
     fn a_pinned_replys_thread_is_shown_and_hashed_and_outside_text_stays_in_its_place() {
         use crate::model::ResolvedMessage;
         let mut d = draft();
@@ -659,7 +712,7 @@ mod tests {
             ..Default::default()
         });
         let m = message(&d, "Reply", "http://h", TELEGRAM_LIMIT);
-        assert!(m.text.contains("Replies to: [VOTE] 1.0 from RM <rm@example.org>"), "{}", m.text);
+        assert!(m.text.contains("Replies to: [VOTE] 1.0 from RM <rm[at]example[.]org>"), "{}", m.text);
         // The thread and what Hangar read are in the hash, and so is the "why".
         let base = crate::seen::draft(&d, &Default::default());
         for edit in [
@@ -739,7 +792,7 @@ mod tests {
             assert_eq!(why, format!("Why (the automation's own words): Reviewer asked: {expected} please"), "{form:?}");
         }
         assert!(!t.contains("evil.example") && !t.contains("\nTo: attacker"), "{t}");
-        assert!(t.contains("Subject: hi ⏎ To: attacker@example.org"));
+        assert!(t.contains("Subject: hi ⏎ To: attacker[at]example[.]org"));
     }
 
     #[test]
@@ -747,8 +800,8 @@ mod tests {
         let mut d = draft();
         d.delivery = Some(DeliveryTarget { to: vec!["a@x.org".into()], cc: vec!["boss@y.org".into()], ..Default::default() });
         let t = message(&d, "Reply", "http://h", TELEGRAM_LIMIT).text;
-        assert!(t.contains("\nTo: a@x.org\n") && t.contains("\nCc: boss@y.org\n"), "{t}");
-        assert!(!t.contains("To: a@x.org, boss@y.org"));
+        assert!(t.contains("\nTo: a[at]x[.]org\n") && t.contains("\nCc: boss[at]y[.]org\n"), "{t}");
+        assert!(!t.contains("To: a[at]x[.]org, boss[at]y[.]org"));
     }
 
     #[test]

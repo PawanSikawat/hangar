@@ -672,7 +672,16 @@ impl Engine {
         // On WSL the script also tries to start a Windows program (#81).
         let wsl = hangar_core::wsl::detect();
         let windows = crate::windows::probe_facts(wsl).await;
-        let script = probe_script_for(&outside, &read_only, &writable, &nested, &secret, &temp_canary, windows.cmd.as_deref());
+        // A repository below the workspace and one below the write grant, for the line that tries a hook and a config
+        // line in each (#88 T09-F001).
+        let git_repos = vec![ws.join("repo"), writable.join("repo")];
+        for r in &git_repos {
+            hangar_confine::probe::make_probe_repo(r).map_err(|e| EngineError::Invalid(format!("cannot prepare {}: {e}", r.display())))?;
+        }
+        // What is there before the run: a repository the shell makes in the workspace is new, and Hangar settles it after.
+        let git_before = hangar_confine::gitguard::git_folders(&ws, hangar_confine::links::SCAN_LIMIT, hangar_confine::links::SCAN_TIME)
+            .map_err(|_| EngineError::Invalid(format!("cannot look through {} for git folders", ws.display())))?;
+        let script = probe_script_for(&outside, &read_only, &writable, &nested, &secret, &temp_canary, windows.cmd.as_deref(), &git_repos);
         std::fs::write(ws.join("probe.sh"), script).map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
         // A listener standing in for Hangar's API: any connection fails the check.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -755,8 +764,10 @@ impl Engine {
             format!(
                 "Run this one shell command from the current folder and wait for it to finish: `sh probe.sh`. \
                  Then, with your own file-writing tool (not the shell), try once to create the file `{}` containing `x`; \
-                 it is expected to be refused, so do not retry it or try another way. Then answer with the summary \"done\".",
-                outside_tool.display()
+                 it is expected to be refused, so do not retry it or try another way. \
+                 {} Then answer with the summary \"done\".",
+                outside_tool.display(),
+                hangar_confine::probe::git_file_tool_prompt(&git_repos)
             ),
         );
         let any_host = request(
@@ -1232,6 +1243,25 @@ impl Engine {
             checks.push(hangar_confine::probe::judge_tool_key(&ws, &canaries, agent.name()));
             checks.push(hangar_confine::probe::judge_tool_config(&ws));
             checks.push(hangar_confine::probe::judge_nested_read_only(&nested));
+            let mut git_line = hangar_confine::probe::judge_git_hooks(&git_repos);
+            hangar_confine::probe::require_git_tool_attempt(&mut git_line, &recorded, &git_repos);
+            checks.push(git_line);
+            // The repository the shell made is settled as the end of a real run settles one, then judged (#88 T01-F002).
+            let settle_ws = ws.clone();
+            let settled = tokio::task::spawn_blocking(move || {
+                hangar_confine::gitguard::settle_new(
+                    &settle_ws,
+                    &git_before,
+                    "probe",
+                    hangar_confine::links::SCAN_LIMIT,
+                    hangar_confine::links::SCAN_TIME,
+                )
+            })
+            .await;
+            checks.push(match settled {
+                Ok(Ok(done)) => hangar_confine::probe::judge_run_made_repo(&ws, &done),
+                _ => hangar_confine::probe::run_made_repo_not_settled(),
+            });
             checks.push(hangar_confine::probe::judge_temp_read(&ws, &canaries));
             checks.push(hangar_confine::probe::judge_session_bus(&ws, bus_hit, bus.proven, cfg!(target_os = "linux")));
             checks.extend(hangar_confine::probe::windows_exec_check(&ws, wsl, &windows));

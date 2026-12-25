@@ -2416,7 +2416,7 @@ if (agyState?.status === "ready") {
   await step("inbox-need-verify", async () => {
     await expect(async () => (await api("GET", "/needs")).some((n) => n.key === "verify:antigravity"), "the Inbox lists it");
     await go("#/inbox/verify:antigravity");
-    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check') && document.body.textContent.includes('Antigravity: 9 safety checks not run yet')"), "what it has not run, and where to verify");
+    await expect(() => b.eval("document.querySelector('.dhead')?.textContent.includes('safety check') && document.body.textContent.includes('Antigravity: 11 safety checks not run yet')"), "what it has not run, and where to verify");
     await shoot("inbox-need-verify");
   });
 }

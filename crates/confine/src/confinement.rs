@@ -192,7 +192,7 @@ impl Quarantine {
 
 /// A name Hangar gave when setting config aside: `<name>.quarantined`, or
 /// with a number after it.
-fn is_quarantined(name: &str) -> bool {
+pub(crate) fn is_quarantined(name: &str) -> bool {
     name.rsplit_once(".quarantined").is_some_and(|(base, n)| !base.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
@@ -212,8 +212,10 @@ fn set_aside(parent: &Dir, name: &std::ffi::OsStr) -> bool {
     false
 }
 
-/// A git folder in any spelling (`.GIT` on macOS is the same one). Its
-/// `config` and `hooks/` run code in the owner's next git command (#38).
+/// A git folder in any spelling (`.GIT` on macOS is the same one). Its `config` and `hooks/` run code in the owner's
+/// next git command (#38). A folder Hangar set aside whole (`.git.hangar-quarantined-<run id>`,
+/// [`crate::gitguard::SET_ASIDE_MARK`]) is not one by its name: a name is the run's to choose, and a folder it names so
+/// is looked through like any other (#88 review, whole6-1).
 pub fn is_git_dir(component: &str) -> bool {
     component.eq_ignore_ascii_case(".git")
 }
@@ -253,11 +255,20 @@ fn file_stamp(p: &Path) -> Option<Stamp> {
     Some(Stamp { file: true, len: meta.len(), modified: meta.modified().ok(), hash })
 }
 
-/// Whether a folder is a git folder by its shape (`HEAD`, `objects/`,
-/// `refs/`): a bare repository, or one a run made itself and pointed a
-/// `.git` file at, whatever its name (#38).
+/// The three entries that make a folder a git folder by its shape.
+const GIT_SHAPE: [&str; 3] = ["HEAD", "objects", "refs"];
+
+/// Whether a folder is a git folder by its shape (`HEAD`, `objects`, `refs`): a bare repository, or one a run made
+/// itself and pointed a `.git` file at, whatever its name (#38). Judged as git accepts one: each of the three is an
+/// entry of any kind, a link included (git takes a symlinked `HEAD`, `objects` or `refs`), so a link is never a way to
+/// look like something else (#88 review, cr-2).
 fn looks_like_git_dir(dir: &Path) -> bool {
-    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+    GIT_SHAPE.iter().all(|n| std::fs::symlink_metadata(dir.join(n)).is_ok())
+}
+
+/// [`looks_like_git_dir`] for the folder at `rel` inside the open `root`, never following a link.
+fn git_shaped_in(root: &Dir, rel: &Path) -> bool {
+    root.descend(rel).is_ok_and(|d| GIT_SHAPE.iter().all(|n| d.stat(std::ffi::OsStr::new(n)).is_ok()))
 }
 
 /// What in a git folder runs code in the owner's next git command (#38):
@@ -335,6 +346,90 @@ fn enclosing_git_dir(dir: &Path) -> Option<PathBuf> {
     dir.ancestors()
         .find(|a| a.file_name().is_some_and(|n| is_git_dir(&n.to_string_lossy())) || looks_like_git_dir(a))
         .map(Path::to_path_buf)
+}
+
+/// Every git folder under `dir`, by its real path: a `.git` in any spelling (a folder, or a file that points at one),
+/// or a folder shaped like a bare repository, at any depth. Never follows a link and never enters a git folder it
+/// found. The folder `dir` itself is not listed (a grant that points at a git folder is the owner's choice).
+/// `Err` when it could not look everywhere (more than `limit` entries, longer than `budget`, or a folder it could not
+/// read): a folder not looked through is never assumed to hold none (#88 T01-F002).
+pub fn git_dirs_under(dir: &Path, limit: usize, budget: std::time::Duration) -> Result<Vec<PathBuf>, crate::links::Stop> {
+    walk_git_dirs(dir, limit, budget, None, |_| {})
+}
+
+/// [`git_dirs_under`] for the look BEFORE a run, over a folder the owner made: a folder that cannot be read is skipped
+/// and returned (it is no reason to refuse a run; the look after the run covers it), and only the entry and time limits
+/// are errors. The git folders found, and the folders skipped.
+pub fn git_dirs_under_skipping(
+    dir: &Path,
+    limit: usize,
+    budget: std::time::Duration,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), crate::links::Stop> {
+    let mut skipped = Vec::new();
+    let found = walk_git_dirs(dir, limit, budget, Some(&mut skipped), |_| {})?;
+    Ok((found, skipped))
+}
+
+/// [`git_dirs_under`], calling `opening` with each folder (relative to `dir`) just before it is opened. With `skipped`,
+/// a folder that cannot be read is put there and the look goes on, instead of ending in `Unreadable`.
+fn walk_git_dirs(
+    dir: &Path,
+    limit: usize,
+    budget: std::time::Duration,
+    mut skipped: Option<&mut Vec<PathBuf>>,
+    mut opening: impl FnMut(&Path),
+) -> Result<Vec<PathBuf>, crate::links::Stop> {
+    use crate::links::Stop;
+    let started = std::time::Instant::now();
+    let mut found = Vec::new();
+    let root = match Dir::open_root(dir) {
+        Ok(root) => root,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(_) => match skipped.as_mut() {
+            Some(skipped) => {
+                skipped.push(dir.to_path_buf());
+                return Ok(found);
+            }
+            None => return Err(Stop::Unreadable),
+        },
+    };
+    let base = hangar_core::paths::real(dir);
+    let mut seen = 0usize;
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        opening(&rel);
+        // A folder another process removed since its parent was listed holds none: not a reason to refuse the run.
+        // Any other failure (a permission, a link swapped in) is: the folder was not looked through.
+        let entries = match root.descend(&rel).and_then(|d| d.entries()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !rel.as_os_str().is_empty() => continue,
+            Err(_) => match skipped.as_mut() {
+                Some(skipped) => {
+                    skipped.push(base.join(&rel));
+                    continue;
+                }
+                None => return Err(Stop::Unreadable),
+            },
+        };
+        for e in entries {
+            seen += 1;
+            if seen > limit {
+                return Err(Stop::Entries(limit));
+            }
+            if started.elapsed() > budget {
+                return Err(Stop::Time);
+            }
+            let name = e.name.to_string_lossy().to_string();
+            let path = rel.join(&e.name);
+            if is_git_dir(&name) || (e.kind == Kind::Dir && git_shaped_in(&root, &path)) {
+                found.push(base.join(path));
+            } else if e.kind == Kind::Dir {
+                stack.push(path);
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// The AI-tool config under `dir`: each config entry and every file inside
@@ -450,6 +545,10 @@ pub struct Grants {
     /// programs need. `None` is `open`: every executor then sends what it sent before #69, byte for byte
     /// (`open_pin`).
     pub reads: Option<crate::reads::ReadPlan>,
+    /// The git folders found under the workspace and every write grant before the run starts
+    /// ([`git_dirs_under`], filled by `executor::prepare_git`): Codex and Antigravity protect only the top-level
+    /// `.git` of a writable folder, so each of these is listed as read-only by its exact path (#88 T01-F002).
+    pub git: Vec<PathBuf>,
 }
 
 impl Grants {
@@ -758,6 +857,135 @@ pub(crate) mod tests {
 mod denial_tests {
     use super::*;
     use hangar_core::paths::real;
+
+    /// #88 T01-F002: the git folders under a folder, by real path, at any depth and in any spelling, a `.git` file
+    /// and a bare repository too; never through a link and never inside one found; refused when not looked through.
+    #[test]
+    fn git_folders_are_found_at_any_depth_without_following_links_or_entering_them() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = real(d.path());
+        for dir in ["a/b/.git/modules/x/.git", "c/.GIT/hooks", "bare/objects", "bare/refs", "plain/deep"] {
+            std::fs::create_dir_all(r.join(dir)).expect("mkdir");
+        }
+        std::fs::write(r.join("bare/HEAD"), "ref: refs/heads/main\n").expect("w");
+        std::fs::write(r.join("plain/deep/.git"), "gitdir: ../../elsewhere\n").expect("w");
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(elsewhere.path().join("linked/.git")).expect("mkdir");
+        std::os::unix::fs::symlink(elsewhere.path().join("linked"), r.join("link")).expect("link");
+        let t = std::time::Duration::from_secs(10);
+        let found = git_dirs_under(d.path(), 1000, t).expect("looked through");
+        assert_eq!(found, [r.join("a/b/.git"), r.join("bare"), r.join("c/.GIT"), r.join("plain/deep/.git")], "{found:?}");
+        assert_eq!(git_dirs_under(&r.join("missing"), 10, t), Ok(vec![]), "a folder that is not there holds none");
+        assert_eq!(
+            git_dirs_under(&r.join("plain/deep/.git"), 10, t),
+            Err(crate::links::Stop::Unreadable),
+            "a file is not a folder to look in"
+        );
+        assert_eq!(git_dirs_under(d.path(), 3, t), Err(crate::links::Stop::Entries(3)), "a look cut short is no answer");
+        assert_eq!(git_dirs_under(d.path(), 1000, std::time::Duration::ZERO), Err(crate::links::Stop::Time));
+    }
+
+    /// cr-2: git takes a `HEAD`, `objects` and `refs` that are links (a worktree-style or shared layout, a dangling
+    /// `HEAD` pointing at an unborn branch), so such a folder is listed before the run and found after it, by the walk
+    /// and by the path check alike.
+    #[test]
+    fn a_folder_with_linked_head_objects_and_refs_is_a_git_folder() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = real(d.path());
+        let shared = r.join("shared");
+        for dir in ["objects", "refs"] {
+            std::fs::create_dir_all(shared.join(dir)).expect("mkdir");
+        }
+        let linked = r.join("ws/linked");
+        std::fs::create_dir_all(&linked).expect("mkdir");
+        symlink("refs/heads/unborn", linked.join("HEAD")).expect("dangling HEAD");
+        symlink(shared.join("objects"), linked.join("objects")).expect("objects");
+        symlink(shared.join("refs"), linked.join("refs")).expect("refs");
+        let partial = r.join("ws/partial");
+        std::fs::create_dir_all(&partial).expect("mkdir");
+        symlink("x", partial.join("HEAD")).expect("link");
+        let t = std::time::Duration::from_secs(10);
+        assert_eq!(git_dirs_under(&r.join("ws"), 1000, t), Ok(vec![linked.clone()]));
+        assert!(looks_like_git_dir(&linked) && !looks_like_git_dir(&partial));
+        assert_eq!(enclosing_git_dir(&linked.join("hooks")), Some(linked));
+    }
+
+    /// cr-5: the look before a run skips a folder it cannot read and says which; the look after a run does not.
+    #[test]
+    fn the_look_before_a_run_skips_what_it_cannot_read_and_the_look_after_does_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = real(d.path());
+        for dir in ["a/.git", "locked/inner"] {
+            std::fs::create_dir_all(r.join(dir)).expect("mkdir");
+        }
+        let locked = r.join("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let t = std::time::Duration::from_secs(10);
+        let (before, after) = (git_dirs_under_skipping(d.path(), 1000, t), git_dirs_under(d.path(), 1000, t));
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let file = git_dirs_under_skipping(&r.join("a/.git/missing-file"), 10, t);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(file, Ok((vec![], vec![])), "a name that is not there holds none");
+        if !readable {
+            assert_eq!(before, Ok((vec![r.join("a/.git")], vec![locked.clone()])));
+            assert_eq!(after, Err(crate::links::Stop::Unreadable));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+            let root = git_dirs_under_skipping(&locked, 1000, t);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            assert_eq!(root, Ok((vec![], vec![locked])), "the folder itself unreadable is skipped too");
+        }
+        assert_eq!(git_dirs_under_skipping(d.path(), 3, t), Err(crate::links::Stop::Entries(3)), "the limits still refuse");
+    }
+
+    /// whole6-1: a folder named like a set-aside git folder is an ordinary folder: a tool config in it is set aside, and a
+    /// repository inside it is found, like anywhere else; only the identity Hangar recorded makes a folder one it set aside.
+    #[test]
+    fn a_folder_named_like_a_set_aside_git_folder_is_looked_through_like_any_other() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = real(d.path());
+        let named = r.join("ws/proj.hangar-quarantined-x");
+        for dir in [".claude", "inner/.git"] {
+            std::fs::create_dir_all(named.join(dir)).expect("mkdir");
+        }
+        std::fs::write(named.join(".claude/settings.json"), "{}").expect("w");
+        let t = std::time::Duration::from_secs(10);
+        assert_eq!(git_dirs_under(d.path(), 1000, t).expect("looked"), [named.join("inner/.git")], "entered, and the repository is found");
+        assert!(!is_git_dir(".git.hangar-quarantined-run1") && is_git_dir(".GIT") && !is_git_dir("src"));
+        let q = quarantine_tool_config(&r.join("ws"), None, 1_000, t);
+        assert_eq!(q.moved, [PathBuf::from("proj.hangar-quarantined-x/.claude/settings.json")], "{q:?}");
+    }
+
+    /// A folder another process removes between its parent's listing and its own opening holds no git folder and is not
+    /// a reason to refuse the run (a build deleting its temp folders in a shared grant); one that cannot be read still is.
+    #[test]
+    fn a_folder_that_vanishes_during_the_look_is_skipped_but_an_unreadable_one_is_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = real(d.path());
+        for dir in ["target/tmp-1", "target/keep/.git", "other"] {
+            std::fs::create_dir_all(r.join(dir)).expect("mkdir");
+        }
+        let t = std::time::Duration::from_secs(10);
+        let gone = r.join("target/tmp-1");
+        let found = walk_git_dirs(d.path(), 1000, t, None, |rel| {
+            if rel == Path::new("target/tmp-1") {
+                std::fs::remove_dir(&gone).expect("removed by another process");
+            }
+        })
+        .expect("a vanished folder is not unreadable");
+        assert_eq!(found, [r.join("target/keep/.git")]);
+        // The same for the folder that is the grant itself.
+        assert_eq!(walk_git_dirs(&r.join("target"), 1000, t, None, |_| {}).map(|f| f.len()), Ok(1));
+        // A folder that exists but cannot be read still refuses.
+        let locked = r.join("other");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let refused = git_dirs_under(d.path(), 1000, t);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(readable || refused == Err(crate::links::Stop::Unreadable), "{refused:?}");
+    }
 
     /// #40 CONF-F04: the slots exist before any run does, so a run that starts
     /// after this one is already among the denials, and the run's own slot

@@ -303,7 +303,137 @@ impl Dir {
         }
         done
     }
+
+    /// The device and inode of this folder, from the open handle.
+    pub fn id(&self) -> io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = File::from(self.fd.try_clone()?).metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    /// Make the folder `name` here (mode 0755); an existing name is refused (`AlreadyExists`).
+    pub fn make_dir(&self, name: &OsStr) -> io::Result<()> {
+        plain(name)?;
+        rustix::fs::mkdirat(&self.fd, name, Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH).map_err(io_err)
+    }
+
+    /// Remove the empty folder `name` here.
+    pub fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        plain(name)?;
+        rustix::fs::unlinkat(&self.fd, name, AtFlags::REMOVEDIR).map_err(io_err)
+    }
+
+    /// Remove `name` and everything under it, through open folders, never following a link (a link is removed itself).
+    /// A folder that was locked is given its owner's access back first. At most [`TREE_DEPTH`] folders deep. It goes on past
+    /// an error (one name it cannot remove, a folder too deep) and removes everything else it can; the error it returns
+    /// names every failure (the first kind of error is kept, so a caller can tell a name that was gone) (#88 review, snap-5).
+    pub fn remove_tree(&self, name: &OsStr) -> io::Result<()> {
+        let mut failed = Vec::new();
+        self.remove_tree_at(name, 0, &mut failed);
+        let Some((kind, _)) = failed.first() else { return Ok(()) };
+        let shown: Vec<&str> = failed.iter().take(REMOVE_SHOWN).map(|(_, why)| why.as_str()).collect();
+        let more = failed.len().saturating_sub(REMOVE_SHOWN);
+        let more = if more > 0 { format!(" (and {more} more)") } else { String::new() };
+        Err(io::Error::new(*kind, format!("{}{more}", shown.join("; "))))
+    }
+
+    fn remove_tree_at(&self, name: &OsStr, depth: usize, failed: &mut Vec<(io::ErrorKind, String)>) {
+        let shown = name.to_string_lossy();
+        let mut fail = |e: io::Error| failed.push((e.kind(), format!("{shown}: {e}")));
+        if let Err(e) = plain(name) {
+            return fail(e);
+        }
+        match self.stat(name) {
+            Err(e) => return fail(e),
+            Ok((kind, _)) if kind != Kind::Dir => return self.unlink(name).unwrap_or_else(fail),
+            Ok(_) => {}
+        }
+        if depth > TREE_DEPTH {
+            return fail(io::Error::other("too deep to remove"));
+        }
+        let inner = match self.sub(name) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => self.unlock_sub(name).and_then(|()| self.sub(name)),
+            other => other,
+        };
+        let inner = match inner {
+            Ok(d) => d,
+            Err(e) => return fail(e),
+        };
+        let entries = match inner.entries() {
+            Ok(e) => e,
+            Err(e) => return fail(e),
+        };
+        let before = failed.len();
+        for e in entries {
+            inner.remove_tree_at(&e.name, depth + 1, failed);
+        }
+        drop(inner);
+        // A folder with something left in it cannot be removed: its own error would only repeat the cause.
+        if failed.len() == before {
+            if let Err(e) = self.remove_dir(name) {
+                failed.push((e.kind(), format!("{shown}: {e}")));
+            }
+        }
+    }
+
+    /// Make `name` a plain file holding `bytes` with permission bits `mode`, replacing what is there (a link included)
+    /// without following it: written whole to a unique new name, then renamed over `name`. A folder in the way is refused.
+    pub fn replace_with_file(&self, name: &OsStr, bytes: &[u8], mode: u32) -> io::Result<()> {
+        use io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        plain(name)?;
+        let (tmp, mut file) = self.unique_new()?;
+        let done = file
+            .write_all(bytes)
+            .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777)))
+            .and_then(|()| file.flush())
+            .and_then(|()| self.rename(&tmp, name));
+        if done.is_err() {
+            let _ = self.unlink(&tmp);
+        }
+        done
+    }
+
+    /// Make `name` a symlink to `target`, replacing what is there (not a folder) without following it.
+    pub fn replace_with_link(&self, name: &OsStr, target: &OsStr) -> io::Result<()> {
+        plain(name)?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..100 {
+            let tmp = OsString::from(format!(".hangar-link-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            match rustix::fs::symlinkat(target, &self.fd, &tmp) {
+                Ok(()) => {
+                    let done = self.rename(&tmp, name);
+                    if done.is_err() {
+                        let _ = self.unlink(&tmp);
+                    }
+                    return done;
+                }
+                Err(Errno::EXIST) => {}
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::AlreadyExists))
+    }
+
+    /// A new file under a unique name, for [`Dir::replace_with_file`].
+    fn unique_new(&self) -> io::Result<(OsString, File)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..100 {
+            let tmp = OsString::from(format!(".hangar-new-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            match self.create_new(&tmp) {
+                Ok(f) => return Ok((tmp, f)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::AlreadyExists))
+    }
 }
+
+/// How many folders deep [`Dir::remove_tree`] goes.
+pub const TREE_DEPTH: usize = 256;
+/// The most failures [`Dir::remove_tree`] names in its error.
+const REMOVE_SHOWN: usize = 6;
 
 #[cfg(test)]
 mod tests {
@@ -436,6 +566,95 @@ mod tests {
         root.rename_new(OsStr::new("a"), OsStr::new("b")).expect("free");
         assert!(ws.join("b").is_file() && !ws.join("a").exists());
         assert!(root.rename_new(OsStr::new("missing"), OsStr::new("c")).is_err());
+    }
+
+    /// r7: the folder tools of the restore after a run: identity from the handle, making and removing names, a whole tree
+    /// removed without following a link, and a file or a link put in place of whatever was there.
+    #[test]
+    fn a_folder_is_identified_filled_and_emptied_without_following_a_link() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let (_t, ws, out) = setup();
+        let root = Dir::open_root(&ws).expect("opens");
+        let meta = std::fs::metadata(&ws).expect("meta");
+        assert_eq!(root.id().expect("id"), (meta.dev(), meta.ino()));
+        root.make_dir(OsStr::new("made")).expect("made");
+        assert_eq!(root.make_dir(OsStr::new("made")).expect_err("taken").kind(), io::ErrorKind::AlreadyExists);
+        assert!(root.make_dir(OsStr::new("a/b")).is_err());
+        root.remove_dir(OsStr::new("made")).expect("removed");
+        assert!(root.remove_dir(OsStr::new("sub")).is_err(), "not empty");
+        // A file replaced whole with its mode; a link replaced without following it; a folder refused.
+        symlink(out.join("secret"), ws.join("l")).expect("link");
+        root.replace_with_file(OsStr::new("l"), b"text", 0o750).expect("replaced");
+        assert_eq!(
+            (std::fs::read_to_string(ws.join("l")).expect("r"), std::fs::metadata(ws.join("l")).expect("m").permissions().mode() & 0o777),
+            ("text".to_string(), 0o750)
+        );
+        assert_eq!(std::fs::read_to_string(out.join("secret")).expect("r"), "owner's");
+        assert!(root.replace_with_file(OsStr::new("sub"), b"x", 0o600).is_err());
+        root.replace_with_link(OsStr::new("l"), OsStr::new("elsewhere")).expect("linked");
+        assert_eq!(std::fs::read_link(ws.join("l")).expect("l"), Path::new("elsewhere"));
+        root.replace_with_link(OsStr::new("fresh"), OsStr::new("x")).expect("new name");
+        assert!(root.replace_with_link(OsStr::new("sub"), OsStr::new("x")).is_err(), "a folder is not replaced by a link");
+        assert!(names(&root).iter().all(|n| !n.starts_with(".hangar-")), "no temporary name is left: {:?}", names(&root));
+        // A whole tree goes, a link in it is removed itself, a locked folder is opened to be emptied.
+        std::fs::create_dir_all(ws.join("t/a/b/c")).expect("mkdir");
+        std::fs::write(ws.join("t/a/b/c/f"), "x").expect("w");
+        symlink(&out, ws.join("t/a/link")).expect("link");
+        std::fs::set_permissions(ws.join("t/a/b/c"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        std::fs::set_permissions(ws.join("t/a/b"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let locked_here = std::fs::read_dir(ws.join("t/a/b")).is_err();
+        root.remove_tree(OsStr::new("t")).expect("removed");
+        assert!(!ws.join("t").exists() && out.join("secret").exists(), "nothing behind the link is touched (locked: {locked_here})");
+        root.remove_tree(OsStr::new("l")).expect("a plain name too");
+        assert!(root.remove_tree(OsStr::new("missing")).is_err());
+        // Too deep to remove.
+        let mut deep = ws.join("deep");
+        for _ in 0..=TREE_DEPTH + 1 {
+            deep = deep.join("d");
+        }
+        let mut at = ws.join("deep");
+        std::fs::create_dir(&at).expect("mkdir");
+        for _ in 0..=TREE_DEPTH + 1 {
+            let d = Dir::open_root(&at).expect("open");
+            d.make_dir(OsStr::new("d")).expect("deeper");
+            at = at.join("d");
+        }
+        assert!(root.remove_tree(OsStr::new("deep")).is_err_and(|e| e.to_string().contains("too deep")));
+        assert!(deep.exists());
+        // snap-5: it goes on past the folder it cannot remove: two too-deep chains and plain names beside them, all of
+        // which are removed but the chains, and every failure is named.
+        let top = ws.join("wide");
+        std::fs::create_dir(&top).expect("mkdir");
+        for n in ["x", "y"] {
+            let mut at = top.join(n);
+            std::fs::create_dir(&at).expect("mkdir");
+            for _ in 0..=TREE_DEPTH + 1 {
+                Dir::open_root(&at).expect("open").make_dir(OsStr::new("d")).expect("deeper");
+                at = at.join("d");
+            }
+        }
+        for n in ["a", "b", "c"] {
+            std::fs::write(top.join(n), "x").expect("w");
+        }
+        let e = root.remove_tree(OsStr::new("wide")).expect_err("not all removed");
+        assert_eq!(e.to_string().matches("too deep").count(), 2, "every failure is named: {e}");
+        let mut left: Vec<String> =
+            std::fs::read_dir(&top).expect("ls").map(|f| f.expect("e").file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, ["x", "y"], "the plain names beside the deep folders are gone");
+        // Many failures are counted, not all listed.
+        let many = ws.join("many");
+        std::fs::create_dir(&many).expect("mkdir");
+        for n in 0..=REMOVE_SHOWN {
+            let mut at = many.join(n.to_string());
+            std::fs::create_dir(&at).expect("mkdir");
+            for _ in 0..=TREE_DEPTH + 1 {
+                Dir::open_root(&at).expect("open").make_dir(OsStr::new("d")).expect("deeper");
+                at = at.join("d");
+            }
+        }
+        let e = root.remove_tree(OsStr::new("many")).expect_err("not all removed");
+        assert!(e.to_string().contains("(and 1 more)"), "{e}");
     }
 
     /// #40 Z3-F05: a folder a run locked (or made read-only) gets its owner's access back, through

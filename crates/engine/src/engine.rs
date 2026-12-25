@@ -274,6 +274,15 @@ pub struct Inner {
     pub(crate) polling: Mutex<HashSet<String>>,
     /// Runs whose transcript lost a line (a full disk): held like unverifiable ones (#40 X1-F02).
     pub(crate) transcript_lost: Mutex<HashSet<String>>,
+    /// Runs whose leftover processes were already stopped before the git settle: the settle of the workspace that
+    /// follows does not sweep a second time (the sweep is slow), and a late retry of it does.
+    pub(crate) swept: Mutex<HashSet<String>>,
+    /// One look at the git folders of a run's grants at a time: a copy is never taken while another run's record of
+    /// what it must put back is being written, so two runs never copy each other's state (#88 review, wiring8-1).
+    pub(crate) git_gate: tokio::sync::Mutex<()>,
+    /// What the periodic pass last said for a run whose record could not be cleared: it is not said again until it changes,
+    /// so a repository that cannot be put back is not a new item every pass.
+    pub(crate) git_pending_said: Mutex<HashMap<String, String>>,
     /// Whether this engine writes missing descriptions in the background.
     pub(crate) auto_describe: bool,
     pub(crate) describe_running: std::sync::atomic::AtomicBool,
@@ -540,6 +549,9 @@ impl EngineBuilder {
                 health: RwLock::new(BTreeMap::new()),
                 polling: Mutex::new(HashSet::new()),
                 transcript_lost: Mutex::new(HashSet::new()),
+                swept: Mutex::new(HashSet::new()),
+                git_gate: tokio::sync::Mutex::new(()),
+                git_pending_said: Mutex::new(HashMap::new()),
                 auto_describe: self.auto_describe,
                 describe_running: std::sync::atomic::AtomicBool::new(false),
                 describe_again: std::sync::atomic::AtomicBool::new(false),
@@ -1002,12 +1014,29 @@ impl Engine {
                 tracing::warn!("could not move live/{id} into its run's records: {err}");
                 continue;
             }
+            // Git folders settled while a process of the run could not be stopped are settled again now that none is left.
+            // At startup, in the run's own workspace everything new is the run's; elsewhere only what was there when the
+            // record was written, and what is left alone is named.
+            let again = self.resettle_git_signals(&id, None).await;
+            match (again.is_empty(), &run) {
+                (false, Some(run)) => self.scope_of(run).trip(run, &again).await,
+                (false, None) => {
+                    // The run's row is gone: nobody can be held, but the owner must be able to find out.
+                    tracing::warn!("run {id}: git folders were set aside at startup but the run no longer exists: {again:?}");
+                    let said: Vec<String> = again.iter().map(|t| format!("{}: {}", t.call, t.source)).collect();
+                    self.audit("hangar", "run.git_resettled_unattributed", format!("run:{id}"), serde_json::json!({ "said": said })).await;
+                }
+                (true, _) => {}
+            }
             let moved = tokio::task::spawn_blocking(move || crate::workspace::RunDir::settle(&path, &root)).await;
             match moved.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
                 Ok(t) => set_aside.push((id, t)),
                 Err(err) => tracing::warn!("could not move live/{id} into its run's records: {err}"),
             }
         }
+        // A record of what a run must put back that no workspace in `live/` goes with (the run was settled, but its
+        // restore was not finished) is applied now, before any new run of this home starts (#88 review, wiring8-1/2).
+        self.settle_pending_git().await;
         let runs = self.inner.store.fail_interrupted_runs().await?;
         // Config a stopped run left is reported like a finished run's (#40 Y5-F04 review).
         for (id, t) in &set_aside {
@@ -1159,10 +1188,11 @@ impl RunSlot {
         permit: tokio::sync::OwnedSemaphorePermit,
         free: &Arc<Mutex<std::collections::BTreeSet<usize>>>,
         layout: &hangar_core::layout::Layout,
+        run_id: &str,
     ) -> Result<Self, SlotError> {
         let mut tries = 0;
         loop {
-            match Self::lock_one(free, layout) {
+            match Self::lock_one(free, layout, run_id) {
                 Ok((lock, n)) => return Ok(Self { _permit: permit, lock: Some(lock), index: n, free: Arc::clone(free) }),
                 Err(SlotError::Held) if tries < SLOT_LOCK_TRIES => {
                     tries += 1;
@@ -1173,16 +1203,22 @@ impl RunSlot {
         }
     }
 
-    /// One look at the free slots: the lowest one whose lock is taken, and its number.
+    /// One look at the free slots: the lowest one whose lock is taken, and its number. The lock file then names `run_id`:
+    /// a slot is reused as soon as it is free, so the number says nothing about which run holds it (#88 review, r10-1).
     fn lock_one(
         free: &Arc<Mutex<std::collections::BTreeSet<usize>>>,
         layout: &hangar_core::layout::Layout,
+        run_id: &str,
     ) -> Result<(std::fs::File, usize), SlotError> {
         let candidates: Vec<usize> = free.lock().map(|set| set.iter().copied().collect()).unwrap_or_default();
         let mut failed = None;
         for n in candidates {
             match lock_slot(&layout.slot_lock(n)) {
                 Ok(Some(lock)) => {
+                    if let Err(e) = write_slot_owner(&lock, run_id) {
+                        failed = Some(format!("{}: {e}", layout.slot_lock(n).display()));
+                        continue;
+                    }
                     if let Ok(mut set) = free.lock() {
                         set.remove(&n);
                     }
@@ -1204,7 +1240,7 @@ impl RunSlot {
 /// The slot's lock file, exclusively locked; `Ok(None)` when another process holds it. An
 /// error (the file cannot be made or locked) is no slot either: no run starts in a slot
 /// nothing proves is its own.
-fn lock_slot(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+pub(crate) fn lock_slot(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     if let Some(dir) = path.parent() {
         hangar_store::private_dir(dir)?;
     }
@@ -1213,6 +1249,30 @@ fn lock_slot(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
         Ok(()) => Ok(Some(file)),
         Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Write the id of the run that holds a slot into its (locked) lock file, so another process can tell WHICH run holds it.
+pub(crate) fn write_slot_owner(lock: &std::fs::File, run_id: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    lock.set_len(0)?;
+    lock.write_all_at(run_id.as_bytes(), 0)
+}
+
+/// What a slot's lock file says about its holder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SlotOwner {
+    /// The id of the run it names: what [`write_slot_owner`] wrote.
+    Names(String),
+    /// It names no run: empty (written by a process that does not name its runs, or not yet), or it cannot be read.
+    Unnamed,
+}
+
+/// Who a slot's lock file names. An empty or unreadable file is [`SlotOwner::Unnamed`], never taken for another run's.
+pub(crate) fn slot_owner(path: &std::path::Path) -> SlotOwner {
+    match std::fs::read_to_string(path) {
+        Ok(text) if !text.is_empty() => SlotOwner::Names(text),
+        _ => SlotOwner::Unnamed,
     }
 }
 

@@ -561,8 +561,11 @@ async fn config_planted_in_a_workspace_is_set_aside_when_the_run_ends() {
 }
 
 /// A folder a run made unreadable does not keep its workspace unsettled or hide what is in it
-/// (#40 Z3-F05): the workspace is moved into the records, a link elsewhere in it is still replaced,
-/// the required item names the folder, and the pruning later removes the workspace for good.
+/// (#40 Z3-F05): the workspace is moved into the records, the required item names the config in the folder,
+/// and the pruning later removes the workspace for good. (A link out of the workspace is no part of this: the
+/// link look now sees all of the workspace, so it would trip the run, which keeps its files as evidence.)
+/// The git look at the end of the run gives the run's own workspace's locked folder its access back (#88 review, cr-1),
+/// so the config in it is looked at and set aside, not only reported as unlooked.
 #[tokio::test]
 async fn a_folder_a_run_locked_is_reported_and_does_not_block_settling_or_pruning() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -578,7 +581,6 @@ async fn a_folder_a_run_locked_is_reported_and_does_not_block_settling_or_prunin
     std::fs::create_dir_all(live.join("sub/deeper")).expect("mkdir");
     std::fs::write(live.join("sub/.agents"), "{}").expect("planted");
     std::fs::write(live.join("sub/deeper/f"), "x").expect("file");
-    std::os::unix::fs::symlink("/etc/hosts", live.join("out-link")).expect("link");
     std::fs::set_permissions(live.join("sub"), std::fs::Permissions::from_mode(0o000)).expect("lock");
     let unlockable = std::fs::read_dir(live.join("sub")).is_err();
     exec.release();
@@ -588,10 +590,10 @@ async fn a_folder_a_run_locked_is_reported_and_does_not_block_settling_or_prunin
     if !unlockable {
         return; // running as a user that ignores permissions
     }
-    assert!(std::fs::read_to_string(ws.join("out-link")).expect("note").contains("Hangar replaced"), "links elsewhere are still replaced");
     let items = e.store().list_items(ItemFilter { run_id: Some(run.id.clone()), ..Default::default() }).await.expect("items");
     let item = items.iter().find(|i| i.title.starts_with("Config set aside")).expect("an item says so");
-    assert!(item.detail.contains("could not be looked through") && item.detail.contains("sub"), "{}", item.detail);
+    assert!(item.detail.contains("sub/.agents") && item.detail.contains(".quarantined"), "{}", item.detail);
+    assert!(ws.join("sub/.agents.quarantined").exists(), "the config in the locked folder was set aside");
     // Old enough, it is removed although a folder in it is locked.
     let mut r = stored(&e, &run.id).await;
     r.finished_at = Some(chrono::Utc::now() - chrono::Duration::days(8));

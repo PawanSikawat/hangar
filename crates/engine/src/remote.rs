@@ -329,6 +329,19 @@ fn cut(s: &str, max: usize) -> String {
 }
 
 /// A chat service's answer: JSON with `ok: true` on success.
+/// A Telegram message asks for no link preview (the current option and the legacy one): Telegram's servers
+/// fetch a linked page to build one, which no one approved.
+fn no_previews_telegram(body: &mut Value) {
+    body["link_preview_options"] = json!({ "is_disabled": true });
+    body["disable_web_page_preview"] = json!(true);
+}
+
+/// A Slack message asks to unfurl neither links nor media, for the same reason.
+fn no_unfurl_slack(body: &mut Value) {
+    body["unfurl_links"] = json!(false);
+    body["unfurl_media"] = json!(false);
+}
+
 fn api_ok(reply: &crate::chat::ChatReply) -> std::result::Result<Value, (String, Option<u64>)> {
     let v: Value = serde_json::from_str(&reply.body).map_err(|_| (format!("HTTP {} and no JSON answer", reply.status), None))?;
     if reply.status == 200 && v["ok"] == Value::Bool(true) {
@@ -436,7 +449,8 @@ impl<S: crate::Scope> Engine<S> {
                     row.push(json!({ "text": "Approve", "callback_data": a }));
                 }
                 row.push(json!({ "text": "Reject", "callback_data": reject }));
-                let body = json!({ "chat_id": chat, "text": m.text, "reply_markup": { "inline_keyboard": [row] } });
+                let mut body = json!({ "chat_id": chat, "text": m.text, "reply_markup": { "inline_keyboard": [row] } });
+                no_previews_telegram(&mut body);
                 let v = self.chat_post(self.telegram_url(token, "sendMessage"), None, body, 15).await?;
                 v["result"]["message_id"].as_i64().map(|n| n.to_string()).ok_or_else(|| "Telegram did not name the message".to_string())
             }
@@ -450,7 +464,7 @@ impl<S: crate::Scope> Engine<S> {
                 }
                 buttons.push(json!({ "type": "button", "action_id": "hangar_reject", "value": reject, "text": { "type": "plain_text", "text": "Reject" } }));
                 buttons.push(json!({ "type": "button", "action_id": "hangar_open", "url": link, "text": { "type": "plain_text", "text": "Open in Hangar" } }));
-                let body = json!({
+                let mut body = json!({
                     "channel": channel,
                     "text": remote::slack_text(m),
                     "blocks": [
@@ -458,6 +472,7 @@ impl<S: crate::Scope> Engine<S> {
                         { "type": "actions", "elements": buttons },
                     ],
                 });
+                no_unfurl_slack(&mut body);
                 let v =
                     self.chat_post(format!("{}/api/chat.postMessage", self.inner.chat.slack), Some(bot_token.clone()), body, 15).await?;
                 v["ts"].as_str().map(str::to_string).ok_or_else(|| "Slack did not name the message".to_string())
@@ -467,17 +482,40 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     /// Replace a message's text and take its buttons away.
+    ///
+    /// Edits carry agent-written text (a subject, a refusal that names a link or a recipient), so the text is defanged here,
+    /// in the one place every edit passes, and asks for no preview.
     pub(crate) async fn chat_edit(&self, ch: &Channel, offer: &Offer, text: &str) -> std::result::Result<(), String> {
+        self.chat_edit_linked(ch, offer, text, None).await
+    }
+
+    /// [`Self::chat_edit`] with Hangar's own way to the draft (`link`, built by Hangar from its configured base) put after
+    /// the defanged text, so the one link a closed message offers stays usable while everything an agent wrote is defanged.
+    pub(crate) async fn chat_edit_linked(
+        &self,
+        ch: &Channel,
+        offer: &Offer,
+        text: &str,
+        link: Option<&str>,
+    ) -> std::result::Result<(), String> {
         if offer.message_ref.is_empty() {
             return Ok(());
         }
+        let mut text = remote::defanged(text);
+        if let Some(l) = link {
+            text.push_str("\n\nOpen in Hangar: ");
+            text.push_str(l);
+        }
+        let text = &text;
         match (&ch.secret, &ch.interactive) {
             (Secret::Telegram { token, .. }, Some(Interactive::Telegram { .. })) => {
-                let body = json!({ "chat_id": offer.chat, "message_id": offer.message_ref.parse::<i64>().unwrap_or(0), "text": text });
+                let mut body = json!({ "chat_id": offer.chat, "message_id": offer.message_ref.parse::<i64>().unwrap_or(0), "text": text });
+                no_previews_telegram(&mut body);
                 self.chat_post(self.telegram_url(token, "editMessageText"), None, body, 15).await.map(|_| ())
             }
             (_, Some(Interactive::Slack { bot_token, .. })) => {
-                let body = json!({ "channel": offer.chat, "ts": offer.message_ref, "text": remote::slack_text(&remote::Message { text: text.to_string(), truncated: false }), "blocks": [] });
+                let mut body = json!({ "channel": offer.chat, "ts": offer.message_ref, "text": remote::slack_text(&remote::Message { text: text.to_string(), truncated: false }), "blocks": [] });
+                no_unfurl_slack(&mut body);
                 self.chat_post(format!("{}/api/chat.update", self.inner.chat.slack), Some(bot_token.clone()), body, 15).await.map(|_| ())
             }
             _ => Err("this channel cannot carry decisions".into()),
@@ -1266,15 +1304,23 @@ impl Engine {
 impl<S: crate::Scope> Engine<S> {
     /// End an offer without a decision: its message says why.
     async fn stop_offer(&self, ch: Option<&Channel>, offer: &Offer, text: &str) -> Outcome {
+        self.stop_offer_linked(ch, offer, text, None).await
+    }
+
+    /// [`Self::stop_offer`], ending with Hangar's own `link` to the draft: kept live in the edit, as in the answer.
+    pub(crate) async fn stop_offer_linked(&self, ch: Option<&Channel>, offer: &Offer, text: &str, link: Option<&str>) -> Outcome {
         let _ = self.inner.store.finish_offer(&offer.id).await;
         match ch {
             Some(ch) => {
-                let _ = self.chat_edit(ch, offer, &format!("Hangar: {text}")).await;
+                let _ = self.chat_edit_linked(ch, offer, &format!("Hangar: {text}"), link).await;
             }
             // The desktop notification is taken away; the reason is told in a notification of its own.
             None => self.close_desktop(offer).await,
         }
-        refused(text)
+        match link {
+            Some(l) => refused(&format!("{text}\n\nOpen in Hangar: {l}")),
+            None => refused(text),
+        }
     }
 
     async fn test_pressed(&self, ch: &Channel, offer: &Offer) -> Outcome {

@@ -66,11 +66,11 @@ fn the_claude_code_settings_and_arguments_of_open_are_pinned() {
     let g = grants();
     assert_eq!(
         hash(&claude_settings(&g, Path::new("/runs/r/workspace")).to_string()),
-        "9fbefba8e59fc4f3de8f215f2c5f5cb2d57e8b3c3ebb7ab9130e54f428c2dd94"
+        "45fd914a2dd92e81b2ac1518d6a45043720cee4cad21aedeed89c8960cebc2d5"
     );
     assert_eq!(
         hash(&claude_args(&claude(), Path::new("/runs/r/system-prompt.md")).join("\u{1}")),
-        "7626d7ed2a13963110c520c794903be5aec650e6ef7979968c7296eaf8536075"
+        "0c1eec5ff66d987476af87d457460956d441c1a5e43d1ce351ad276c7e0034a7"
     );
 }
 
@@ -78,7 +78,7 @@ fn the_claude_code_settings_and_arguments_of_open_are_pinned() {
 fn the_codex_profile_of_open_is_pinned() {
     let r = request(ExecutorSpec::Codex { model: Some("m".into()), effort: Some("high".into()) });
     let args = codex_args(&r, Path::new("/runs/r/s.json"), Path::new("/runs/r/l.json")).join("\u{1}");
-    assert_eq!(hash(&args), "285bdd98f7ee154e324048c6361ba4199af98471a0a6aeb4405d1a52c7ba351b");
+    assert_eq!(hash(&args), "a6d333b3b7524e321cbd071506dd6a41cfe3208086649b4e9bc79c8d65be97ee");
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn claude_code_with_no_tools_or_an_approver_is_pinned() {
         expect: "/runs/r/expect.json".into(),
         log: "/runs/r/approvals.jsonl".into(),
     });
-    pin("claude approver", claude_args(&r, sys).join("\u{1}"), "522d8a7c36801bcb4c4b0ccd17a292064e17438f31fccc7d2c50eadf7e4800ec");
+    pin("claude approver", claude_args(&r, sys).join("\u{1}"), "79f9fbb31dd778bc28e31c31c61ae1b228ace3ef18e5129609df05f224a56dc8");
 }
 
 #[test]
@@ -169,23 +169,23 @@ fn any_network_and_an_empty_deny_list_are_pinned_for_every_tool() {
     pin(
         "claude network any",
         claude_settings(&any_network(), w).to_string(),
-        "ab0945edb39bdd1a9c05804bea68982cb892105a2151b43ea2a9b990ae380172",
+        "02e0cc7470cefa47ce283a1001c91da521ed0246d4f6af710a86daa36ebefe12",
     );
-    pin("claude no deny", claude_settings(&no_deny(), w).to_string(), "6184539a383970cb3742499b044fbebe8d6715a95f8a12f56813b0acd8e327c9");
+    pin("claude no deny", claude_settings(&no_deny(), w).to_string(), "710b67cf997b13cc2e2f16a9316a81d185787ba0adfab5398b765f31e0042794");
     pin(
         "codex network any",
         codex_joined(&with_request(codex_spec(), any_network(), false)),
-        "a15dc1d5dc2f2f80e4b696f12e00edeb07678dbe733ae1b77066734b33fba7ad",
+        "a898c7025d98fa246478b1cea5d6924d7eaec7b49743ffb8bf76bd46a556564c",
     );
     pin(
         "codex no deny",
         codex_joined(&with_request(codex_spec(), no_deny(), false)),
-        "10c14717c824aaaebf0255d0e49ca12adb26320090afacf32eafe27434dd2aa2",
+        "6eb9c716d2adbb27aa64981cd05e69536d9d6ae765d9fe0b9afba7023ee7c95f",
     );
     pin(
         "codex bare grants",
         codex_joined(&with_request(codex_spec(), Grants::default(), false)),
-        "a78b4bcde6bb20de1a14450000a52367ba6d40f7d17aaaf7c48f638769327e70",
+        "f52368082186edaef126d8d48c8360cd4773200abd715aed5003133d16fb35c6",
     );
     pin(
         "antigravity network any",

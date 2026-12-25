@@ -36,6 +36,8 @@ Add an `ActionKind` variant with its validation, and carry it out in `Engine::ca
 
 Add a `SourceSpec` variant, its freshness in `hangar_engine::knowledge::last_fresh`, its refresh in `knowledge::refresh`, and its confinement in `confinement::confine` (paths become read-only `--add-dir`s; URLs under `access: paths` become hosts).
 
+A source that is a git clone Hangar pulls goes through `gitguard` (the clone's config is judged by its allow-list; only the owner's global `credential.*` and `url.*.insteadOf` are passed to the pull), so a new git-backed source must use `knowledge::refresh`'s checks, not run git itself.
+
 A source Hangar fetches itself (no folder on disk) is a remote source: mark it in `SourceSpec::remote`, so it waits for the owner's Reindex and its fields join `kremote::remote_signature`. Write its fetch in `hangar_engine::kremote` as a function that returns `Fetched`: `Docs` with the documents it read (`text: None` for one whose version did not change; `complete: false` when it stopped early, so the rest is kept), or `Keep` with the reason when it could not read. Call it from `fetch_remote` in `kindex.rs`. Validate its fields at load in `spec/knowledge.rs`, and run any program through `process::run_capped` from a cleared environment.
 
 ### A new runtime record or field

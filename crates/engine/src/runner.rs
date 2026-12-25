@@ -492,6 +492,18 @@ impl Engine {
                 return self.scope_of(&waiting).block_unverified(waiting, why, row).await;
             }
         }
+        // A repository another running run holds is waited for here, holding no slot and no permit, so the wait keeps no
+        // other automation from starting (#88 review, r10-2).
+        let git_queued = match self.git_wait_before_slot(&waiting, &cancel).await {
+            Ok(queued) => queued,
+            Err(refusal) => {
+                let Ok(run) = self.inner.store.get_run(run_id).await else { return };
+                if refusal.cancelled {
+                    return self.scope_of(&run).cancelled_before_start(run).await;
+                }
+                return self.scope_of(&run).block_before_start(run, refusal.why, &refusal.how, None).await;
+            }
+        };
         let slots = std::sync::Arc::clone(&self.inner.slots);
         let permit = tokio::select! {
             p = slots.acquire_owned() => p.ok(),
@@ -505,7 +517,7 @@ impl Engine {
         // shares a slot, so every run is denied the other runs' folders. None free is a refusal.
         // Waiting for a slot another process still holds for a moment is cancelled like any wait.
         let taken = tokio::select! {
-            t = crate::engine::RunSlot::take(permit, &self.inner.free_slots, &self.inner.layout) => Some(t),
+            t = crate::engine::RunSlot::take(permit, &self.inner.free_slots, &self.inner.layout, run_id) => Some(t),
             () = cancel.cancelled() => None,
         };
         let Some(taken) = taken else { return self.scope_of(&run).cancelled_before_start(run).await };
@@ -559,13 +571,20 @@ impl Engine {
         // The run's scope is made here and nowhere earlier (#64): after the verification hold and the slot, with
         // the run Running, so what it executes from is what the owner's definitions say at the moment it starts,
         // not at the moment it was queued. A grant revoked, or an automation edited, while it waited applies.
-        self.scope_of(&run).execute_started(run, cancel, retry_of, slot).await;
+        self.scope_of(&run).execute_started(run, cancel, retry_of, slot, git_queued).await;
     }
 }
 
 impl RunEngine {
     /// A run that has its slot and is Running, executing from this scope's snapshot (see `execute`).
-    async fn execute_started(&self, mut run: Run, cancel: CancellationToken, retry_of: Option<String>, slot: crate::engine::RunSlot) {
+    async fn execute_started(
+        &self,
+        mut run: Run,
+        cancel: CancellationToken,
+        retry_of: Option<String>,
+        slot: crate::engine::RunSlot,
+        git_queued: crate::clock::Mono,
+    ) {
         let run_reg = self.registry();
         let report = self.automation_health_in(&run_reg, &run.automation_id).await;
         let declared = run_reg.automations.get(&run.automation_id).map(|a| run_reg.executor_of(&a.spec));
@@ -615,6 +634,19 @@ impl RunEngine {
         self.record_knowledge(&mut run).await;
         let config_before = self.config_before(&run).await;
         let links_before = self.links_before(&run, self.inner.layout.live_dir_in(slot.index(), &run.id)).await;
+        // A folder the run may write that Hangar cannot read, or a repository too large to keep a copy of, refuses the run:
+        // it is never a silent gap in what is looked at afterwards (#88 review, r7-5).
+        let git_before = match self.git_before(&run, self.inner.layout.live_dir_in(slot.index(), &run.id), &cancel, git_queued).await {
+            Ok(look) => look,
+            // Cancelled while it waited for another run's repository.
+            Err(refusal) if refusal.cancelled => {
+                run.status = RunStatus::Cancelled;
+                run.error = Some("Cancelled before it started.".into());
+                return self.finish(run, Some(slot)).await;
+            }
+            // The remedy is the one for the cause: an unreadable folder, a look or a repository that is too big (wiring8-4).
+            Err(refusal) => return self.block_before_start(run, refusal.why, &refusal.how, Some(slot)).await,
+        };
         // What produces its drafts, for an autopilot's record (#44, #65): the hash of the manifest of what
         // this run was given, recorded when its workspace was prepared, from this scope's snapshot. A run
         // that asked for another tool or model keeps no print and says why: its drafts wait for the owner.
@@ -649,6 +681,36 @@ impl RunEngine {
         // Signs of injection are read from what the run did, however it ended (#2),
         // and AI-tool config that appeared where it may write (#37).
         let mut signals = self.transcript_tripwires(&run);
+        // What the run left running is stopped before anything is set aside: a helper that left the process group can
+        // still write a hook or a config line the moment after (#88 review, gitguard-4). A failure is not lost: the
+        // settle below stops them again, reports it and keeps the workspace where it is.
+        let swept = self.stop_survivors(&run.id, Some(&run)).await;
+        match &swept {
+            Ok(()) => {
+                if let Ok(mut swept) = self.inner.swept.lock() {
+                    swept.insert(run.id.clone());
+                }
+            }
+            Err(e) => tracing::warn!("run {}: processes of the run could not all be stopped before the git settle: {e}", run.id),
+        }
+        // Git folders the run made are settled next, so the config look below sees what is left (#88 T01-F002). With a
+        // process of the run still running the settle is not final: it says so, holds the automation like any settle,
+        // and is done again when the processes are gone (or at the next start) from the record kept here.
+        let git_final = swept.is_ok();
+        if !git_final {
+            signals.extend(self.record_git_resettle(&run.id, git_before.clone()).await);
+        }
+        let settled = Self::git_tripwires(git_before, run.id.clone(), git_final, None).await;
+        // What the run changed is put back and every folder was looked through: nothing is pending for it any more. Otherwise
+        // the record stays, and the next start or pass of the scheduler tries again (wiring8-1, wiring8-2).
+        if git_final && settled.complete {
+            self.clear_git_pending(&run.id).await;
+        }
+        if !git_final {
+            // What was set aside is never set aside again by the second settle.
+            self.record_git_moved(&run.id, settled.moved).await;
+        }
+        signals.extend(settled.signals);
         signals.extend(Self::config_tripwires(config_before).await);
         // And links that lead out of them, which a file tool may follow (#40 Y5-F01).
         signals.extend(Self::link_tripwires(links_before).await);
@@ -1441,7 +1503,7 @@ impl<S: crate::Scope> Engine<S> {
 
 impl RunEngine {
     /// Close the engine-created items of a run that a retry has now fixed.
-    async fn resolve_engine_items(&self, run_id: &str) {
+    pub(crate) async fn resolve_engine_items(&self, run_id: &str) {
         let items = self
             .inner
             .store
@@ -1473,7 +1535,18 @@ impl RunEngine {
     }
 
     async fn settle_blocking(&self, run: &Run) -> std::io::Result<crate::workspace::Trimmed> {
-        self.stop_survivors(&run.id, Some(run)).await?;
+        // Already stopped, just before the git settle of this run: not swept twice (a retry of the settle is).
+        let swept = self.inner.swept.lock().map(|mut s| s.remove(&run.id)).unwrap_or(false);
+        if !swept {
+            self.stop_survivors(&run.id, Some(run)).await?;
+            // The processes are gone now: git folders settled while one was running are settled again, and the run
+            // is held for them like for any settle (#88 review, gitguard3-2).
+            // Only what the run could have made before this moment is touched: an owner's repository made later is not.
+            // The disk's own clock, not the engine's: it is compared with the birth times of folders on disk.
+            let stopped_at = std::time::SystemTime::now();
+            let again = self.resettle_git_signals(&run.id, Some(stopped_at)).await;
+            self.trip(run, &again).await;
+        }
         let (live, root) = (self.inner.layout.live_dir(&run.id), self.inner.layout.run_dir(&run.id));
         let cap = if self.tripped(&run.id).await { None } else { self.registry().settings.workspace_cap_bytes() };
         tokio::task::spawn_blocking(move || RunDir::settle_capped(&live, &root, cap))

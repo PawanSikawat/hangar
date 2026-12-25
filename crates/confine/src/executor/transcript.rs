@@ -41,6 +41,11 @@ pub fn tool_result_with_id(id: &str, output: &str, is_error: bool) -> Value {
     json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": output, "is_error": is_error }] } })
 }
 
+/// Hangar says something about the run (not the agent): shown in the log, never read back as agent text.
+pub fn note(text: &str) -> Value {
+    json!({ "type": "system", "subtype": "hangar_note", "text": text })
+}
+
 /// The run ended.
 pub fn result(agent: &str, ok: bool, detail: &str, tokens: Option<u64>) -> Value {
     json!({ "type": "result", "agent": agent, "subtype": if ok { "success" } else { detail }, "is_error": !ok, "tokens": tokens })

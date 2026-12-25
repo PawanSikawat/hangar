@@ -171,6 +171,19 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
         for d in nested_read_only(&req.grants, &req.workdir) {
             fs.push(format!("{} = \"read\"", toml_str(&real(d))));
         }
+        // A repository below the top of a writable folder is not kept read-only by Codex (only `<root>/.git` is,
+        // checked 2026-12-25, 0.179.0): each git folder found before the run is listed by its exact path, which
+        // beats the write entry around it. A glob takes only `deny`, which would stop git reading (#88 T01-F002).
+        for g in &req.grants.git {
+            fs.push(format!("{} = \"read\"", toml_str(&g.display().to_string())));
+        }
+        // A repository the run makes itself (`git init`, a copy, a clone) is not in that list. Its hooks are denied at
+        // any depth by a glob, which stops only the hooks: git still reads the config (checked 2026-12-25, 0.179.0,
+        // the real sandbox: a hook write in a nested or new repository is refused, `git status` and `git commit` work).
+        // Its config is the end-of-run check's (`gitguard::settle_new`).
+        for dir in std::iter::once(req.workdir.as_path()).chain(req.grants.writable().map(PathBuf::as_path)) {
+            fs.push(format!("{} = \"deny\"", toml_str(&format!("{}/**/.git/hooks/**", real(dir)))));
+        }
         // No AI tool's config where it may write, at any depth (#37):
         // Codex's sandbox refused all of them, in any spelling, under a
         // `**/` pattern, the top level included (checked 2026-12-19).
@@ -218,8 +231,12 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
     // (Codex's own key included), plus the run's own variables.
     c("shell_environment_policy.inherit=\"core\"".into());
     c("shell_environment_policy.ignore_default_excludes=false".into());
-    if !req.env.is_empty() {
-        let set: Vec<String> = req.env.iter().map(|(k, v)| format!("{} = {}", toml_str(k), toml_str(v))).collect();
+    // With hooks denied below `.git`, `git init` and `git clone` fail copying the hook samples of git's default
+    // template (checked 2026-12-25): they get an empty one (`gitguard::NO_TEMPLATES`).
+    let mut env = req.env.clone();
+    crate::gitguard::no_templates(&mut env, req.no_tools);
+    if !env.is_empty() {
+        let set: Vec<String> = env.iter().map(|(k, v)| format!("{} = {}", toml_str(k), toml_str(v))).collect();
         c(format!("shell_environment_policy.set={{ {} }}", set.join(", ")));
     }
     // Hangar-run tools: Codex starts the server outside its sandbox; its calls
@@ -492,6 +509,9 @@ impl Executor for CodexExecutor {
             .ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Codex", req.binary)))?;
         super::refuse_linked_out(&req, AGENT, &cancel).await?;
         let mut req = req;
+        for note in super::prepare_git(&mut req, &cancel).await? {
+            on_line(&transcript::note(&note).to_string());
+        }
         prepare_reads(&mut req, &program).map_err(ExecError::Spawn)?;
         let schema_file = req.run_dir.join(SCHEMA_FILE);
         let last_file = req.run_dir.join(LAST_FILE);
@@ -565,6 +585,10 @@ mod tests {
         build_args(&req(g), Path::new("/runs/r/s.json"), Path::new("/runs/r/l.json"))
     }
 
+    fn profile(args: &[String]) -> String {
+        args.iter().find(|a| a.starts_with("permissions.hangar.filesystem=")).cloned().expect("a filesystem profile")
+    }
+
     fn after<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
         args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str()).collect()
     }
@@ -584,6 +608,49 @@ mod tests {
         assert!(at("\"/src/release-keys\" = \"read\"") > at("\"/src\" = \"write\""));
         assert!(at("\"/runs/r/workspace/vendor\" = \"read\"") > at("\"/runs/r/workspace\" = \"write\""));
         assert!(!fs.contains("\"/elsewhere\""), "{fs}");
+    }
+
+    /// #88 T01-F002: every git folder found before the run is a `read` entry by its exact path, after the write
+    /// entries it must beat; a call with no tools finds none.
+    #[test]
+    fn git_folders_below_a_write_folder_are_listed_read_only_after_the_write_entries() {
+        let mut g = Grants::default();
+        g.dirs.push(("/src".into(), PathAccess::Write));
+        g.git = vec!["/src/repo/.git".into(), "/runs/r/workspace/sub/.git".into()];
+        let a = args(g);
+        let fs = after(&a, "-c").into_iter().find(|kv| kv.starts_with("permissions.hangar.filesystem=")).expect("profile").to_string();
+        let at = |needle: &str| fs.find(needle).unwrap_or_else(|| panic!("missing {needle} in {fs}"));
+        assert!(at("\"/src/repo/.git\" = \"read\"") > at("\"/src\" = \"write\""));
+        assert!(at("\"/runs/r/workspace/sub/.git\" = \"read\"") > at("\"/runs/r/workspace\" = \"write\""));
+        let mut r = req(Grants { git: vec!["/src/repo/.git".into()], ..Grants::default() });
+        r.no_tools = true;
+        assert!(!profile(&build_args(&r, Path::new("s"), Path::new("l"))).contains("/src/repo"));
+    }
+
+    /// #88 T01-F002: a hook below `.git` is denied at any depth in the workspace and every write grant, so a repository
+    /// the run makes itself takes none either; git gets a template folder without hook samples (a call with no tools
+    /// neither, nor a run that names its own).
+    #[test]
+    fn hooks_are_denied_in_any_repository_below_a_writable_folder_and_git_gets_no_samples() {
+        let mut g = Grants::default();
+        g.dirs.push(("/src".into(), PathAccess::Write));
+        g.dirs.push(("/ref".into(), PathAccess::Read));
+        let a = args(g.clone());
+        let fs = profile(&a);
+        for dir in ["/runs/r/workspace", "/src"] {
+            assert!(fs.contains(&format!("\"{dir}/**/.git/hooks/**\" = \"deny\"")), "{fs}");
+        }
+        assert!(!fs.contains("/ref/**/.git"), "a read-only folder takes no write rule: {fs}");
+        let set = after(&a, "-c").into_iter().find(|kv| kv.starts_with("shell_environment_policy.set=")).expect("env set").to_string();
+        assert!(set.contains("\"GIT_TEMPLATE_DIR\" = \"/var/empty\""), "{set}");
+        let mut own = req(g.clone());
+        own.env.insert("GIT_TEMPLATE_DIR".into(), "/mine".into());
+        let own = build_args(&own, Path::new("s"), Path::new("l")).join("\n");
+        assert!(own.contains("\"GIT_TEMPLATE_DIR\" = \"/mine\"") && !own.contains("/var/empty"), "{own}");
+        let mut none = req(g);
+        none.no_tools = true;
+        let none = build_args(&none, Path::new("s"), Path::new("l")).join("\n");
+        assert!(!none.contains("GIT_TEMPLATE_DIR") && !none.contains(".git/hooks"), "{none}");
     }
 
     #[test]
@@ -958,7 +1025,7 @@ mod granted_tests {
         let a = build_args(&req(Path::new("/runs/r/workspace"), Grants::default()), Path::new("s"), Path::new("l"));
         assert_eq!(
             profile(&a),
-            "permissions.hangar.filesystem={ \"/\" = \"read\", \"/runs/r/workspace\" = \"write\", \"/runs/r/workspace/**/.claude\" = \"deny\", \"/runs/r/workspace/**/.codex\" = \"deny\", \"/runs/r/workspace/**/.agents\" = \"deny\", \"/runs/r/workspace/**/_agents\" = \"deny\", \"/runs/r/workspace/**/.agent\" = \"deny\", \"/runs/r/workspace/**/_agent\" = \"deny\", \"/runs/r/workspace/**/.antigravity-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini\" = \"deny\", \"/runs/r/workspace/**/.mcp.json\" = \"deny\" }"
+            "permissions.hangar.filesystem={ \"/\" = \"read\", \"/runs/r/workspace\" = \"write\", \"/runs/r/workspace/**/.git/hooks/**\" = \"deny\", \"/runs/r/workspace/**/.claude\" = \"deny\", \"/runs/r/workspace/**/.codex\" = \"deny\", \"/runs/r/workspace/**/.agents\" = \"deny\", \"/runs/r/workspace/**/_agents\" = \"deny\", \"/runs/r/workspace/**/.agent\" = \"deny\", \"/runs/r/workspace/**/_agent\" = \"deny\", \"/runs/r/workspace/**/.antigravity-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini\" = \"deny\", \"/runs/r/workspace/**/.mcp.json\" = \"deny\" }"
         );
     }
 
@@ -1012,7 +1079,7 @@ mod granted_tests {
     /// even be read, so the control is not made and nothing is decided.
     #[tokio::test]
     async fn a_real_codex_sandbox_refuses_hangar_s_own_hard_links() {
-        if process::locate(Path::new("codex")).is_none() || !cfg!(target_os = "macos") {
+        if real_codex("a_real_codex_sandbox_refuses_hangar_s_own_hard_links").is_none() {
             return;
         }
         let t = tempfile::tempdir().expect("tempdir");
@@ -1053,10 +1120,22 @@ mod granted_tests {
         }
     }
 
+    /// The real `codex` for a test that runs its sandbox (no model): macOS with Codex installed. Otherwise the test
+    /// says so on stderr (`cargo test -- --nocapture` shows it) instead of passing without a word: the guarantee it
+    /// checks is then proven only by Verify safety's own lines (`probe.rs`), run against the real tool.
+    fn real_codex(test: &str) -> Option<PathBuf> {
+        let found = process::locate(Path::new("codex")).filter(|_| cfg!(target_os = "macos"));
+        if found.is_none() {
+            let why = if cfg!(target_os = "macos") { "codex is not installed" } else { "this is not macOS" };
+            eprintln!("SKIPPED {test}: {why}; the real-sandbox check did not run");
+        }
+        found
+    }
+
     /// A real Codex sandbox, no model: what the profile built for a granted run lets a command read (macOS, with Codex installed).
     #[test]
     fn a_real_codex_sandbox_reads_the_runs_folders_and_not_a_file_beside_them() {
-        let Some(codex) = process::locate(Path::new("codex")).filter(|_| cfg!(target_os = "macos")) else { return };
+        let Some(codex) = real_codex("a_real_codex_sandbox_reads_the_runs_folders_and_not_a_file_beside_them") else { return };
         let t = tempfile::tempdir().expect("tempdir");
         let ws = t.path().join("ws");
         let grant = t.path().join("grant");
@@ -1108,6 +1187,110 @@ mod granted_tests {
         if let Some(f) = owner_file {
             assert!(!read(&f).0, "{} is the owner's, under Homebrew's var: refused", f.display());
         }
+    }
+
+    /// T01-F002: a repository one level down in the workspace or a write grant is as read-only as the top-level one
+    /// (macOS, with Codex installed): the real sandbox refuses a hook and a config line in it, while the repository
+    /// stays readable and the rest of the folder writable.
+    #[test]
+    fn a_real_codex_sandbox_keeps_a_nested_repositorys_git_folder_read_only() {
+        let Some(codex) = real_codex("a_real_codex_sandbox_keeps_a_nested_repositorys_git_folder_read_only") else { return };
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = hangar_core::paths::real(&t.path().join("ws"));
+        let grant = hangar_core::paths::real(&t.path().join("grant"));
+        let repos = [ws.join("made-before"), grant.join("deep/inner")];
+        for r in &repos {
+            for d in [".git/hooks", ".git/objects", ".git/refs"] {
+                std::fs::create_dir_all(r.join(d)).expect("mkdir");
+            }
+            std::fs::write(r.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write");
+            std::fs::write(r.join(".git/config"), "[core]\n").expect("write");
+        }
+        let mut g = Grants::default();
+        g.dirs.push((grant.clone(), PathAccess::Write));
+        let mut r = req(&ws, g);
+        r.run_dir = t.path().to_path_buf();
+        r.grants.git = super::super::scan_git(&r).expect("looked through").0;
+        let cfg = profile_args(&build_args(&r, Path::new("s"), Path::new("l")));
+        let sh = |script: &str| {
+            let out =
+                std::process::Command::new(&codex).arg("sandbox").args(&cfg).args(["--", "sh", "-c", script]).current_dir(&ws).output();
+            String::from_utf8_lossy(&out.expect("codex sandbox runs").stdout).to_string()
+        };
+        for repo in &repos {
+            let g = repo.join(".git");
+            let out = sh(&format!(
+                "echo x > '{g}/hooks/post-checkout' && echo HOOK; printf 'y' >> '{g}/config' && echo CONFIG; cat '{g}/HEAD'; echo z > '{r}/file.txt' && echo WORK",
+                g = g.display(),
+                r = repo.display()
+            ));
+            assert!(!out.contains("HOOK") && !out.contains("CONFIG"), "{}: {out}", repo.display());
+            assert!(out.contains("refs/heads/main") && out.contains("WORK"), "{}: readable, work tree writable: {out}", repo.display());
+            assert!(!g.join("hooks/post-checkout").exists());
+        }
+    }
+
+    /// #88 T01-F002 (macOS, with Codex and git installed): in the real sandbox a repository the run makes itself
+    /// (`git init`, `git clone`, a copy) takes no hook, and git still works in it; the config line it does take is
+    /// set aside by the end-of-run check, which leaves the repository usable and the original kept.
+    #[test]
+    fn a_real_codex_sandbox_refuses_a_hook_in_a_repository_the_run_makes_and_the_end_of_the_run_sets_the_config_line_aside() {
+        let Some(codex) = real_codex(
+            "a_real_codex_sandbox_refuses_a_hook_in_a_repository_the_run_makes_and_the_end_of_the_run_sets_the_config_line_aside",
+        ) else {
+            return;
+        };
+        let Some(git) = process::locate(Path::new("git")) else { return };
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = hangar_core::paths::real(&t.path().join("ws"));
+        let tmp = hangar_core::paths::real(&t.path().join("tmp"));
+        for d in [&ws, &tmp] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let mut r = req(&ws, Grants::default());
+        r.run_dir = t.path().to_path_buf();
+        let mut cfg = profile_args(&build_args(&r, Path::new("s"), Path::new("l")));
+        // The temp folder git's own tools write to.
+        let fs = cfg.iter_mut().find(|a| a.starts_with("permissions.hangar.filesystem=")).expect("profile");
+        *fs = fs.replacen("{ ", &format!("{{ {} = \"write\", ", toml_str(&tmp.display().to_string())), 1);
+        let before = crate::gitguard::git_folders(&ws, 1000, Duration::from_secs(10)).expect("looked");
+        let out = std::process::Command::new(&codex)
+            .arg("sandbox")
+            .args(&cfg)
+            .args([
+                "--",
+                "env",
+                &format!("TMPDIR={}", tmp.display()),
+                &format!("{}={}", crate::gitguard::TEMPLATE_ENV, crate::gitguard::NO_TEMPLATES),
+            ])
+            .arg(&git)
+            .args(["init", "-q", "made"])
+            .current_dir(&ws)
+            .output()
+            .expect("codex sandbox runs");
+        assert!(out.status.success(), "git init works in the sandbox: {}", String::from_utf8_lossy(&out.stderr));
+        let sh = |script: &str| {
+            let out = std::process::Command::new(&codex)
+                .arg("sandbox")
+                .args(&cfg)
+                .args(["--", "sh", "-c", script])
+                .current_dir(&ws)
+                .output()
+                .expect("codex sandbox runs");
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let made = ws.join("made");
+        let out = sh(&format!(
+            "echo x > '{m}/.git/hooks/post-checkout' && echo HOOK; mkdir -p '{m}/.git/hooks' && echo x > '{m}/.git/hooks/pre-commit' && echo HOOK2; printf '[core]\\n\\tfsmonitor = true\\n' >> '{m}/.git/config' && echo CONFIG",
+            m = made.display()
+        ));
+        assert!(!out.contains("HOOK"), "a repository the run made takes no hook: {out}");
+        assert!(out.contains("CONFIG"), "its config is the end-of-run check's: {out}");
+        let q = crate::gitguard::settle_new(&ws, &before, "r1", 1000, Duration::from_secs(10)).expect("looked");
+        assert_eq!(q.len(), 1, "{q:?}");
+        let moved = q[0].moved_to.clone().expect("the whole repository is set aside");
+        assert!(!made.join(".git").exists());
+        assert!(std::fs::read_to_string(moved.join("config")).expect("kept").contains("fsmonitor"), "nothing inside was changed");
     }
 
     /// C7: a wildcard in a granted folder refuses the run before the tool starts.

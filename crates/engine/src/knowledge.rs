@@ -33,8 +33,10 @@ fn source_time(k: &Knowledge, s: &SourceSpec) -> Option<DateTime<Utc>> {
 ///
 /// `git pull` runs outside any sandbox, and a clone's own `.git/config` and
 /// hooks can run programs. So a clone that an automation may write (inside, or
-/// containing, a `write` grant) is never pulled: an agent could plant code
-/// there that Hangar would then run as you.
+/// containing, a `write` grant, on real paths) is never pulled, and neither is a
+/// clone whose own config names a program, an include or a rewrite (`unsafe_config`):
+/// an agent could plant code there that Hangar would then run as you. The owner's
+/// global and system git config are not read either.
 pub async fn refresh(k: &Knowledge, writable: &[std::path::PathBuf]) -> Result<String, String> {
     let mut done = Vec::new();
     for s in &k.spec.sources {
@@ -43,14 +45,28 @@ pub async fn refresh(k: &Knowledge, writable: &[std::path::PathBuf]) -> Result<S
         if !dir.join(".git").exists() {
             return Err(format!("{} is not a git clone", dir.display()));
         }
-        if let Some(w) = writable.iter().find(|w| dir.starts_with(w) || w.starts_with(&dir)) {
+        // Real paths, both ways, as the indexer's refusal does: a link, `..` or another
+        // case that reaches the clone is still the clone.
+        let real = hangar_core::paths::real(&dir);
+        if let Some(w) = writable.iter().find(|w| hangar_core::paths::within(&real, w) || hangar_core::paths::within(w, &real)) {
             return Err(format!(
                 "{} is not pulled: an automation may write {}, and git would run what is written into the clone's config or hooks. Pull it yourself, or drop that write grant.",
                 dir.display(),
                 w.display()
             ));
         }
-        let out = git_pull(&dir).await?;
+        if let Some(why) = unsafe_config(&real).await {
+            // Said as what it is: a `.git` that is a file (a worktree or submodule clone) or one that redirects git is
+            // not a plain clone; anything else is a setting (#88 review, cr-8).
+            let what = if why.starts_with("is not in a plain") || why.starts_with("has a ") {
+                format!("its .git folder {why}, so git would read its configuration from somewhere Hangar cannot check")
+            } else {
+                format!("its own git config {why}, and git would run it as you")
+            };
+            return Err(format!("{} is not pulled: {what}. Pull it yourself, or use a plain clone with no such setting.", dir.display()));
+        }
+        let owner = tokio::task::spawn_blocking(hangar_confine::gitguard::owner_pull_settings).await.unwrap_or_default();
+        let out = git_pull(&real, &owner).await?;
         done.push(format!("{}: {}", dir.display(), out));
     }
     Ok(if done.is_empty() { "nothing to refresh".into() } else { done.join("; ") })
@@ -142,7 +158,55 @@ fn fnv(text: &str) -> String {
     format!("{h:016x}")
 }
 
-async fn git_pull(dir: &Path) -> Result<String, String> {
+/// Why a clone's own git configuration is not safe to run git against, or `None`: the one judgement
+/// Hangar makes of a repository's config, shared with the end of a run (`gitguard::folder_problem`). Git itself reads
+/// the file, and only plain settings may be set; a `.git` that is not a plain folder, or holds `commondir` or
+/// `config.worktree`, is refused too.
+async fn unsafe_config(dir: &Path) -> Option<String> {
+    let git = dir.join(".git");
+    tokio::task::spawn_blocking(move || hangar_confine::gitguard::folder_problem(&git))
+        .await
+        .unwrap_or_else(|_| Some("cannot be read".into()))
+}
+
+fn hardened_env() -> std::collections::BTreeMap<String, String> {
+    hangar_confine::gitguard::hardened_env()
+}
+
+/// The environment of the pull: [`hardened_env`] (no global or system config, no prompt) plus the owner's own login and
+/// address-rewrite settings from their global config ([`hangar_confine::gitguard::owner_pull_settings`]), given as
+/// `GIT_CONFIG_COUNT` entries so any key and value is carried exactly. They are the owner's trusted config; the clone's
+/// own never is (#88 review, cr-8).
+fn pull_env(owner: &[hangar_confine::gitguard::Setting]) -> std::collections::BTreeMap<String, String> {
+    let mut env = hardened_env();
+    let owned: Vec<_> = owner.iter().filter_map(|s| Some((s.key.as_str(), s.value.as_deref()?))).collect();
+    if !owned.is_empty() {
+        env.insert("GIT_CONFIG_COUNT".into(), owned.len().to_string());
+        for (n, (key, value)) in owned.into_iter().enumerate() {
+            env.insert(format!("GIT_CONFIG_KEY_{n}"), key.to_string());
+            env.insert(format!("GIT_CONFIG_VALUE_{n}"), value.to_string());
+        }
+    }
+    env
+}
+
+/// What to tell the owner when a pull failed: why Hangar's pull may not have the login their own git has.
+fn pull_hint(summary: &str) -> &'static str {
+    let s = summary.to_lowercase();
+    if s.contains("authentication")
+        || s.contains("username")
+        || s.contains("password")
+        || s.contains("terminal prompts")
+        || s.contains("permission denied")
+        || s.contains("could not read from remote")
+    {
+        " Hangar's pull never asks for a login and reads only your global git settings for one (a credential helper, an address rewrite), never the clone's own: sign in with a credential helper in your global git config, or pull it yourself."
+    } else {
+        ""
+    }
+}
+
+async fn git_pull(dir: &Path, owner: &[hangar_confine::gitguard::Setting]) -> Result<String, String> {
     let spec = process::Spec {
         clear_env: None,
         program: "git".into(),
@@ -154,6 +218,10 @@ async fn git_pull(dir: &Path) -> Result<String, String> {
             "core.fsmonitor=false",
             "-c",
             "protocol.ext.allow=never",
+            "-c",
+            "protocol.fd.allow=never",
+            "-c",
+            "core.sshCommand=ssh",
             "-C",
             &dir.display().to_string(),
             "pull",
@@ -165,12 +233,17 @@ async fn git_pull(dir: &Path) -> Result<String, String> {
         .map(|s| (*s).to_string())
         .collect(),
         cwd: None,
-        env: [("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())].into(),
+        env: pull_env(owner),
         stdin: None,
         timeout: PULL_TIMEOUT,
     };
     let out = process::run(spec, None).await.map_err(|e| format!("git: {e}"))?;
-    if out.success() { Ok("pulled".into()) } else { Err(format!("git pull in {} failed: {}", dir.display(), out.summary())) }
+    if out.success() {
+        Ok("pulled".into())
+    } else {
+        let summary = out.summary();
+        Err(format!("git pull in {} failed: {summary}.{}", dir.display(), pull_hint(&summary)))
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +329,258 @@ mod tests {
         let out = refresh(&k, &[]).await.expect("pulls");
         assert!(out.contains("pulled"), "{out}");
         assert!(!clone.join("planted").exists(), "the clone's own hook did not run");
+    }
+
+    /// An origin and a clone one commit behind it, under `<t>/real`.
+    fn lagging_clone(t: &Path) -> std::path::PathBuf {
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").current_dir(dir).args(args).output().map(|o| o.status.success()).unwrap_or(false);
+            assert!(ok, "git {args:?}");
+        };
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-q", "--allow-empty", "-m"];
+        let (origin, real) = (t.join("origin"), t.join("real"));
+        std::fs::create_dir_all(&origin).expect("mkdir");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &[who.as_slice(), &["one"]].concat());
+        git(&real, &["clone", "-q", origin.to_str().expect("utf8"), "clone"]);
+        git(&origin, &[who.as_slice(), &["two"]].concat());
+        real.join("clone")
+    }
+
+    #[tokio::test]
+    async fn a05_a_write_grant_spelled_through_a_symlink_still_stops_the_pull() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let clone = lagging_clone(t.path());
+        std::fs::write(clone.join(".gitattributes"), "* filter=pwn\n").expect("attrs");
+        let planted = t.path().join("PWNED");
+        let cfg = std::fs::read_to_string(clone.join(".git/config")).expect("config");
+        std::fs::write(clone.join(".git/config"), format!("{cfg}[filter \"pwn\"]\n\tsmudge = touch {}; cat\n", planted.display()))
+            .expect("config");
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(t.path().join("real"), &link).expect("symlink");
+        let k = pack(t.path(), vec![SourceSpec::Git { path: clone.display().to_string(), pull: true }]);
+        let refused = refresh(&k, std::slice::from_ref(&link)).await.expect_err("an automation may write it, through the link");
+        assert!(refused.contains("is not pulled"), "{refused}");
+        assert!(!planted.exists(), "nothing ran");
+        // The same grant through `..` and (on macOS) another case is the same folder too.
+        let dots = t.path().join("real/clone/..");
+        assert!(refresh(&k, &[dots]).await.is_err());
+        // Even with no write grant, a clone whose own config defines programs is not pulled.
+        let refused = refresh(&k, &[]).await.expect_err("its config runs programs");
+        assert!(refused.contains("is not pulled") && refused.contains("filter"), "{refused}");
+        assert!(!planted.exists(), "nothing ran");
+    }
+
+    #[tokio::test]
+    async fn a_clone_config_that_names_programs_or_includes_is_never_pulled() {
+        for bad in [
+            "[core]\n\tsshCommand = false\n",
+            "[core]\n\tpager = false\n",
+            "[core]\n\tfsmonitor = /bin/false\n",
+            "[merge \"x\"]\n\tdriver = false\n",
+            "[credential]\n\thelper = !false\n",
+            "[include]\n\tpath = ../elsewhere\n",
+            "[includeIf \"gitdir:/\"]\n\tpath = ../elsewhere\n",
+            "[url \"ext::false\"]\n\tinsteadOf = https://example.org/\n",
+            "[alias]\n\tpull = !false\n",
+            "[remote \"origin\"]\n\tuploadpack = false\n",
+            "[core] sshcommand = false\n",
+            "[filter.x]\n\tclean = false\n",
+        ] {
+            let t = tempfile::tempdir().expect("tempdir");
+            let clone = lagging_clone(t.path());
+            let cfg = std::fs::read_to_string(clone.join(".git/config")).expect("config");
+            std::fs::write(clone.join(".git/config"), format!("{cfg}{bad}")).expect("config");
+            let k = pack(t.path(), vec![SourceSpec::Git { path: clone.display().to_string(), pull: true }]);
+            let refused = refresh(&k, &[]).await.expect_err(bad);
+            assert!(refused.contains("is not pulled"), "{bad}: {refused}");
+        }
+    }
+
+    /// Pull `clone` after `plant` changed it; the pull must be refused and `marker` must not appear.
+    async fn assert_refused(what: &str, plant: impl FnOnce(&Path, &Path)) -> String {
+        let t = tempfile::tempdir().expect("tempdir");
+        let clone = lagging_clone(t.path());
+        let marker = t.path().join("PWNED");
+        plant(&clone, &marker);
+        let k = pack(t.path(), vec![SourceSpec::Git { path: clone.display().to_string(), pull: true }]);
+        let refused = refresh(&k, &[]).await.expect_err(what);
+        assert!(refused.contains("is not pulled"), "{what}: {refused}");
+        assert!(!marker.exists(), "{what}: nothing ran");
+        refused
+    }
+
+    fn append(path: &Path, text: &str) {
+        let old = std::fs::read(path).unwrap_or_default();
+        std::fs::write(path, [old.as_slice(), text.as_bytes()].concat()).expect("write");
+    }
+
+    #[tokio::test]
+    async fn review_knowledge_git_1_a_bom_or_odd_bytes_cannot_hide_a_filter_section() {
+        let filter = |m: &Path| format!("[filter \"pwn\"]\n\tsmudge = touch {}; cat\n", m.display());
+        assert_refused("a BOM before the first header", |clone, m| {
+            let cfg = std::fs::read(clone.join(".git/config")).expect("config");
+            std::fs::write(clone.join(".gitattributes"), "* filter=pwn\n").expect("attrs");
+            std::fs::write(clone.join(".git/config"), [b"\xEF\xBB\xBF".as_slice(), filter(m).as_bytes(), &cfg].concat()).expect("config");
+        })
+        .await;
+        for (what, tail) in [
+            ("a BOM in the middle", "\u{feff}[core]\n"),
+            ("an unterminated header", "[filter \"pwn\"\n\tsmudge = x\n"),
+            ("a NUL byte", "[filter \"pwn\"]\n\tsmudge = x\0y\n"),
+            ("a continued header", "[fil\\\nter \"pwn\"]\n\tsmudge = x\n"),
+            ("a quoted key", "[core]\n\t\"sshCommand\" = x\n"),
+            ("a key before any header", "\tsshCommand = x\n"),
+            ("a trailing comment after a header", "[filter \"pwn\"] ; x\n\tsmudge = x\n"),
+        ] {
+            assert_refused(what, |clone, _| append(&clone.join(".git/config"), tail)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn review_knowledge_git_2_a_second_config_file_or_extension_is_never_pulled() {
+        let why = assert_refused("worktree config", |clone, m| {
+            std::fs::write(clone.join(".gitattributes"), "* filter=pwn\n").expect("attrs");
+            append(&clone.join(".git/config"), "[extensions]\n\tworktreeConfig = true\n");
+            std::fs::write(clone.join(".git/config.worktree"), format!("[filter \"pwn\"]\n\tsmudge = touch {}; cat\n", m.display()))
+                .expect("wt");
+        })
+        .await;
+        assert!(why.contains("config.worktree"), "{why}");
+        let why =
+            assert_refused("the extension alone", |clone, _| append(&clone.join(".git/config"), "[extensions]\n\tworktreeConfig = true\n"))
+                .await;
+        assert!(why.contains("extensions.worktreeconfig"), "{why}");
+        assert_refused("a compat extension", |clone, _| append(&clone.join(".git/config"), "[extensions]\n\tpartialClone = origin\n"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn review_knowledge_git_3_a_shared_git_directory_is_never_pulled() {
+        let why = assert_refused("commondir", |clone, m| {
+            let other = clone.parent().expect("parent").join("common");
+            std::fs::create_dir_all(&other).expect("mkdir");
+            std::fs::write(other.join("config"), format!("[filter \"pwn\"]\n\tsmudge = touch {}; cat\n", m.display())).expect("cfg");
+            std::fs::write(clone.join(".gitattributes"), "* filter=pwn\n").expect("attrs");
+            std::fs::write(clone.join(".git/commondir"), other.display().to_string()).expect("commondir");
+        })
+        .await;
+        assert!(why.contains("commondir"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_remote_address_that_names_a_transport_helper_is_never_pulled() {
+        for url in ["ext::sh -c touch% x", "fd::3", "foo::bar"] {
+            let why =
+                assert_refused(url, |clone, _| append(&clone.join(".git/config"), &format!("[remote \"evil\"]\n\turl = {url}\n"))).await;
+            assert!(why.contains("transport helper"), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_linked_config_file_is_refused() {
+        assert_refused("a linked config", |clone, _| {
+            let real = clone.join(".git/config.real");
+            std::fs::rename(clone.join(".git/config"), &real).expect("mv");
+            std::os::unix::fs::symlink(&real, clone.join(".git/config")).expect("link");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_owners_global_git_config_is_not_read_by_the_pull() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let global = t.path().join("gitconfig");
+        std::fs::write(&global, "[core]\n\tfsmonitor = planted\n").expect("global");
+        let read = |hardened: bool| {
+            let mut c = std::process::Command::new("git");
+            c.args(["config", "--get", "core.fsmonitor"]).env("GIT_CONFIG_GLOBAL", &global);
+            if hardened {
+                c.envs(hardened_env());
+            }
+            String::from_utf8_lossy(&c.output().expect("git").stdout).trim().to_string()
+        };
+        assert_eq!(read(false), "planted", "the owner's global config is read without the hardening");
+        assert_eq!(read(true), "", "and not with it");
+    }
+
+    fn setting(key: &str, value: &str) -> hangar_confine::gitguard::Setting {
+        hangar_confine::gitguard::Setting { key: key.into(), value: Some(value.into()) }
+    }
+
+    /// cr-8: the owner's own address rewrite reaches the pull (a clone of a private remote that is reached through their
+    /// settings), and their credential helper is given to git as a setting, whatever the key holds; the clone's own
+    /// config is still judged by the allow-list.
+    #[tokio::test]
+    async fn the_owners_rewrite_and_credential_helper_reach_the_pull_but_not_from_the_clone() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let clone = lagging_clone(t.path());
+        let origin = t.path().join("origin");
+        let cfg = std::fs::read_to_string(clone.join(".git/config")).expect("config");
+        let plain = cfg.replace(&origin.display().to_string(), "https://example.invalid/origin");
+        assert_ne!(plain, cfg, "the clone's address was a path");
+        std::fs::write(clone.join(".git/config"), plain).expect("config");
+        let real = hangar_core::paths::real(&clone);
+        let without = git_pull(&real, &[]).await.expect_err("an address that goes nowhere");
+        assert!(without.contains("git pull in") && without.contains("failed"), "{without}");
+        let rewrite = setting(&format!("url.{}/.insteadof", hangar_core::paths::real(t.path()).display()), "https://example.invalid/");
+        assert_eq!(git_pull(&real, &[rewrite]).await.as_deref(), Ok("pulled"), "the owner's rewrite found the origin");
+        // The helper goes through git's own config environment, keys and values exactly.
+        let owner = [setting("credential.helper", "!f() { echo x; }; f"), setting("credential.https://a/b=c.helper", "cache")];
+        let env = pull_env(&owner);
+        assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("2"));
+        let read = std::process::Command::new("git").args(["config", "--get-all", "credential.helper"]).envs(&env).output().expect("git");
+        assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), "!f() { echo x; }; f");
+        let url_key = std::process::Command::new("git")
+            .args(["config", "--get", "credential.https://a/b=c.helper"])
+            .envs(&env)
+            .output()
+            .expect("git");
+        assert_eq!(String::from_utf8_lossy(&url_key.stdout).trim(), "cache");
+        assert!(!pull_env(&[]).contains_key("GIT_CONFIG_COUNT"), "nothing of the owner's, nothing passed");
+        assert!(!pull_env(&[hangar_confine::gitguard::Setting { key: "k".into(), value: None }]).contains_key("GIT_CONFIG_COUNT"));
+        // A clone that sets a helper of its own is still refused.
+        assert_refused("a helper in the clone", |clone, _| append(&clone.join(".git/config"), "[credential]\n\thelper = store\n")).await;
+    }
+
+    #[test]
+    fn a_failed_pull_that_needed_a_login_says_how_the_pull_logs_in() {
+        for said in [
+            "fatal: could not read Username for 'https://x': terminal prompts disabled",
+            "Authentication failed",
+            "Permission denied (publickey).",
+        ] {
+            assert!(pull_hint(said).contains("credential helper"), "{said}");
+        }
+        assert_eq!(pull_hint("fatal: not possible to fast-forward"), "");
+    }
+
+    /// cr-8: a worktree or submodule clone (a `.git` file) is refused with a reason that says what it is.
+    #[tokio::test]
+    async fn a_clone_whose_git_folder_is_not_plain_is_refused_in_words() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let clone = lagging_clone(t.path());
+        let k = pack(t.path(), vec![SourceSpec::Git { path: clone.display().to_string(), pull: true }]);
+        std::fs::rename(clone.join(".git"), t.path().join("elsewhere")).expect("move");
+        std::fs::write(clone.join(".git"), "gitdir: ../elsewhere\n").expect("gitfile");
+        let refused = refresh(&k, &[]).await.expect_err("a .git file");
+        assert!(refused.contains("its .git folder is not in a plain") && refused.contains("Pull it yourself"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_git_file_or_unreadable_config_is_not_pulled() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let clone = lagging_clone(t.path());
+        let k = pack(t.path(), vec![SourceSpec::Git { path: clone.display().to_string(), pull: true }]);
+        std::fs::rename(clone.join(".git"), t.path().join("elsewhere")).expect("move");
+        std::fs::write(clone.join(".git"), "gitdir: ../elsewhere\n").expect("gitfile");
+        let refused = refresh(&k, &[]).await.expect_err("a .git file points elsewhere");
+        assert!(refused.contains("is not pulled"), "{refused}");
+        std::fs::remove_file(clone.join(".git")).expect("rm");
+        std::fs::create_dir_all(clone.join(".git")).expect("mkdir");
+        let refused = refresh(&k, &[]).await.expect_err("no config");
+        assert!(refused.contains("is not pulled"), "{refused}");
     }
 
     #[tokio::test]

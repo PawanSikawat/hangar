@@ -139,6 +139,29 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
             deny.insert(if *folder { format!("Edit({base}/**/{name}/**)") } else { format!("Edit({base}/**/{name})") });
         }
     }
+    // A repository's hooks, at any depth in the same folders: a run may not plant one in a repository it made itself
+    // either (#88 T01-F002). `Edit` denials reach the sandboxed shell as well; `.git/config` is not listed (git reads
+    // it, and the end of the run sets a planted line aside: `gitguard::settle_new`).
+    for dir in std::iter::once(workdir).chain(g.writable().map(std::path::PathBuf::as_path)) {
+        let base = path_pattern(dir);
+        deny.insert(format!("Edit({}/**/.git/hooks/**)", base.trim_end_matches("/**")));
+    }
+    // Each git folder found before the run is read-only by its exact path, as on the other tools: a repository below
+    // the top of a writable folder took a hook and a config line otherwise (#88 T01-F002). A `.git` that is a file
+    // takes the first rule, a folder both.
+    // By its own name too, not only where a link there leads: a `.git` that is a link is canonicalised to its target
+    // by `path_pattern`, which would leave the entry itself unlisted (#88 review, cr-3). Names with pattern characters
+    // never get here: the run is refused first (`executor::scan_git`).
+    for p in &g.git {
+        let folder = path_pattern(p);
+        deny.insert(format!("Edit({})", folder.trim_end_matches("/**")));
+        deny.insert(format!("Edit({folder})"));
+        if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+            let own = format!("/{}", std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()).join(name).display());
+            deny.insert(format!("Edit({own})"));
+            deny.insert(format!("Edit({own}/**)"));
+        }
+    }
     for p in g.read_only() {
         deny.insert(format!("Edit({})", path_pattern(p)));
     }
@@ -357,6 +380,10 @@ impl Executor for ClaudeExecutor {
         if !req.grants.programs.is_empty() {
             super::refuse_linked_out(&req, "Claude Code", &cancel).await?;
         }
+        let mut req = req;
+        for note in super::prepare_git(&mut req, &cancel).await? {
+            on_line(&super::transcript::note(&note).to_string());
+        }
         let system_file = req.run_dir.join(SYSTEM_PROMPT_FILE);
         std::fs::create_dir_all(&req.run_dir)
             .and_then(|()| crate::tools::write_private(&system_file, req.system_prompt.as_bytes()))
@@ -368,6 +395,8 @@ impl Executor for ClaudeExecutor {
             clear_env: Some(req.grants.env.for_tool(hangar_core::enums::Agent::Claude)),
             env: {
                 let mut env = req.env.clone();
+                // Hooks are denied below `.git`, so `git init` and `git clone` get a template without samples.
+                crate::gitguard::no_templates(&mut env, req.no_tools);
                 if let Some(plan) = req.grants.reads.as_ref().filter(|_| !req.no_tools) {
                     plan.validate(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone())).map_err(ExecError::Spawn)?;
                     let tmp = prepare_tmp_dir(&req.workdir)
@@ -497,7 +526,11 @@ mod tests {
                 assert!(deny.contains(&rule), "a planted skill, hook or MCP config is refused at any depth: {rule} in {deny:?}");
             }
         }
-        assert_eq!(deny.len(), 1 + 2 * crate::confinement::TOOL_CONFIG.len(), "{deny:?}");
+        for dir in ["//runs/r1/workspace", "//work"] {
+            let hooks = format!("Edit({dir}/**/.git/hooks/**)");
+            assert!(deny.contains(&hooks), "a hook in a repository the run makes is refused at any depth: {hooks} in {deny:?}");
+        }
+        assert_eq!(deny.len(), 1 + 2 + 2 * crate::confinement::TOOL_CONFIG.len(), "{deny:?}");
         g.deny_read = vec![
             crate::confinement::DenyRead::Path("/h/.ssh".into()),
             crate::confinement::DenyRead::Pattern("/home/runs/*/workspace/**".into()),
@@ -522,6 +555,45 @@ mod tests {
         let w = Path::new("/w");
         assert_eq!(settings_json(&g, w)["sandbox"]["network"]["allowedDomains"], json!(["*"]));
         assert_eq!(settings_json(&Grants::default(), w)["sandbox"]["network"]["allowedDomains"], json!([]), "no hosts, no network");
+    }
+
+    /// #88 T01-F002: each git folder found before the run is denied to every file tool and the sandboxed shell by its
+    /// exact path (a `.git` file as well as a folder), as on the other tools; a repository below a writable folder
+    /// takes no hook the run makes either.
+    #[test]
+    fn git_folders_found_before_the_run_are_read_only_by_their_exact_path() {
+        let mut g = Grants::default();
+        g.dirs.push(("/work".into(), PathAccess::Write));
+        g.git = vec!["/work/repo/.git".into(), "/runs/r1/workspace/x/.git".into()];
+        let deny: Vec<String> =
+            serde_json::from_value(settings_json(&g, Path::new("/runs/r1/workspace"))["permissions"]["deny"].clone()).expect("list");
+        for rule in [
+            "Edit(//work/repo/.git)",
+            "Edit(//work/repo/.git/**)",
+            "Edit(//runs/r1/workspace/x/.git)",
+            "Edit(//runs/r1/workspace/x/.git/**)",
+        ] {
+            assert!(deny.contains(&rule.to_string()), "{rule} in {deny:?}");
+        }
+    }
+
+    /// cr-3: a `.git` that is a link is denied by its own name as well as by where it leads.
+    #[test]
+    fn a_git_entry_that_is_a_link_is_denied_by_its_own_name_and_its_target() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = hangar_core::paths::real(d.path());
+        std::fs::create_dir_all(r.join("ws/repo")).expect("mkdir");
+        std::fs::create_dir_all(r.join("elsewhere/real.git")).expect("mkdir");
+        std::os::unix::fs::symlink(r.join("elsewhere/real.git"), r.join("ws/repo/.git")).expect("link");
+        let g = Grants { git: vec![r.join("ws/repo/.git")], ..Grants::default() };
+        let deny: Vec<String> = serde_json::from_value(settings_json(&g, &r.join("ws"))["permissions"]["deny"].clone()).expect("list");
+        for rule in [
+            format!("Edit(/{}/ws/repo/.git)", r.display()),
+            format!("Edit(/{}/ws/repo/.git/**)", r.display()),
+            format!("Edit(/{}/elsewhere/real.git)", r.display()),
+        ] {
+            assert!(deny.contains(&rule), "{rule} in {deny:?}");
+        }
     }
 
     #[test]

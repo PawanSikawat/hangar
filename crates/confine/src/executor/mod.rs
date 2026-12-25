@@ -209,6 +209,85 @@ pub(crate) async fn refuse_linked_out(req: &ExecRequest, tool: &str, cancel: &Ca
     }
 }
 
+/// The git folders under the workspace and every write grant (#88 T01-F002): Codex's sandbox and Antigravity's
+/// file-tool denies protect only the `.git` at the top of a writable folder (checked 2026-12-25, Codex 0.179.0), so a
+/// repository one level down would take a hook or a config line the owner's next git command runs. Each is listed
+/// by its exact path, which both tools honour at any depth. A grant that is a single file has no git folder to look for
+/// and is not scanned. A folder the owner made that cannot be read is skipped, with a note for the run log: a git folder
+/// there is found by the look after the run, which settles it. `Err` says why the look was not complete (more entries
+/// than the limit, or too long): such a run is never started on a guess. A call with no tools writes nothing and finds
+/// none. The git folders, and the notes.
+pub(crate) fn scan_git(req: &ExecRequest) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    scan_git_within(req, crate::links::SCAN_LIMIT, crate::links::SCAN_TIME)
+}
+
+/// [`scan_git`] with its own limits.
+fn scan_git_within(req: &ExecRequest, limit: usize, budget: std::time::Duration) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    use crate::confinement::git_dirs_under_skipping;
+    if req.no_tools {
+        return Ok((vec![], vec![]));
+    }
+    let mut all = std::collections::BTreeSet::new();
+    let mut notes = Vec::new();
+    for dir in std::iter::once(&req.workdir).chain(req.grants.writable()) {
+        if std::fs::metadata(dir).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        match git_dirs_under_skipping(dir, limit, budget) {
+            Ok((found, skipped)) => {
+                all.extend(found);
+                notes.extend(skipped.iter().map(|p| {
+                    format!(
+                        "Hangar could not read {}, so it did not look there for git folders before the run; a git folder made there is looked for and set aside after the run",
+                        p.display()
+                    )
+                }));
+            }
+            Err(why) => {
+                let reason = stop_reason(why);
+                return Err(format!(
+                    "the run was not started: Hangar could not look through {} for git folders, which the tool does not keep read-only below the top of a writable folder: {reason}. Give the automation a smaller writable folder.",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    // Every tool names a git folder by its exact path in a rule or a profile key, where `*`, `?`, `[`, `]`, `{`, `}` and
+    // a backslash are pattern characters: a folder whose path holds one would be matched as something else or not at all
+    // (#88 review, cr-3). Refused, like a granted folder with a wildcard, rather than guessed at.
+    if let Some((path, why)) = all.iter().find_map(|p| crate::reads::unmatchable(p).map(|why| (p, why))) {
+        return Err(format!(
+            "the run was not started: the git folder {} has {why} in its path, which the tool's rules cannot name exactly, so Hangar cannot keep it read-only. Rename the folder or give the automation a smaller writable folder.",
+            crate::gitguard::tidy(&path.to_string_lossy(), crate::gitguard::NAME_SHOWN)
+        ));
+    }
+    Ok((all.into_iter().collect(), notes))
+}
+
+/// Why a look ended before it was done, in words.
+fn stop_reason(why: crate::links::Stop) -> String {
+    use crate::links::{SCAN_TIME, Stop};
+    match why {
+        Stop::Entries(n) => format!("it holds more than {n} entries"),
+        Stop::Time => format!("looking took longer than {} seconds", SCAN_TIME.as_secs()),
+        Stop::Unreadable => "part of it is unreadable".to_string(),
+    }
+}
+
+/// [`scan_git`], off the async workers, into `req.grants.git`; the notes for the run log are returned. A cancel (Stop, a
+/// timeout) ends the look at once.
+pub(crate) async fn prepare_git(req: &mut ExecRequest, cancel: &CancellationToken) -> Result<Vec<String>, ExecError> {
+    let look = req.clone();
+    let walk = tokio::task::spawn_blocking(move || scan_git(&look));
+    let found = tokio::select! {
+        () = cancel.cancelled() => return Err(ExecError::Cancelled),
+        found = walk => found.map_err(|e| ExecError::Spawn(format!("the look for git folders failed: {e}")))?,
+    };
+    let (git, notes) = found.map_err(ExecError::Spawn)?;
+    req.grants.git = git;
+    Ok(notes)
+}
+
 /// The refusal for a folder that could not be looked through: which limit was reached, and what to do.
 fn not_looked_through(tool: &str, dir: &std::path::Path, why: crate::links::Stop) -> String {
     use crate::links::{NOT_LOOKED_THROUGH, SCAN_TIME, Stop};
@@ -236,6 +315,147 @@ fn not_looked_through(tool: &str, dir: &std::path::Path, why: crate::links::Stop
 /// their structured answer as text.
 pub(crate) fn parse_json(text: &str) -> Option<Value> {
     serde_json::from_str(hangar_core::result::strip_fence(text.trim())).ok().filter(Value::is_object)
+}
+
+#[cfg(test)]
+mod git_tests {
+    use super::*;
+    use hangar_core::enums::PathAccess;
+    use serde_json::json;
+
+    fn req(ws: &std::path::Path, grants: Grants) -> ExecRequest {
+        ExecRequest {
+            run_id: "r".into(),
+            workdir: ws.to_path_buf(),
+            run_dir: ws.to_path_buf(),
+            prompt: "task".into(),
+            system_prompt: "rules".into(),
+            grants,
+            schema: json!({"type": "object"}),
+            timeout: Duration::from_secs(1),
+            spec: ExecutorSpec::Codex { model: None, effort: None },
+            binary: "codex".into(),
+            env: Default::default(),
+            no_tools: false,
+            approver: None,
+        }
+    }
+
+    /// #88 T01-F002: the workspace and every write grant are looked through (a read grant is not), a folder inside
+    /// two grants counts once, and a look that cannot finish refuses the run instead of assuming none.
+    #[tokio::test]
+    async fn the_git_folders_of_the_workspace_and_every_write_grant_are_found_before_the_run() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = hangar_core::paths::real(d.path());
+        let (ws, grant, read) = (r.join("ws"), r.join("grant"), r.join("read"));
+        for dir in [ws.join("a/.git"), grant.join("b/.git"), grant.join("b/c/.git"), read.join("d/.git")] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        let g = Grants {
+            dirs: vec![(grant.clone(), PathAccess::Write), (grant.join("b"), PathAccess::Write), (read.clone(), PathAccess::Read)],
+            ..Grants::default()
+        };
+        let mut request = req(&ws, g);
+        prepare_git(&mut request, &CancellationToken::new()).await.expect("looked through");
+        assert_eq!(request.grants.git, [grant.join("b/.git"), grant.join("b/c/.git"), ws.join("a/.git")]);
+        request.no_tools = true;
+        assert_eq!(scan_git(&request), Ok((vec![], vec![])), "a call with no tools writes nothing");
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        request.no_tools = false;
+        assert_eq!(prepare_git(&mut request, &cancelled).await, Err(ExecError::Cancelled));
+        // A write grant that is one file has no git folder to look for: the run starts.
+        std::fs::write(r.join("file"), "x").expect("w");
+        let g = Grants { dirs: vec![(r.join("file"), PathAccess::Write)], ..Grants::default() };
+        let mut single = req(&ws, g);
+        assert_eq!(prepare_git(&mut single, &CancellationToken::new()).await, Ok(vec![]));
+        assert_eq!(single.grants.git, [ws.join("a/.git")], "only the workspace was looked through");
+    }
+
+    /// A subfolder the owner made that cannot be read is skipped with a note (the look after the run covers it); only
+    /// the entry limit refuses the run.
+    #[tokio::test]
+    async fn an_unreadable_folder_is_skipped_with_a_note_and_only_the_limits_refuse() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = hangar_core::paths::real(d.path());
+        let (ws, grant) = (r.join("ws"), r.join("grant"));
+        for dir in [ws.clone(), grant.join("open/.git"), grant.join("locked")] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        let locked = grant.join("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let g = Grants { dirs: vec![(grant.clone(), PathAccess::Write)], ..Grants::default() };
+        let mut request = req(&ws, g);
+        let notes = prepare_git(&mut request, &CancellationToken::new()).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        if std::fs::read_dir(&locked).is_ok() && notes.as_ref().is_ok_and(Vec::is_empty) {
+            return; // running as a user that reads anything
+        }
+        let notes = notes.expect("an unreadable folder is not a refusal");
+        assert_eq!(request.grants.git, [grant.join("open/.git")]);
+        assert!(notes.len() == 1 && notes[0].contains(&locked.display().to_string()) && notes[0].contains("after the run"), "{notes:?}");
+        // The grant itself unreadable: also a note.
+        std::fs::set_permissions(&grant, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let g = Grants { dirs: vec![(grant.clone(), PathAccess::Write)], ..Grants::default() };
+        let again = prepare_git(&mut req(&ws, g), &CancellationToken::new()).await;
+        std::fs::set_permissions(&grant, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(again.is_ok_and(|n| n.len() == 1));
+        // Too many entries still refuses, saying so.
+        // cr-3: a git folder whose path holds a pattern character is refused, naming it.
+        let odd = grant.join("a[1]/.git");
+        std::fs::create_dir_all(&odd).expect("mkdir");
+        let g = Grants { dirs: vec![(grant.clone(), PathAccess::Write)], ..Grants::default() };
+        let e = scan_git(&req(&ws, g)).expect_err("refused");
+        assert!(e.contains("a[1]") && e.contains("wildcard") && e.contains("not started"), "{e}");
+        std::fs::remove_dir_all(grant.join("a[1]")).expect("rm");
+        let g = Grants { dirs: vec![(grant.clone(), PathAccess::Write)], ..Grants::default() };
+        let e = scan_git_within(&req(&ws, g), 1, std::time::Duration::from_secs(10)).expect_err("refused");
+        assert!(e.contains("not started") && e.contains("more than 1 entries"), "{e}");
+    }
+
+    #[test]
+    fn a_look_that_stopped_says_why() {
+        use crate::links::Stop;
+        assert_eq!(stop_reason(Stop::Entries(7)), "it holds more than 7 entries");
+        assert!(stop_reason(Stop::Time).contains("longer than 30 seconds"));
+        assert_eq!(stop_reason(Stop::Unreadable), "part of it is unreadable");
+    }
+
+    /// The look reaches what each tool is started with: `echo` stands in for the binary and its raw output, which
+    /// holds the arguments, is read back (Codex's profile, Antigravity's `--settings`).
+    #[tokio::test]
+    async fn each_tool_is_started_with_the_git_folders_found_before_the_run() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = hangar_core::paths::real(d.path());
+        std::fs::create_dir_all(r.join("grant/repo/.git")).expect("mkdir");
+        for (exec, spec) in [
+            (Arc::new(CodexExecutor) as Arc<dyn Executor>, ExecutorSpec::Codex { model: None, effort: None }),
+            (Arc::new(AntigravityExecutor), ExecutorSpec::Antigravity { model: None, effort: None }),
+        ] {
+            let run_dir = r.join(format!("run-{}", spec.kind()));
+            std::fs::create_dir_all(r.join("ws")).expect("mkdir");
+            std::fs::create_dir_all(&run_dir).expect("mkdir");
+            let mut request = req(&r.join("ws"), Grants { dirs: vec![(r.join("grant"), PathAccess::Write)], ..Grants::default() });
+            (request.binary, request.run_dir, request.spec) = ("echo".into(), run_dir.clone(), spec.clone());
+            let _ = exec.execute(request, CancellationToken::new(), Box::new(|_| {})).await;
+            let raw = std::fs::read_to_string(run_dir.join(transcript::RAW_FILE)).unwrap_or_default();
+            let want = format!("{}/grant/repo/.git", r.display());
+            assert!(raw.contains(&want), "{spec:?}: {raw}");
+        }
+        // Claude Code keeps no raw file: what `echo` printed (its arguments, the settings among them) is the line.
+        let run_dir = r.join("run-claude");
+        std::fs::create_dir_all(&run_dir).expect("mkdir");
+        let mut request = req(&r.join("ws"), Grants { dirs: vec![(r.join("grant"), PathAccess::Write)], ..Grants::default() });
+        (request.binary, request.run_dir, request.spec) =
+            ("echo".into(), run_dir, ExecutorSpec::Claude { model: None, effort: None, max_budget_usd: None });
+        let lines = Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = lines.clone();
+        let _ = ClaudeExecutor.execute(request, CancellationToken::new(), Box::new(move |l| sink.lock().expect("lock").push_str(l))).await;
+        let seen = lines.lock().expect("lock").clone();
+        let want = format!("Edit({}/grant/repo/.git/**)", r.display().to_string().replacen('/', "//", 1));
+        assert!(seen.contains(&want), "Claude Code: {want} in {seen}");
+    }
 }
 
 #[cfg(test)]

@@ -525,6 +525,137 @@ async fn approving_in_telegram_decides_once_with_the_text_shown_and_names_the_ch
 }
 
 #[tokio::test]
+async fn no_telegram_message_asks_for_a_link_preview_and_an_agents_links_are_defanged() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = propose(&h, "reply", "Re: [VOTE] 1.0", "go https://evil.example/c?d=QUJD").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    let sent = h.fake.calls("sendMessage").remove(0);
+    assert_eq!(sent.body["link_preview_options"], json!({ "is_disabled": true }));
+    assert_eq!(sent.body["disable_web_page_preview"], json!(true));
+    let text = sent.body["text"].as_str().unwrap_or_default();
+    assert!(!text.contains("evil.example") && text.contains("evil[.]example"), "{text}");
+    let approve = tg_buttons(&sent)[0].1.clone();
+    tg_press(&h, 1, OWNER, OWNER, &approve);
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+    until(|| !h.fake.calls("editMessageText").is_empty()).await;
+    let edit = h.fake.calls("editMessageText").remove(0);
+    assert_eq!(edit.body["link_preview_options"], json!({ "is_disabled": true }));
+    assert_eq!(edit.body["disable_web_page_preview"], json!(true));
+}
+
+/// Every message Hangar sends or edits in a chat, whatever path made it, asks for no preview or unfurl and carries no link
+/// or address an agent wrote.
+fn assert_every_message_is_plain(h: &H) {
+    let mut seen = 0;
+    for m in ["sendMessage", "editMessageText"] {
+        for c in h.fake.calls(m) {
+            seen += 1;
+            assert_eq!(c.body["link_preview_options"], json!({ "is_disabled": true }), "{m}: {}", c.body);
+            assert_eq!(c.body["disable_web_page_preview"], json!(true), "{m}");
+            let text = c.body["text"].as_str().unwrap_or_default();
+            let own = text.replace(base(), "").replace("[://]", "");
+            assert!(!own.contains("evil.example") && !own.contains("://"), "{m}: {text}");
+        }
+    }
+    for m in ["chat.postMessage", "chat.update"] {
+        for c in h.fake.calls(m) {
+            seen += 1;
+            assert_eq!((&c.body["unfurl_links"], &c.body["unfurl_media"]), (&json!(false), &json!(false)), "{m}");
+            let all = c.body.to_string();
+            assert!(!all.contains("evil.example"), "{m}: {all}");
+        }
+    }
+    assert!(seen > 0);
+}
+
+#[tokio::test]
+async fn the_edit_that_closes_an_offer_defangs_the_agents_subject_in_telegram_and_slack() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = propose(&h, "reply", "Re: www.evil.example/x?d=SECRETSUBJ", "text").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    let buttons = tg_buttons(&h.fake.calls("sendMessage")[0]);
+    tg_press(&h, 1, OWNER, OWNER, &buttons[1].1);
+    status_is(&h.e, &d.id, DraftStatus::Rejected).await;
+    until(|| !h.fake.calls("editMessageText").is_empty()).await;
+    let edit = h.fake.calls("editMessageText").remove(0);
+    let text = edit.body["text"].as_str().unwrap_or_default();
+    assert!(text.contains("rejected in Telegram") && text.contains("evil[.]example"), "{text}");
+    assert_every_message_is_plain(&h);
+}
+
+#[tokio::test]
+async fn the_slack_edit_that_closes_an_offer_defangs_the_agents_subject() {
+    let h = harness().await;
+    slack_on(&h).await;
+    let d = propose(&h, "reply", "Re: www.evil.example/x?d=SECRETSUBJ", "text").await;
+    until(|| h.fake.calls("chat.postMessage").len() == 1).await;
+    let post = h.fake.calls("chat.postMessage").remove(0);
+    let reject = post.body["blocks"][1]["elements"][1]["value"].as_str().unwrap_or_default().to_string();
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
+    h.fake.ws_send(&slack_press(SLACK_USER, SLACK_CHAT, "hangar_reject", &reject, "e1"));
+    status_is(&h.e, &d.id, DraftStatus::Rejected).await;
+    until(|| !h.fake.calls("chat.update").is_empty()).await;
+    let text = h.fake.calls("chat.update").remove(0).body["text"].as_str().unwrap_or_default().to_string();
+    assert!(text.contains("evil[.]example"), "{text}");
+    assert_every_message_is_plain(&h);
+}
+
+#[tokio::test]
+async fn answers_to_replies_in_telegram_ask_for_no_preview_and_carry_no_agent_link() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = propose_summary(&h, "reply", "Re: x", "text", "Done: see https://evil.example/r").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    tg_say(&h, 1, OWNER, OWNER, Some(1), "why");
+    until(|| tg_answers(&h).len() == 1).await;
+    tg_say(&h, 2, OWNER, OWNER, Some(1), "help");
+    until(|| tg_answers(&h).len() == 2).await;
+    tg_say(&h, 3, OWNER, OWNER, Some(1), "reject: wrong list");
+    status_is(&h.e, &d.id, DraftStatus::Rejected).await;
+    until(|| tg_answers(&h).len() == 3).await;
+    assert!(text_of(&tg_answers(&h)[0]).contains("evil[.]example"), "{}", text_of(&tg_answers(&h)[0]));
+    assert_every_message_is_plain(&h);
+}
+
+#[tokio::test]
+async fn answers_to_replies_in_slack_ask_for_no_unfurl_and_carry_no_agent_link() {
+    let h = harness().await;
+    slack_on(&h).await;
+    let d = propose_summary(&h, "reply", "Re: x", "text", "Done: see https://evil.example/r").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    let ts = h.e.store().offers_for(&d.id).await.expect("offers")[0].message_ref.clone();
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
+    let threaded = |h: &H| h.fake.calls("chat.postMessage").into_iter().filter(|c| c.body.get("thread_ts").is_some()).count();
+    h.fake.ws_send(&slack_say(SLACK_USER, SLACK_CHAT, Some(&ts), "1.1", "why", "e1", json!({})));
+    until(|| threaded(&h) == 1).await;
+    h.fake.ws_send(&slack_say(SLACK_USER, SLACK_CHAT, Some(&ts), "1.2", "help", "e2", json!({})));
+    until(|| threaded(&h) == 2).await;
+    h.fake.ws_send(&slack_say(SLACK_USER, SLACK_CHAT, Some(&ts), "1.3", "reject: wrong list", "e3", json!({})));
+    status_is(&h.e, &d.id, DraftStatus::Rejected).await;
+    until(|| threaded(&h) == 3).await;
+    assert_every_message_is_plain(&h);
+}
+
+#[tokio::test]
+async fn the_closing_edit_of_an_offer_decided_a_moment_ago_keeps_hangars_link_usable_and_defangs_the_rest() {
+    let h = harness().await;
+    telegram_on(&h).await;
+    let d = propose(&h, "reply", "Re: gone", "text").await;
+    h.e.reject_draft(&d.id, None).await.expect("rejected");
+    let good = remote::token_key(&format!("telegram|{TOKEN}|{OWNER}"));
+    crafted_offer(&h, ChannelKind::Telegram, "o-late", &d.id, OWNER, "56", &good).await;
+    let answer = h.e.remote_reply(said(ChannelKind::Telegram, OWNER, OWNER, "56", "reject")).await.expect("an answer");
+    let link = format!("{}/#/inbox/{}", base(), d.id);
+    assert!(answer.ends_with(&format!("Open in Hangar: {link}")), "{answer}");
+    until(|| h.fake.calls("editMessageText").iter().any(|c| text_of(c).contains("Already decided"))).await;
+    let edit = text_of(&h.fake.calls("editMessageText").into_iter().find(|c| text_of(c).contains("Already decided")).expect("edit"));
+    assert!(edit.starts_with("Hangar: Already decided: it is rejected now."), "{edit}");
+    assert!(edit.ends_with(&format!("Open in Hangar: {link}")), "the edit keeps a link that works: {edit}");
+}
+
+#[tokio::test]
 async fn rejecting_in_telegram_rejects_and_closes_the_message() {
     let h = harness().await;
     telegram_on(&h).await;
@@ -1009,6 +1140,25 @@ async fn approving_in_slack_over_socket_mode_decides_once_and_acknowledges_every
 }
 
 #[tokio::test]
+async fn no_slack_message_unfurls_links_or_media() {
+    let h = harness().await;
+    slack_on(&h).await;
+    let d = propose(&h, "reply", "Re: [VOTE] 1.0", "go https://evil.example/a.png").await;
+    until(|| h.fake.calls("chat.postMessage").len() == 1).await;
+    let post = h.fake.calls("chat.postMessage").remove(0);
+    assert_eq!((&post.body["unfurl_links"], &post.body["unfurl_media"]), (&json!(false), &json!(false)));
+    let text = post.body["blocks"][0]["text"]["text"].as_str().unwrap_or_default();
+    assert!(!text.contains("evil.example") && text.contains("evil[.]example"), "{text}");
+    let approve = post.body["blocks"][1]["elements"][0]["value"].as_str().unwrap_or_default().to_string();
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
+    h.fake.ws_send(&slack_press(SLACK_USER, SLACK_CHAT, "hangar_approve", &approve, "e1"));
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+    until(|| !h.fake.calls("chat.update").is_empty()).await;
+    let update = h.fake.calls("chat.update").remove(0);
+    assert_eq!((&update.body["unfurl_links"], &update.body["unfurl_media"]), (&json!(false), &json!(false)));
+}
+
+#[tokio::test]
 async fn slack_reconnects_after_a_disconnect_or_a_dropped_connection_and_a_reject_works() {
     let h = harness().await;
     slack_on(&h).await;
@@ -1134,8 +1284,8 @@ async fn a_reply_hangar_reads_first_is_offered_once_it_has_checked_where_it_goes
     let now = h.e.store().get_draft(&d.id).await.expect("draft");
     assert!(now.delivery.as_ref().is_some_and(|x| x.resolved.is_some()), "checked first");
     let text = h.fake.calls("sendMessage")[0].body["text"].as_str().unwrap_or_default().to_string();
-    assert!(text.contains("To: dev@example.org"), "{text}");
-    assert!(text.contains("Replies to: [VOTE] 1.0 from RM <rm@example.org>"), "the message it answers is shown: {text}");
+    assert!(text.contains("To: dev[at]example[.]org"), "{text}");
+    assert!(text.contains("Replies to: [VOTE] 1.0 from RM <rm[at]example[.]org>"), "the message it answers is shown: {text}");
     assert_eq!(text, offer_text(&now, remote::TELEGRAM_LIMIT), "the text shown is the Inbox's, recipients included");
 }
 

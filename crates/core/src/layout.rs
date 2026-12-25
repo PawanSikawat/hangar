@@ -116,6 +116,12 @@ impl Layout {
     pub fn slot_lock(&self, n: usize) -> PathBuf {
         self.root.join(STATE_DIR).join(format!("{LIVE_SLOT_PREFIX}{n}.lock"))
     }
+    /// The lock file of the look at git folders before a run (`state/git-gate.lock`): held, by `flock`, by the one process
+    /// that is taking a copy of a repository's control files and writing its record, so two Hangar processes on a home
+    /// never copy each other's armed state (#88 review, wiring9-1).
+    pub fn git_gate_lock(&self) -> PathBuf {
+        self.root.join(STATE_DIR).join("git-gate.lock")
+    }
     /// The folder of slot `n`, one per concurrent run.
     pub fn live_slot(&self, n: usize) -> PathBuf {
         self.live().join(format!("{LIVE_SLOT_PREFIX}{n}"))

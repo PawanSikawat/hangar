@@ -20,12 +20,27 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("chat.rs", 3, "the chat stand-in's own long-poll pause, and the deadlines of real chat sockets"),
     ("evals.rs", 2, "a wake-or-poll fallback while waiting for a run's own task to end: it never decides anything by time"),
     ("friction.rs", 1, "`friction_flush` polls until the writer task has drained: real task progress, not a time rule"),
+    (
+        "hold.rs",
+        1,
+        "the moment a run's record of what to put back in git folders was written is compared with the disk's birth times of git folders (at startup it is the cutoff), so it is the disk's clock like `stopped_at`, never the engine's",
+    ),
+    (
+        "hold.rs",
+        1,
+        "the pause before an operating-system lock held by another process (the gate of the look at git folders, the lock of a run's slot) is tried again also runs in real time: the lock is let go in real time whatever clock the engine reads; a test moves the engine's clock on instead",
+    ),
     ("kindex.rs", 1, "the index walk compares a file's modified time with the filesystem's clock (the racy-timestamp rule)"),
     ("kindex.rs", 2, "the knowledge lookup server runs in its own process, with no engine and no clock"),
     ("kremote.rs", 1, "the DNS lookup of a remote source's host runs on a real thread: its deadline is real I/O"),
     ("manifest.rs", 2, "the racy-timestamp rule compares against the filesystem's clock, and the retry waits for a real file to settle"),
     ("remote.rs", 1, "the silence deadline of a real chat socket"),
     ("windows.rs", 1, "the deadline of Hangar's own start of `cmd.exe` for Verify safety's Windows line: a real program's I/O"),
+    (
+        "runner.rs",
+        1,
+        "the moment the processes of a run were confirmed stopped is compared with the disk's birth times of git folders, which are the disk's clock, not the engine's",
+    ),
     ("runner.rs", 3, "Stop waits on its own tasks leaving the table: a real poll, bounded by the caller's `wait`"),
 ];
 

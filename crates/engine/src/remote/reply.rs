@@ -107,13 +107,9 @@ impl Engine {
         };
         if d.status != DraftStatus::Pending {
             // Decided a moment ago, its message not closed yet: answered as a closed message is, with the way to the draft.
-            let text = format!(
-                "Already decided: it is {} now.\n\nOpen in Hangar: {}/#/inbox/{}",
-                d.status,
-                self.alert_base().trim_end_matches('/'),
-                offer.draft_id
-            );
-            return Some(self.stop_offer(Some(&ch), &offer, &text).await.text);
+            let text = format!("Already decided: it is {} now.", d.status);
+            let link = format!("{}/#/inbox/{}", self.alert_base().trim_end_matches('/'), offer.draft_id);
+            return Some(self.stop_offer_linked(Some(&ch), &offer, &text, Some(&link)).await.text);
         }
         if self.draft_seen(&d).await != offer.text_hash {
             self.refuse_reply(&s, &offer, "changed").await;
@@ -251,6 +247,8 @@ impl Engine {
     }
 
     /// Post `text` as the answer to a reply: under the owner's message in Telegram, in the offer's thread in Slack.
+    /// The text is the owner's own words and Hangar's (agent text reaches a chat only through the offer and `chat_edit`, both
+    /// defanged); the message asks for no preview, as every message Hangar sends or edits.
     pub(crate) async fn say_in_reply(&self, ch: &Channel, s: &Said, text: &str) -> Result<(), String> {
         use hangar_core::alerts::{Interactive, Secret};
         match (&ch.secret, &ch.interactive) {
@@ -259,10 +257,12 @@ impl Engine {
                 if let Ok(n) = s.id.parse::<i64>() {
                     body["reply_parameters"] = json!({ "message_id": n });
                 }
+                super::no_previews_telegram(&mut body);
                 self.chat_post(self.telegram_url(token, "sendMessage"), None, body, 15).await.map(|_: Value| ())
             }
             (_, Some(Interactive::Slack { bot_token, channel, .. })) => {
-                let body = json!({ "channel": channel, "thread_ts": s.reply_to, "text": hangar_core::alerts::slack_escape(&cut(text, hangar_core::remote::SLACK_LIMIT)) });
+                let mut body = json!({ "channel": channel, "thread_ts": s.reply_to, "text": hangar_core::alerts::slack_escape(&cut(text, hangar_core::remote::SLACK_LIMIT)) });
+                super::no_unfurl_slack(&mut body);
                 self.chat_post(format!("{}/api/chat.postMessage", self.inner.chat.slack), Some(bot_token.clone()), body, 15)
                     .await
                     .map(|_: Value| ())

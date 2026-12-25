@@ -240,6 +240,8 @@ impl Engine {
             due
         });
         if stale_due.unwrap_or(false) {
+            // What a run that is no longer running left to put back in an owner's repository is put back (#88 review, wiring8-2).
+            self.settle_pending_git().await;
             self.check_stale_cases().await;
             self.check_deadlines().await;
             self.check_suggestions().await;

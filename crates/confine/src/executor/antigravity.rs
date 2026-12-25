@@ -110,6 +110,9 @@ pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
         // (checked 2026-12-19, #38). A run never needs to write in `.git`.
         deny.push(format!("write_file({})", hangar_core::paths::real(dir).join(".git").display()));
     }
+    // The same for each git folder found below the top of those folders before the run (#88 T01-F002): exact paths
+    // only, so the ones that appear during the run are the tripwire's.
+    deny.extend(g.git.iter().filter(|_| !no_tools).map(|p| format!("write_file({})", p.display())));
     // A read grant inside a write grant stays read-only, as on Claude Code
     // (#40 Y2-F04): the folder is denied by its exact path, which covers the tree.
     for r in super::codex::nested_read_only(g, workdir).into_iter().filter(|_| !no_tools) {
@@ -465,6 +468,10 @@ impl Executor for AntigravityExecutor {
         let program = process::locate(Path::new(&req.binary))
             .ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Antigravity", req.binary)))?;
         super::refuse_linked_out(&req, AGENT, &cancel).await?;
+        let mut req = req;
+        for note in super::prepare_git(&mut req, &cancel).await? {
+            on_line(&transcript::note(&note).to_string());
+        }
         if let Some(plan) = req.grants.reads.as_ref().filter(|_| !req.no_tools) {
             plan.validate(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone())).map_err(ExecError::Spawn)?;
             agy_regions(plan, &req.grants, &req.workdir)
@@ -532,6 +539,21 @@ mod tests {
 
     fn after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).map(String::as_str)
+    }
+
+    /// #88 T01-F002: each git folder found below the top of a writable folder is denied to the file tool by its
+    /// exact path, as the top-level one always was.
+    #[test]
+    fn git_folders_below_a_write_folder_are_denied_to_the_file_tool() {
+        let mut g = Grants::default();
+        g.dirs.push(("/work".into(), PathAccess::Write));
+        g.git = vec!["/work/repo/.git".into(), "/runs/r/workspace/x/.git".into()];
+        let deny = settings_json(&g, w(), false)["permissions"]["deny"].clone();
+        for rule in ["write_file(/work/repo/.git)", "write_file(/runs/r/workspace/x/.git)", "write_file(/work/.git)"] {
+            assert!(deny.as_array().is_some_and(|d| d.contains(&json!(rule))), "{rule} in {deny}");
+        }
+        let none = settings_json(&g, w(), true)["permissions"]["deny"].to_string();
+        assert!(!none.contains("/work/repo"), "a call with no tools is not given them: {none}");
     }
 
     #[test]

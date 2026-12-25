@@ -18,6 +18,8 @@
 pub mod approver;
 pub mod confinement;
 pub mod executor;
+pub mod gitguard;
+pub mod gitsnap;
 pub mod links;
 #[cfg(test)]
 mod open_pin;
