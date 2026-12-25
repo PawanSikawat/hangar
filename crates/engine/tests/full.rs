@@ -172,8 +172,11 @@ async fn runs_that_end_on_a_full_disk_are_saved_once_hangar_can_write_again() {
     // Still full at the first retry (one second after it first failed); then room again: each is
     // saved at the next retry (two seconds later), as it ended, and its end is audited.
     h.clock.until_timers(2).await;
+    // Room is made only once both retries have tried, failed and gone back to sleep (two new timers): made
+    // sooner, a retry meant to fail could find it and save early.
+    let started = h.clock.timers_started();
     h.clock.advance(Duration::from_secs(1));
-    h.clock.settle_timers(2).await;
+    tokio::time::timeout(Duration::from_secs(30), h.clock.until_started(started + 2)).await.expect("both retries failed and wait again");
     assert_eq!(stored(&h.e, &first.id).await.status, RunStatus::Running);
     h.e.store().fail_writes(&["runs", "action_items"], false).await.expect("room again");
     // The waits double: the second retry is two seconds after the first, not before.

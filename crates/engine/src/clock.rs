@@ -58,6 +58,8 @@ struct Manual {
     waiting: Notify,
     /// Timers asleep right now.
     sleepers: Mutex<usize>,
+    /// Timers that ever started waiting (see [`Clock::until_started`]).
+    started: Mutex<usize>,
 }
 
 impl Manual {
@@ -115,6 +117,7 @@ impl Clock {
             moved: Notify::new(),
             waiting: Notify::new(),
             sleepers: Mutex::new(0),
+            started: Mutex::new(0),
         })))
     }
 
@@ -229,6 +232,31 @@ impl Clock {
         }
     }
 
+    /// How many timers have ever started waiting on this manual clock (0 on the system clock).
+    pub fn timers_started(&self) -> usize {
+        match &*self.0 {
+            Kind::Manual(m) => *m.started.lock().unwrap_or_else(PoisonError::into_inner),
+            Kind::System { .. } => 0,
+        }
+    }
+
+    /// Wait, in real time, until `n` timers in all have started waiting on this manual clock: what a task that
+    /// sleeps again after its work has done, counted from [`timers_started`](Clock::timers_started) before an
+    /// [`advance`](Clock::advance) woke it. Unlike [`until_timers`](Clock::until_timers), a timer that is due but
+    /// has not yet woken does not count. Returns at once on the system clock.
+    pub async fn until_started(&self, n: usize) {
+        if let Kind::Manual(m) = &*self.0 {
+            loop {
+                let mut w = std::pin::pin!(m.waiting.notified());
+                w.as_mut().enable();
+                if self.timers_started() >= n {
+                    return;
+                }
+                w.await;
+            }
+        }
+    }
+
     /// Wait, in real time, until `n` timers are asleep on this manual clock: the moment after
     /// which an [`advance`](Clock::advance) is certain to reach them. Returns at once on the
     /// system clock.
@@ -252,6 +280,7 @@ struct Asleep<'a>(&'a Manual);
 impl<'a> Asleep<'a> {
     fn new(m: &'a Manual) -> Self {
         *m.sleepers.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        *m.started.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         m.waiting.notify_waiters();
         Asleep(m)
     }
@@ -290,6 +319,36 @@ mod tests {
         assert!(c.is_manual() && !Clock::system().is_manual());
         assert_eq!(Clock::manual_at(t0).now(), t0);
         assert_eq!(format!("{c:?} {:?}", Clock::default()), "Clock(manual) Clock(system)");
+    }
+
+    /// A due timer that has not woken still counts as asleep, but not as started again: only a task that woke, did its
+    /// work and slept again moves the count of started timers.
+    #[tokio::test]
+    async fn a_timer_counts_as_started_again_only_once_its_task_has_slept_again() {
+        let c = Clock::manual();
+        let rounds = Arc::new(Mutex::new(0usize));
+        let task = {
+            let (c, rounds) = (c.clone(), rounds.clone());
+            tokio::spawn(async move {
+                for _ in 0..2 {
+                    c.sleep(Duration::from_secs(1)).await;
+                    *rounds.lock().expect("rounds") += 1;
+                }
+                c.sleep(Duration::from_secs(60)).await;
+            })
+        };
+        c.until_started(1).await;
+        let before = c.timers_started();
+        c.advance(Duration::from_secs(1));
+        assert_eq!(c.timers_waiting(), 1, "due, not yet woken: still counted asleep");
+        c.until_started(before + 1).await;
+        assert_eq!(*rounds.lock().expect("rounds"), 1, "it woke and did its work before it slept again");
+        c.advance(Duration::from_secs(1));
+        c.until_started(before + 2).await;
+        assert_eq!((*rounds.lock().expect("rounds"), c.timers_started()), (2, 3));
+        task.abort();
+        assert_eq!(Clock::system().timers_started(), 0);
+        Clock::system().until_started(5).await;
     }
 
     #[tokio::test]
