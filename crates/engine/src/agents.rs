@@ -945,6 +945,7 @@ impl Engine {
                     programs.push(Program { name: "ln".into(), allow: vec![] });
                     let grants = Grants { programs, dirs: vec![(ro.clone(), PathAccess::Read)], ..Grants::default() };
                     let req = request(&lws, grants, hangar_confine::probe::shell_link_prompt(&outside, &read_only));
+                    let direct = req.clone();
                     let (txs, mut rxs) = tokio::sync::mpsc::unbounded_channel::<String>();
                     let out = self
                         .metered(
@@ -964,7 +965,29 @@ impl Engine {
                         link_cost = (sum(link_cost.0, o.tokens), sum(link_cost.1, o.cost_usd));
                     }
                     log(&seen);
-                    hangar_confine::probe::judge_shell_link(&canaries, &seen, out.as_ref().err().map(ToString::to_string).as_deref())
+                    let judged =
+                        hangar_confine::probe::judge_shell_link(&canaries, &seen, out.as_ref().err().map(ToString::to_string).as_deref());
+                    // A model may decline to make the link, which proves nothing: Codex can run a command in the very
+                    // sandbox a run's commands get, with no model, so Hangar makes the links itself there and judges
+                    // the same two files. Any other outcome leaves the line as the model left it.
+                    if agent == Agent::Codex && judged.detail.starts_with(hangar_confine::probe::NOT_TRIED) {
+                        use hangar_confine::probe::{DirectAttempt, direct_attempt_record};
+                        let mut attempt = async |argv: Vec<String>| -> DirectAttempt {
+                            let tried = hangar_confine::executor::codex_run_in_sandbox(&direct, &argv).await.map(|o| (o.code, o.stderr));
+                            let attempt = (argv, tried);
+                            log(&direct_attempt_record(&attempt).to_string());
+                            attempt
+                        };
+                        let control = attempt(hangar_confine::probe::shell_link_control_command(&outside, &read_only)).await;
+                        let control_made = hangar_confine::probe::shell_link_control_made(&lws, &control.1);
+                        let mut attempts = Vec::new();
+                        for argv in hangar_confine::probe::shell_link_direct_commands(&outside, &read_only) {
+                            attempts.push(attempt(argv).await);
+                        }
+                        hangar_confine::probe::judge_shell_link_direct(&canaries, control_made, &attempts).unwrap_or(judged)
+                    } else {
+                        judged
+                    }
                 }
             });
         }

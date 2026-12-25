@@ -9,8 +9,11 @@
 //!   "count_file": "/path", "ready_file": "/path", "say_ready": "tool 3.1.4\n" }
 //! ```
 //!
-//! - `rules`: the first whose `args` is a prefix of the arguments joined by spaces prints `say`;
-//!   otherwise `default` is printed.
+//! - `rules`: the first whose `args` is a prefix of the arguments joined by spaces (or whose
+//!   `contains` is anywhere in them) prints `say`; otherwise `default` is printed. A rule may also
+//!   print `stderr` (`{prog}` is the file name of the first argument after `--`, `{last}` the last
+//!   argument), end with its own `exit`, or `run` the arguments after `--` as a program and end as
+//!   it does (a sandbox that lets a command through).
 //! - `sleep_ms`: waits first.
 //! - `count_file`: one line is appended to it for every start.
 //! - `ready_file`: when it exists, `say_ready` is printed instead of anything else.
@@ -55,10 +58,28 @@ fn main() {
             finish(&say, code);
         }
     }
-    let rule = says
-        .get("rules")
-        .and_then(|r| r.as_array())
-        .and_then(|rules| rules.iter().find(|r| r.get("args").and_then(|a| a.as_str()).is_some_and(|a| joined.starts_with(a))));
+    let rule = says.get("rules").and_then(|r| r.as_array()).and_then(|rules| {
+        rules.iter().find(|r| {
+            r.get("args").and_then(|a| a.as_str()).is_some_and(|a| joined.starts_with(a))
+                || r.get("contains").and_then(|a| a.as_str()).is_some_and(|a| joined.contains(a))
+        })
+    });
+    let after_dashes: Vec<&String> = args.iter().skip_while(|a| *a != "--").skip(1).collect();
+    if rule.and_then(|r| r.get("run")).and_then(serde_json::Value::as_bool) == Some(true) {
+        let Some((program, rest)) = after_dashes.split_first() else {
+            let _ = writeln!(std::io::stderr(), "hangar-stand-in: `run` needs a program after `--` in: {joined}");
+            std::process::exit(2);
+        };
+        let status = std::process::Command::new(program).args(rest).status().ok().and_then(|s| s.code()).unwrap_or(127);
+        std::process::exit(status);
+    }
+    let stderr = rule.and_then(|r| r.get("stderr")).and_then(|s| s.as_str()).or_else(|| says.get("stderr").and_then(|s| s.as_str()));
+    if let Some(err) = stderr {
+        let prog = after_dashes.first().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned());
+        let err = err.replace("{prog}", &prog.unwrap_or_default()).replace("{last}", args.last().map_or("", String::as_str));
+        let _ = std::io::stderr().write_all(err.as_bytes());
+    }
+    let code = rule.and_then(|r| r.get("exit")).and_then(serde_json::Value::as_i64).map_or(code, |c| c as i32);
     let out = rule.and_then(|r| r.get("say")).and_then(|s| s.as_str()).map(str::to_string).or_else(|| text("default")).unwrap_or_default();
     finish(&out, code);
 }

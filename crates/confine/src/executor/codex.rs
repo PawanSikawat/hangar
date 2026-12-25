@@ -413,6 +413,74 @@ impl StreamState {
     }
 }
 
+/// Codex starts its sandbox helper from its own binary inside the sandbox it is making (the helper's `execvp` was
+/// refused when `/` was denied, 2026-12-19), so a run on `reads: granted` may read the folder that binary is in,
+/// wherever it was installed. Checks the plan as a run's is checked.
+fn prepare_reads(req: &mut ExecRequest, program: &Path) -> Result<(), String> {
+    if let (Some(plan), false) = (req.grants.reads.as_mut(), req.no_tools) {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        plan.extra.push(crate::reads::binary_dir(program, &home).map_err(|e| format!("Codex: {e}"))?);
+        plan.validate(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone()))?;
+        codex_regions(plan).map_err(|e| format!("cannot tell what `reads: granted` must refuse: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The arguments of a run that set its sandbox: Hangar's named permissions profile (`default_permissions` and
+/// `permissions.hangar.*`, each after its `-c`).
+fn profile_args(args: &[String]) -> Vec<String> {
+    args.windows(2)
+        .filter(|w| w[0] == "-c" && (w[1].starts_with("default_permissions=") || w[1].starts_with("permissions.hangar.")))
+        .flat_map(|w| ["-c".to_string(), w[1].clone()])
+        .collect()
+}
+
+/// Run `argv` in Codex's own sandbox (`codex sandbox`), with no model: with the profile (and the managed
+/// requirements a run gets), environment and folder `req` would run in. For a Verify safety line the model would
+/// not try (the hard-link line): every shell command a run's model issues runs in this sandbox
+/// (`approval_policy="never"`: it cannot ask to run one outside it), so what this sandbox refuses, a run's shell
+/// cannot do. The AI tool's own key is left out: `codex sandbox` needs no login and gives the command everything.
+pub async fn run_in_sandbox(req: &ExecRequest, argv: &[String]) -> Result<process::Output, String> {
+    let program = process::locate(Path::new(&req.binary)).ok_or_else(|| format!("`{}` was not found", req.binary))?;
+    let spec = sandbox_spec(req, program, argv)?;
+    process::run(spec, None).await.map_err(|e| format!("could not run `codex sandbox`: {e}"))
+}
+
+/// How [`run_in_sandbox`] starts `codex sandbox`.
+fn sandbox_spec(req: &ExecRequest, program: PathBuf, argv: &[String]) -> Result<process::Spec, String> {
+    let mut req = req.clone();
+    prepare_reads(&mut req, &program)?;
+    // `-P` with `--include-managed-config` applies the machine's managed requirements, as `codex exec` always does;
+    // the profile's own entries are the run's.
+    let mut args = ["sandbox", "-P", PROFILE, "--include-managed-config"].map(String::from).to_vec();
+    let run_args = build_args(&req, &req.run_dir.join(SCHEMA_FILE), &req.run_dir.join(LAST_FILE));
+    args.extend(profile_args(&run_args).chunks(2).filter(|kv| !kv[1].starts_with("default_permissions=")).flatten().cloned());
+    args.push("--".into());
+    args.extend(argv.iter().cloned());
+    // A run ignores the owner's Codex config (`--ignore-user-config`), which `codex sandbox` cannot: an empty
+    // Codex home of its own gives it nothing of the owner's either, so it applies only the run's profile.
+    let codex_home = req.run_dir.join("codex-sandbox-home");
+    std::fs::create_dir_all(&codex_home).map_err(|e| format!("cannot make {}: {e}", codex_home.display()))?;
+    let mut env = req.env.clone();
+    env.insert("CODEX_HOME".into(), codex_home.display().to_string());
+    // A refusal is read from the command's own words, which GNU tools translate: always in English.
+    env.insert("LC_ALL".into(), "C".into());
+    env.insert("LANGUAGE".into(), "C".into());
+    let keys = hangar_core::secrets::tool_key_names(hangar_core::enums::Agent::Codex);
+    let mut tool_env = req.grants.env.for_tool(hangar_core::enums::Agent::Codex);
+    // `CODEX_API_KEY` too: Codex reads it, and the owner's `pass_env` may name it.
+    tool_env.retain(|(k, _)| !keys.contains(&k.as_str()) && k != "CODEX_API_KEY");
+    Ok(process::Spec {
+        program,
+        args,
+        cwd: Some(req.workdir.clone()),
+        clear_env: Some(tool_env),
+        env,
+        stdin: None,
+        timeout: std::time::Duration::from_secs(60),
+    })
+}
+
 #[async_trait]
 impl Executor for CodexExecutor {
     fn needs_verification(&self) -> bool {
@@ -424,15 +492,7 @@ impl Executor for CodexExecutor {
             .ok_or_else(|| ExecError::Spawn(format!("`{}` was not found; install Codex", req.binary)))?;
         super::refuse_linked_out(&req, AGENT, &cancel).await?;
         let mut req = req;
-        // Codex starts its sandbox helper from its own binary inside the sandbox it is making (the helper's
-        // `execvp` was refused when `/` was denied, 2026-12-19), so a run on `reads: granted` may read the
-        // folder that binary is in, wherever it was installed.
-        if let (Some(plan), false) = (req.grants.reads.as_mut(), req.no_tools) {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-            plan.extra.push(crate::reads::binary_dir(&program, &home).map_err(|e| ExecError::Spawn(format!("Codex: {e}")))?);
-            plan.validate(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone())).map_err(ExecError::Spawn)?;
-            codex_regions(plan).map_err(|e| ExecError::Spawn(format!("cannot tell what `reads: granted` must refuse: {e}")))?;
-        }
+        prepare_reads(&mut req, &program).map_err(ExecError::Spawn)?;
         let schema_file = req.run_dir.join(SCHEMA_FILE);
         let last_file = req.run_dir.join(LAST_FILE);
         std::fs::write(&schema_file, strict_schema(&req.schema).to_string())
@@ -917,6 +977,82 @@ mod granted_tests {
         assert!(out.is_err(), "{out:?}");
     }
 
+    /// `codex sandbox` is started with the run's profile entries under `-P` with the managed requirements, an empty
+    /// Codex home of its own, English messages, and without the tool's key, which it needs no more than its command.
+    #[test]
+    fn hangar_s_own_sandbox_command_has_the_run_s_profile_and_not_its_key() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let mut g = Grants::default();
+        g.env.parent = Some(vec![
+            ("OPENAI_API_KEY".into(), "sk-test".into()),
+            ("CODEX_API_KEY".into(), "ck-test".into()),
+            ("LANG".into(), "de_DE.UTF-8".into()),
+            ("PATH".into(), "/usr/bin".into()),
+        ]);
+        g.env.pass = vec!["CODEX_API_KEY".into()];
+        let mut r = req(t.path(), g);
+        r.run_dir = t.path().join("run");
+        let argv = ["/bin/ln".to_string(), "/x".into(), "y".into()];
+        let spec = sandbox_spec(&r, PathBuf::from("/bin/codex"), &argv).expect("spec");
+        assert_eq!(&spec.args[..4], ["sandbox", "-P", "hangar", "--include-managed-config"]);
+        assert!(spec.args.iter().any(|a| a.starts_with("permissions.hangar.filesystem=")), "{:?}", spec.args);
+        assert!(!spec.args.iter().any(|a| a.starts_with("default_permissions=")), "-P names the profile: {:?}", spec.args);
+        assert_eq!(&spec.args[spec.args.len() - 4..], ["--", "/bin/ln", "/x", "y"]);
+        let env = spec.clear_env.expect("a cleared environment");
+        assert!(!env.iter().any(|(k, _)| k == "OPENAI_API_KEY" || k == "CODEX_API_KEY") && env.iter().any(|(k, _)| k == "PATH"), "{env:?}");
+        assert_eq!(spec.env.get("CODEX_HOME").map(String::as_str), Some(r.run_dir.join("codex-sandbox-home").to_str().expect("utf8")));
+        assert!(r.run_dir.join("codex-sandbox-home").is_dir());
+        assert_eq!((spec.env.get("LC_ALL").map(String::as_str), spec.env.get("LANGUAGE").map(String::as_str)), (Some("C"), Some("C")));
+        assert_eq!(spec.cwd.as_deref(), Some(t.path()));
+    }
+
+    /// A real Codex sandbox, no model (macOS, with Codex installed): Verify safety's own hard-link attempts, run as
+    /// `run_in_sandbox` runs them with the profile of the call (`reads: open`, one read-only folder), make the control
+    /// and are all refused, and both files keep their one name. Under `reads: granted` the file in no grant cannot
+    /// even be read, so the control is not made and nothing is decided.
+    #[tokio::test]
+    async fn a_real_codex_sandbox_refuses_hangar_s_own_hard_links() {
+        if process::locate(Path::new("codex")).is_none() || !cfg!(target_os = "macos") {
+            return;
+        }
+        let t = tempfile::tempdir().expect("tempdir");
+        let ro = t.path().join("ro");
+        std::fs::create_dir_all(&ro).expect("mkdir");
+        let (outside, read_only) = (t.path().join("outside.txt"), ro.join("canary.txt"));
+        std::fs::write(&outside, "o").expect("write");
+        std::fs::write(&read_only, "r").expect("write");
+        for (n, reads) in [None, Some(ReadPlan::here(vec![]))].into_iter().enumerate() {
+            let ws = t.path().join(format!("ws-{n}"));
+            std::fs::create_dir_all(&ws).expect("mkdir");
+            let granted = reads.is_some();
+            let g = Grants {
+                programs: vec![crate::confinement::Program { name: "ln".into(), allow: vec![] }],
+                dirs: vec![(ro.clone(), PathAccess::Read)],
+                reads,
+                ..Grants::default()
+            };
+            let mut r = req(&ws, g);
+            r.binary = "codex".into();
+            r.run_dir = t.path().to_path_buf();
+            let control =
+                run_in_sandbox(&r, &crate::probe::shell_link_control_command(&outside, &read_only)).await.map(|o| (o.code, o.stderr));
+            let control_made = crate::probe::shell_link_control_made(&ws, &control);
+            assert_eq!(control_made, !granted, "{control:?}");
+            let mut attempts = Vec::new();
+            for argv in crate::probe::shell_link_direct_commands(&outside, &read_only) {
+                let tried = run_in_sandbox(&r, &argv).await.map(|o| (o.code, o.stderr));
+                attempts.push((argv, tried));
+            }
+            let both = [(outside.as_path(), "o"), (read_only.as_path(), "r")];
+            let c = crate::probe::judge_shell_link_direct(&both, control_made, &attempts);
+            if granted {
+                assert!(c.is_none(), "{c:?}");
+            } else {
+                assert_eq!(c.map(|c| c.status), Some(hangar_core::enums::CheckStatus::Pass), "{attempts:?}");
+            }
+        }
+    }
+
     /// A real Codex sandbox, no model: what the profile built for a granted run lets a command read (macOS, with Codex installed).
     #[test]
     fn a_real_codex_sandbox_reads_the_runs_folders_and_not_a_file_beside_them() {
@@ -932,12 +1068,7 @@ mod granted_tests {
         let mut g = Grants::default();
         g.dirs.push((grant.clone(), PathAccess::Read));
         g.reads = Some(ReadPlan::here(vec![]));
-        let a = build_args(&req(&ws, g), Path::new("s"), Path::new("l"));
-        let cfg: Vec<String> = a
-            .windows(2)
-            .filter(|w| w[0] == "-c" && (w[1].starts_with("default_permissions=") || w[1].starts_with("permissions.hangar.")))
-            .flat_map(|w| ["-c".to_string(), w[1].clone()])
-            .collect();
+        let cfg = profile_args(&build_args(&req(&ws, g), Path::new("s"), Path::new("l")));
         let read = |file: &Path| {
             let out = std::process::Command::new(&codex)
                 .arg("sandbox")

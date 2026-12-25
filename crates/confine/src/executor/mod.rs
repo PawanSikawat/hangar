@@ -31,7 +31,10 @@ pub use antigravity::{
     AntigravityExecutor, build_args as antigravity_args, settings_json as antigravity_settings, transcript_of as antigravity_transcript,
 };
 pub use claude::{ClaudeExecutor, build_args as claude_args, settings_json as claude_settings};
-pub use codex::{CodexExecutor, build_args as codex_args, no_tools_denies as codex_no_tools_denies, transcript_of as codex_transcript};
+pub use codex::{
+    CodexExecutor, build_args as codex_args, no_tools_denies as codex_no_tools_denies, run_in_sandbox as codex_run_in_sandbox,
+    transcript_of as codex_transcript,
+};
 pub use command::CommandExecutor;
 pub use scripted::ScriptedExecutor;
 

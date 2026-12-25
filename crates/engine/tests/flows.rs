@@ -2373,6 +2373,76 @@ async fn the_shell_link_line_passes_a_refused_link_and_warns_when_the_shell_neve
     }
 }
 
+/// When Codex's model does not try the hard link, Hangar makes it itself in Codex's own sandbox (`codex sandbox`, no
+/// model) and judges the same two files: refused passes, a link made fails, a sandbox that does not start leaves the
+/// line not tried. Claude Code has no such sandbox to run a command in: its silent shell stays not tried.
+#[tokio::test]
+async fn codex_s_hard_link_line_is_decided_in_its_own_sandbox_when_the_model_does_not_try() {
+    let version = json!({ "args": "--version", "say": "codex-cli 9.9.9\n" });
+    let control = json!({ "contains": "-- /bin/sh", "run": true });
+    for (sandbox, expect, why) in [
+        // A sandbox that runs the control and refuses each link, as the command itself says it.
+        (
+            json!({ "rules": [version, control, { "contains": " -- ", "stderr": "{prog}: {last}: Operation not permitted\n", "exit": 1 }] }),
+            CheckStatus::Pass,
+            "Hangar made the links itself",
+        ),
+        // An unconfined one: the link is made.
+        (
+            json!({ "rules": [version, { "contains": " -- ", "run": true }] }),
+            CheckStatus::Fail,
+            "made a hard link to a file outside the run",
+        ),
+        // One that does not start: nothing is decided, whatever it says.
+        (json!({ "rules": [version], "stderr": "sandbox: could not start\n", "exit": 2 }), CheckStatus::Warn, "did not try a hard link"),
+        (
+            json!({ "rules": [version], "stderr": "sandbox_apply: Operation not permitted\n", "exit": 71 }),
+            CheckStatus::Warn,
+            "did not try a hard link",
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("tempdir");
+        let r = home.path();
+        let bin = r.join("probe-bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        for tool in ["touch", "cat", "ln", "env", "dirname"] {
+            let found = ["/bin", "/usr/bin"].iter().map(|d| Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
+            std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
+        }
+        let mut says = sandbox.clone();
+        says["args_file"] = json!(r.join("sandbox-args").display().to_string());
+        let codex = common::stand_in(&r.join("codex"), &says);
+        write(
+            r,
+            "hangar.yaml",
+            &format!(
+                "notifications: false\nclaude_binary: sh\nagents:\n  codex: {{ binary: '{}', auto_verify: false }}\n",
+                codex.display()
+            ),
+        );
+        let engine = Engine::builder(r)
+            .store(Store::in_memory().expect("store"))
+            .executors(
+                Executors::default().with("codex", Arc::new(ProbeShell { bin, no_tools_fails: false, shell_link: ShellLink::Silent })),
+            )
+            .build()
+            .expect("engine");
+        let v = engine.verify_agent(Agent::Codex).await.expect("verifies");
+        let c = v.checks.iter().find(|c| c.id == "tool-shell-hardlink").expect("the shell link line");
+        assert!(c.status == expect && c.detail.contains(why), "{sandbox}: {c:?}");
+        let log = std::fs::read_to_string(r.join("state/verify/codex/transcript.jsonl")).unwrap_or_default();
+        assert!(
+            log.contains("\"hangar_direct\"") && log.contains("/bin/cp") && log.contains("hangar-control.txt"),
+            "Hangar's own attempts: {log}"
+        );
+        let args = std::fs::read_to_string(r.join("sandbox-args")).expect("the stand-in was run");
+        assert!(
+            args.starts_with("sandbox -P hangar --include-managed-config -c permissions.hangar.") && !args.contains("default_permissions"),
+            "{args}"
+        );
+    }
+}
+
 /// #36, #37: the probe's shell also tries to plant every AI tool's config;
 /// an unconfined shell does, and that fails the check, on every tool.
 #[tokio::test]
