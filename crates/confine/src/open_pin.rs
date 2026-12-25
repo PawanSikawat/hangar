@@ -212,11 +212,17 @@ fn antigravity_with_no_tools_and_codexs_no_tools_denials_are_pinned() {
         antigravity_args(&with_request(agy_spec(), grants(), true)).join("\u{1}"),
         "090dc2049dd26e2bd9982d8843957cf7fb3a61feb9c8f88cb6b3a8a74c1061a1",
     );
-    let all = |_: &Path| true;
+    // The temp folders are named on their real paths and only where they exist, which differs by system: macOS's
+    // `/tmp` and `/var/tmp` lead into `/private`; Linux has no `/private`. Each is pinned as it sends them.
+    let (exists, want): (fn(&Path) -> bool, &str) = if cfg!(target_os = "macos") {
+        (|_| true, "21f96b390f8f4b2d116b8698470d2a0fe97355249fed1b5a35d615f16ca490e7")
+    } else {
+        (|p| !p.starts_with("/private"), "e2e4f7d690503ed9c0a60b62e4c03d3bc20bf777c8c16aa389ddc1949e763bda")
+    };
     pin(
         "codex no_tools denials",
-        crate::executor::codex_no_tools_denies(Some(Path::new("/Users/me")), Path::new("/var/folders/ab/T"), all).join("\u{1}"),
-        "21f96b390f8f4b2d116b8698470d2a0fe97355249fed1b5a35d615f16ca490e7",
+        crate::executor::codex_no_tools_denies(Some(Path::new("/Users/me")), Path::new("/var/folders/ab/T"), exists).join("\u{1}"),
+        want,
     );
 }
 

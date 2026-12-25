@@ -42,7 +42,7 @@ pub const MAX_OFFERED: usize = 12;
 const MAX_TRANSCRIPT: u64 = 32 * 1024 * 1024;
 
 /// The extra folders a granted run may read, besides its workspace and its path grants.
-pub fn extras(r: &Resolved<'_>, path_var: &str, home: &Path) -> Vec<PathBuf> {
+pub fn extras(r: &Resolved<'_>, path_var: &std::ffi::OsStr, home: &Path) -> Vec<PathBuf> {
     let mut out = vec![real(&r.automation.dir)];
     out.extend(r.knowledge.iter().map(|k| real(&k.dir)));
     out.extend(tool_dirs(path_var, home));
@@ -56,7 +56,7 @@ pub fn plan_for(settings: &Settings, r: &Resolved<'_>) -> Option<ReadPlan> {
         return None;
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let path = std::env::var("PATH").unwrap_or_default();
+    let path = std::env::var_os("PATH").unwrap_or_default();
     Some(ReadPlan::here(extras(r, &path, &home)))
 }
 
@@ -192,7 +192,7 @@ pub struct Offer {
 
 impl Offer {
     /// The rules for one automation of `reg`.
-    pub fn of(reg: &Registry, r: &Resolved<'_>, home: &Path, path_var: &str) -> Self {
+    pub fn of(reg: &Registry, r: &Resolved<'_>, home: &Path, path_var: &std::ffi::OsStr) -> Self {
         let grants = hangar_confine::confinement::grants(r, &reg.settings.baseline_tools);
         let mut allowed: Vec<PathBuf> = grants.dirs.iter().map(|(p, _)| real(p)).collect();
         allowed.extend(extras(r, path_var, home));
@@ -254,7 +254,7 @@ pub fn outside_of(
     r: &Resolved<'_>,
     runs: &[std::sync::Arc<BTreeSet<PathBuf>>],
     home: &Path,
-    path_var: &str,
+    path_var: &std::ffi::OsStr,
     exists: &dyn Fn(&Path) -> bool,
 ) -> AutomationReads {
     let offer = Offer::of(reg, r, home, path_var);
@@ -359,7 +359,7 @@ pub async fn automation_reads(
         let r = reg.resolve(&id)?;
         let runs: Vec<Scanned> = files.iter().filter_map(|f| scanned(f)).collect();
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let path = std::env::var("PATH").unwrap_or_default();
+        let path = std::env::var_os("PATH").unwrap_or_default();
         let mut report = outside_of(&reg, &r, &runs, &home, &path, &Path::exists);
         report.unreadable = files.len() - runs.len();
         Some(report)

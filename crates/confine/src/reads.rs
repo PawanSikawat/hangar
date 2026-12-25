@@ -339,7 +339,7 @@ fn home_problem(home: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
 /// The folders on `path_var` a run's programs are found in: absolute, existing, real, [`program_dir_ok`], and with
 /// a name [`unmatchable`] accepts (a folder with an odd name is left out, so its programs stay unreadable, rather than
 /// refusing the whole run for one `PATH` entry; granted folders, the workspace and the tool's folder are refused instead).
-pub fn tool_dirs(path_var: &str, home: &Path) -> Vec<PathBuf> {
+pub fn tool_dirs(path_var: &std::ffi::OsStr, home: &Path) -> Vec<PathBuf> {
     use hangar_core::paths::real;
     let mut out: Vec<PathBuf> = std::env::split_paths(path_var)
         .filter(|p| p.is_absolute() && p.is_dir())
@@ -555,7 +555,7 @@ mod tests {
             bin.as_path(),
         ])
         .expect("joined");
-        let got = tool_dirs(path.to_str().expect("utf8"), &home);
+        let got = tool_dirs(&path, &home);
         let r = |p: &Path| hangar_core::paths::real(p);
         assert_eq!(got, {
             let mut v = vec![r(&bin), r(&other)];
@@ -646,7 +646,7 @@ mod tests {
             std::fs::create_dir_all(d).expect("mkdir");
         }
         let path = std::env::join_paths([odd.as_path(), fine.as_path()]).expect("joined");
-        let got = tool_dirs(path.to_str().expect("utf8"), Path::new("/nowhere-home"));
+        let got = tool_dirs(&path, Path::new("/nowhere-home"));
         assert_eq!(got, [hangar_core::paths::real(&fine)]);
     }
 
@@ -733,7 +733,7 @@ mod tests {
             std::fs::create_dir_all(d).expect("mkdir");
         }
         let path = std::env::join_paths([odd.as_path(), fine.as_path()]).expect("joined");
-        assert_eq!(tool_dirs(path.to_str().expect("utf8"), Path::new("/nowhere-home")), [hangar_core::paths::real(&fine)]);
+        assert_eq!(tool_dirs(&path, Path::new("/nowhere-home")), [hangar_core::paths::real(&fine)]);
     }
 
     /// F-A: a name that is not UTF-8 refuses (it would be written lossily into another folder's rule).
@@ -747,10 +747,18 @@ mod tests {
         assert!(ReadPlan { extra: vec![odd], system: vec![] }.validate(Path::new("/w"), []).is_err());
         let t = tempfile::tempdir().expect("tempdir");
         let dir = t.path().join(std::ffi::OsStr::from_bytes(b"bin\xe9"));
-        // macOS's file system refuses such a name; where it exists (Linux), a PATH folder with it is left out.
-        if std::fs::create_dir(&dir).is_ok() {
-            let path = std::env::join_paths([dir.as_path()]).expect("joined");
-            assert!(tool_dirs(path.to_str().expect("utf8"), Path::new("/nowhere-home")).is_empty(), "left out");
+        // macOS's file system refuses such a name; Linux's takes it. There, a PATH folder with it, named in PATH or
+        // reached through a link with a plain name, is left out, and only it: the plain folder beside it is kept.
+        let made = std::fs::create_dir(&dir);
+        if cfg!(target_os = "linux") {
+            made.expect("Linux takes a name that is not UTF-8");
+        }
+        if dir.is_dir() {
+            let (link, fine) = (t.path().join("odd-bin"), t.path().join("bin"));
+            std::os::unix::fs::symlink(&dir, &link).expect("link");
+            std::fs::create_dir(&fine).expect("mkdir");
+            let path = std::env::join_paths([dir.as_path(), link.as_path(), fine.as_path()]).expect("joined");
+            assert_eq!(tool_dirs(&path, Path::new("/nowhere-home")), [hangar_core::paths::real(&fine)], "only the odd folder is left out");
         }
     }
 
