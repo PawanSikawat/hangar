@@ -439,7 +439,9 @@ async fn two_processes_on_one_home_never_share_a_run_slot() {
 #[tokio::test]
 async fn a_run_is_blocked_loudly_when_another_process_holds_every_slot() {
     let home = shared_home(1);
-    let (one, one_exec) = engine_on(home.path());
+    // The first run holds its slot until the second has been refused: a timed answer let it end (and free the slot)
+    // while the second was still looking at its folders, on a slow machine.
+    let (one, one_exec) = engine_holding(home.path());
     let (two, two_exec) = engine_on(home.path());
     one_exec.push_json(json!({ "summary": "a" }));
     let a = one.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
@@ -452,6 +454,7 @@ async fn a_run_is_blocked_loudly_when_another_process_holds_every_slot() {
     assert!(two_exec.requests().is_empty(), "nothing started");
     let items = two.store().list_items(ItemFilter { run_id: Some(b.id.clone()), ..Default::default() }).await.expect("items");
     assert!(items.iter().any(|i| i.title.starts_with("Run blocked")), "{items:?}");
+    one_exec.release();
     until("the first to end", async || !one.is_active(&a.id)).await;
     two_exec.push_json(json!({ "summary": "c" }));
     let c = two.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");

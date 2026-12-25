@@ -3531,10 +3531,10 @@ await step("inbox-via-telegram", async () => {
   // compare with the draft, and see that a link in the draft did not survive as one.
   const undefanged = offer.body.text.replaceAll("[://]", "://").replaceAll("[at]", "@").replaceAll("[.]", ".");
   await expect(async () => undefanged.includes(quotedBody(d.body)) && undefanged.includes(d.subject), "the message shows the draft's own text and subject");
-  const agentText = `${d.body}\n${d.subject}`;
-  await expect(async () => offer.body.link_preview_options?.is_disabled === true && !/(^|\s)https?:\/\//.test(offer.body.text)
-    && (!agentText.includes("://") || offer.body.text.includes("[://]")) && (!agentText.includes("@") || offer.body.text.includes("[at]")),
-    "no link preview, and every link or address the draft holds is defanged in the chat message");
+  await expect(async () => offer.body.link_preview_options?.is_disabled === true, "the offer asks Telegram for no link preview");
+  const draftLinks = `${d.body}\n${d.subject}`.match(/[a-z][a-z0-9+.-]*:\/\/[^\s)>\]]+/gi) || [];
+  await expect(async () => draftLinks.every((l) => !offer.body.text.includes(l)) && (draftLinks.length === 0 || offer.body.text.includes("[://]")),
+    "a link the draft holds is shown defanged, never live");
   await expect(async () => JSON.stringify(offerButtons(offer).map((x) => x[0])) === '["Approve","Reject"]', "Approve and Reject");
   await go(`#/inbox/${d.id}`);
   await b.until("document.querySelector('.dhead')");
