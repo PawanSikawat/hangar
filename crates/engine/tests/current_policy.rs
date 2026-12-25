@@ -227,7 +227,9 @@ async fn audit_actions(h: &H, draft_id: &str) -> Vec<String> {
 /// Two automatic drafts of one slow action: the owner changes the action's policy while the first is
 /// being carried out, and the second must not go out under the old one (#64).
 async fn second_of_two_slow_drafts(after: &str) -> (H, std::path::PathBuf, std::path::PathBuf, Vec<hangar_core::model::Draft>) {
-    let slow = "slow:\n  name: Slow\n  type: command\n  command: [sh, -c, 'sleep 2; cat >> \"$0\"', '{target}']\n  stdin: body\n";
+    // The command marks when it has started: from then on the first send is under way, past the read of the policy that
+    // an automatic send makes just before it goes (#64), which a reload before then would rightly turn against it too.
+    let slow = "slow:\n  name: Slow\n  type: command\n  command: [sh, -c, 'touch \"$0.started\"; sleep 2; cat >> \"$0\"', '{target}']\n  stdin: body\n";
     let h = harness(slow, "name: Vote\npermissions: { default: approve, slow: auto }\n", |_| {});
     let (one, two) = (h.home.path().join("one.log"), h.home.path().join("two.log"));
     h.exec.push_json(json!({ "summary": "Done.", "outcome": "findings", "drafts": [
@@ -237,12 +239,8 @@ async fn second_of_two_slow_drafts(after: &str) -> (H, std::path::PathBuf, std::
     let run = h.engine.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
     until("the run to reach the tool", || h.exec.requests().len() == 1).await;
     h.exec.release();
-    for _ in 0..1000 {
-        if drafts(&h).await.iter().any(|d| d.status == DraftStatus::Approved) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let started = one.with_extension("log.started");
+    until("the first send to start", || started.exists()).await;
     write(h.home.path(), "automations/vote/automation.yaml", after);
     h.engine.reload();
     settle(&h.engine, &run.id).await;
