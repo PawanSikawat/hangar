@@ -2406,10 +2406,10 @@ const agyState = (await api("GET", "/agents?fresh=true")).find((a) => a.id === "
 if (agyState?.status === "ready") {
   await step("agents-unchecked", async () => {
     // A version probe that timed out on a loaded machine is cached for two minutes: ask the tool again until it answers, then draw the page from that.
-    await expect(async () => { const a = (await api("GET", "/agents?fresh=true")).find((x) => x.id === "antigravity"); return a?.status === "ready" && a.unchecked?.length === 9; }, "Antigravity reads as ready, with the 9 checks it has not run", 60000);
+    await expect(async () => { const a = (await api("GET", "/agents?fresh=true")).find((x) => x.id === "antigravity"); return a?.status === "ready" && a.unchecked?.length === 11; }, "Antigravity reads as ready, with the 11 checks it has not run", 60000);
     // The step before ended on this same page, drawn while the tool was unrunnable: going to the hash again would keep that draw.
     await b.open(`${base}/?unchecked=${Date.now()}#/agents`);
-    await expect(() => b.eval("document.body.textContent.includes('Verify safety has 9 checks this version has not run.')"), "the card names what it has not run");
+    await expect(() => b.eval("document.body.textContent.includes('Verify safety has 11 checks this version has not run.')"), "the card names what it has not run");
     await b.eval("[...document.querySelectorAll('#view .card')].find((c) => c.textContent.includes('this version has not run')).scrollIntoView({ block: 'center' })");
     await shoot("agents-unchecked");
   });
@@ -3527,7 +3527,14 @@ await step("inbox-via-telegram", async () => {
   const runIdNew = await freshReply();
   const offer = await waitFor(() => chatCalls().find((c) => c.method === "sendMessage" && /proposes: Reply on the dev list/.test(c.body.text)), "the draft is offered in Telegram, once Hangar has checked where it goes", 40);
   const d = (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === runIdNew);
-  await expect(async () => offer.body.text.includes(quotedBody(d.body)) && offer.body.text.includes(d.subject), "the message shows the draft's own text and subject");
+  // Chat text is defanged (#88 T11-F001): no link or address the agent wrote can be made clickable. Undo the marks to
+  // compare with the draft, and see that a link in the draft did not survive as one.
+  const undefanged = offer.body.text.replaceAll("[://]", "://").replaceAll("[at]", "@").replaceAll("[.]", ".");
+  await expect(async () => undefanged.includes(quotedBody(d.body)) && undefanged.includes(d.subject), "the message shows the draft's own text and subject");
+  const agentText = `${d.body}\n${d.subject}`;
+  await expect(async () => offer.body.link_preview_options?.is_disabled === true && !/(^|\s)https?:\/\//.test(offer.body.text)
+    && (!agentText.includes("://") || offer.body.text.includes("[://]")) && (!agentText.includes("@") || offer.body.text.includes("[at]")),
+    "no link preview, and every link or address the draft holds is defanged in the chat message");
   await expect(async () => JSON.stringify(offerButtons(offer).map((x) => x[0])) === '["Approve","Reject"]', "Approve and Reject");
   await go(`#/inbox/${d.id}`);
   await b.until("document.querySelector('.dhead')");

@@ -304,11 +304,11 @@ impl Dir {
         done
     }
 
-    /// The device and inode of this folder, from the open handle.
-    pub fn id(&self) -> io::Result<(u64, u64)> {
+    /// The device, inode and birth ([`birth`]) of this folder, from the open handle.
+    pub fn id(&self) -> io::Result<(u64, u64, u64)> {
         use std::os::unix::fs::MetadataExt as _;
         let meta = File::from(self.fd.try_clone()?).metadata()?;
-        Ok((meta.dev(), meta.ino()))
+        Ok((meta.dev(), meta.ino(), birth(&meta)))
     }
 
     /// Make the folder `name` here (mode 0755); an existing name is refused (`AlreadyExists`).
@@ -434,6 +434,13 @@ impl Dir {
 pub const TREE_DEPTH: usize = 256;
 /// The most failures [`Dir::remove_tree`] names in its error.
 const REMOVE_SHOWN: usize = 6;
+
+/// When an entry was made, in nanoseconds since 1970, or 0 where the file system does not say. Linux hands a deleted
+/// folder's inode to the next one made, so the inode alone would take a folder made again at the same path for the old
+/// one; a rename keeps the birth (#88: a git folder's identity).
+pub fn birth(m: &std::fs::Metadata) -> u64 {
+    m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|d| u64::try_from(d.as_nanos()).ok()).unwrap_or(0)
+}
 
 #[cfg(test)]
 mod tests {
@@ -568,6 +575,33 @@ mod tests {
         assert!(root.rename_new(OsStr::new("missing"), OsStr::new("c")).is_err());
     }
 
+    /// #88 (Linux CI): a folder made again at a path keeps no identity of the one before it, even where the inode is
+    /// handed on, a rename keeps the identity, and the open handle and the path give the same one. Where the file
+    /// system tells no birth (0) the identity is device and inode, as before.
+    #[test]
+    fn a_folder_made_again_is_another_and_a_renamed_one_is_the_same() {
+        let (_t, ws, _out) = setup();
+        let first = ws.join("repo");
+        std::fs::create_dir(&first).expect("mkdir");
+        let meta = std::fs::symlink_metadata(&first).expect("meta");
+        let id = Dir::open_root(&first).expect("opens").id().expect("id");
+        assert_eq!(id, crate::gitguard::folder_identity(&first).expect("there"), "the handle and the path agree");
+        let born = birth(&meta);
+        // Renamed away and back: the same folder.
+        std::fs::rename(&first, ws.join("aside")).expect("mv");
+        std::fs::rename(ws.join("aside"), &first).expect("mv back");
+        assert_eq!(crate::gitguard::folder_identity(&first), Some(id));
+        // Removed and made again: another one, whatever inode it gets, wherever births are told.
+        std::fs::remove_dir(&first).expect("rm");
+        std::fs::create_dir(&first).expect("mkdir again");
+        let again = crate::gitguard::folder_identity(&first).expect("there");
+        if born == 0 {
+            eprintln!("SKIPPED part: this file system tells no birth time, so identity is device and inode only");
+        } else {
+            assert_ne!(again, id, "a folder made again is another one");
+        }
+    }
+
     /// r7: the folder tools of the restore after a run: identity from the handle, making and removing names, a whole tree
     /// removed without following a link, and a file or a link put in place of whatever was there.
     #[test]
@@ -576,7 +610,7 @@ mod tests {
         let (_t, ws, out) = setup();
         let root = Dir::open_root(&ws).expect("opens");
         let meta = std::fs::metadata(&ws).expect("meta");
-        assert_eq!(root.id().expect("id"), (meta.dev(), meta.ino()));
+        assert_eq!(root.id().expect("id"), (meta.dev(), meta.ino(), birth(&meta)));
         root.make_dir(OsStr::new("made")).expect("made");
         assert_eq!(root.make_dir(OsStr::new("made")).expect_err("taken").kind(), io::ErrorKind::AlreadyExists);
         assert!(root.make_dir(OsStr::new("a/b")).is_err());

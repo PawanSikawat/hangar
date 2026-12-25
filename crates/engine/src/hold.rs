@@ -70,8 +70,10 @@ pub(crate) struct GitBefore {
 /// there is put back to (#88 T01-F002).
 pub(crate) type GitLook = Vec<(PathBuf, bool, Option<GitBefore>)>;
 
-/// An identity as a record holds it: two numbers, and any older record's three or four (a state and a flag the identity
-/// no longer carries) are read as the two (#88 review, r7-6).
+/// An identity as a record holds it: device, inode and birth ([`hangar_confine::gitguard::FolderId`]). A record written
+/// by the build before birth was added holds two numbers and reads with an unknown birth (0), as a file system without
+/// birth times gives. Three numbers are always device, inode and birth: the shapes with a state in the third place and
+/// a flag in the fourth were never released, and a four-part one reads by its first two (#88 review, r7-6).
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 struct Wire(hangar_confine::gitguard::FolderId);
 
@@ -81,11 +83,13 @@ impl<'de> serde::Deserialize<'de> for Wire {
         #[serde(untagged)]
         enum Any {
             Two(u64, u64),
+            Born(u64, u64, u64),
             Three(u64, u64, serde::de::IgnoredAny),
             Four(u64, u64, serde::de::IgnoredAny, serde::de::IgnoredAny),
         }
         Ok(Wire(match Any::deserialize(d)? {
-            Any::Two(a, b) | Any::Three(a, b, _) | Any::Four(a, b, _, _) => (a, b),
+            Any::Born(a, b, c) => (a, b, c),
+            Any::Two(a, b) | Any::Three(a, b, _) | Any::Four(a, b, _, _) => (a, b, 0),
         }))
     }
 }
@@ -2439,8 +2443,9 @@ mod git_tests {
         assert_eq!(std::fs::read_to_string(tidy.join("config")).expect("c"), "[core]\n\tfilemode = true\n", "a plain setting goes too");
     }
 
-    /// r7-6: a record written when an identity had three or four parts (a state, a flag) is read; a record without the copies
-    /// of control files is read as one without any.
+    /// r7-6: a record written with two numbers per identity (the build before birth) reads with an unknown birth, three
+    /// numbers are device, inode and birth, and an unreleased four-part one reads by its first two; a record without the
+    /// copies of control files is read as one without any.
     #[tokio::test]
     async fn a_record_written_with_older_identities_is_read() {
         let d = tempfile::tempdir().expect("tempdir");
@@ -2454,22 +2459,22 @@ mod git_tests {
         std::fs::write(&file, old.to_string()).expect("w");
         let rec = read_git_record(&file).expect("read");
         let before = rec.look[0].2.clone().expect("was");
-        assert_eq!(before.folders.get(std::path::Path::new("/g/a/.git")), Some(&Some((1, 2))));
-        assert_eq!(before.folders.get(std::path::Path::new("/g/b/.git")), Some(&Some((4, 5))));
+        assert_eq!(before.folders.get(std::path::Path::new("/g/a/.git")), Some(&Some((1, 2, 0))));
+        assert_eq!(before.folders.get(std::path::Path::new("/g/b/.git")), Some(&Some((4, 5, 6))));
         assert_eq!(before.folders.get(std::path::Path::new("/g/c/.git")), Some(&None));
         assert!(before.snaps.is_empty() && before.skipped.is_empty());
-        assert_eq!((rec.known, rec.moved), (vec![(PathBuf::from("/g/a/.git"), Some((1, 2)))], vec![(7, 8), (10, 11)]));
+        assert_eq!((rec.known, rec.moved), (vec![(PathBuf::from("/g/a/.git"), Some((1, 2, 0)))], vec![(7, 8, 0), (10, 11, 0)]));
         // And one Hangar writes now comes back whole, with the copies.
         let dir = d.path().join("ws");
         repo(&dir.join("r"), "[core]\n\tfilemode = true\n");
         let written = look(&[&dir]);
         write_git_record(
             &file,
-            &GitRecord { look: written.clone(), recorded_at_ms: 9, known: vec![], moved: vec![(1, 2)], stuck_item: None },
+            &GitRecord { look: written.clone(), recorded_at_ms: 9, known: vec![], moved: vec![(1, 2, 3)], stuck_item: None },
         )
         .expect("w");
         let back = read_git_record(&file).expect("read");
-        assert_eq!((back.look, back.moved), (written, vec![(1, 2)]));
+        assert_eq!((back.look, back.moved), (written, vec![(1, 2, 3)]));
     }
 
     /// wiring8-1, wiring8-2: at startup the record of a run that is not running is applied (the restore is not skipped for

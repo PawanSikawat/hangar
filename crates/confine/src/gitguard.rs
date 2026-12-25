@@ -594,10 +594,13 @@ pub(crate) fn read_plain(dir: &Dir, name: &OsStr) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= CONFIG_LIMIT).then_some(bytes)
 }
 
-/// A git folder identity on its disk: (device, inode). A repository replaced by another at the same path is new. What a
+/// A git folder identity on its disk: (device, inode, birth), birth from [`crate::tree::birth`] (0 where the file system
+/// does not tell it, which leaves device and inode, the identity before #88's Linux finding). A repository replaced by
+/// another at the same path is new, also where Linux gives the new one the old inode. A record written with two numbers
+/// reads with birth 0 (`hangar_engine::hold`); no released build wrote three. What a
 /// folder that was there before the run holds is not told by its identity but by its content ([`crate::gitsnap`]): a
 /// folder moved aside, edited and moved back is the same inode and is compared by what is in it.
-pub type FolderId = (u64, u64);
+pub type FolderId = (u64, u64, u64);
 /// The git folders of a look with their identity.
 pub type GitFolders = BTreeMap<PathBuf, Option<FolderId>>;
 /// The git folders a look found that were not there before, with their identity.
@@ -605,7 +608,7 @@ pub type NewFolders = Vec<(PathBuf, Option<FolderId>)>;
 
 pub(crate) fn folder_id(path: &Path) -> Option<FolderId> {
     use std::os::unix::fs::MetadataExt as _;
-    std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino(), crate::tree::birth(&m)))
 }
 
 /// The identity of the folder at `path` now ([`FolderId`]); `None` when nothing is there.
