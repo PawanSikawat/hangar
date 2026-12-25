@@ -290,6 +290,9 @@ async fn propose_in_window(h: &H, body: &str) -> Draft {
         .await;
     let closes = d.send_at.expect("its window");
     assert!(h.clock.now() < closes, "the window is open until the test advances the clock");
+    // The window's timer is started by a task spawned just after the draft shows as sending, and it counts its wait from
+    // the clock as it is when that task first runs: a test that advanced before then would move the window out of reach.
+    tokio::time::timeout(Duration::from_secs(30), h.clock.until_timers(1)).await.expect("the window's timer started");
     d
 }
 
@@ -687,7 +690,7 @@ async fn an_automation_held_during_the_window_does_not_send_and_waits_for_the_ow
     on(&h).await;
     write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("undo_secs: 600", "undo_secs: 3"));
     h.e.reload();
-    let (d, _) = enter_window(&h, "Digest ready").await;
+    let d = propose_in_window(&h, "Digest ready").await;
     assert_eq!(d.status, DraftStatus::Sending);
     h.e.store().trip("digest", "r").await.expect("trip");
     let id = d.id.clone();

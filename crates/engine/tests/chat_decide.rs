@@ -342,15 +342,31 @@ async fn until(f: impl Fn() -> bool) {
 /// Until `n` offers of the draft are open and have the message the chat gave them. The chat's reply arrives
 /// before the offer is told its message, so a test that ages or expires offers right after the request was
 /// seen could expire one that has no message to edit yet.
+/// The offer has its message a moment before its poster settles the alert's row as `offered`: a check or an offer that
+/// came in between would meet the row still held (`offering`), lose it and post nothing, so this also waits for the row.
 async fn offers_posted(e: &Engine, draft_id: &str, n: usize) {
     for _ in 0..3000 {
         let offers = e.store().offers_for(draft_id).await.expect("offers");
-        if offers.len() == n && offers.iter().all(|o| !o.message_ref.is_empty()) {
+        if offers.len() == n && offers.iter().all(|o| !o.message_ref.is_empty()) && !row_held(e, draft_id).await {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the {n} offers of draft {draft_id} never all had their message");
+    panic!(
+        "the {n} offers of draft {draft_id} never all had their message with the alert's row settled (held: {})",
+        row_held(e, draft_id).await
+    );
+}
+
+/// Whether the row of the draft's approval alert is still held by a poster in a chat.
+async fn row_held(e: &Engine, draft_id: &str) -> bool {
+    let Some(alert) = e.store().approval_alert_of(draft_id).await.expect("read") else { return false };
+    for channel in [ChannelKind::Telegram, ChannelKind::Slack] {
+        if e.store().notification(&alert.id, channel).await.expect("read").is_some_and(|n| n.delivery.state == "offering") {
+            return true;
+        }
+    }
+    false
 }
 
 async fn status_is(e: &Engine, id: &str, want: DraftStatus) {
@@ -1910,6 +1926,17 @@ async fn dead_holders_claim(h: &H, alert_id: &str) {
 
 async fn approval_alert_id(h: &H, draft_id: &str) -> String {
     h.e.store().approval_alert_of(draft_id).await.expect("read").expect("an approval alert was recorded").id
+}
+
+/// Until the notification's row of the alert is in `want`.
+async fn row_becomes(h: &H, alert_id: &str, want: &str) {
+    for _ in 0..3000 {
+        if row_state(h, alert_id).await == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the row of alert {alert_id} never became {want}");
 }
 
 async fn row_state(h: &H, alert_id: &str) -> String {
@@ -4705,6 +4732,7 @@ async fn a_check_that_finishes_while_the_plain_message_is_being_sent_still_gets_
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(h.fake.calls("sendMessage").len(), 1, "offered once");
     assert_eq!(h.sender.requests().len(), 1, "after the one plain message");
+    // The message is out a moment before its poster settles the row.
     let alert = approval_alert_id(&h, &d.id).await;
-    assert_eq!(row_state(&h, &alert).await, "offered");
+    row_becomes(&h, &alert, "offered").await;
 }
