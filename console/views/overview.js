@@ -9,7 +9,9 @@ const tile = (label, value, sub = "", tone = "") => html`<a class="tile" href="#
 
 /** Spend this month against the home's cap (#5); `state`: "ok", "near", "reached". */
 function spendCard(state = "ok") {
-  const spent = { ok: 18.4, near: 41.2, reached: 50.6 }[state];
+  const spent = { ok: 18.4, near: 41.2, reached: 50.6, held: 18.4 }[state];
+  // #88: what runs in flight may still spend is held apart from spend and raises no alert.
+  const held = state === "held" ? " · $10.00 held for runs in flight" : "";
   const pct = Math.min(100, Math.round((spent / 50) * 100));
   const tone = state === "reached" ? "bad" : state === "near" ? "warn" : "";
   const fill = state === "reached" ? "var(--bad)" : state === "near" ? "var(--warn)" : "var(--text-2)";
@@ -17,7 +19,7 @@ function spendCard(state = "ok") {
     icon: "pulse", title: "Spend this month", aside: "December · every AI-tool call Hangar made", right: lnk("hangar.yaml budget", "#"),
     body: html`<div class="pad stack">
       ${state === "reached" ? alert("Budget reached: this home spent $50.60 of $50.00 this month.", "New runs, triage, descriptions and analyses wait until 1 January or until you raise budget.monthly_usd in hangar.yaml. Verify safety and approved deliveries still run.", "bad") : ""}
-      <div><b class="${tone}">$${spent.toFixed(2)}</b> <span class="muted">of $50.00 · ${pct}%</span><div class="meter"><i style="width:${pct}%;background:${fill}"></i></div><span class="muted">3.2M tokens · 4 calls with unknown cost (Codex reports tokens only) · 2 skipped by a cap</span></div>
+      <div><b class="${tone}">$${spent.toFixed(2)}</b> <span class="muted">of $50.00 · ${pct}%</span><div class="meter"><i style="width:${pct}%;background:${fill}"></i></div><span class="muted">3.2M tokens · 4 calls with unknown cost (Codex reports tokens only) · 2 skipped by a cap${held}</span></div>
     </div>
     ${tbl(["Automation", ["This month", "nw"], ["Its cap", "nw"]], [
       ["pr-review", "$12.50", "$30.00"],
@@ -189,6 +191,7 @@ view("overview", {
     "recap-hostile": { label: "Text from a definition or a note that looks like markup is shown as text (#79)", covers: ["escaped by html``", "never reaches a channel"], tall: true, render: () => overview({ recap: RECAP({ owner_time_note: "<b>x</b> <img src=x onerror=alert(1)>", channel_name: "<i>Slack</i>", next: { ...RECAP().next, headline: "Let <img src=x onerror=alert(1)> drafts from <b>pr-digest</b> send on their own", reason: "You approved 14 <script>alert(1)</script> drafts unchanged over 6 days." } }) }) },
     problems: { label: "Definition problems", covers: ["problems alert"], render: () => overview({ problems: 2 }) },
     "spend-near": { label: "Spend at 80% of the home's cap", covers: ["GET /costs", "notified once"], tall: true, render: () => overview({ spend: "near" }) },
+    "spend-held": { label: "Runs in flight hold part of what the month leaves: shown apart from spend (#88)", covers: ["Totals.held", "no alert for held money", "spend stays what was spent"], tall: true, render: () => overview({ spend: "held" }) },
     "spend-reached": { label: "The home's budget is reached", covers: ["what waits and what still runs", "where to raise it"], tall: true, render: () => overview({ spend: "reached" }) },
     paused: { label: "Everything paused", paused: true, covers: ["paused banner", "Resume"], render: () => overview({ today: TODAY({ next: { lines: [], more: 0, unreadable: [] } }) }) },
     first: { label: "First run, empty home", badges: { inbox: 0, items: 0, runs: 0, automations: 0, health: 0 }, render: () => overview({ first: true, today: TODAY({ now: { lines: [], more: 0, unreadable: [] }, news: { lines: [], counts: [], capped: [], total: 0, unreadable: [] }, next: { lines: [], more: 0, unreadable: [] }, quiet: "Nothing needs you." }) }) },

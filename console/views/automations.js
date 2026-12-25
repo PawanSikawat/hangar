@@ -220,7 +220,7 @@ function limitsCard(mode = "within") {
 function voteDetail(opts = {}) {
   const paused = !!opts.paused;
   const facts = [
-    AUTOMATIONS[0].detail, "Claude Code · opus · high effort", opts.netAny ? html`<span class="warn">unrestricted network</span>` : "", paused ? html`<span class="warn">paused</span>` : "", opts.budget ? html`<span class="bad">$150.20 of $150.00 this month</span>` : html`<span title="each run stops at $5.00 (Claude Code's --max-budget-usd)">$12.10 of $150.00 this month</span>`, "polled 3m ago", html`<span class="mono">~/Hangar/automations/pr-review</span>`,
+    AUTOMATIONS[0].detail, "Claude Code · opus · high effort", opts.netAny ? html`<span class="warn">unrestricted network</span>` : "", paused ? html`<span class="warn">paused</span>` : "", opts.budget ? html`<span class="bad">$150.20 of $150.00 this month</span>` : html`<span title="each run stops at $5.00 (Claude Code's --max-budget-usd)">$12.10 of $150.00 this month${opts.held ? " · $5.00 held for runs in flight" : ""}</span>`, "polled 3m ago", html`<span class="mono">~/Hangar/automations/pr-review</span>`,
   ];
   const tools = ["make", "git", "python3", "diff", "tar", "uname", "uv", "uvx", "curl", "psql", "sqlite3", "jq"];
   return html`
@@ -878,6 +878,7 @@ view("automations", {
     "profile-values": { label: "Profile values it uses", sel: true, covers: ["keys, values and where"], render: () => page("pr-review") },
     "definition-broken": { label: "A definition that does not load, with Fix…", sel: true, covers: ["problem alert", "Fix… per problem (#14 slice 16)"], render: () => page("pr-review", { broken: true }) },
     "profile-missing": { label: "A reference to a missing profile value blocks its runs", sel: true, covers: ["a definition problem", "where to add it"], render: () => page("pr-review", { profileMissing: true }) },
+    "budget-held": { label: "A run in flight holds part of its month: shown apart from spend (#88)", sel: true, covers: ["Totals.held", "spend stays what was spent"], render: () => page("pr-review", { held: true }) },
     "budget-reached": { label: "Its monthly budget is reached: Run is refused", sel: true, covers: ["POST /automations/:id/runs → 409", "the file to edit", "events wait"], render: () => { page("pr-review", { budget: true }); toasts([["Budget reached: pr-review spent $150.20 of $150.00 this month. Raise budget.monthly_usd in automations/pr-review/automation.yaml, or wait until 1 January.", "bad"]]); } },
     confinement: { label: "What Claude may do, expanded", sel: true, covers: ["allow / deny rules", "add_dirs"], render: () => page("pr-review", { confinement: true }) },
     events: { label: "Recent events, run on a skipped one", sel: true, covers: ["GET /automations/:id/events", "POST …/events/:eid/run", "connector hosts warning"], render: () => page("pr-review", { events: true }) },
