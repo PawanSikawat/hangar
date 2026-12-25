@@ -577,6 +577,20 @@ mod tests {
         }
     }
 
+    /// A git path with no parent folder or no name (the root) gets its pattern rules only, no made-up own-name rule; one
+    /// with a name gets the own-name rules as well.
+    #[test]
+    fn a_git_path_with_no_name_adds_only_its_pattern_rules() {
+        let rules = |git: &str| -> Vec<String> {
+            let g = Grants { git: vec![git.into()], ..Grants::default() };
+            serde_json::from_value(settings_json(&g, Path::new("/ws"))["permissions"]["deny"].clone()).expect("list")
+        };
+        let (root, named) = (rules("/"), rules("/ws/r/.git"));
+        let own = |v: &[String]| v.iter().filter(|r| !r.contains("/**/")).cloned().collect::<Vec<_>>();
+        assert_eq!(own(&root), ["Edit(//)", "Edit(///**)"], "the root has its pattern rules only");
+        assert_eq!(own(&named), ["Edit(//ws/r/.git)", "Edit(//ws/r/.git/**)"]);
+    }
+
     /// cr-3: a `.git` that is a link is denied by its own name as well as by where it leads.
     #[test]
     fn a_git_entry_that_is_a_link_is_denied_by_its_own_name_and_its_target() {

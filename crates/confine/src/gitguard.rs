@@ -1494,4 +1494,45 @@ mod tests {
         std::fs::write(t.path().join("f"), "x").expect("w");
         assert!(plainly_safe(&t.path().join("f"), 10, T).is_err_and(|w| w.contains("link or a file")));
     }
+
+    /// A git that cannot be started is said, never taken for an empty listing that passes.
+    #[test]
+    fn a_git_that_cannot_be_run_is_an_error_with_its_reason() {
+        let env = BTreeMap::from([("PATH".to_string(), "/nonexistent-hangar-path".to_string())]);
+        let e = git_capture(&["config", "--list"], b"", &env).expect_err("no git on that path");
+        assert!(e.starts_with("git could not be run"), "{e}");
+    }
+
+    /// A setting with no `=` is listed by git without a value (a bare switch): it is a setting with no value, not lost.
+    #[test]
+    fn a_bare_switch_in_a_config_is_listed_without_a_value() {
+        let got = list_settings(b"[core]\n\tbare\n\tfilemode = true\n").expect("listed");
+        let find = |k: &str| got.iter().find(|s| s.key == k).map(|s| s.value.clone());
+        assert_eq!(find("core.bare"), Some(None));
+        assert_eq!(find("core.filemode"), Some(Some("true".to_string())));
+    }
+
+    /// A config file the owner cannot read is not judged plain: it is said to be unreadable.
+    #[test]
+    fn a_config_file_without_read_permission_is_not_plain() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().expect("tempdir");
+        let f = t.path().join("config");
+        std::fs::write(&f, "[core]\n").expect("w");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::File::open(&f).is_err() {
+            assert_eq!(config_file_problem(&f).as_deref(), Some("cannot be read"));
+        } else {
+            eprintln!("skipped: file permissions are not enforced for this user (root)");
+        }
+    }
+
+    /// A git folder that is gone since the look (its folder is still there) is nothing to set aside.
+    #[test]
+    fn a_git_folder_gone_from_a_folder_that_is_still_there_is_not_set_aside() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = hangar_core::paths::real(t.path());
+        std::fs::create_dir_all(ws.join("a")).expect("mkdir");
+        assert!(settle_folders(&ws, &[ws.join("a/.git")], "r", 1000, T).is_empty());
+    }
 }

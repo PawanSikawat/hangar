@@ -2672,6 +2672,72 @@ mod git_tests {
         assert!(waited <= std::time::Duration::from_secs(10), "only what was left of the one limit: {waited:?}");
     }
 
+    /// An automation `x` that may write `grant`, a claude run of it, and what `git_before` needs for that run.
+    fn run_over(e: &Engine<crate::Live>, home: &std::path::Path, grant: &std::path::Path, id: &str) -> Run {
+        std::fs::create_dir_all(home.join("automations/x")).expect("mkdir");
+        std::fs::write(
+            home.join("automations/x/automation.yaml"),
+            format!("name: X\ntimeout_secs: 30\ncapabilities:\n  paths: {{ '{}': write }}\n", grant.display()),
+        )
+        .expect("automation");
+        let _ = e.reload();
+        let mut run = stuck_run(id);
+        run.automation_id = "x".into();
+        run.agent = Some(hangar_core::enums::Agent::Claude);
+        run
+    }
+
+    /// A repository another (dead) run could not put back is never copied for a new run: the new run is refused in words
+    /// that name the run to open and what to do, and the other run is told again.
+    #[tokio::test]
+    async fn a_new_run_is_refused_over_a_repository_a_dead_run_could_not_put_back() {
+        if !locking_works() {
+            return;
+        }
+        let home = tempfile::tempdir().expect("home");
+        let e = engine_in(home.path());
+        let r = hangar_core::paths::real(home.path());
+        let grant = r.join("grant");
+        let git = repo(&grant.join("mine"), "[core]\n\tfilemode = true\n");
+        e.store().save_run(stuck_run("rA")).await.expect("run");
+        assert!(e.record_git_resettle("rA", look(&[&grant])).await.is_none());
+        std::fs::write(git.join("config"), "[core]\n\tfsmonitor = x\n").expect("w");
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        let run = run_over(&e, home.path(), &grant, "rB");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let queued = e.inner.clock.mono();
+        let refused = driven(&e, e.scope_of(&run).git_before(&run, r.join("live/slot-1/rB"), &cancel, queued)).await;
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let refused = refused.expect_err("refused");
+        assert!(refused.why.contains("still has what run rA must put back"), "{}", refused.why);
+        assert!(refused.how.contains("Open run rA") && refused.how.contains("Retry the run"), "{}", refused.how);
+        assert!(!refused.cancelled);
+        let items = e.store().list_items(ItemFilter::default()).await.expect("items");
+        assert!(
+            items.iter().any(|i| i.run_id.as_deref() == Some("rA") && i.title.contains("could not put back git changes")),
+            "{items:#?}"
+        );
+    }
+
+    /// A record of what to put back that cannot be written refuses the run before its tool starts: no run goes on without
+    /// the record that makes it safe.
+    #[tokio::test]
+    async fn a_run_whose_record_cannot_be_written_is_refused_before_it_starts() {
+        let home = tempfile::tempdir().expect("home");
+        let e = engine_in(home.path());
+        let r = hangar_core::paths::real(home.path());
+        let grant = r.join("grant");
+        repo(&grant.join("mine"), "[core]\n\tfilemode = true\n");
+        let run = run_over(&e, home.path(), &grant, "rB");
+        // A folder where the record's file goes: it cannot be replaced.
+        std::fs::create_dir_all(e.layout().run_dir("rB").join(GIT_RESETTLE)).expect("mkdir");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let queued = e.inner.clock.mono();
+        let refused = driven(&e, e.scope_of(&run).git_before(&run, r.join("live/slot-1/rB"), &cancel, queued)).await.expect_err("refused");
+        assert!(refused.why.contains("could not record what it must put back"), "{}", refused.why);
+        assert_eq!(refused.how, hangar_confine::gitsnap::Cause::NoCopy.remedy());
+    }
+
     /// r10-3: an eval run's record that cannot be put back is kept and told, like any other: what the run changed in the
     /// owner's repository is not given up without the owner.
     #[tokio::test]

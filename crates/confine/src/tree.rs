@@ -723,6 +723,68 @@ mod tests {
         assert!(root.unlock_sub(OsStr::new("l")).is_err() && root.unlock_sub(OsStr::new("f")).is_err());
         assert!(unlock_tree(&ws2.join("missing")).is_err());
     }
+
+    /// Whether this user is kept out of writing a read-only folder (not root).
+    fn read_only_works(p: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        let works = std::fs::File::create(p.join("probe")).is_err();
+        if !works {
+            eprintln!("skipped: folder permissions are not enforced for this user (root)");
+        }
+        works
+    }
+
+    /// A name with a slash is no name: removing it is refused and nothing is touched.
+    #[test]
+    fn a_tree_is_removed_by_one_plain_name_only() {
+        let (_t, ws, _out) = setup();
+        let root = Dir::open_root(&ws).expect("opens");
+        let e = root.remove_tree(OsStr::new("sub/deep")).expect_err("not a plain name");
+        assert!(e.to_string().contains("sub/deep"), "the name is said: {e}");
+        assert!(ws.join("sub/deep").exists());
+    }
+
+    /// An empty folder in a folder the run cannot write cannot be removed, and the error says so.
+    #[test]
+    fn a_folder_that_cannot_be_unlinked_from_its_parent_is_an_error_not_a_silent_success() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_t, ws, _out) = setup();
+        let held = ws.join("held");
+        std::fs::create_dir_all(held.join("empty")).expect("mkdir");
+        if read_only_works(&held) {
+            let root = Dir::open_root(&held).expect("opens");
+            let e = root.remove_tree(OsStr::new("empty")).expect_err("cannot be removed");
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+            assert!(held.join("empty").exists());
+            // A link or a file cannot be put in a folder that cannot be written to either.
+            assert!(root.replace_with_link(OsStr::new("l"), OsStr::new("x")).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied));
+            assert!(root.replace_with_file(OsStr::new("f"), b"x", 0o600).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied));
+        }
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// When every unique name for a temporary link or file is taken, the call fails with `AlreadyExists` instead of
+    /// replacing anything or looping on.
+    #[test]
+    fn when_every_temporary_name_is_taken_a_replace_fails_and_changes_nothing() {
+        let (_t, ws, _out) = setup();
+        let full = ws.join("full");
+        std::fs::create_dir(&full).expect("mkdir");
+        let pid = std::process::id();
+        // The counters are per call site and only grow: every name either could try within a run of tests is taken.
+        for n in 0..5000 {
+            std::fs::write(full.join(format!(".hangar-new-{pid}-{n}")), "").expect("w");
+            std::os::unix::fs::symlink("x", full.join(format!(".hangar-link-{pid}-{n}"))).expect("link");
+        }
+        std::fs::write(full.join("keep"), "mine").expect("w");
+        let root = Dir::open_root(&full).expect("opens");
+        let e = root.replace_with_file(OsStr::new("keep"), b"new", 0o600).expect_err("no free name");
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        let e = root.replace_with_link(OsStr::new("keep"), OsStr::new("t")).expect_err("no free name");
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(full.join("keep")).expect("read"), "mine", "what was there is untouched");
+    }
 }
 
 /// A process of a run that is still alive while its workspace settles, as a test thread (#40

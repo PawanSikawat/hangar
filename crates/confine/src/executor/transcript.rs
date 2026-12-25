@@ -66,4 +66,14 @@ mod tests {
         let r = result("Codex", false, "turn failed", Some(9));
         assert_eq!((r["is_error"].as_bool(), r["subtype"].as_str(), r["tokens"].as_u64()), (Some(true), Some("turn failed"), Some(9)));
     }
+
+    /// A note is Hangar's own line: a `system` entry, never an `assistant` one the run page would read as agent text.
+    #[test]
+    fn a_note_is_a_system_line_and_never_agent_text() {
+        let n = note("settled the git folders");
+        assert_eq!(n["type"].as_str(), Some("system"));
+        assert_eq!(n["subtype"].as_str(), Some("hangar_note"));
+        assert_eq!(n["text"].as_str(), Some("settled the git folders"));
+        assert!(n.get("message").is_none() && n.get("agent").is_none(), "{n}");
+    }
 }

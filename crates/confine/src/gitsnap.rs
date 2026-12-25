@@ -2119,6 +2119,131 @@ mod tests {
         works
     }
 
+    /// A `packed-refs` inside a submodule's git folder is judged as the top one is: only its replace refs are control, so one
+    /// with none is left out of the copy and one with a replace ref is kept (and only that part of it).
+    #[test]
+    fn a_packed_refs_in_a_submodule_is_kept_by_its_replace_refs_only() {
+        let rig = rig();
+        let main = repo(&rig.ws.join("main"), PLAIN);
+        for (m, refs) in [("plain", "# pack-refs\n1111 refs/heads/main\n"), ("swapped", "1111 refs/heads/main\n2222 refs/replace/3333\n")] {
+            put(&main.join(format!("modules/{m}/HEAD")), "ref: refs/heads/main\n");
+            put(&main.join(format!("modules/{m}/packed-refs")), refs);
+        }
+        let snap = rig.snap_of(&rig.take(), &main);
+        let item = |name: &str| snap.items.iter().find(|(p, _)| p == Path::new(name)).map(|(_, n)| n.clone());
+        assert_eq!(item("modules/plain/packed-refs"), None, "no replace ref: as good as absent");
+        let Some(Node::File { size, .. }) = item("modules/swapped/packed-refs") else { panic!("{:?}", snap.items) };
+        assert_eq!(size, "2222 refs/replace/3333\n".len() as u64, "only the replace ref is kept");
+    }
+
+    /// A blob store that cannot take the copy of a file refuses the run (`NoCopy`) and says which file, whether the file is
+    /// a plain control file or the replace refs of a `packed-refs`.
+    #[test]
+    fn a_store_that_cannot_take_a_copy_refuses_the_run_naming_the_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let rig = rig();
+        if !locking_works(&rig) {
+            return;
+        }
+        repo(&rig.ws.join("a"), PLAIN);
+        let blobs = rig.store.join("0");
+        std::fs::create_dir_all(&blobs).expect("mkdir");
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+        let m = take(&rig.ws, &rig.store, 100_000, T);
+        assert!(
+            matches!(&m, Err(e) if e.cause == Cause::NoCopy && e.why.contains("config") && e.why.contains("could not be kept")),
+            "{m:?}"
+        );
+        // The config's copy is already there, so only the replace refs of the packed-refs cannot be kept.
+        std::fs::write(rig.ws.join("a/.git/packed-refs"), "2222 refs/replace/3333\n").expect("w");
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::write(blobs.join(hex(&sha2::Sha256::digest(PLAIN.as_bytes()))), PLAIN).expect("w");
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+        let m = take(&rig.ws, &rig.store, 100_000, T);
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(matches!(&m, Err(e) if e.cause == Cause::NoCopy && e.why.contains("packed-refs")), "{m:?}");
+    }
+
+    /// Pointers are followed a few folders deep and no further: a chain of `commondir` files that never ends is cut, so the
+    /// look finishes and keeps a copy of the folders it did reach.
+    #[test]
+    fn a_chain_of_pointers_is_followed_to_a_bound_and_then_cut() {
+        let rig = rig();
+        let n = usize::from(POINTER_DEPTH) + 3;
+        let admin = |i: usize| rig.ws.join(format!("admin{i}"));
+        for i in 0..n {
+            put(&admin(i).join("commondir"), &format!("../admin{}\n", i + 1));
+        }
+        std::fs::create_dir_all(admin(n)).expect("mkdir");
+        std::fs::create_dir_all(rig.ws.join("w")).expect("mkdir");
+        put(&rig.ws.join("w/.git"), &format!("gitdir: {}\n", admin(0).display()));
+        let before = rig.take();
+        let followed: Vec<&Path> = before.snaps.iter().map(|s| s.path.as_path()).collect();
+        // The `.git` file, then one folder for each hop up to the bound.
+        assert_eq!(before.snaps.len(), usize::from(POINTER_DEPTH) + 1, "{followed:?}");
+        assert!(
+            followed.contains(&admin(usize::from(POINTER_DEPTH) - 1).as_path()) && !followed.contains(&admin(n).as_path()),
+            "{followed:?}"
+        );
+    }
+
+    /// What the run removed from a folder it then made read-only cannot all be put back: each name that could not is said,
+    /// including the names inside a folder that could not be made again.
+    #[test]
+    fn names_inside_a_folder_that_could_not_be_made_again_are_each_said() {
+        let rig = rig();
+        if !locking_works(&rig) {
+            return;
+        }
+        let git = repo(&rig.ws.join("a"), PLAIN);
+        put(&git.join("hooks/sub/f"), "mine\n");
+        let snap = rig.snap_of(&rig.take(), &git);
+        std::fs::remove_dir_all(git.join("hooks/sub")).expect("rm");
+        std::fs::set_permissions(git.join("hooks"), std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        let r = rig.restore(&snap);
+        std::fs::set_permissions(git.join("hooks"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(r.failed.iter().any(|f| f.starts_with("hooks/sub could not be put back")), "{r:?}");
+        assert!(r.failed.iter().any(|f| f.starts_with("hooks/sub/f could not be put back")), "{r:?}");
+        assert!(!git.join("hooks/sub").exists(), "nothing was made up in its place");
+    }
+
+    /// A `.git` file the run cannot read is a refusal that names it, not a copy of nothing.
+    #[test]
+    fn a_git_file_that_cannot_be_read_refuses_the_run() {
+        let rig = rig();
+        if !locking_works(&rig) {
+            return;
+        }
+        std::fs::create_dir_all(rig.ws.join("w")).expect("mkdir");
+        let pointer = rig.ws.join("w/.git");
+        put(&pointer, "gitdir: /elsewhere\n");
+        std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let m = take(&rig.ws, &rig.store, 100_000, T);
+        std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(matches!(&m, Err(e) if e.cause == Cause::Unreadable && e.why.contains("cannot be read")), "{m:?}");
+    }
+
+    /// A folder the restore cannot look into (its folder lost the search permission) is said and nothing is put back
+    /// blindly: for a `.git` file as for a git folder.
+    #[test]
+    fn a_restore_that_cannot_look_at_the_git_entry_says_so_for_a_pointer_and_a_folder() {
+        let rig = rig();
+        if !locking_works(&rig) {
+            return;
+        }
+        let main = repo(&rig.ws.join("main"), PLAIN);
+        let wt = rig.ws.join("wt");
+        put(&wt.join(".git"), &format!("gitdir: {}\n", main.display()));
+        let before = rig.take();
+        let (folder, pointer) = (rig.snap_of(&before, &main), rig.snap_of(&before, &wt.join(".git")));
+        for (parent, snap) in [(rig.ws.join("main"), &folder), (wt.clone(), &pointer)] {
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+            let r = rig.restore(snap);
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            assert!(r.changes.is_empty() && r.failed.iter().any(|f| f.contains("cannot be looked at")), "{r:?}");
+        }
+    }
+
     /// The copy refuses what it cannot keep: a store that cannot be written; a `.git` file over the bound is recorded by hash.
     #[test]
     fn a_copy_that_cannot_be_kept_refuses_the_run() {
