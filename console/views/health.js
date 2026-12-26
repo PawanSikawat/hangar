@@ -9,7 +9,8 @@ const PQ = (rec) => ({ kind: "problem", recommended: rec ? "fix" : null, reason:
 const row = (status, label, cat, det, fix = "") => html`<div class="check-row">${checkRing(status)}<span class="lab">${label}<small>${cat}</small></span><span class="det">${det}</span>${fix && status !== "pass" ? html`<span class="fix">Fix: <code>${fix}</code></span>` : ""}</div>`;
 const checks = (rows) => html`<div class="checks">${rows}</div>`;
 
-const APP = [row("pass", "Claude Code", "app", "claude 2.3.1 at /opt/homebrew/bin/claude"), row("pass", "Free disk", "app", "212 GB free (warn below 10 GB)"), row("pass", "Home folder", "app", "~/Hangar is writable")];
+const appRows = (os = "macos") => [row("pass", "Claude Code", "app", `claude 2.3.1 at ${os === "linux" ? "/usr/local/bin" : "/opt/homebrew/bin"}/claude`), row("pass", "Free disk", "app", "212 GB free (warn below 10 GB)"), row("pass", "Home folder", "app", "~/Hangar is writable")];
+const APP = appRows();
 const reportsFor = (os) => ({
   "pr-digest": ["fail", [row("pass", "Executor: claude", "executor", "claude 2.3.1"), row("fail", "Tool: jq", "tool", "not found on PATH", programRemedy(os, "jq")), row("fail", "Connector: github", "connector", "gh auth status: You are not logged into any GitHub hosts.", "gh auth login")]],
   "issue-triage": ["warn", [row("pass", "Executor: claude", "executor", "claude 2.3.1"), row("warn", "Any program may run", "permissions", `issue-triage can start any program, so the list of programs is not a limit for this automation; writes, network and the secret folders stay confined by the sandbox, but on Claude Code it could read ${keychainLower(os)} through a credential helper`, "Tighten… on the automation"), row("warn", "Drafts only for its own actions", "permissions", "default approve: it may also draft github-comment, reply-by-hand and team-note, which its permissions never name", "Tighten… on the automation"), row("warn", "Knowledge: lumen-list", "knowledge", "stale: last fresh 3d ago (limit 48 h); last refresh timed out", "open Knowledge and press Refresh now"), row("skip", "Connector: gmail", "connector", "account connectors can only be checked from inside Claude")]],
@@ -31,7 +32,7 @@ function page({ allGood = false, problems = false, loading = false, checked = fa
       [html`<span class="mono">automations/release-notes/automation.yaml</span>`, html`mapping values are not allowed in this context at line 9 column 24 <span class="muted">(a value containing “: ” must be quoted, or written as a <code>></code> or <code>|</code> block)</span><div class="sub2 ok">Hangar can fix this: quote the value on line 9.</div>`, questionBlock(PQ(true), ["fix"], { compact: true })],
       [html`<span class="mono">automations/issue-triage/automation.yaml</span>`, html`mapping values are not allowed in this context at line 14 column 19`, questionBlock(PQ(false), ["fix"], { compact: true })]]),
       note: "Fix… shows the exact change before anything is written. Or fix the file yourself; Hangar reloads definitions on its own." }) : ""}
-    ${card({ icon: "server", title: "Hangar", right: checkPill("pass"), body: checks(APP) })}
+    ${card({ icon: "server", title: "Hangar", right: checkPill("pass"), body: checks(appRows(os)) })}
     ${Object.entries(reports).sort(([, [a]], [, [b]]) => ["fail", "warn", "skip", "pass"].indexOf(a) - ["fail", "warn", "skip", "pass"].indexOf(b)).map(([id, [st, rows]]) => card({ icon: "bot", title: id, right: html`${checkPill(st)}${lnk("open", "#")}`, body: checks(rows) }))}`);
   if (checked) toasts([["Checked"]]);
 }
