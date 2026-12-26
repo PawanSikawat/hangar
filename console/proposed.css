@@ -215,3 +215,9 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 /* #88 Away form: part of what waits could not be read. A muted line with a warn mark, never the colour of an error. */
 .away-unread { display: flex; gap: 8px; align-items: flex-start; padding: 6px 10px; border-left: 3px solid var(--warn); color: var(--muted); font-size: var(--fs-sm); }
 .away-unread svg.i { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--warn); fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+/* #88 reads: paths named in one run only: apart from the grantable list, muted, no button. */
+.rd-once { display: grid; gap: 4px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line-strong); color: var(--muted); overflow-wrap: anywhere; }
+.rd-once .mono { color: var(--text-2); }
+.rd-once-note { font-size: var(--fs-sm); padding-top: 0; }
+.rd-list > .rd-once:first-child { margin-top: 0; padding-top: 0; border-top: 0; }

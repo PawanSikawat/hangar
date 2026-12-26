@@ -92,7 +92,12 @@ const RD = {
 };
 const TOOLS = [["Claude Code", "pr-review, issue-triage", true, ""], ["Codex", "pr-digest", true, ""], ["Antigravity", "", false, "this version has not passed Verify safety on this machine yet"]];
 const CAVEAT = "Hangar sees the files and folders a run's calls named. It cannot see what a program reads by itself (git reading ~/.gitconfig, a script reading its config), a path built while it runs, or anything a run never tried. A clean list does not prove a switch is safe.";
-function readsCard({ mode = "open", none = false, noRuns = false, error = false, empty = false, more = false, onlyDenied = false, unreadable = false } = {}) {
+// named_once (#88): paths a run named in one run only. They come from what the run did, so text it read could have steered
+// them: shown apart and muted, never offered as a grant (no Add button), and never counted as "read recently".
+const ONCE = { "issue-triage": [["~/Downloads/call-notes.md", false]], "pr-digest": [["~/work/release-notes-draft.md", false], ["~/scratch/exports", true]] };
+const ONCE_NOTE = "Named in one run only: these names come from what the run did and may have been steered by text it read, so Hangar does not offer them as grants. A path read in two runs moves up to the list above.";
+const onceList = (list) => html`<div class="rd-once"><div class="muted">Named in one run only</div>${list.map(([path, folder]) => html`<div><span class="mono">${path}</span> <span class="muted">${folder ? "folder" : "file"} · named in one run only</span></div>`)}</div>`;
+function readsCard({ once = "", mode = "open", none = false, noRuns = false, error = false, empty = false, more = false, onlyDenied = false, unreadable = false } = {}) {
   if (error) {
     return card({ icon: "shield", title: "What a run may read", body: html`<div class="pad">${alert("What recent runs read could not be worked out.", "storage: database is locked", "bad", btn("Try again", { cls: "sm", icon: "refresh" }))}</div>` });
   }
@@ -105,7 +110,7 @@ function readsCard({ mode = "open", none = false, noRuns = false, error = false,
     const gone = r.gone ? ` · ${r.gone} runs could not be read` : "";
     return [html`<b>${id}</b><div class="sub2">${r.runs ? `${r.runs} recent runs looked at` : "no runs to look at"}${gone}</div>`,
       !r.runs ? html`<span class="muted">${r.gone ? "No run could be read" : "No runs yet"}: nothing is known about what it reads.</span>`
-        : out.length || (r.denied.length && !none) ? html`<div class="rd-list">${r.more ? "" : ""}${out.map(([path, n, folder]) => html`<div><span class="mono">${path}</span> <span class="muted">${folder ? "folder" : "file"} · ${n} of ${r.runs} runs</span></div>`)}${r.more ? html`<div class="muted">and ${r.more} more, offered once these are granted</div>` : ""}${r.denied.length && !none ? html`<div class="muted">Also tried ${r.denied.map((d) => html`<span class="mono">${d}</span> `)}: refused whatever is granted (secrets, Hangar's state).</div>` : ""}</div>` : html`<span class="muted">nothing outside its grants</span>`,
+        : out.length || (r.denied.length && !none) || (once && ONCE[id]) ? html`<div class="rd-list">${r.more ? "" : ""}${out.map(([path, n, folder]) => html`<div><span class="mono">${path}</span> <span class="muted">${folder ? "folder" : "file"} · ${n} of ${r.runs} runs</span></div>`)}${r.more ? html`<div class="muted">and ${r.more} more, offered once these are granted</div>` : ""}${r.denied.length && !none ? html`<div class="muted">Also tried ${r.denied.map((d) => html`<span class="mono">${d}</span> `)}: refused whatever is granted (secrets, Hangar's state).</div>` : ""}${once && ONCE[id] ? onceList(ONCE[id]) : ""}</div>` : html`<span class="muted">nothing outside its grants</span>`,
       out.length ? btn("Add these read grants…", { cls: "sm", icon: "plus" }) : ""];
   });
   return card({ icon: "shield", title: "What a run may read", right: html`${pill(granted ? "granted" : "open")}${btn(granted ? "Switch back to open…" : "Switch to granted…", { cls: "sm" })}`,
@@ -113,6 +118,7 @@ function readsCard({ mode = "open", none = false, noRuns = false, error = false,
       ? html`<b>Granted:</b> a run reads only its workspace, its grants, the knowledge it links, its automation folder and what its tool needs. The autopilot print covers what a run is given; the contents of writable grants, the programs and the AI tool's own process are left out on purpose.`
       : html`<b>Open:</b> a run reads anything Hangar does not deny, so a file no grant names can change what it does without changing the autopilot print. <b>Granted</b> closes that.`}</div>
       ${rows.length ? tbl(["Automation", granted ? "Read recently, now refused" : "Read recently, outside its grants", ""], rows) : ""}
+      ${once ? html`<div class="pad muted rd-once-note">${ONCE_NOTE}</div>` : ""}
       <div class="pad"><b>AI tools</b> ${tbl(["Tool", "Used by", "Can run on granted"], TOOLS.map(([n, u, ok, why]) => [n, u || html`<span class="muted">none</span>`, ok ? pill("verified") : html`<span class="warn">not yet</span> <span class="muted">${why}</span>`]))}</div>`,
     note: CAVEAT });
 }
@@ -143,6 +149,12 @@ function readsDialog(kind) {
       ${diff([["+", "reads: granted"]])}
       ${alert("Antigravity cannot run on granted yet:", html`<div>Antigravity: this version has not passed Verify safety on this machine yet</div><div>Its automations are blocked until it has passed (AI tools, Verify safety); nothing runs with less confinement.</div>`, "warn")}
       <span class="muted">No automation with runs loses a read Hangar can see. Reads Hangar cannot see (what a program opens itself) are not in this check.</span></div>`, dialogActions("Switch to granted", { icon: "shield" }), { icon: "shield", wide: true });
+  } else if (kind === "switch-named-once") {
+    dialog("Switch this home to reads: granted?", html`<div class="stack"><span>This changes <span class="mono">hangar.yaml</span>:</span>
+      ${diff([["+", "reads: granted"]])}
+      ${alert("1 automation would lose access to what it read recently:", html`<div><b>issue-triage</b>: ~/work/shared-templates</div>`, "warn")}
+      <div class="rd-once"><div class="muted">Also named in one run only, not counted above:</div><div><b>issue-triage</b>: <span class="mono">~/Downloads/call-notes.md</span></div><div><b>pr-digest</b>: <span class="mono">~/work/release-notes-draft.md</span>, <span class="mono">~/scratch/exports</span></div><div class="muted">${ONCE_NOTE}</div></div>
+      <span class="muted">Grant them first (Add these read grants), or accept that their next runs are refused these files. Reads Hangar cannot see (what a program opens itself) are not in this list.</span></div>`, dialogActions("Switch to granted", { icon: "shield" }), { icon: "shield", wide: true });
   } else if (kind === "switch-clean") {
     dialog("Switch this home to reads: granted?", html`<div class="stack"><span>This changes <span class="mono">hangar.yaml</span>:</span>
       ${diff([["+", "reads: granted"]])}
@@ -183,6 +195,9 @@ view("health", {
     "fix-changed": { label: "Fix…: the file changed since the preview", sel: true, covers: ["hash check"], render: () => { page({ problems: true }); fixDialog("changed"); } },
     fixed: { label: "Fixed: the file loads, audited", sel: true, render: () => { page({ allGood: true }); toasts([[html`Fixed · automations/release-notes/automation.yaml loads again`, "ok"]]); } },
     "reads": { label: "#69 What a run may read: open, with the offers", sel: true, covers: ["GET /health/reads", "per-automation reads outside grants", "per-tool standing"], render: () => readsPage({}) },
+    "reads-named-once": { label: "#88 What a run may read: grants to add, and apart from them paths named in one run only, with no Add", sel: true, tall: true, covers: ["AutomationReads.named_once", "no Add button on those rows", "may have been steered by text the run read"], render: () => readsPage({ once: "both" }) },
+    "reads-named-once-only": { label: "#88 Only named-once paths: nothing to grant, the note says why", sel: true, tall: true, covers: ["named_once with outside empty", "no button"], render: () => readsPage({ none: true, once: "only" }) },
+    "reads-switch-named-once": { label: "#88 Switch to granted: paths named in one run only are listed apart, not counted as lost", sel: true, covers: ["POST /settings/reads dry run", "named_once"], render: () => { readsPage({ once: "both" }); readsDialog("switch-named-once"); } },
     "reads-none": { label: "#69 Open, nothing read outside grants", render: () => readsPage({ none: true }) },
     "reads-norun": { label: "#69 An automation with no runs yet: nothing known", render: () => readsPage({ noRuns: true }) },
     "reads-more": { label: "#69 More than twelve paths: the rest wait", render: () => readsPage({ more: true }) },
