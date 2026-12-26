@@ -23,10 +23,16 @@ const proposal = (codex = "not installed") => card({
     ${found("ok", "Gmail", "connected in your Claude account · starters may search and read it, never send", pill("read only"))}`,
 });
 
-const startersCard = (ticked = [true, true, true], list = STARTERS) => card({
+// #88 R06-F008: the monthly cap holds only where the tool reports what a run spent (Claude Code); on Codex and
+// Antigravity the note names the limit that does hold, the 15-minute run.
+const capNote = (tool = "Claude Code") => tool === "Claude Code"
+  ? "Read-only, paused, capped at $5 a month, and each drafts only a note to yourself. The try is a shadow run: nothing it drafts is saved or sent."
+  : `Read-only, paused, stopped after 15 minutes a run (${tool} does not report what a run spends, so no monthly cap applies), and each drafts only a note to yourself. The try is a shadow run: nothing it drafts is saved or sent.`;
+
+const startersCard = (ticked = [true, true, true], list = STARTERS, tool = "Claude Code") => card({
   icon: "bot", title: "Starters", aside: "each tries itself on your real data before it is switched on",
   body: html`<div class="pad stack">${list.map((s, i) => html`<div class="setup-pick">${check(html`<b>${s.name}</b>`, ticked[i])}<span class="why">${s.text} <span class="muted">Needs ${s.needs}.</span></span></div>`)}</div>`,
-  note: "Read-only, paused, capped at $5 a month, and each drafts only a note to yourself. The try is a shadow run: nothing it drafts is saved or sent.",
+  note: capNote(tool),
 });
 
 const confirmBar = (label = "Use Claude Code and set up 3 starters") =>
@@ -70,7 +76,7 @@ function page({ mode = "find", loading = false } = {}) {
         ${found("ok", "Codex", "signed in · version 0.178.0", pill("will be the default", "ok"))}
         ${found("ok", "GitHub CLI", "signed in · fixed read-only commands only", pill("read only"))}
         ${found("", "Gmail", "starters that read Gmail need Claude Code, which could not be used", pill("not offered"), true)}` })}
-      ${startersCard([true, true], STARTERS.slice(0, 2))}${confirmBar("Use Codex and set up 2 starters")}`,
+      ${startersCard([true, true], STARTERS.slice(0, 2), "Codex")}${confirmBar("Use Codex and set up 2 starters")}`,
     "no-tool": html`${alert("No AI tool is signed in on this machine.", "Hangar can try itself without one, offline, on a demo home.", "warn")}
       ${card({ icon: "search", title: "Found on this machine", aside: "nothing has been changed", body: html`
         ${found("", "Claude Code", "not installed", "", true)}${found("", "Codex", "not installed", "", true)}${found("", "Antigravity", "not installed", "", true)}${found("ok", "GitHub CLI", "signed in", pill("read only"))}` })}
@@ -97,7 +103,7 @@ view("start", {
     trying: { tall: true, label: "Trying the starters in shadow, one at a time", covers: ["setup step try", "shadow_trial_of (#48)", "trial_gate"], render: () => page({ mode: "trying" }) },
     done: { tall: true, label: "First drafts shown, everything still paused", covers: ["shadow drafts", "POST /setup/starters/:id/on", "friction: first good try"], render: () => page({ mode: "done" }) },
     "done-failed": { tall: true, label: "One starter could not be tried: its reason, the others still shown", covers: ["Tried { ran, good }", "note per starter"], render: () => page({ mode: "done-failed" }) },
-    "tool-failed": { tall: true, label: "A tool failed its check: shown with the reason, the next one offered", covers: ["skipped tool with its reason", "next tool proposed", "connector starters need Claude Code"], render: () => page({ mode: "tool-failed" }) },
+    "tool-failed": { tall: true, label: "A tool failed its check: shown with the reason, the next one offered", covers: ["skipped tool with its reason", "next tool proposed", "connector starters need Claude Code", "cap note names the limit that holds on Codex (#88 R06-F008)"], render: () => page({ mode: "tool-failed" }) },
     "no-tool": { tall: true, label: "No AI tool at all: the offline demo", covers: ["offline_demo", "hangar test"], render: () => page({ mode: "no-tool" }) },
     "no-starters": { tall: true, label: "A tool but nothing to start from", covers: ["no gh and no connector", "no starter offered"], render: () => page({ mode: "no-starters" }) },
     "foreign-cpu": { tall: true, label: "A tool built for another CPU: not installed, with the reason (#52)", covers: ["ToolFinding.reason for a missing tool", "cannot run on this machine"], render: () => page({ mode: "foreign-cpu" }) },
