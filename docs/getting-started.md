@@ -18,7 +18,7 @@ To read the script first: `curl -fsSLO https://github.com/PawanSikawat/hangar/re
 
 Hangar looks for processes a run left running by reading `/proc` on Linux and by the `ps` and `lsof` programs on macOS, and stops a run's processes itself, so a minimal Linux image needs no `procps`, `lsof` or `kill` package. Where it cannot look (no readable `/proc` and no `ps` or `lsof`), Health shows a failing row that names the packages (`apt install procps lsof`).
 
-From source (Rust 1.88 or newer; CI builds with exactly 1.88): `cargo install --git https://github.com/PawanSikawat/hangar hangar`, or `cargo build --release` in a clone.
+From source (Rust 1.89 or newer; CI builds with exactly 1.89): `cargo install --git https://github.com/PawanSikawat/hangar hangar`, or `cargo build --release` in a clone.
 
 Runs need an AI tool signed in: [Claude Code](https://claude.com/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or Antigravity (`agy`). Each must pass `hangar verify <tool>` (or Verify safety on the AI tools page) once per installed version before it runs anything. The demo below needs none of them.
 

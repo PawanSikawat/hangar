@@ -163,6 +163,13 @@ impl Fake {
         self.st.lock().expect("lock").down = down;
     }
 
+    /// Whether the stand-in is set to keep a connection from listening: down, dropping a socket at its hello, or asking
+    /// to retry later.
+    fn refuses(&self) -> bool {
+        let st = self.st.lock().expect("lock");
+        st.down || st.drop_after_hello || st.retry_after.is_some()
+    }
+
     fn limits(&self) -> Vec<u64> {
         self.st.lock().expect("lock").limits.clone()
     }
@@ -461,6 +468,19 @@ async fn telegram_on(h: &H) {
         .expect("channel");
     h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("interactive");
     h.e.spawn_chat();
+    listening(h, ChannelKind::Telegram).await;
+}
+
+/// Wait until `kind`'s connection is listening (or the stand-in refuses it, when a test wants it dead), so what a test
+/// proposes next is offered on a connection that reads presses: a countdown checks that once, when it is offered.
+async fn listening(h: &H, kind: ChannelKind) {
+    for _ in 0..60_000 {
+        if h.fake.refuses() || h.e.chat_status(kind).is_some_and(|s| s.state == "listening") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{kind:?} never listened");
 }
 
 async fn slack_on(h: &H) {
@@ -471,6 +491,7 @@ async fn slack_on(h: &H) {
         .await
         .expect("interactive");
     h.e.spawn_chat();
+    listening(h, ChannelKind::Slack).await;
 }
 
 /// A run of `vote` that proposes one draft; the draft, waiting.

@@ -155,7 +155,7 @@ jobs:
 
   # The declared minimum Rust (`rust-version` in Cargo.toml) must build the workspace.
   msrv:
-    name: Minimum Rust (1.88)
+    name: Minimum Rust (1.89)
     needs: changes
     if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-latest
@@ -165,8 +165,8 @@ jobs:
       - name: Toolchain
         run: |
           want="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"
-          [ "$want" = 1.88 ] || { echo "::error::Cargo.toml says rust-version $want but this job builds 1.88: change both"; exit 1; }
-          rustup toolchain install 1.88 --profile minimal && rustup default 1.88
+          [ "$want" = 1.89 ] || { echo "::error::Cargo.toml says rust-version $want but this job builds 1.89: change both"; exit 1; }
+          rustup toolchain install 1.89 --profile minimal && rustup default 1.89
       - run: cargo check --workspace --all-targets --locked
 
   audit:
