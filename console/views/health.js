@@ -96,7 +96,7 @@ const CAVEAT = "Hangar sees the files and folders a run's calls named. It cannot
 // them: shown apart and muted, never offered as a grant (no Add button), and never counted as "read recently".
 const ONCE = { "issue-triage": [["~/Downloads/call-notes.md", false]], "pr-digest": [["~/work/release-notes-draft.md", false], ["~/scratch/exports", true]] };
 const ONCE_NOTE = "Named in one run only: these names come from what the run did and may have been steered by text it read, so Hangar does not offer them as grants. A path read in two runs moves up to the list above.";
-const onceList = (list) => html`<div class="rd-once"><div class="muted">Named in one run only</div>${list.map(([path, folder]) => html`<div><span class="mono">${path}</span> <span class="muted">${folder ? "folder" : "file"} · named in one run only</span></div>`)}</div>`;
+const onceList = (list) => html`<div class="rd-once"><div class="muted">Named in one run only</div>${list.map(([path, folder]) => html`<div><span class="mono">${path}</span> <span class="muted">${folder ? "folder" : "file"}</span></div>`)}</div>`;
 function readsCard({ once = "", mode = "open", none = false, noRuns = false, error = false, empty = false, more = false, onlyDenied = false, unreadable = false } = {}) {
   if (error) {
     return card({ icon: "shield", title: "What a run may read", body: html`<div class="pad">${alert("What recent runs read could not be worked out.", "storage: database is locked", "bad", btn("Try again", { cls: "sm", icon: "refresh" }))}</div>` });
