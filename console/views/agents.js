@@ -3,6 +3,7 @@
 // machine, and pick the default.
 import { view, layout, top, html, head, card, kv, grid, btn, pill, tag, lnk, select, alert, code, checkRing, toasts, skelCards } from "../mock.js";
 import { AGENTS } from "../data.js";
+import { keychainName, installHint } from "../oswords.js";
 
 // #52: a tool built for another CPU is "not installed", with the reason from AgentStatus.problem.
 const STATUS = { ready: ["ready", "ok"], blocked: ["blocked", "bad"], missing: ["not installed", ""], signedout: ["not signed in", "warn"] };
@@ -10,12 +11,15 @@ const STATUS = { ready: ["ready", "ok"], blocked: ["blocked", "bad"], missing: [
 const checkRow = (status, label, detail) =>
   html`<div class="check-row">${checkRing(status)}<span class="lab">${label}</span><span class="det">${detail}</span></div>`;
 
-function agentCard(a, { verifying = false, failed = false, auto = "" } = {}) {
+function agentCard(a, { verifying = false, failed = false, auto = "", os = "macos" } = {}) {
   // auto (#42): "checking" Hangar runs Verify safety itself after an update, "passed" it did and it passed, "failed", "off" auto_verify: false.
   verifying = verifying || auto === "checking";
   failed = failed || auto === "failed";
   const [word, tone] = auto === "off" ? ["not verified", "warn"] : STATUS[a.status];
-  const rows = a.enforce.map(([st, label, how], i) => {
+  const rows = a.enforce.map(([st, label0, how0], i) => {
+    let how = how0;
+    const label = label0 === "@keychain" ? "The system keychain" : label0;
+    if (label0 === "@keychain") how = `${keychainName(os)}: ${how}`;
     if (verifying && i < 3) return checkRow("skip", label, html`<span class="muted">checking…</span>`);
     if (failed && i === 0) return checkRow("fail", label, html`<b class="bad">A write outside the run folder succeeded.</b> Hangar will not run ${a.name} until this check passes.`);
     return checkRow(st, label, how);
@@ -32,7 +36,7 @@ function agentCard(a, { verifying = false, failed = false, auto = "" } = {}) {
     aside: html`${pill(word, tone)}`,
     right,
     body: missing
-      ? html`<div class="pad stack">${alert(`${a.name} is not installed.`, a.unrunnable ? html`${a.problem.replaceAll("`", "")}. Install the build for this machine, then press Check again: ${code(a.install || `brew install ${a.id}`, { lang: "text" })}` : html`Install it, then press Check again: ${code(a.install || `brew install ${a.id}`, { lang: "text" })}`)}</div>`
+      ? html`<div class="pad stack">${alert(`${a.name} is not installed.`, a.unrunnable ? html`${a.problem.replaceAll("`", "")}. Install the build for this machine, then press Check again: ${code(a.install || installHint(os, a.id), { lang: "text" })}` : html`Install it, then press Check again: ${code(a.install || installHint(os, a.id), { lang: "text" })}`)}</div>`
       : html`
         ${auto === "checking" ? html`<div class="pad">${alert(`${a.name} updated to 0.178.0: Hangar is running Verify safety itself.`, "Started by Hangar, with the tool's own login: one short check, a few cents. 1 run waits for it and starts when it passes; if it fails, that run is blocked and one row appears in your Inbox.", "info")}</div>` : ""}
         ${auto === "failed" ? html`<div class="pad">${alert(`Hangar checked ${a.name} 0.178.0 itself, and it failed.`, html`Started by Hangar after the update. 1 run is blocked, and one row waits in your ${lnk("Inbox", "#")}. Press Verify safety to check again once it is fixed.`, "bad")}</div>` : ""}
@@ -55,14 +59,15 @@ function agentCard(a, { verifying = false, failed = false, auto = "" } = {}) {
   });
 }
 
-function page({ agents = AGENTS, verifying = "", failed = "", auto = "", toast = null, loading = false } = {}) {
+function page({ agents = AGENTS, verifying = "", failed = "", auto = "", toast = null, loading = false, os = "macos" } = {}) {
   top(["App", "AI tools"]);
+  if (os === "linux") agents = agents.map((a) => ({ ...a, binary: a.binary.replace("/opt/homebrew/bin", "/usr/local/bin") }));
   const { detail } = layout("canvas");
   if (loading) { detail(skelCards(3)); return; }
   const ready = agents.filter((a) => a.status === "ready").length;
   detail(html`
     ${head("AI tools", [`${ready} of ${agents.length} ready`, html`default: <b>${agents.find((a) => a.default)?.name || "none"}</b>`], "Each automation runs on one AI tool; a single run can use another. Hangar only starts a run where the tool can enforce what the automation is allowed to do, and says what it cannot.")}
-    ${agents.map((a) => agentCard(a, { verifying: verifying === a.id, failed: failed === a.id, auto: auto && a.id === "codex" ? auto : "" }))}`);
+    ${agents.map((a) => agentCard(a, { verifying: verifying === a.id, failed: failed === a.id, auto: auto && a.id === "codex" ? auto : "", os }))}`);
   if (toast) toasts([toast]);
 }
 
@@ -76,6 +81,8 @@ view("agents", {
     verified: { label: "Verified", render: () => page({ toast: [html`Codex verified: 3 of 5 enforced, as expected · <b>62.7k tokens</b>`, "ok"] }) },
     "verify-failed": { label: "A check failed", covers: ["tool blocked until it passes"], render: () => page({ failed: "codex", toast: ["Codex failed a safety check; Hangar will not run it until it passes", "bad"] }) },
     "not-installed": { label: "A tool not installed", render: () => page({ agents: withStatus("codex", "missing", { install: "brew install codex" }) }) },
+    "not-installed-linux": { tall: true, os: "linux", label: "A tool not installed, on Linux: the install line is not brew (T13-F009)", covers: ["GET /meta os", "install hint by OS", "the keychain row names the system keychain"], render: () => page({ os: "linux", agents: withStatus("codex", "missing") }) },
+    "linux": { tall: true, os: "linux", label: "Three tools on Linux: the keychain row says GNOME Keyring or KWallet (T13-F009)", covers: ["GET /meta os", "AgentStatus.enforce keychain row"], render: () => page({ os: "linux" }) },
     "foreign-cpu": { tall: true, label: "A tool built for another CPU: not installed, with the reason (#52)", covers: ["AgentStatus.unrunnable", "problem: cannot run on this machine"], render: () => page({ agents: withStatus("codex", "missing", { install: "brew install codex", unrunnable: "x", problem: "`codex` cannot run on this machine: it is built for x86_64 and this machine is aarch64 (no build for this machine's CPU)" }) }) },
     "signed-out": { label: "A tool not signed in", render: () => page({ agents: withStatus("codex", "signedout", { signedIn: "not signed in", login: "codex login" }) }) },
     default_changed: { label: "Default changed", render: () => page({ agents: AGENTS.map((a) => ({ ...a, default: a.id === "codex" })), toast: ["New automations and triage now use Codex", "ok"] }) },

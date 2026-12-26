@@ -96,7 +96,7 @@ export const AGENTS = [
       ["warn", "Reading is wider than the grants", "Claude Code always allows its read-only commands (ls, find, cat), except in secret folders"],
       ["pass", "Secret folders cannot be read", "Read deny rules, applied by the OS sandbox"],
       ["pass", "Hangar's environment is not passed on", "started with only Claude Code's own variables"],
-      ["warn", "The macOS keychain", "the sandbox always allows it; credential commands are refused by name, but a granted interpreter can still reach it"],
+      ["warn", "@keychain", "the sandbox always allows it; credential commands are refused by name, but a granted interpreter can still reach it"],
     ],
   },
   {

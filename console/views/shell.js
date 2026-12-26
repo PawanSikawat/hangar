@@ -1,4 +1,5 @@
 // App-wide overlays and shell states, drawn over the Overview.
+import { findKey, saveKey } from "../oswords.js";
 import { view, VIEWS, html, palette, dialog, dialogActions, toasts, top, layout, alert, code } from "../mock.js";
 
 const under = (ctx) => VIEWS.overview.states.default.render(ctx);
@@ -24,6 +25,12 @@ view("shell", {
       label: "Go to… (⌘K), no query", covers: ["pages", "actions", "my open items"],
       render: (c) => { under(c); palette("", [["Pages", "home", "Overview", "Work"], ["Pages", "inbox", "Inbox", "Work"], ["Pages", "todo", "Action items", "Work"], ["Pages", "runs", "Runs", "Work"], ["Pages", "bot", "Automations", "Build"], ["Actions", "plus", "Capture an action item", "c"], ["Actions", "pause", "Pause every trigger", ""], ["Actions", "refresh", "Reload definitions from disk", ""], ["Action items", "todo", "Re-run the tests on Python 3.13 before approving", "required · me"]]); },
     },
+    "palette-linux": {
+      label: "Go to… on Linux: the shortcut reads Ctrl K, not ⌘K (T13-F009)", os: "linux", covers: ["GET /meta os", "shortcut hint by OS", "Ctrl K opens it"],
+      render: (c) => { under(c); palette("", [["Pages", "home", "Overview", "Work"], ["Pages", "inbox", "Inbox", "Work"], ["Pages", "todo", "Action items", "Work"], ["Pages", "runs", "Runs", "Work"], ["Pages", "bot", "Automations", "Build"]]); }
+    },
+    "help-linux": { label: "Keyboard help on Linux: Ctrl K go to (T13-F009)", os: "linux", render: (c) => { under(c); toasts([[`j/k move · ↵ open · c capture · ${findKey("linux")} go to · on items: d done, s status, 1–3 priority, x drop, t triage`, "info"]]); } },
+    "capture-linux": { label: "Quick capture on Linux: Ctrl ↵ saves (T13-F009)", os: "linux", render: (c) => { under(c); dialog("Capture an action item", html`<div class="capture"><textarea>Tell the author the release notes are merged, by Friday</textarea></div><div class="muted">The first line is the title; anything after is detail. Your AI tool suggests the owner, priority, tags and steps. <kbd>${saveKey("linux")}</kbd> to save.</div>`, dialogActions("Capture", { icon: "plus" }), { icon: "plus" }); } },
     "palette-search": {
       label: "Go to… with a query", covers: ["automations", "runs", "skills", "knowledge"],
       render: (c) => { under(c); palette("review", [["Automations", "bot", "Lumen pull-request review", "event · pr-review"], ["Runs", "runs", "[PR #412] Add retry backoff to the HTTP client", "running · 14m ago"], ["Runs", "runs", "[PR #405] Split the storage backends into a package", "succeeded · 4d ago"], ["Guidelines", "compass", "Review format", "local to pr-review"], ["Action items", "todo", "Wait for the storage split to be [MERGED]", "optional · someone"]]); },

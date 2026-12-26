@@ -6,6 +6,7 @@
 //
 // URL: index.html?view=<page>&state=<state>&theme=dark|light
 import { html, raw, v, ic, join, btn } from "./components.js";
+import { findKey } from "./oswords.js";
 
 export * from "./components.js";
 
@@ -77,7 +78,7 @@ function side(navKey, st) {
   const conn = st.locked ? html`<span class="dot muted"></span><span class="lbl">signed out</span>` : st.offline ? html`<span class="dot bad"></span><span class="lbl">reconnecting</span>` : html`<span class="dot"></span><span class="lbl">live</span>`;
   document.getElementById("side").innerHTML = v(html`
     <a class="ws" href="#">${LOGO}<div><b>Hangar</b><span>~/Hangar</span></div></a>
-    <button type="button" class="find">${ic("search")}<span>Go to…</span><kbd>⌘K</kbd></button>
+    <button type="button" class="find">${ic("search")}<span>Go to…</span><kbd>${findKey(st.os)}</kbd></button>
     ${groups}
     <div class="foot"><span id="conn">${conn}</span><button type="button" class="btn sm" title="Capture an action item (c)">${ic("plus")}<span class="lbl">Capture</span><kbd>c</kbd></button></div>`);
 }

@@ -1,4 +1,5 @@
 import { view, layout, top, html, head, card, kv, grid, btn, toggle, tbl, toasts, lnk, dialog, empty, alert, spark, code } from "../mock.js";
+import { findKey } from "../oswords.js";
 
 // #41: the friction log. Settings → Friction. Everything here is counts and times
 // measured on this machine; no text of drafts, prompts, items or searches is ever kept.
@@ -67,11 +68,12 @@ const BY_AUTOMATION = [
   ["Docs link check", "docs-links", "docs-report", "9 s", "41 s", "33", "88% · 6% · 6%"],
 ];
 
-const rows = METRICS.map(([area, what, p50, p90, n, wk]) => [
-  html`${what}<div class="sub2">${area}</div>`, html`<b>${p50}</b>`, p90, String(n), spark(wk, "var(--text-2)", 96, 24),
+const rowsFor = (os) => METRICS.map(([area, what, p50, p90, n, wk]) => [
+  html`${what.replace("⌘K", findKey(os))}<div class="sub2">${area}</div>`, html`<b>${p50}</b>`, p90, String(n), spark(wk, "var(--text-2)", 96, 24),
 ]);
 
-function numbers() {
+function numbers(os) {
+  const rows = rowsFor(os);
   return html`
     ${grid(4, [kv("Time to decide", "38 s", "p50 · p90 4m 10s"), kv("Clicks and keys per decision", "2", "p50 · p90 5"), kv("Waiting in the Inbox", "3", "oldest 5h 20m"), kv("Pages left without acting", "34%", "dead ends, last 8 weeks")])}
     ${card({ icon: "pulse", title: "Measures", aside: "p50 and p90, last 8 weeks; the line is each week's p50", body: tbl(["Measure", ["p50", "num"], ["p90", "num"], ["Samples", "num"], "Weekly trend"], rows),
@@ -92,15 +94,15 @@ function controls({ on = true, events = 12408, since = "21 Jun" } = {}) {
     body: html`<div class="pad stack">${toggle("Record friction on this machine (friction_log in hangar.yaml)", on)}</div>` });
 }
 
-function page({ mode = "default" } = {}) {
+function page({ mode = "default", os = "macos" } = {}) {
   top(["App", "Settings", "Friction"]);
   layout("canvas").detail(html`
     ${head("Friction log", ["this machine only", mode === "empty" ? "nothing recorded yet" : "12,408 events", "kept 180 days"], "How much effort Hangar asks of you: time, clicks, keys and waits behind every decision, interruption and setup step. Numbers to improve it by, never content.")}
     ${mode === "off" ? alert("Recording is off.", "Nothing new is recorded. What was recorded stays until you delete it or it is 180 days old.", "warn") : ""}
     ${controls({ on: mode !== "off", events: mode === "empty" ? 0 : 12408 })}
     ${mode === "empty"
-      ? card({ icon: "pulse", title: "Measures", body: empty("Nothing recorded yet.", "Use Hangar as usual: decide a draft, open a page, press ⌘K. The numbers appear here as they come in. Nothing is guessed.", { icon: "pulse" }) })
-      : numbers()}
+      ? card({ icon: "pulse", title: "Measures", body: empty("Nothing recorded yet.", `Use Hangar as usual: decide a draft, open a page, press ${findKey(os)}. The numbers appear here as they come in. Nothing is guessed.`, { icon: "pulse" }) })
+      : numbers(os)}
     ${recorded()}`);
 }
 
@@ -120,6 +122,8 @@ view("friction", {
   label: "Friction log", icon: "pulse", nav: "settings", shape: "canvas", summary: "Local-only measures of the owner's time, clicks and waits (#41).",
   states: {
     default: { tall: true, narrow: true, label: "Friction: the numbers", covers: ["GET /friction/summary", "p50/p90 per measure", "weekly trend", "five slowest decision kinds", "per automation and action"], render: () => page() },
+    "default-linux": { tall: true, os: "linux", narrow: true, label: "Friction: the numbers on Linux, the measure names Ctrl K (T13-F009)", covers: ["GET /meta os", "shortcut hint by OS"], render: () => page({ os: "linux" }) },
+    "empty-linux": { os: "linux", label: "Friction: nothing recorded yet, on Linux: press Ctrl K (T13-F009)", covers: ["empty state", "shortcut hint by OS"], render: () => page({ mode: "empty", os: "linux" }) },
     empty: { label: "Friction: nothing recorded yet", covers: ["empty state"], render: () => page({ mode: "empty" }) },
     off: { tall: true, label: "Friction: recording off", covers: ["friction_log: off", "kept data stays"], render: () => page({ mode: "off" }) },
     export: { tall: true, label: "Friction: export to a local file", covers: ["POST /friction/export", "CSV or JSON", "local file only"], render: () => { page(); exportDialog(); } },
