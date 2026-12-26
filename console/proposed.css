@@ -204,3 +204,10 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 
 /* #88 A long diff line wraps inside the card instead of being cut off or scrolling sideways. */
 .diff { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* T03-F006 #88 A secret is typed masked, with its own Show / Hide toggle inside the field. */
+.input.secret { padding-right: 4px; }
+.input.secret input { text-overflow: ellipsis; }
+.secret-toggle { flex: none; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: var(--fs-sm); padding: 2px 8px; border-radius: var(--r-sm); cursor: pointer; }
+.secret-toggle:hover { color: var(--text); background: var(--panel-2); }
+.secret-toggle[aria-pressed="true"] { color: var(--text-2); }

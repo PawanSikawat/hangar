@@ -164,9 +164,22 @@ function rhythmPage(mode = "pending", { history = false } = {}) {
     ${quietCard({ held: 0, now: false })}`);
 }
 
-function setup(kind = "slack") {
+// T03-F006: a secret is typed into a masked field (password-style, autocomplete off) with its own Show / Hide toggle.
+// `shown` draws the field revealed, as it looks after Show is pressed. An id (owner, channel) stays a plain input.
+function secret(value, { name = "", ph = "", shown = false } = {}) {
+  return html`<div class="input mono secret"><input type="${shown ? "text" : "password"}" name="${name}" placeholder="${ph}" value="${value}" autocomplete="off" spellcheck="false" aria-label="${name}"><button type="button" class="secret-toggle" aria-pressed="${shown ? "true" : "false"}">${shown ? "Hide" : "Show"}</button></div>`;
+}
+
+function setup(kind = "slack", { shown = false } = {}) {
+  if (kind === "telegram") {
+    const body = html`<div class="stack">${field("Bot token", secret("7301234567:AAExampleExampleExampleExample0123", { name: "token", ph: "123456:ABC…", shown }), { help: "From @BotFather. Kept in Hangar's private state and shown masked from now on." })}${field("Chat id", input("5123456789", { name: "chat", ph: "-100123456 or @channel" }))}
+      <div><b>Kinds to send</b></div><div class="grid two">${KINDS.map(([k, l]) => check(html`${l} <span class="muted mono">${k}</span>`, k !== "learning"))}</div>
+      ${alert("What Telegram will see.", "Only Hangar's own words: the automation's id, what happened, and a link to this app. A held alert tells the chat that an automation was flagged.", "info")}</div>`;
+    dialog("Send alerts to Telegram", body, dialogActions("Save and send a test", { icon: "check" }), { icon: "bell", wide: true });
+    return;
+  }
   if (kind === "teams") {
-    const body = html`<div class="stack">${field("Workflow URL", input("", { ph: "https://….logic.azure.com:443/workflows/…" }), { help: "In a Teams channel: Workflows → “Post to a channel when a webhook request is received”, then copy its URL. Kept in Hangar's private state and shown masked from now on." })}
+    const body = html`<div class="stack">${field("Workflow URL", secret("https://example.logic.azure.com:443/workflows/0a1b2c3d4e5f/triggers/manual/paths/invoke?sig=Zx81", { name: "url", ph: "https://….logic.azure.com:443/workflows/…", shown }), { help: "In a Teams channel: Workflows → “Post to a channel when a webhook request is received”, then copy its URL. Kept in Hangar's private state and shown masked from now on." })}
       <div><b>Kinds to send</b></div><div class="grid two">${KINDS.map(([k, l]) => check(html`${l} <span class="muted mono">${k}</span>`, k !== "learning"))}</div>
       ${alert("What Teams will see.", "A card with Hangar's own words: what happened, the automation's id, and a link to this app. A held alert tells the channel that an automation was flagged.", "info")}
       <div class="muted">Teams answers before it posts. If the test does not appear in the channel, check the workflow's run history in Teams.</div></div>`;
@@ -174,10 +187,10 @@ function setup(kind = "slack") {
     return;
   }
   const body = kind === "slack"
-    ? html`<div class="stack">${field("Incoming webhook URL", input("", { ph: "https://hooks.slack.com/services/…" }), { help: "Kept in Hangar's private state, never in a definition, and shown masked from now on." })}
+    ? html`<div class="stack">${field("Incoming webhook URL", secret("https://hooks.slack.com/services/T0EXAMPLE/B0EXAMPLE/abcdEXAMPLEtoken", { name: "url", ph: "https://hooks.slack.com/services/…", shown }), { help: "Kept in Hangar's private state, never in a definition, and shown masked from now on." })}
       <div><b>Kinds to send</b></div><div class="grid two">${KINDS.map(([k, l]) => check(html`${l} <span class="muted mono">${k}</span>`, ["held", "run_failed", "budget", "disk", "source", "delivery", "limits"].includes(k)))}</div>
       ${alert("What Slack will see.", "Only Hangar's own words: the automation's id, what happened, and a link to this app. A held alert tells the channel that an automation was flagged.", "info")}</div>`
-    : html`<div class="stack">${field("Address", input("", { ph: "https://ntfy.sh/your-topic" }))}<div class="muted">https on port 443, a host name (no IP address), no user or password in it. Hangar posts JSON: kind, severity, automation, text, link, time.</div>
+    : html`<div class="stack">${field("Address", secret("https://ntfy.example.org/alerts-4f9c2a", { name: "url", ph: "https://ntfy.sh/your-topic", shown }), { help: "The address can carry a secret (a topic name or a key), so it is shown masked." })}<div class="muted">https on port 443, a host name (no IP address), no user or password in it. Hangar posts JSON: kind, severity, automation, text, link, time.</div>
       ${alert("A webhook is a third party.", "Whoever runs that address sees every alert you route to it.", "warn")}</div>`;
   dialog(kind === "slack" ? "Send alerts to Slack" : "Send alerts to a webhook", body, dialogActions("Save and send a test", { icon: "check" }), { icon: "bell", wide: true });
 }
@@ -186,12 +199,12 @@ function setup(kind = "slack") {
 const PREVIEW = html`<div class="mono ev-diff"><div>Hangar: approval needed</div><div>issue-triage proposes: Reply on the dev list</div><div>Replies to: [DISCUSS] Deprecate the legacy plugin API from author@example.org</div><div>To: dev@lists.example.org</div><div>Subject: Re: [DISCUSS] Deprecate the legacy plugin API</div><div>&nbsp;</div><div>--- Draft text ---</div><div>┃ Thanks for writing this up. I'm in favour of deprecating the legacy plugin compatibility layer in 3.3 …</div><div>--- Draft text ends ---</div><div>&nbsp;</div><div>Why (the automation's own words): you asked to weigh in on deprecations in your areas.</div><div>&nbsp;</div><div>[ Approve ]  [ Reject ]  [ Open in Hangar ]</div></div>`;
 const NEVER = html`<div class="muted"><b>Never offered in chat:</b> drafts from a held automation or a case flagged for possible injection, drafts over their action's contract, actions marked <span class="mono">never_remote: true</span> in <span class="mono">actions.yaml</span>, and actions that use a connector's <span class="mono">destructive</span> tools. They wait in the Inbox. A draft that changes after it was shown is refused when you press.</div>`;
 
-function interactive(kind = "telegram", { bad = false, testing = false, badChannel = false } = {}) {
+function interactive(kind = "telegram", { bad = false, testing = false, badChannel = false, shown = "" } = {}) {
   const tg = kind === "telegram";
   const body = html`<div class="stack">
     ${field(tg ? "Your Telegram user id" : "Your Slack member id", input(bad ? "@pawan" : tg ? "5123456789" : "U02ABCD8Q", { name: "owner" }), { help: tg ? "The number from @userinfobot, not your @name. Only presses from this account count; anyone else is refused and recorded." : "In Slack: your profile → ⋮ → Copy member ID. Only presses from this account count; anyone else is refused and recorded." })}
     ${bad ? alert("That is not a Telegram user id.", "It is a number, like 5123456789. A @name can be taken over by someone else, so Hangar does not accept one.", "bad") : ""}
-    ${tg ? html`<div class="muted">Hangar asks Telegram for updates (long polling) with the bot you already set up: no public address, nothing listens on ${W.lower} but the app. Use a chat with only you in it.</div>` : html`${field("Bot token", input("", { ph: "xoxb-…" }), { help: "Posts the message and updates it (chat:write). Kept in Hangar's private state, shown masked." })}${field("App-level token", input("", { ph: "xapp-…" }), { help: "Opens Socket Mode (connections:write), an outbound WebSocket. Kept in Hangar's private state, shown masked." })}${field("Channel id", input(badChannel ? "C02ABCD8Q" : "D02ABCD8Q", { name: "channel" }), { help: "Where offers are posted. It must be a direct message with the Hangar app: an id starting with D." })}`}
+    ${tg ? html`<div class="muted">Hangar asks Telegram for updates (long polling) with the bot you already set up: no public address, nothing listens on ${W.lower} but the app. Use a chat with only you in it.</div>` : html`${field("Bot token", secret("xoxb-example-not-a-real-token", { name: "bot_token", ph: "xoxb-…", shown: shown === "bot" }), { help: "Posts the message and updates it (chat:write). Kept in Hangar's private state, shown masked." })}${field("App-level token", secret("xapp-example-not-a-real-token", { name: "app_token", ph: "xapp-…", shown: shown === "app" }), { help: "Opens Socket Mode (connections:write), an outbound WebSocket. Kept in Hangar's private state, shown masked." })}${field("Channel id", input(badChannel ? "C02ABCD8Q" : "D02ABCD8Q", { name: "channel" }), { help: "Where offers are posted. It must be a direct message with the Hangar app: an id starting with D." })}`}
     ${badChannel ? alert("That is not a direct message.", "Decisions from Slack work only in a direct message with the app (an id starting with D).", "bad") : ""}
     <div><b>What you will see in ${tg ? "Telegram" : "Slack"}</b></div>${PREVIEW}
     <div class="muted">Each button works once, for 24 hours, for exactly the text shown. Approve goes through the same gate as the Inbox: if the draft changed, was decided elsewhere or the button was used, Hangar refuses and says so. An approval waits out the same undo window; Undo is in the Inbox.</div>
@@ -262,6 +275,9 @@ view("alerts", {
     default: { label: "History and channels", covers: ["GET /alerts", "typed alerts", "per-channel status"], render: () => page() },
     "filter-held": { label: "Filtered by kind", covers: ["?kind=held"], render: () => page({ kind: "held" }) },
     "setup-slack": { label: "Set up Slack: the webhook, its kinds, what it will see", covers: ["POST /alerts/channels/slack", "secret masked", "learning off by default"], render: () => { page({ slack: false }); setup("slack"); } },
+    "setup-slack-reveal": { label: "Set up Slack: the webhook URL revealed with Show; the other fields unchanged", covers: ["Show / Hide per field", "type password by default", "autocomplete off"], render: () => { page({ slack: false }); setup("slack", { shown: true }); } },
+    "setup-telegram": { label: "Set up Telegram: the bot token pasted, masked, with a Show toggle", covers: ["POST /alerts/channels/telegram", "bot token masked", "chat id stays plain"], render: () => { page(); setup("telegram"); } },
+    "setup-telegram-reveal": { label: "Set up Telegram: the bot token revealed", covers: ["Show / Hide per field"], render: () => { page(); setup("telegram", { shown: true }); } },
     "setup-webhook": { label: "Set up a webhook: a third party", covers: ["public_url rules"], render: () => { page(); setup("webhook"); } },
     "setup-teams": { label: "Set up Teams: a workflow URL (#27)", covers: ["PUT /alerts/channels/teams", "workflow hosts only", "202 is not proof it posted"], render: () => { page(); setup("teams"); } },
     "teams-set-up": { label: "Teams set up and tested (#27)", covers: ["masked workflow URL", "the 202 note"], render: () => { page({ teams: true }); toasts([["Saved · Teams accepted the test; it should appear in the channel shortly", "ok"]]); } },
@@ -273,6 +289,7 @@ view("alerts", {
     "chat-on-slack": { label: "Approving from Slack is on, Telegram off (#43)", covers: ["Socket Mode", "owner member id"], render: () => page({ slackChat: "on" }) },
     "chat-setup-telegram": { label: "Approve from Telegram: the owner id, what you will see, what is never offered (#43)", covers: ["PUT /alerts/channels/telegram/interactive", "owner id", "preview", "never_remote and destructive"], render: () => { page({ chat: "off" }); interactive("telegram"); } },
     "slack-dm-only": { label: "Slack channel id: a direct message with the app only (an id starting with D); a C id is refused", covers: ["PUT /alerts/channels/slack/interactive 422", "D ids only", "help text says must, not best"], render: () => { page({ slackChat: "off" }); interactive("slack", { badChannel: true }); } },
+    "chat-setup-slack-reveal": { label: "Approve from Slack: the bot token revealed, the app-level token still masked", covers: ["Show / Hide per field, each on its own", "owner and channel id stay plain"], render: () => { page({ slackChat: "off" }); interactive("slack", { shown: "bot" }); } },
     "chat-setup-slack": { label: "Approve from Slack: bot token, app token, channel, owner (#43)", covers: ["Socket Mode", "tokens masked afterwards", "owner member id"], render: () => { page({ slackChat: "off" }); interactive("slack"); } },
     "chat-bad-owner": { label: "A @name is not an owner id: refused with why (#43)", covers: ["422 from PUT /alerts/channels/telegram/interactive", "numeric ids only"], render: () => { page({ chat: "off" }); toasts([["Not saved: a Telegram user id is a number, like 5123456789 (from @userinfobot), not a @name", "bad"]]); } },
     "chat-test": { label: "A test offer sent: nothing is decided (#43)", covers: ["POST /alerts/channels/:ch/interactive/test", "audited", "the press is checked against the owner id"], render: () => { page({ chat: "on" }); interactive("telegram", { testing: true }); } },
