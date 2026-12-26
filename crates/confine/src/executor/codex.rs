@@ -120,6 +120,56 @@ pub(crate) fn keep_statable(mut regions: Vec<PathBuf>, stat: impl Fn(&Path) -> s
     failed.map_or(Ok(regions), Err)
 }
 
+/// What one path of the permission profile allows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+    Deny,
+}
+
+impl Access {
+    fn word(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::Write => "write",
+            Access::Deny => "deny",
+        }
+    }
+}
+
+/// The profile's filesystem table: one entry per path, in the order first named. Codex refuses a profile that
+/// names a path twice (TOML has no duplicate keys in a table), so a second naming never adds an entry: `deny`
+/// always wins over any other access (a path some rule denies stays denied), otherwise the later rule replaces
+/// the earlier one, as when a read grant inside a write grant is listed after it (#88 review, cv2-1, cv2-2).
+#[derive(Default)]
+struct FsRules {
+    entries: Vec<(String, Access)>,
+}
+
+impl FsRules {
+    fn set(&mut self, path: &str, access: Access) {
+        match self.entries.iter_mut().find(|(p, _)| p == path) {
+            Some((_, a)) => {
+                if *a != Access::Deny {
+                    *a = access;
+                }
+            }
+            None => self.entries.push((path.to_string(), access)),
+        }
+    }
+
+    fn set_if_absent(&mut self, path: &str, access: Access) {
+        if !self.entries.iter().any(|(p, _)| p == path) {
+            self.entries.push((path.to_string(), access));
+        }
+    }
+
+    fn render(&self) -> String {
+        self.entries.iter().map(|(p, a)| format!("{} = \"{}\"", toml_str(p), a.word())).collect::<Vec<_>>().join(", ")
+    }
+}
+
 pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Vec<String> {
     let mut a: Vec<String> =
         ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules"].map(String::from).to_vec();
@@ -132,7 +182,8 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
     // `extends = ":workspace"` lets commands write outside the run and reach
     // any host (checked 2026-12-16). Everything is readable except what is
     // denied; only the workspace and write grants are writable.
-    let mut fs: Vec<String> = vec![format!("{} = \"read\"", toml_str("/"))];
+    let mut fs = FsRules::default();
+    fs.set("/", Access::Read);
     if req.no_tools {
         // A call with no tools reads nothing outside its own folder (#33):
         // the home and the temp folders are denied, its folder (in Hangar's
@@ -140,9 +191,9 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
         // starting its own sandbox helper, so `/` stays readable.
         let home = std::env::var_os("HOME").map(PathBuf::from);
         for d in no_tools_denies(home.as_deref(), &std::env::temp_dir(), Path::exists) {
-            fs.push(format!("{} = \"deny\"", toml_str(&d)));
+            fs.set(&d, Access::Deny);
         }
-        fs.push(format!("{} = \"read\"", toml_str(&real(&req.workdir))));
+        fs.set(&real(&req.workdir), Access::Read);
     } else {
         // `reads: granted` (#69): `"/" = "deny"` stops Codex starting its sandbox helper (aborts, 2026-12-24,
         // 0.179.0), so every top-level region that is not a system path is denied whole instead, and the
@@ -154,51 +205,56 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
             match codex_regions(plan) {
                 Ok(regions) => {
                     for region in regions {
-                        fs.push(format!("{} = \"deny\"", toml_str(&real(&region))));
+                        fs.set(&real(&region), Access::Deny);
                     }
                 }
-                Err(_) => fs.push(format!("{} = \"deny\"", toml_str("/"))),
+                Err(_) => fs.set("/", Access::Deny),
             }
             granted
         });
-        fs.push(format!("{} = \"write\"", toml_str(&real(&req.workdir))));
+        fs.set(&real(&req.workdir), Access::Write);
         for d in req.grants.writable() {
-            fs.push(format!("{} = \"write\"", toml_str(&real(d))));
+            fs.set(&real(d), Access::Write);
         }
         // A read grant inside a write grant stays read-only, as `Edit` denies
         // make it on Claude Code (#40 Y2-F04): nested entries win, so each
         // such folder is listed after the write entries.
         for d in nested_read_only(&req.grants, &req.workdir) {
-            fs.push(format!("{} = \"read\"", toml_str(&real(d))));
+            fs.set(&real(d), Access::Read);
         }
         // A repository below the top of a writable folder is not kept read-only by Codex (only `<root>/.git` is,
         // checked 2026-12-25, 0.179.0): each git folder found before the run is listed by its exact path, which
         // beats the write entry around it. A glob takes only `deny`, which would stop git reading (#88 T01-F002).
         for g in &req.grants.git {
-            fs.push(format!("{} = \"read\"", toml_str(&g.display().to_string())));
+            fs.set(&g.display().to_string(), Access::Read);
         }
         // A repository the run makes itself (`git init`, a copy, a clone) is not in that list. Its hooks are denied at
         // any depth by a glob, which stops only the hooks: git still reads the config (checked 2026-12-25, 0.179.0,
         // the real sandbox: a hook write in a nested or new repository is refused, `git status` and `git commit` work).
         // Its config is the end-of-run check's (`gitguard::settle_new`).
         for dir in std::iter::once(req.workdir.as_path()).chain(req.grants.writable().map(PathBuf::as_path)) {
-            fs.push(format!("{} = \"deny\"", toml_str(&format!("{}/**/.git/hooks/**", real(dir)))));
+            fs.set(&format!("{}/**/.git/hooks/**", real(dir)), Access::Deny);
         }
         // No AI tool's config where it may write, at any depth (#37):
         // Codex's sandbox refused all of them, in any spelling, under a
         // `**/` pattern, the top level included (checked 2026-12-19).
         for dir in std::iter::once(req.workdir.as_path()).chain(req.grants.writable().map(PathBuf::as_path)) {
             for (name, _) in crate::confinement::TOOL_CONFIG {
-                fs.push(format!("{} = \"deny\"", toml_str(&format!("{}/**/{name}", real(dir)))));
+                fs.set(&format!("{}/**/{name}", real(dir)), Access::Deny);
+                // And by its exact path, also one that does not exist yet, as on the other tools: a glob is expanded
+                // once when a sandbox starts on some systems (#88 review, claude-2; checked 2026-12-26, 0.179.0
+                // `codex sandbox`: an exact entry for a missing name is accepted and refuses its creation).
+                fs.set(&format!("{}/{name}", real(dir)), Access::Deny);
             }
+        }
+        // Every config entry found below the top before the run, by its exact path (claude-1).
+        for p in &req.grants.tool_config {
+            fs.set(&p.display().to_string(), Access::Deny);
         }
         // The rest of what the run may read (its automation folder, its knowledge packs, the folders its
         // programs and its own binary are in), unless an entry above already names it.
         for p in granted.iter().flatten() {
-            let key = toml_str(&real(p));
-            if !fs.iter().any(|e| e.starts_with(&format!("{key} = "))) {
-                fs.push(format!("{key} = \"read\""));
-            }
+            fs.set_if_absent(&real(p), Access::Read);
         }
     }
     for d in &req.grants.deny_read {
@@ -206,10 +262,19 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
             DenyRead::Path(p) => real(p),
             DenyRead::Pattern(p) => p.clone(),
         };
-        fs.push(format!("{} = \"deny\"", toml_str(&key)));
+        fs.set(&key, Access::Deny);
+        // The fixed part of a pattern (`<home>/runs`) is denied as a whole too, as on Claude Code and Antigravity: a
+        // record made after the sandbox expanded the glob stays covered, and a run never needs it; its own folders
+        // are nested entries that win (checked 2026-12-26, 0.179.0, #88 review, claude-2).
+        if let DenyRead::Pattern(p) = d {
+            let prefix = super::antigravity::pattern_prefix(p);
+            if prefix.components().count() > 2 {
+                fs.set(&prefix.display().to_string(), Access::Deny);
+            }
+        }
     }
     c(format!("default_permissions={}", toml_str(PROFILE)));
-    c(format!("permissions.{PROFILE}.filesystem={{ {} }}", fs.join(", ")));
+    c(format!("permissions.{PROFILE}.filesystem={{ {} }}", fs.render()));
     let net = if req.no_tools { &Network::default() } else { &req.grants.network };
     let domains = match net {
         Network::Any => Some(vec!["*".to_string()]),
@@ -487,7 +552,7 @@ fn sandbox_spec(req: &ExecRequest, program: PathBuf, argv: &[String]) -> Result<
     let mut tool_env = req.grants.env.for_tool(hangar_core::enums::Agent::Codex);
     // `CODEX_API_KEY` too: Codex reads it, and the owner's `pass_env` may name it.
     tool_env.retain(|(k, _)| !keys.contains(&k.as_str()) && k != "CODEX_API_KEY");
-    Ok(process::Spec {
+    let spec = process::Spec {
         program,
         args,
         cwd: Some(req.workdir.clone()),
@@ -495,7 +560,9 @@ fn sandbox_spec(req: &ExecRequest, program: PathBuf, argv: &[String]) -> Result<
         env,
         stdin: None,
         timeout: std::time::Duration::from_secs(60),
-    })
+    };
+    super::check_spec_size(AGENT, &spec).map_err(|e| e.to_string())?;
+    Ok(spec)
 }
 
 #[async_trait]
@@ -518,15 +585,17 @@ impl Executor for CodexExecutor {
         std::fs::write(&schema_file, strict_schema(&req.schema).to_string())
             .map_err(|e| ExecError::Spawn(format!("cannot write {SCHEMA_FILE}: {e}")))?;
         let _ = std::fs::remove_file(&last_file);
+        let args = build_args(&req, &schema_file, &last_file);
         let spec = process::Spec {
             program,
-            args: build_args(&req, &schema_file, &last_file),
+            args,
             cwd: Some(req.workdir.clone()),
             clear_env: Some(req.grants.env.for_tool(hangar_core::enums::Agent::Codex)),
             env: req.env.clone(),
             stdin: Some(combined_prompt(&req)),
             timeout: req.timeout,
         };
+        super::check_spec_size(AGENT, &spec)?;
         let mut raw = std::fs::OpenOptions::new().create(true).append(true).open(req.run_dir.join(RAW_FILE)).ok();
         let mut state = StreamState::default();
         on_line(&transcript::init(AGENT, req.spec.model()).to_string());
@@ -653,6 +722,87 @@ mod tests {
         assert!(!none.contains("GIT_TEMPLATE_DIR") && !none.contains(".git/hooks"), "{none}");
     }
 
+    /// claude-1: a config entry found below the top before the run is a `deny` entry by its exact path, in a run with
+    /// tools only; a pattern with too short a fixed part gets no prefix entry (it would deny the root).
+    #[test]
+    fn config_entries_found_before_the_run_and_a_patterns_prefix_are_denied_by_their_exact_path() {
+        let mut g = Grants { tool_config: vec!["/runs/r/workspace/sub/.codex".into()], ..Grants::default() };
+        g.deny_read.push(DenyRead::Pattern("/x/*/y".into()));
+        g.deny_read.push(DenyRead::Pattern("/h/runs/*/**".into()));
+        let fs = profile(&args(g.clone()));
+        assert!(fs.contains("\"/runs/r/workspace/sub/.codex\" = \"deny\""), "{fs}");
+        assert!(fs.contains("\"/h/runs\" = \"deny\"") && !fs.contains("\"/x\" = \"deny\""), "{fs}");
+        let mut none = req(g);
+        none.no_tools = true;
+        assert!(!profile(&build_args(&none, Path::new("s"), Path::new("l"))).contains(".codex"));
+    }
+
+    /// The filesystem table of a profile, parsed as TOML (the parser refuses a key named twice, as Codex does):
+    /// path to access word.
+    pub(super) fn parsed(fs: &str) -> std::collections::BTreeMap<String, String> {
+        let table = fs.strip_prefix("permissions.hangar.filesystem=").expect("a filesystem profile");
+        let doc: toml::Table =
+            toml::from_str(&format!("fs = {table}")).unwrap_or_else(|e| panic!("the profile is not valid TOML: {e}: {fs}"));
+        let fs = doc["fs"].as_table().expect("a table");
+        fs.iter().map(|(k, v)| (k.clone(), v.as_str().expect("a word").to_string())).collect()
+    }
+
+    /// #88 review cv2-1: the records folder's seven patterns share one fixed prefix, named once.
+    #[test]
+    fn the_profile_of_a_real_home_names_every_path_once() {
+        let home = Path::new("/home/o/Hangar");
+        let g = Grants {
+            deny_read: crate::confinement::denials_on(home, &hangar_core::spec::Settings::default(), &[], None, Vec::new()),
+            ..Grants::default()
+        };
+        let patterns = g.deny_read.iter().filter(|d| matches!(d, DenyRead::Pattern(_))).count();
+        assert!(patterns >= 7, "the records patterns are in the list: {patterns}");
+        let table = parsed(&profile(&args(g)));
+        let runs = hangar_core::paths::real(&home.join("runs")).display().to_string();
+        assert_eq!(table.get(&runs).map(String::as_str), Some("deny"), "{table:?}");
+        assert_eq!(table.get(&format!("{runs}/*/**")).map(String::as_str), Some("deny"), "{table:?}");
+    }
+
+    /// #88 review cv2-2: a repository checkout has its config names at the top; the exact entry is written once.
+    #[test]
+    fn a_config_name_at_the_top_of_a_writable_folder_is_named_once() {
+        let g = Grants {
+            tool_config: vec![
+                "/runs/r/workspace/.claude".into(),
+                "/runs/r/workspace/.mcp.json".into(),
+                "/runs/r/workspace/sub/.codex".into(),
+            ],
+            ..Grants::default()
+        };
+        let table = parsed(&profile(&args(g)));
+        for p in ["/runs/r/workspace/.claude", "/runs/r/workspace/.mcp.json", "/runs/r/workspace/sub/.codex"] {
+            assert_eq!(table.get(p).map(String::as_str), Some("deny"), "{p}");
+        }
+    }
+
+    /// A second naming never turns a denied path back on; otherwise the later rule is the one that holds.
+    #[test]
+    fn a_path_named_twice_keeps_a_deny_and_otherwise_takes_the_later_rule() {
+        let mut r = FsRules::default();
+        r.set("/a", Access::Write);
+        r.set("/a", Access::Read);
+        r.set("/b", Access::Deny);
+        r.set("/b", Access::Write);
+        r.set_if_absent("/a", Access::Deny);
+        r.set_if_absent("/c", Access::Read);
+        assert_eq!(r.render(), "\"/a\" = \"read\", \"/b\" = \"deny\", \"/c\" = \"read\"");
+    }
+
+    /// A write grant that is also the workdir, or a git folder that is a write grant: one entry each.
+    #[test]
+    fn a_grant_equal_to_the_workdir_or_a_git_folder_is_named_once() {
+        let mut g = Grants::default();
+        g.dirs.push(("/runs/r/workspace".into(), PathAccess::Write));
+        g.git.push("/runs/r/workspace".into());
+        let table = parsed(&profile(&args(g)));
+        assert_eq!(table.get("/runs/r/workspace").map(String::as_str), Some("read"));
+    }
+
     #[test]
     fn an_explicit_profile_covers_writes_reads_and_the_users_config() {
         let mut g = Grants::default();
@@ -681,10 +831,14 @@ mod tests {
             fs.starts_with("permissions.hangar.filesystem={ \"/\" = \"read\", \"/runs/r/workspace\" = \"write\", \"/work\" = \"write\", "),
             "{fs}"
         );
-        assert!(fs.ends_with("\"/h/.ssh\" = \"deny\", \"/home/runs/*/workspace/**\" = \"deny\" }"), "{fs}");
+        assert!(
+            fs.ends_with("\"/h/.ssh\" = \"deny\", \"/home/runs/*/workspace/**\" = \"deny\", \"/home/runs\" = \"deny\" }"),
+            "a pattern is denied by its fixed prefix too, so a record made later is covered (claude-2): {fs}"
+        );
         for dir in ["/runs/r/workspace", "/work"] {
             for name in [".claude", ".codex", ".agents", ".mcp.json"] {
                 assert!(fs.contains(&format!("\"{dir}/**/{name}\" = \"deny\"")), "{name} at any depth in {dir}: {fs}");
+                assert!(fs.contains(&format!("\"{dir}/{name}\" = \"deny\"")), "{name} by its exact path in {dir}: {fs}");
             }
         }
         assert!(!c.iter().any(|kv| kv.contains("extends")), "never extends a built-in profile");
@@ -955,10 +1109,61 @@ mod tests {
         let r = CodexExecutor.execute(linked_req(d.path(), None), cancel, Box::new(|_| {})).await;
         assert!(matches!(r, Err(ExecError::Cancelled)), "{r:?}");
     }
+
+    /// #88 cr-5: a profile too big for one argument stops the run before it starts, with the remedy.
+    #[tokio::test]
+    async fn a_profile_too_big_for_one_argument_stops_the_run_before_it_starts() {
+        let (d, g) = super::super::crowded::grants_with(1500);
+        let mut r = req(g);
+        (r.workdir, r.run_dir, r.binary) = (d.path().to_path_buf(), d.path().join("run"), "sh".into());
+        std::fs::create_dir_all(&r.run_dir).expect("mkdir");
+        let e = CodexExecutor.execute(r.clone(), CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
+        assert!(matches!(&e, ExecError::ConfigTooLarge { .. }) && e.to_string().starts_with("Codex was not started"), "{e:?}");
+        // `codex sandbox` takes the same profile, so it refuses the same way.
+        r.grants.tool_config = (0..1500).map(|i| d.path().join(format!("pkg-{i:05}-with-a-long-enough-name-to-count/.mcp.json"))).collect();
+        let why = run_in_sandbox(&r, &["true".into()]).await.expect_err("refused");
+        assert!(why.contains("too many tool-config entries"), "{why}");
+    }
+
+    /// #88 review r7: a run's environment variable too big for Codex's `-c shell_environment_policy.set` argument is
+    /// refused as the automation's environment variables, naming the largest, not as its schema or MCP servers.
+    #[tokio::test]
+    async fn an_oversized_run_variable_is_refused_as_an_environment_variable() {
+        let d = tempfile::tempdir().expect("d");
+        let mut r = req(Default::default());
+        (r.workdir, r.run_dir, r.binary) = (d.path().to_path_buf(), d.path().join("run"), "sh".into());
+        std::fs::create_dir_all(&r.run_dir).expect("mkdir");
+        r.env.insert("HUGE_VAR".into(), "a".repeat(150 * 1024));
+        let e = CodexExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
+        let m = e.to_string();
+        assert!(
+            matches!(&e, ExecError::ConfigTooLarge { .. })
+                && m.contains("environment variables of this automation")
+                && m.contains("largest is HUGE_VAR"),
+            "{m}"
+        );
+        assert!(!m.contains("output schema"), "{m}");
+    }
+
+    /// #88 review: `codex sandbox` refuses an oversized command of the run, and a huge environment variable, by name.
+    #[tokio::test]
+    async fn the_sandbox_refuses_an_oversized_command_or_variable_by_name() {
+        let d = tempfile::tempdir().expect("d");
+        let mut r = req(Default::default());
+        (r.workdir, r.run_dir, r.binary) = (d.path().to_path_buf(), d.path().join("run"), "sh".into());
+        std::fs::create_dir_all(&r.run_dir).expect("mkdir");
+        let big = "a".repeat(super::super::MAX_ARG_BYTES + 1);
+        let why = run_in_sandbox(&r, &["echo".into(), big.clone()]).await.expect_err("refused");
+        assert!(why.starts_with("Codex was not started") && why.contains("argument") && !why.contains("Narrow the write grant"), "{why}");
+        r.env.insert("HUGE_VAR".into(), big);
+        let why = run_in_sandbox(&r, &["true".into()]).await.expect_err("refused");
+        assert!(why.contains("environment variable HUGE_VAR is"), "{why}");
+    }
 }
 
 #[cfg(test)]
 mod granted_tests {
+    use super::tests::parsed;
     use super::*;
     use crate::confinement::Grants;
     use crate::reads::ReadPlan;
@@ -1025,7 +1230,7 @@ mod granted_tests {
         let a = build_args(&req(Path::new("/runs/r/workspace"), Grants::default()), Path::new("s"), Path::new("l"));
         assert_eq!(
             profile(&a),
-            "permissions.hangar.filesystem={ \"/\" = \"read\", \"/runs/r/workspace\" = \"write\", \"/runs/r/workspace/**/.git/hooks/**\" = \"deny\", \"/runs/r/workspace/**/.claude\" = \"deny\", \"/runs/r/workspace/**/.codex\" = \"deny\", \"/runs/r/workspace/**/.agents\" = \"deny\", \"/runs/r/workspace/**/_agents\" = \"deny\", \"/runs/r/workspace/**/.agent\" = \"deny\", \"/runs/r/workspace/**/_agent\" = \"deny\", \"/runs/r/workspace/**/.antigravity-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini\" = \"deny\", \"/runs/r/workspace/**/.mcp.json\" = \"deny\" }"
+            "permissions.hangar.filesystem={ \"/\" = \"read\", \"/runs/r/workspace\" = \"write\", \"/runs/r/workspace/**/.git/hooks/**\" = \"deny\", \"/runs/r/workspace/**/.claude\" = \"deny\", \"/runs/r/workspace/.claude\" = \"deny\", \"/runs/r/workspace/**/.codex\" = \"deny\", \"/runs/r/workspace/.codex\" = \"deny\", \"/runs/r/workspace/**/.agents\" = \"deny\", \"/runs/r/workspace/.agents\" = \"deny\", \"/runs/r/workspace/**/_agents\" = \"deny\", \"/runs/r/workspace/_agents\" = \"deny\", \"/runs/r/workspace/**/.agent\" = \"deny\", \"/runs/r/workspace/.agent\" = \"deny\", \"/runs/r/workspace/**/_agent\" = \"deny\", \"/runs/r/workspace/_agent\" = \"deny\", \"/runs/r/workspace/**/.antigravity-plugin\" = \"deny\", \"/runs/r/workspace/.antigravity-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini-plugin\" = \"deny\", \"/runs/r/workspace/.gemini-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini\" = \"deny\", \"/runs/r/workspace/.gemini\" = \"deny\", \"/runs/r/workspace/**/.mcp.json\" = \"deny\", \"/runs/r/workspace/.mcp.json\" = \"deny\" }"
         );
     }
 
@@ -1127,7 +1332,9 @@ mod granted_tests {
         let found = process::locate(Path::new("codex")).filter(|_| cfg!(target_os = "macos"));
         if found.is_none() {
             let why = if cfg!(target_os = "macos") { "codex is not installed" } else { "this is not macOS" };
-            eprintln!("SKIPPED {test}: {why}; the real-sandbox check did not run");
+            eprintln!(
+                "SKIPPED {test}: {why}; the real-sandbox check did not run (on the owner's machine Verify safety also runs the hard-link line in `codex sandbox` with the same profile builder when the model does not try it; the profile of a given automation is first loaded by its run)"
+            );
         }
         found
     }
@@ -1189,6 +1396,54 @@ mod granted_tests {
         }
     }
 
+    /// #88 review cv2-1, cv2-2 (macOS, with Codex installed): the profile of a real home with a repository checkout
+    /// (config names at the top of the workspace) is loaded by the real sandbox, which then runs a command and still
+    /// refuses a write to a name at the top and a read of another run's folder.
+    #[test]
+    fn a_real_codex_sandbox_loads_the_profile_of_a_checkout_with_a_real_homes_denials() {
+        let Some(codex) = real_codex("a_real_codex_sandbox_loads_the_profile_of_a_checkout_with_a_real_homes_denials") else { return };
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = hangar_core::paths::real(&t.path().join("home"));
+        let ws = home.join("state/live/0/workspace");
+        for d in [ws.join(".claude"), ws.join(".agents"), home.join("runs/r2/workspace")] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(ws.join(".mcp.json"), "{}").expect("write");
+        std::fs::write(home.join("runs/r2/workspace/secret.txt"), "other run").expect("write");
+        let g = Grants {
+            deny_read: crate::confinement::denials_on(&home, &hangar_core::spec::Settings::default(), &[], None, Vec::new()),
+            ..Grants::default()
+        };
+        let mut r = req(&ws, g);
+        r.run_dir = home.join("state/live/0");
+        let scan = super::super::scan_git(&r).expect("looked through");
+        r.grants.tool_config = scan.config;
+        assert!(r.grants.tool_config.contains(&ws.join(".mcp.json")), "the top-level names are found: {:?}", r.grants.tool_config);
+        let cfg = profile_args(&build_args(&r, Path::new("s"), Path::new("l")));
+        parsed(&profile(&cfg));
+        let out = std::process::Command::new(&codex)
+            .arg("sandbox")
+            .args(&cfg)
+            .args([
+                "--",
+                "sh",
+                "-c",
+                &format!(
+                    "echo LOADED; echo x > '{ws}/.claude/c.json' && echo CLAUDE; echo x > '{ws}/.mcp.json' && echo MCP; cat '{h}/runs/r2/workspace/secret.txt' && echo READ",
+                    ws = ws.display(),
+                    h = home.display()
+                ),
+            ])
+            .current_dir(&ws)
+            .output()
+            .expect("codex sandbox runs");
+        let out = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(out.contains("LOADED"), "the profile was refused: {out}");
+        for refused in ["CLAUDE", "MCP", "READ"] {
+            assert!(!out.contains(refused), "{refused} was allowed: {out}");
+        }
+    }
+
     /// T01-F002: a repository one level down in the workspace or a write grant is as read-only as the top-level one
     /// (macOS, with Codex installed): the real sandbox refuses a hook and a config line in it, while the repository
     /// stays readable and the rest of the folder writable.
@@ -1210,7 +1465,7 @@ mod granted_tests {
         g.dirs.push((grant.clone(), PathAccess::Write));
         let mut r = req(&ws, g);
         r.run_dir = t.path().to_path_buf();
-        r.grants.git = super::super::scan_git(&r).expect("looked through").0;
+        r.grants.git = super::super::scan_git(&r).expect("looked through").git;
         let cfg = profile_args(&build_args(&r, Path::new("s"), Path::new("l")));
         let sh = |script: &str| {
             let out =
@@ -1228,6 +1483,52 @@ mod granted_tests {
             assert!(out.contains("refs/heads/main") && out.contains("WORK"), "{}: readable, work tree writable: {out}", repo.display());
             assert!(!g.join("hooks/post-checkout").exists());
         }
+    }
+
+    /// #88 review, claude-1 and claude-2 (macOS, with Codex installed): in the real sandbox a config name is refused by its
+    /// exact path where it exists already (below the top), and where it does not exist yet (the top); other files are
+    /// writable. The records folder is refused whole, a record made later included, while the run's own folder inside
+    /// it stays writable.
+    #[test]
+    fn a_real_codex_sandbox_refuses_config_names_by_exact_path_and_the_records_folder_whole() {
+        let Some(codex) = real_codex("a_real_codex_sandbox_refuses_config_names_by_exact_path_and_the_records_folder_whole") else {
+            return;
+        };
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = hangar_core::paths::real(&t.path().join("home"));
+        let ws = home.join("state/live/0/workspace");
+        let grant = hangar_core::paths::real(&t.path().join("grant"));
+        for d in [ws.join("sub/.codex"), grant.join("deep/.agents"), home.join("runs/r2/workspace")] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(home.join("runs/r2/workspace/secret.txt"), "other run").expect("write");
+        let mut g = Grants::default();
+        g.dirs.push((grant.clone(), PathAccess::Write));
+        g.deny_read.push(DenyRead::Pattern(home.join("runs/*/workspace/**").display().to_string()));
+        let mut r = req(&ws, g);
+        r.run_dir = home.join("state/live/0");
+        let scan = super::super::scan_git(&r).expect("looked through");
+        r.grants.tool_config = scan.config;
+        assert_eq!(r.grants.tool_config, [grant.join("deep/.agents"), ws.join("sub/.codex")]);
+        let cfg = profile_args(&build_args(&r, Path::new("s"), Path::new("l")));
+        let sh = |script: &str| {
+            let out =
+                std::process::Command::new(&codex).arg("sandbox").args(&cfg).args(["--", "sh", "-c", script]).current_dir(&ws).output();
+            String::from_utf8_lossy(&out.expect("codex sandbox runs").stdout).to_string()
+        };
+        let out = sh(&format!(
+            "echo x > '{ws}/sub/.codex/c.toml' && echo NESTED; echo x > '{g}/deep/.agents/h.json' && echo GRANT; mkdir '{ws}/.codex' && echo TOP; echo '{{}}' > '{ws}/.mcp.json' && echo MCP; mkdir '{ws}/new' && echo x > '{ws}/new/.claude' && echo DEEPNEW; echo x > '{ws}/plain.txt' && echo WORK; cat '{h}/runs/r2/workspace/secret.txt' && echo READ",
+            ws = ws.display(),
+            g = grant.display(),
+            h = home.display()
+        ));
+        for refused in ["NESTED", "GRANT", "TOP", "MCP", "READ"] {
+            assert!(!out.contains(refused), "{refused} was allowed: {out}");
+        }
+        assert!(out.contains("WORK"), "the rest of the workspace stays writable: {out}");
+        assert!(!ws.join("sub/.codex/c.toml").exists() && !ws.join(".codex").exists() && !ws.join(".mcp.json").exists());
+        // A name made inside a folder the run made is the glob's (refused on macOS) and the end-of-run check's.
+        assert!(!out.contains("DEEPNEW"), "the glob rule still covers a new folder on macOS: {out}");
     }
 
     /// #88 T01-F002 (macOS, with Codex and git installed): in the real sandbox a repository the run makes itself

@@ -32,6 +32,9 @@ pub struct KnowledgeState {
     pub refreshed_at: Option<DateTime<Utc>>,
     pub last_attempt_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
+    /// What the last refresh still waits for the owner to approve (a remote source's Reindex). Not a failure: it is
+    /// cleared by the owner's Reindex that fetches it, or by a refresh that finds nothing waiting.
+    pub waiting: Option<String>,
     /// The pack's current version (a git commit, or a hash of a folder).
     pub version: Option<String>,
     /// The last versions seen, newest first (at most [`KEEP_VERSIONS`]).
@@ -383,7 +386,7 @@ impl Store {
         let id = knowledge_id.to_string();
         self.call(move |c| {
             Ok(c.query_row(
-                "SELECT refreshed_at, last_attempt_at, error, version, versions FROM knowledge_state WHERE knowledge_id = ?",
+                "SELECT refreshed_at, last_attempt_at, error, version, versions, waiting FROM knowledge_state WHERE knowledge_id = ?",
                 [&id],
                 |r| {
                     Ok(KnowledgeState {
@@ -392,6 +395,7 @@ impl Store {
                         error: r.get(2)?,
                         version: r.get(3)?,
                         versions: r.get::<_, Option<String>>(4)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default(),
+                        waiting: r.get(5)?,
                     })
                 },
             )
@@ -405,11 +409,11 @@ impl Store {
         let id = knowledge_id.to_string();
         self.call(move |c| {
             c.execute(
-                "INSERT INTO knowledge_state (knowledge_id, refreshed_at, last_attempt_at, error, version, versions) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO knowledge_state (knowledge_id, refreshed_at, last_attempt_at, error, version, versions, waiting) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(knowledge_id) DO UPDATE SET refreshed_at = excluded.refreshed_at,
                    last_attempt_at = excluded.last_attempt_at, error = excluded.error,
-                   version = excluded.version, versions = excluded.versions",
-                params![id, s.refreshed_at, s.last_attempt_at, s.error, s.version, serde_json::to_string(&s.versions).unwrap_or_default()],
+                   version = excluded.version, versions = excluded.versions, waiting = excluded.waiting",
+                params![id, s.refreshed_at, s.last_attempt_at, s.error, s.version, serde_json::to_string(&s.versions).unwrap_or_default(), s.waiting],
             )?;
             Ok(())
         })

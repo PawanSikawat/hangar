@@ -126,6 +126,51 @@ async fn a_signal_stops_a_foreground_run_and_its_tool() {
     }
 }
 
+/// A closed terminal (SIGHUP) stops a foreground run and its tool, like SIGTERM does (#88 review, life3-1). Started
+/// through `nohup` SIGHUP stays ignored: the run goes on, which is how its owner asked it to outlive the terminal.
+#[tokio::test]
+async fn a_hangup_stops_a_foreground_run_unless_it_was_started_ignoring_it() {
+    let (_t, home) = home_with_script(HANG);
+    let run = hanging_run(&home);
+    let tool = tool_pid(&home);
+    signal("-HUP", run.id());
+    let out = run.wait_with_output().expect("exits");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let ignored = stdout.is_empty() && out.status.success();
+    assert!(ignored || stdout.contains("Status: cancelled"), "{stdout}");
+    assert!(!alive(&tool), "the tool is stopped");
+
+    let (_t, home) = home_with_script(HANG);
+    let mut run = Command::new("nohup")
+        .arg(BIN)
+        .arg("--home")
+        .arg(&home)
+        .args(["run", "example-script"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("nohup run");
+    let tool = tool_pid(&home);
+    // The process has registered its stop signals by the time its tool runs (they come first). On Linux the kernel says
+    // what it did with SIGHUP: ignored and not caught, so the hangup below is a no-op and nothing is waited for.
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", run.id())).expect("status");
+        let mask = |name: &str| {
+            let hex = status.lines().find_map(|l| l.strip_prefix(name)).expect("line").trim().to_string();
+            u64::from_str_radix(&hex, 16).expect("hex")
+        };
+        assert_eq!(mask("SigIgn:") & 1, 1, "SIGHUP is ignored under nohup");
+        assert_eq!(mask("SigCgt:") & 1, 0, "and no handler takes it");
+    }
+    signal("-HUP", run.id());
+    assert!(alive(&tool), "the hangup left the run's tool alone");
+    signal("-TERM", run.id());
+    run.wait().expect("stops on SIGTERM");
+    assert!(!alive(&tool));
+}
+
 /// `serve` does not start while a foreground run works: recovery would record that run as failed
 /// and move its working folder out from under the tool (#40 Y4-F02).
 #[tokio::test]
@@ -158,4 +203,19 @@ async fn serve_refuses_to_start_under_a_foreground_run_and_leaves_it_alone() {
     signal("-TERM", again.id());
     let _ = again.wait();
     assert!(up, "once the run is over, serve starts");
+}
+
+/// A relative home (`--home home`, `HANGAR_HOME=home`) must not drop the script's result.json:
+/// the child runs in another folder, so every path it gets is absolute.
+#[test]
+fn a_relative_home_keeps_the_scripts_result() {
+    let (t, _home) = home_with_script(
+        "#!/bin/sh\ncat > \"$HANGAR_RUN_DIR/result.json\" <<'JSON'\n{\"summary\":\"rel\",\"outcome\":\"ok\",\"findings\":[],\"action_items\":[{\"title\":\"keep me\",\"priority\":\"optional\",\"owner\":\"me\"}],\"drafts\":[]}\nJSON\n",
+    );
+    let by_flag = Command::new(BIN).current_dir(t.path()).args(["--home", "home", "run", "example-script"]).output().expect("run");
+    let stdout = String::from_utf8_lossy(&by_flag.stdout);
+    assert!(by_flag.status.success() && stdout.contains("keep me"), "{stdout}{}", String::from_utf8_lossy(&by_flag.stderr));
+    let by_env = Command::new(BIN).current_dir(t.path()).env("HANGAR_HOME", "home").args(["run", "example-script"]).output().expect("run");
+    let stdout = String::from_utf8_lossy(&by_env.stdout);
+    assert!(by_env.status.success() && stdout.contains("keep me"), "{stdout}{}", String::from_utf8_lossy(&by_env.stderr));
 }

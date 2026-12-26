@@ -66,7 +66,7 @@ pub use remote::{Offer, TokenUse};
 pub use runs::RunFilter;
 pub use send_after::Countdown;
 pub use snooze::{KEEP_RETURNED_DAYS, Reoffer, SnoozeRow};
-pub use spend::{Cap, SpendRow, Totals};
+pub use spend::{Cap, MIN_SHARE_USD, Reservation, SpendRow, Totals};
 pub use state::{KEEP_VERSIONS, KnowledgeState, KnowledgeVersion, TriggerState};
 pub use tune::RunYield;
 

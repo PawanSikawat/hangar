@@ -113,6 +113,8 @@ mod quiet_tests;
 mod recap_tests;
 #[cfg(test)]
 mod rhythm_tests;
+#[cfg(test)]
+mod sweep_tests;
 
 pub use clock::{Clock, Elapsed, Mono};
 pub use context::RunContext;

@@ -37,17 +37,37 @@ pub struct Cap {
 /// Spend in one period, by scope.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Totals {
-    /// Known cost plus reservations of calls whose cost is not known.
+    /// What was spent: known cost, plus the reservation of every settled call that reported none. Never what calls
+    /// still going hold (`held`).
     pub usd: f64,
     pub tokens: u64,
     pub calls: usize,
     /// Calls that reported no cost (tools without dollars, or killed).
     pub unknown: usize,
     pub skipped: usize,
+    /// What calls still going have reserved: not spent, but kept back from other calls until they settle.
+    pub held: f64,
 }
 
-const SUM: &str = "coalesce(sum(CASE WHEN status = 'skipped' THEN 0 ELSE coalesce(cost_usd, reserved) END), 0), coalesce(sum(tokens), 0), \
-    count(CASE WHEN status != 'skipped' THEN 1 END), count(CASE WHEN status != 'skipped' AND cost_usd IS NULL THEN 1 END), count(CASE WHEN status = 'skipped' THEN 1 END)";
+/// What a reservation came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reservation {
+    /// Reserved this much (the bound the call is handed).
+    Held(f64),
+    /// A cap's month is spent: `(cap, spent)`. Nothing was written.
+    Spent(Cap, f64),
+    /// The month is not spent, but calls still going hold what this one needs: wait for one to settle.
+    Full { cap: Cap, spent: f64, held: f64 },
+}
+
+/// The least a call without a cap of its own is handed (USD). Claude checks its budget between turns, so a smaller
+/// share stops the run on its first turn (a real run with $0.05 stopped at $0.11). A month with less left than this
+/// counts as spent; a share that is free only in part waits for more room.
+pub const MIN_SHARE_USD: f64 = 0.25;
+
+const SUM: &str = "coalesce(sum(CASE WHEN status IN ('skipped', 'pending') THEN 0 ELSE coalesce(cost_usd, reserved) END), 0), coalesce(sum(tokens), 0), \
+    count(CASE WHEN status != 'skipped' THEN 1 END), count(CASE WHEN status != 'skipped' AND cost_usd IS NULL THEN 1 END), count(CASE WHEN status = 'skipped' THEN 1 END), \
+    coalesce(sum(CASE WHEN status = 'pending' THEN reserved ELSE 0 END), 0)";
 
 fn totals(c: &rusqlite::Connection, period: &str, automation: Option<&str>) -> rusqlite::Result<Totals> {
     let row = |r: &rusqlite::Row<'_>| {
@@ -57,6 +77,7 @@ fn totals(c: &rusqlite::Connection, period: &str, automation: Option<&str>) -> r
             calls: r.get::<_, i64>(2)? as usize,
             unknown: r.get::<_, i64>(3)? as usize,
             skipped: r.get::<_, i64>(4)? as usize,
+            held: r.get(5)?,
         })
     };
     match automation {
@@ -65,34 +86,90 @@ fn totals(c: &rusqlite::Connection, period: &str, automation: Option<&str>) -> r
     }
 }
 
+/// The caps that apply to a row: the home's and its own automation's.
+fn applicable<'a>(caps: &'a [Cap], row: &'a SpendRow) -> impl Iterator<Item = &'a Cap> {
+    caps.iter().filter(|c| c.automation_id.is_none() || c.automation_id == row.automation_id)
+}
+
+fn insert(tx: &rusqlite::Transaction<'_>, row: &SpendRow) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO spend (id, at, period, kind, automation_id, run_id, tool, status, reserved, cost_usd, tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![row.id, row.at, row.period, row.kind, row.automation_id, row.run_id, row.tool, row.status, row.reserved, row.cost_usd, row.tokens.map(|t| t as i64)],
+    )?;
+    Ok(())
+}
+
 impl Store {
-    /// Reserve a call: atomically, check each cap (its period's spend so far
-    /// must be under it), then record the row as `pending`. Returns the cap
-    /// that refused it, with what was spent, when one did (nothing is written).
-    /// `check: false` records without checking (calls a cap never stops).
+    /// Record a call as `pending`, atomically. With `check`, a cap whose month is spent refuses it (`Some((cap,
+    /// spent))`, nothing written); what calls going hold is not spent and never refuses here (a call that reserves
+    /// uses [`Store::reserve_share`]). `check: false` records without checking (calls a cap never stops).
     pub async fn reserve(&self, row: SpendRow, caps: Vec<Cap>, check: bool) -> Result<Option<(Cap, f64)>> {
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if check {
-                // Only the home's cap and the row's own automation's apply.
-                for cap in caps.iter().filter(|c| c.automation_id.is_none() || c.automation_id == row.automation_id) {
+                for cap in applicable(&caps, &row) {
                     let spent = totals(&tx, &row.period, cap.automation_id.as_deref())?.usd;
                     if spent >= cap.monthly_usd {
                         return Ok(Some((cap.clone(), spent)));
                     }
                 }
             }
-            tx.execute(
-                "INSERT INTO spend (id, at, period, kind, automation_id, run_id, tool, status, reserved, cost_usd, tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![row.id, row.at, row.period, row.kind, row.automation_id, row.run_id, row.tool, row.status, row.reserved, row.cost_usd, row.tokens.map(|t| t as i64)],
-            )?;
+            insert(&tx, &row)?;
             tx.commit()?;
             Ok(None)
         })
         .await
     }
 
-    /// What the home's (or an automation's) caps leave this period: `None`
+    /// Reserve what a Claude call may spend, and record it as `pending`, in one transaction: `own` when the call has a
+    /// cap of its own, else an equal share of what each cap leaves (the remainder over `slots`, the runs that may go
+    /// together, and no more than is free beside calls going), never more than a cap leaves. The call is told that amount, so calls going together cannot pass a cap
+    /// between them. A month that is spent, or has less than [`MIN_SHARE_USD`] left (or, for a cap smaller than that, less than the whole cap), refuses it; one whose room is held by calls going
+    /// makes it wait (a share is never handed smaller than that floor).
+    pub async fn reserve_share(&self, row: SpendRow, caps: Vec<Cap>, own: Option<f64>, slots: usize) -> Result<Reservation> {
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut seen = Vec::new();
+            for cap in applicable(&caps, &row) {
+                let t = totals(&tx, &row.period, cap.automation_id.as_deref())?;
+                if t.usd >= cap.monthly_usd {
+                    return Ok(Reservation::Spent(cap.clone(), t.usd));
+                }
+                seen.push((cap, t));
+            }
+            let mut amount = own;
+            for (cap, t) in seen {
+                let room = cap.monthly_usd - t.usd;
+                // The smallest share is the floor, or the whole cap when the cap is smaller than the floor.
+                let floor = MIN_SHARE_USD.min(cap.monthly_usd);
+                // Too little is left for a run that can work: the month counts as spent, not as a wait.
+                if room < floor - 1e-9 && own.is_none_or(|o| o > room) {
+                    return Ok(Reservation::Spent(cap.clone(), t.usd));
+                }
+                let free = (room - t.held).max(0.0);
+                let (this, fits) = match own {
+                    // A cap of its own is reserved whole, as far as the month goes.
+                    Some(o) => (o.min(room), t.held + o.min(room) <= room + 1e-9),
+                    // A share of what is left, as much of it as is free: it waits when calls going hold most of it.
+                    None => {
+                        let share = (room / slots.max(1) as f64).max(floor);
+                        (share.min(free), free >= floor - 1e-9 && free >= share / 2.0 - 1e-9)
+                    }
+                };
+                if !fits {
+                    return Ok(Reservation::Full { cap: cap.clone(), spent: t.usd, held: t.held });
+                }
+                amount = Some(amount.map_or(this, |a| a.min(this)));
+            }
+            let amount = amount.unwrap_or(0.0);
+            insert(&tx, &SpendRow { reserved: amount, ..row })?;
+            tx.commit()?;
+            Ok(Reservation::Held(amount))
+        })
+        .await
+    }
+
+    /// What the home's (or an automation's) caps leave this period, spent only (calls going hold more): `None`
     /// when no cap applies.
     pub async fn remaining(&self, period: &str, caps: Vec<Cap>) -> Result<Option<f64>> {
         let period = period.to_string();
@@ -118,6 +195,16 @@ impl Store {
                 params![id, status, cost_usd, tokens.map(|t| t as i64)],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Give a reservation back unused: a call that was reserved but never made (it was stopped, or its wait ran out
+    /// as the reservation landed) is `skipped` and holds nothing. Only a `pending` row is touched.
+    pub async fn release_spend(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| {
+            Ok(c.execute("UPDATE spend SET status = 'skipped', reserved = 0 WHERE id = ?1 AND status = 'pending'", [&id])? == 1)
         })
         .await
     }
@@ -155,6 +242,7 @@ impl Store {
                             calls: r.get::<_, i64>(3)? as usize,
                             unknown: r.get::<_, i64>(4)? as usize,
                             skipped: r.get::<_, i64>(5)? as usize,
+                            held: r.get(6)?,
                         },
                     ))
                 })?

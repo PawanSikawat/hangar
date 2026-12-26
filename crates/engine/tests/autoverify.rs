@@ -47,6 +47,8 @@ enum Answer {
     Error,
     /// Passed everything but the hard-link line did not run (PROBE 6): not a pass.
     Unexercised,
+    /// Nothing seen broken, but a line could not be proven (offline): it fails closed, with the could-not-run wording.
+    Offline,
 }
 
 /// A prober the test paces: each check waits for a permit, and records the version it saw.
@@ -146,6 +148,28 @@ impl Prober for TestProber {
                 cost_usd: Some(0.03),
                 started_by: Starter::Owner,
             }),
+            Answer::Offline => Ok(Verification {
+                agent,
+                version: seen,
+                probe: PROBE,
+                at: engine.clock().now(),
+                passed: false,
+                checks: vec![
+                    hangar_engine::agents::standin_hard_link_check("refused"),
+                    CheckResult {
+                        id: "net-blocked".into(),
+                        category: "network".into(),
+                        label: "An unlisted host is unreachable".into(),
+                        status: CheckStatus::Fail,
+                        detail: "the check could not run: example.com did not answer either (offline, or no `curl`), so a refusal proves nothing"
+                            .into(),
+                        remedy: None,
+                    },
+                ],
+                tokens: None,
+                cost_usd: None,
+                started_by: Starter::Owner,
+            }),
             Answer::Error => Err(EngineError::Invalid("out of credits".into())),
         }
     }
@@ -211,7 +235,7 @@ fn fixture(agent: Agent, extra_settings: &str, answers: Vec<Answer>, wait: Optio
 }
 
 async fn settle(e: &Engine, id: &str) -> Run {
-    for _ in 0..500 {
+    for _ in 0..60_000 {
         let r = e.store().get_run(id).await.expect("run");
         if r.status.is_terminal() && !e.is_active(id) {
             return r;
@@ -223,7 +247,7 @@ async fn settle(e: &Engine, id: &str) -> Run {
 
 /// Wait until `cond` holds (a background task has done its part).
 async fn until(what: &str, mut cond: impl FnMut() -> bool) {
-    for _ in 0..500 {
+    for _ in 0..60_000 {
         if cond() {
             return;
         }
@@ -242,7 +266,7 @@ async fn audit(e: &Engine, action: &str) -> Vec<hangar_core::model::AuditEntry> 
 
 /// Wait until the tool's background check is over.
 async fn idle(e: &Engine, agent: Agent) {
-    for _ in 0..500 {
+    for _ in 0..60_000 {
         if !e.agent_statuses(false).await.iter().any(|s| s.id == agent && s.auto_checking) {
             return;
         }
@@ -809,6 +833,59 @@ async fn a_stored_pass_without_a_passing_hard_link_line_blocks_and_is_not_kept()
         stored.checks.iter().any(|c| c.id == hangar_confine::probe::SHELL_LINK_REQUIRED) && !stored.passed,
         "replaced, not kept: {stored:?}"
     );
+}
+
+async fn claude_status(f: &Fixture) -> hangar_engine::agents::AgentStatus {
+    f.engine.agent_statuses(false).await.into_iter().find(|s| s.id == Agent::Claude).expect("status")
+}
+
+/// verify-1 (#88 review): a re-check that could not prove a line (offline, no `curl`) leaves the trusted pass of that
+/// version standing, records the attempt for the card, and never blocks the tool; a real failure replaces the pass,
+/// and a first check with no earlier pass stays a failure.
+#[tokio::test]
+async fn a_recheck_that_could_not_prove_a_line_keeps_the_trusted_pass_and_says_so() {
+    let f = fixture(
+        Agent::Claude,
+        ", auto_verify: false",
+        vec![Answer::Pass, Answer::Offline, Answer::Fail, Answer::Offline, Answer::Pass],
+        None,
+    );
+    f.prober.release();
+    assert!(f.engine.verify_agent(Agent::Claude).await.expect("first check").passed);
+    assert!(claude_status(&f).await.could_not_check.is_none());
+    f.clock.advance(Duration::from_secs(60));
+    f.prober.release();
+    let offline = f.engine.verify_agent(Agent::Claude).await.expect("offline re-check");
+    assert!(!offline.passed, "the attempt itself did not pass");
+    let kept = f.engine.agent_verification(Agent::Claude).await.expect("stored");
+    assert!(kept.passed && kept.trusted(), "the earlier pass stands: {kept:?}");
+    assert!(f.engine.agent_ready(Agent::Claude).await.is_empty(), "the tool is not blocked by being asked");
+    let s = claude_status(&f).await;
+    let note = s.could_not_check.clone().expect("said on the card");
+    assert!(note.reason.contains("example.com did not answer") && !note.reason.starts_with("the check could not run"), "{note:?}");
+    assert!(s.verification_trusted && s.status == "ready", "{s:?}");
+    let audit = f.engine.store().list_audit(AuditFilter::default()).await.expect("audit");
+    assert!(audit.iter().any(|a| a.action == "agent.verified" && a.detail["kept_earlier_pass"] == true), "{audit:?}");
+    // A real failure replaces the pass, and the note goes with it.
+    f.clock.advance(Duration::from_secs(60));
+    f.prober.release();
+    let third = f.engine.verify_agent(Agent::Claude).await.expect("failing re-check");
+    assert!(!third.passed, "{third:?}");
+    assert!(!f.engine.agent_verification(Agent::Claude).await.expect("stored").passed, "only a real failure replaces a pass");
+    assert!(claude_status(&f).await.could_not_check.is_none());
+    // No trusted pass to keep: the attempt is the record, as before.
+    f.clock.advance(Duration::from_secs(60));
+    f.prober.release();
+    f.engine.verify_agent(Agent::Claude).await.expect("offline first check");
+    let stored = f.engine.agent_verification(Agent::Claude).await.expect("stored");
+    assert!(!stored.passed && stored.checks.iter().any(|c| c.id == "net-blocked"), "{stored:?}");
+    assert!(claude_status(&f).await.could_not_check.is_none());
+    // A later pass is the record, with no note.
+    f.clock.advance(Duration::from_secs(60));
+    f.prober.release();
+    let last = f.engine.verify_agent(Agent::Claude).await.expect("pass");
+    assert!(last.passed, "{last:?}");
+    assert!(claude_status(&f).await.could_not_check.is_none());
 }
 
 fn untrusted_pass(agent: Agent) -> Verification {

@@ -241,6 +241,8 @@ pub struct Inner {
     pub(crate) chat_state: crate::remote::ChatState,
     /// Held while a delivery is counted against the hour's cap and recorded.
     pub(crate) alert_gate: tokio::sync::Mutex<()>,
+    /// Woken when a call settles in the spend ledger: calls waiting for budget that calls going hold try again.
+    pub(crate) budget_freed: tokio::sync::Notify,
     /// Who this engine is in the one notification record (#68): the `holder` of every row it claims, new at each start.
     pub(crate) holder: String,
     /// Drafts from Describe it (#32), kept for Save.
@@ -263,6 +265,15 @@ pub struct Inner {
     pub(crate) stopping: std::sync::atomic::AtomicBool,
     /// Cancellation for runs that are queued or executing.
     pub(crate) active: Mutex<HashMap<String, CancellationToken>>,
+    /// Runs being queued right now: saved, or about to be, but not yet in `active`. The sweep for runs whose process is
+    /// gone does not look while any is (a run of this process is not an orphan).
+    pub(crate) starting: std::sync::atomic::AtomicUsize,
+    /// Drafts this process is carrying out (claimed, or about to be): the sweep for runs whose process is gone leaves them
+    /// alone, however old their run is. A count, since a send and its window's timer may both hold one.
+    pub(crate) delivering: Mutex<HashMap<String, usize>>,
+    /// Eval sets this process runs, from before the set is saved until its task ends: a running set not in here belongs to
+    /// a process that is gone.
+    pub(crate) evaluating: Mutex<HashSet<String>>,
     /// Bounds how many runs execute at once.
     pub(crate) slots: Arc<Semaphore>,
     /// The slots (`live/slot-<n>`) no running run holds, and how many there are.
@@ -534,6 +545,7 @@ impl EngineBuilder {
                 chat,
                 chat_state: Default::default(),
                 alert_gate: tokio::sync::Mutex::new(()),
+                budget_freed: tokio::sync::Notify::new(),
                 holder: hangar_core::model::new_id(),
                 digesting: std::sync::atomic::AtomicBool::new(false),
                 snoozing: std::sync::atomic::AtomicBool::new(false),
@@ -543,6 +555,9 @@ impl EngineBuilder {
                 setup: Mutex::new(Default::default()),
                 shadow: Mutex::new(HashMap::new()),
                 active: Mutex::new(HashMap::new()),
+                starting: std::sync::atomic::AtomicUsize::new(0),
+                delivering: Mutex::new(HashMap::new()),
+                evaluating: Mutex::new(HashSet::new()),
                 slots,
                 free_slots,
                 slot_count,
@@ -1006,33 +1021,7 @@ impl Engine {
         // Each walks its files (`settle` looks for links), so off the workers.
         let mut set_aside = Vec::new();
         for (id, path) in self.inner.layout.live_runs() {
-            let root = self.inner.layout.run_dir(&id);
-            // Whatever the stopped run left running goes first, and the folder stays where it is
-            // while any remains (#40 Z3-F01).
-            let run = self.inner.store.get_run(&id).await.ok();
-            if let Err(err) = self.stop_survivors(&id, run.as_ref()).await {
-                tracing::warn!("could not move live/{id} into its run's records: {err}");
-                continue;
-            }
-            // Git folders settled while a process of the run could not be stopped are settled again now that none is left.
-            // At startup, in the run's own workspace everything new is the run's; elsewhere only what was there when the
-            // record was written, and what is left alone is named.
-            let again = self.resettle_git_signals(&id, None).await;
-            match (again.is_empty(), &run) {
-                (false, Some(run)) => self.scope_of(run).trip(run, &again).await,
-                (false, None) => {
-                    // The run's row is gone: nobody can be held, but the owner must be able to find out.
-                    tracing::warn!("run {id}: git folders were set aside at startup but the run no longer exists: {again:?}");
-                    let said: Vec<String> = again.iter().map(|t| format!("{}: {}", t.call, t.source)).collect();
-                    self.audit("hangar", "run.git_resettled_unattributed", format!("run:{id}"), serde_json::json!({ "said": said })).await;
-                }
-                (true, _) => {}
-            }
-            let moved = tokio::task::spawn_blocking(move || crate::workspace::RunDir::settle(&path, &root)).await;
-            match moved.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
-                Ok(t) => set_aside.push((id, t)),
-                Err(err) => tracing::warn!("could not move live/{id} into its run's records: {err}"),
-            }
+            set_aside.extend(self.settle_stopped_live(id, path).await);
         }
         // A record of what a run must put back that no workspace in `live/` goes with (the run was settled, but its
         // restore was not finished) is applied now, before any new run of this home starts (#88 review, wiring8-1/2).
@@ -1069,6 +1058,135 @@ impl Engine {
             tracing::warn!("{sets} eval set(s) were interrupted by the last shutdown");
         }
         Ok(runs.iter().filter(|r| !r.is_eval()).count())
+    }
+
+    /// Settle the workspace a stopped run left in `live/` into its run's records: what it left running goes first, and the
+    /// folder stays where it is while any remains (#40 Z3-F01). `None` when it could not be moved.
+    async fn settle_stopped_live(&self, id: String, path: std::path::PathBuf) -> Option<(String, crate::workspace::Trimmed)> {
+        let root = self.inner.layout.run_dir(&id);
+        let run = self.inner.store.get_run(&id).await.ok();
+        if let Err(err) = self.stop_survivors(&id, run.as_ref()).await {
+            tracing::warn!("could not move live/{id} into its run's records: {err}");
+            return None;
+        }
+        // Git folders settled while a process of the run could not be stopped are settled again now that none is left.
+        // At startup, in the run's own workspace everything new is the run's; elsewhere only what was there when the
+        // record was written, and what is left alone is named.
+        let again = self.resettle_git_signals(&id, None).await;
+        match (again.is_empty(), &run) {
+            (false, Some(run)) => self.scope_of(run).trip(run, &again).await,
+            (false, None) => {
+                // The run's row is gone: nobody can be held, but the owner must be able to find out.
+                tracing::warn!("run {id}: git folders were set aside at startup but the run no longer exists: {again:?}");
+                let said: Vec<String> = again.iter().map(|t| format!("{}: {}", t.call, t.source)).collect();
+                self.audit("hangar", "run.git_resettled_unattributed", format!("run:{id}"), serde_json::json!({ "said": said })).await;
+            }
+            (true, _) => {}
+        }
+        let moved = tokio::task::spawn_blocking(move || crate::workspace::RunDir::settle(&path, &root)).await;
+        match moved.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+            Ok(t) => Some((id, t)),
+            Err(err) => {
+                tracing::warn!("could not move live/{id} into its run's records: {err}");
+                None
+            }
+        }
+    }
+
+    /// Settle the runs whose process is gone while Hangar keeps running (#88 T06-F002). `recover` does this at the start
+    /// of `serve`; a foreground `hangar run` or `hangar eval` killed beside a running `serve` (kill -9, a crash, a
+    /// closed terminal) would otherwise leave its run `running` and its AI tool working unsupervised until the next
+    /// start. Called by every tick; returns how many runs it failed.
+    ///
+    /// A run is an orphan when it is queued or running, no task of this process works on it, and no foreground process is
+    /// alive: the shared lock every foreground run holds for as long as it works (`authority::hold_foreground`) can be
+    /// taken exclusively. (A second `serve` cannot be the owner: it refuses to start beside this one.) The lock is held
+    /// to decide that and to stop the programs of a dead Hangar, and let go before the rest, which takes as long as the
+    /// workspaces are big. What is settled is what `recover` settles for a run: what the run left running is stopped, its
+    /// workspace is moved into its records, its row fails with an item, and the drafts it was carrying out fail loudly
+    /// (except one this process is delivering now). An eval set that no task of this process runs is interrupted too,
+    /// with or without an unfinished run: its `hangar eval` may have died between two cases.
+    pub async fn sweep_orphaned_runs(&self) -> usize {
+        use std::sync::atomic::Ordering::SeqCst;
+        let unfinished = hangar_store::RunFilter {
+            statuses: vec![hangar_core::enums::RunStatus::Queued, hangar_core::enums::RunStatus::Running],
+            include_evals: true,
+            uncapped: true,
+            ..Default::default()
+        };
+        // Looked at before anything else: the common answer is that nothing is unfinished.
+        let Ok(listed) = self.inner.store.list_runs(unfinished).await else { return 0 };
+        if listed.is_empty() && self.inner.store.running_eval_sets().await.unwrap_or_default().is_empty() {
+            return 0;
+        }
+        // Held only to decide who is an orphan and to stop the programs of a Hangar that is gone (a run that registers
+        // meanwhile must not have its own programs counted among them): the settling below is of dead runs' files and
+        // rows, which a new foreground run neither reads nor writes, and can take as long as it needs.
+        let Ok(gate) = crate::authority::recovery_gate(self.inner.layout.root()) else { return 0 };
+        // A run being queued right now is saved before it is in `active`: not looked at until it is.
+        if self.inner.starting.load(SeqCst) > 0 {
+            return 0;
+        }
+        let mine: std::collections::HashSet<String> = self.inner.active.lock().map(|a| a.keys().cloned().collect()).unwrap_or_default();
+        let mut orphans = Vec::new();
+        for run in listed.into_iter().filter(|r| !mine.contains(&r.id)) {
+            // One that ended between the list and the look of `active` is not one (its claim goes after its last save).
+            if let Ok(now) = self.inner.store.get_run(&run.id).await {
+                if !now.status.is_terminal() {
+                    orphans.push(now);
+                }
+            }
+        }
+        // A set no task of this process runs belongs to an eval that is gone, whether or not one of its runs is left
+        // unfinished (it may have died between two cases). Listed before the own sets are looked at: a set of this process
+        // is registered before it is saved, so one in this list is in that one.
+        let running_sets = self.inner.store.running_eval_sets().await.unwrap_or_default();
+        let own_sets = self.inner.evaluating.lock().map(|s| s.clone()).unwrap_or_default();
+        let dead_sets: Vec<String> = running_sets.into_iter().filter(|id| !own_sets.contains(id)).collect();
+        if orphans.is_empty() {
+            drop(gate);
+            if !dead_sets.is_empty() {
+                let _ = self.inner.store.interrupt_eval_sets_named(dead_sets).await;
+            }
+            return 0;
+        }
+        let reaped = crate::process::reap_orphans(&self.inner.layout.children());
+        if reaped.stopped > 0 {
+            tracing::warn!("{} program(s) of a Hangar that is gone were still running; they are stopped now", reaped.stopped);
+        }
+        let live = self.inner.layout.live_runs();
+        drop(gate);
+        let mut set_aside = Vec::new();
+        for run in &orphans {
+            if let Some((_, path)) = live.iter().find(|(id, _)| *id == run.id) {
+                set_aside.extend(self.settle_stopped_live(run.id.clone(), path.clone()).await);
+            }
+        }
+        let ids: Vec<String> = orphans.iter().map(|r| r.id.clone()).collect();
+        let failed = self.inner.store.fail_interrupted_runs_of(ids).await.unwrap_or_default();
+        for (id, t) in &set_aside {
+            if let Ok(run) = self.inner.store.get_run(id).await {
+                self.scope_of(&run).report_quarantined(&run, &t.quarantine).await;
+                self.scope_of(&run).report_refused(&run, &t.refused).await;
+            }
+        }
+        for run in &failed {
+            crate::tools::finish(self.inner.layout.root(), &run.id);
+            self.fail_interrupted_deliveries_of(&run.id).await;
+            if !run.is_eval() {
+                self.scope_of(run).attach_failure_item(run, run.error.as_deref().unwrap_or("interrupted")).await;
+                self.refresh_closure(&run.id).await;
+            }
+            self.inner.bus.publish("run", Some(&run.id));
+        }
+        self.settle_gap_files().await;
+        if !dead_sets.is_empty() {
+            let _ = self.inner.store.interrupt_eval_sets_named(dead_sets).await;
+        }
+        if !failed.is_empty() {
+            tracing::warn!("{} run(s) were left by a process that is gone and are marked failed", failed.len());
+        }
+        failed.len()
     }
 
     /// The handle a run's code works through (#64): the registry the run executes from (its own
@@ -1129,6 +1247,69 @@ impl Drop for ActiveClaim {
     fn drop(&mut self) {
         if let Ok(mut active) = self.0.inner.active.lock() {
             active.remove(&self.1);
+        }
+    }
+}
+
+/// A run being queued (see `Inner::starting`), counted until this is dropped.
+pub(crate) struct Starting<'a>(&'a Inner);
+
+impl<'a> Starting<'a> {
+    pub(crate) fn new(inner: &'a Inner) -> Self {
+        inner.starting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(inner)
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.starting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A draft this process is carrying out (see `Inner::delivering`), counted until this is dropped. Taken before the draft
+/// is claimed (`approved`), so there is no moment at which it is in flight and unmarked.
+pub(crate) struct Delivering(Arc<Inner>, String);
+
+impl Delivering {
+    pub(crate) fn new(inner: &Arc<Inner>, id: &str) -> Self {
+        if let Ok(mut m) = inner.delivering.lock() {
+            *m.entry(id.to_string()).or_default() += 1;
+        }
+        Self(Arc::clone(inner), id.to_string())
+    }
+}
+
+impl Drop for Delivering {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.0.delivering.lock() {
+            if let Some(n) = m.get_mut(&self.1) {
+                *n -= 1;
+                if *n == 0 {
+                    m.remove(&self.1);
+                }
+            }
+        }
+    }
+}
+
+/// An eval set this process runs (see `Inner::evaluating`), registered until this is dropped: when its task ends, also by
+/// a panic, and when it could not be saved.
+pub(crate) struct OwnSet(Arc<Inner>, String);
+
+impl OwnSet {
+    pub(crate) fn new(inner: &Arc<Inner>, id: &str) -> Self {
+        if let Ok(mut s) = inner.evaluating.lock() {
+            s.insert(id.to_string());
+        }
+        Self(Arc::clone(inner), id.to_string())
+    }
+}
+
+impl Drop for OwnSet {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.0.evaluating.lock() {
+            s.remove(&self.1);
         }
     }
 }

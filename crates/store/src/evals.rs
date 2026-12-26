@@ -174,6 +174,32 @@ impl Store {
         .await
     }
 
+    /// The ids of the sets that are running.
+    pub async fn running_eval_sets(&self) -> Result<Vec<String>> {
+        self.call(|c| {
+            let mut q = c.prepare("SELECT id FROM eval_sets WHERE status = 'running'")?;
+            let ids = q.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(ids)
+        })
+        .await
+    }
+
+    /// The named sets, when still running, are interrupted: the `hangar eval` that ran them is gone.
+    pub async fn interrupt_eval_sets_named(&self, ids: Vec<String>) -> Result<usize> {
+        let now = self.now();
+        self.call(move |c| {
+            let mut n = 0;
+            for id in ids {
+                n += c.execute(
+                    "UPDATE eval_sets SET status = 'interrupted', finished_at = ?1, error = 'Hangar stopped while it ran.' WHERE id = ?2 AND status = 'running'",
+                    params![now, id],
+                )?;
+            }
+            Ok(n)
+        })
+        .await
+    }
+
     /// Shadow mode: how many of an automation's runs had shadow drafts that
     /// the owner all approved as written (signals only, so drafts from flagged
     /// cases and tripped runs never count).
@@ -251,6 +277,10 @@ mod tests {
         assert!(s.accept_eval_set("a").await.expect("accept"));
         assert_eq!(s.baseline_eval_set("vote").await.expect("baseline").map(|b| b.id), Some("a".into()));
         assert!(s.start_eval_set(set("d", "vote")).await.expect("start"), "the next set");
+        assert_eq!(s.interrupt_eval_sets_named(vec!["zz".into()]).await.expect("none named"), 0);
+        let mut running = s.running_eval_sets().await.expect("running");
+        running.sort();
+        assert_eq!(running, ["c", "d"].map(String::from), "the two that are not finished");
         assert_eq!(s.interrupt_eval_sets().await.expect("interrupt"), 2);
         assert!(!s.accept_eval_set("d").await.expect("accept"), "an interrupted set is never the baseline");
         assert_eq!(s.list_eval_sets("vote", 10).await.expect("list").iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["d", "a"]);

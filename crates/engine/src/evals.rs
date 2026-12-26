@@ -432,6 +432,8 @@ impl Engine {
             rule: None,
             candidate_model: None,
         };
+        // Registered before it is saved, so the sweep for dead processes never sees it unclaimed.
+        let own = crate::engine::OwnSet::new(&self.inner, &set.id);
         if !self.inner.store.start_eval_set(set.clone()).await? {
             return Err(EngineError::Conflict(format!("{automation_id}'s evals are already running")));
         }
@@ -440,7 +442,10 @@ impl Engine {
         let engine = self.clone();
         let id = set.id.clone();
         let automation = automation_id.to_string();
-        tokio::spawn(async move { engine.run_eval_set(&automation, &id, chosen).await });
+        tokio::spawn(async move {
+            let _own = own;
+            engine.run_eval_set(&automation, &id, chosen).await
+        });
         Ok(set)
     }
 
@@ -638,6 +643,8 @@ impl Engine {
             rule: Some(p.rule.clone()),
             candidate_model: None,
         };
+        // Registered before it is saved, so the sweep for dead processes never sees it unclaimed.
+        let own = crate::engine::OwnSet::new(&self.inner, &set.id);
         if !self.inner.store.start_eval_set(set.clone()).await? {
             return Err(EngineError::Conflict(format!("{automation}'s evals are already running")));
         }
@@ -648,7 +655,10 @@ impl Engine {
         let engine = self.clone();
         let (id, rule) = (set.id.clone(), p.rule.clone());
         let auto = (actor == hangar_core::analyse::BY_HANGAR).then(|| set.fingerprint.clone());
-        tokio::spawn(async move { engine.run_check_set(&automation, &id, &p.id, &rule, &base, files, auto).await });
+        tokio::spawn(async move {
+            let _own = own;
+            engine.run_check_set(&automation, &id, &p.id, &rule, &base, files, auto).await
+        });
         Ok(set)
     }
 

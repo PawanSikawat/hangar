@@ -237,6 +237,8 @@ impl Engine {
                 m.insert(run.id.clone(), s);
             }
         }
+        // Counted from before the row exists until the run is in `active`: not an orphan in between.
+        let starting = crate::engine::Starting::new(&self.inner);
         if let Err(e) = self.inner.store.save_run(run.clone()).await {
             self.forget_shadow(&run.id);
             return Err(e.into());
@@ -264,6 +266,7 @@ impl Engine {
             }
             active.insert(run.id.clone(), token.clone());
         }
+        drop(starting);
         let engine = self.clone();
         let id = run.id.clone();
         tokio::spawn(async move {
@@ -548,6 +551,19 @@ impl Engine {
                     .await;
             }
         };
+        // Queued before the automation was held after possible prompt injection (#88 R01-F001): it does not start now.
+        // The hold is read again here, with the slot taken, because a run can wait for the verification hold, a repository
+        // or a slot while an earlier run of its automation trips; the owner lifts the hold, then retries it.
+        if let Err(e) = self.refuse_if_held(&run.automation_id).await {
+            let why = match e {
+                EngineError::Conflict(why) => why,
+                other => format!("Hangar could not tell whether this automation is held ({other}), so the run did not start."),
+            };
+            return self
+                .scope_of(&run)
+                .block_before_start(run, why, "Look at the run that held the automation; once it is cleared, Retry this run.", Some(slot))
+                .await;
+        }
         // Queued before the disk filled (#19): it does not start now.
         if let Some(why) = self.disk_refusal().await {
             return self.scope_of(&run).block_before_start(run, why, "Free disk space, then Retry the run.", Some(slot)).await;

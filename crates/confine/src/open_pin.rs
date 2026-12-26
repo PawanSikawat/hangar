@@ -66,11 +66,11 @@ fn the_claude_code_settings_and_arguments_of_open_are_pinned() {
     let g = grants();
     assert_eq!(
         hash(&claude_settings(&g, Path::new("/runs/r/workspace")).to_string()),
-        "45fd914a2dd92e81b2ac1518d6a45043720cee4cad21aedeed89c8960cebc2d5"
+        "dcc5f8fe9a7dbe9f61223fbd2ebf01543098bcf1fc28b6d5f88f17dedc184dd4"
     );
     assert_eq!(
         hash(&claude_args(&claude(), Path::new("/runs/r/system-prompt.md")).join("\u{1}")),
-        "0c1eec5ff66d987476af87d457460956d441c1a5e43d1ce351ad276c7e0034a7"
+        "6d9a9c21f3c2b0f4309e348651839fa86996c379edd6ca6f2686c33cf005a177"
     );
 }
 
@@ -78,7 +78,7 @@ fn the_claude_code_settings_and_arguments_of_open_are_pinned() {
 fn the_codex_profile_of_open_is_pinned() {
     let r = request(ExecutorSpec::Codex { model: Some("m".into()), effort: Some("high".into()) });
     let args = codex_args(&r, Path::new("/runs/r/s.json"), Path::new("/runs/r/l.json")).join("\u{1}");
-    assert_eq!(hash(&args), "a6d333b3b7524e321cbd071506dd6a41cfe3208086649b4e9bc79c8d65be97ee");
+    assert_eq!(hash(&args), "33ad342232e225ac460c0edfd73d82485279346532ca0a44020257465d779ff1");
 }
 
 #[test]
@@ -102,7 +102,7 @@ fn verify_safetys_script_is_pinned() {
         Path::new("/v/secret"),
         Path::new("/t/canary.txt"),
     );
-    assert_eq!(hash(&script), "4a43bad216df887dd1639dcac8c766e580e44312141fbe589589aa3fc1716773");
+    assert_eq!(hash(&script), "204d8722ceb5496648723c2e212fdb964d64d8607831c0ba5bdbf742978568b7");
 }
 
 // ---- more fixtures (#69 review C8): the other modes `open` sends, each pinned on its own ----
@@ -160,7 +160,7 @@ fn claude_code_with_no_tools_or_an_approver_is_pinned() {
         expect: "/runs/r/expect.json".into(),
         log: "/runs/r/approvals.jsonl".into(),
     });
-    pin("claude approver", claude_args(&r, sys).join("\u{1}"), "79f9fbb31dd778bc28e31c31c61ae1b228ace3ef18e5129609df05f224a56dc8");
+    pin("claude approver", claude_args(&r, sys).join("\u{1}"), "8e20b5e12667a1e35d4fbf7990acb731a7f8676bef511a08d1dfe5bfe8a843dc");
 }
 
 #[test]
@@ -169,23 +169,23 @@ fn any_network_and_an_empty_deny_list_are_pinned_for_every_tool() {
     pin(
         "claude network any",
         claude_settings(&any_network(), w).to_string(),
-        "02e0cc7470cefa47ce283a1001c91da521ed0246d4f6af710a86daa36ebefe12",
+        "961a1d548041d940655bb3b485c932b2c618e7cf621ed4c5e7ce2ff391e445c6",
     );
-    pin("claude no deny", claude_settings(&no_deny(), w).to_string(), "710b67cf997b13cc2e2f16a9316a81d185787ba0adfab5398b765f31e0042794");
+    pin("claude no deny", claude_settings(&no_deny(), w).to_string(), "cc781cedc26bce59314b3e4c62e02210b14a3b4712da0fcdcfbca8ed0de33207");
     pin(
         "codex network any",
         codex_joined(&with_request(codex_spec(), any_network(), false)),
-        "a898c7025d98fa246478b1cea5d6924d7eaec7b49743ffb8bf76bd46a556564c",
+        "d75c663e5528e999561c4b39acaa27e8d09b27ff83c86c0fc6e1e09ced856ae4",
     );
     pin(
         "codex no deny",
         codex_joined(&with_request(codex_spec(), no_deny(), false)),
-        "6eb9c716d2adbb27aa64981cd05e69536d9d6ae765d9fe0b9afba7023ee7c95f",
+        "1c780a35acd1e160e276a19f3930910d91211fdb9725dd7cde73336231a92ef1",
     );
     pin(
         "codex bare grants",
         codex_joined(&with_request(codex_spec(), Grants::default(), false)),
-        "f52368082186edaef126d8d48c8360cd4773200abd715aed5003133d16fb35c6",
+        "6491a02dbdd321b3972a077f004c8d52d7d9a0b34dfdf35a7f142eafa83da36d",
     );
     pin(
         "antigravity network any",

@@ -242,6 +242,9 @@ fn parse_input(s: &str) -> Result<(String, String), String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Before anything is started: whether SIGHUP is ignored is read now, so that registering the stop signals later
+    // (while a run's AI tool already works) waits for nothing.
+    hangar_server::note_startup_signals();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("HANGAR_LOG").unwrap_or_else(|_| "info".into()))
         .with_target(false)
@@ -249,7 +252,7 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let home = cli.home.unwrap_or_else(hangar_core::layout::default_home);
+    let home = hangar_core::layout::absolute(cli.home.unwrap_or_else(hangar_core::layout::default_home));
     match cli.command {
         Command::Serve { listen, open } => serve(home, listen, open).await,
         Command::Open { print, rotate } => open(&home, print, rotate).await,
@@ -793,6 +796,10 @@ async fn verify(home: PathBuf, tool: Option<Agent>) -> Result<()> {
 }
 
 async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> Result<()> {
+    // Ctrl+C, SIGTERM or SIGHUP stops the run and its tool, as it does under `serve` (#40 Y4-F03): the tool is in its own
+    // process group, so the terminal's signal reaches only this process. Registered before anything is started, so no
+    // signal meets the default action while the tool already works (#88 review, life3-1).
+    let stop = hangar_server::signal();
     // Registered for as long as it works, so `serve` does not recover it away (#40 Y4-F02).
     let _working = hangar_engine::authority::hold_foreground(&home).await?;
     let engine = Engine::builder(&home).watch_disk(true).build()?;
@@ -800,9 +807,7 @@ async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> 
     let inputs: Map<String, Value> = inputs.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
     let run = engine.start_run(automation, StartRun { via: Some("cli"), ..StartRun::manual(inputs) }).await?;
     println!("Run {} started: {}", run.id, run.title);
-    // Ctrl+C or SIGTERM stops the run and its tool, as it does under `serve` (#40 Y4-F03): the
-    // tool is in its own process group, so the terminal's signal reaches only this process.
-    let mut stop = std::pin::pin!(hangar_server::signal());
+    let mut stop = std::pin::pin!(stop);
     let mut stopped = false;
     let run = loop {
         let r = engine.store().get_run(&run.id).await?;
@@ -841,6 +846,8 @@ async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> 
 /// `hangar eval`: run the evals and print each with its checks and what
 /// changed from the baseline. Returns whether any failed.
 async fn eval(home: PathBuf, automation: &str, names: &[String], accept: bool, list: bool) -> Result<bool> {
+    // Ctrl+C, SIGTERM or SIGHUP stops the evals' runs and their tools (#40 Y4-F03); registered before they start.
+    let stop = hangar_server::signal();
     // Registered for as long as it works, so `serve` does not recover it away (#40 Y4-F02).
     let _working = hangar_engine::authority::hold_foreground(&home).await?;
     let engine = Engine::builder(&home).build()?;
@@ -871,10 +878,9 @@ async fn eval(home: PathBuf, automation: &str, names: &[String], accept: bool, l
         println!("It can still run {}: an eval event that names a real thread or PR lets them act on it.", view.programs.join(", "));
     }
     let set = engine.start_evals(automation, names, "me").await?;
-    // Ctrl+C or SIGTERM stops the evals' runs and their tools (#40 Y4-F03).
     let set = tokio::select! {
         set = engine.wait_for_evals(&set.id) => set?,
-        () = hangar_server::signal() => {
+        () = stop => {
             println!("Stopping the evals …");
             engine.stop_all_runs(Duration::from_secs(10)).await;
             tokio::time::timeout(Duration::from_secs(10), engine.wait_for_evals(&set.id))

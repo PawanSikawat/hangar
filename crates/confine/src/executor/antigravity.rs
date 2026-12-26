@@ -113,6 +113,8 @@ pub fn settings_json(g: &Grants, workdir: &Path, no_tools: bool) -> Value {
     // The same for each git folder found below the top of those folders before the run (#88 T01-F002): exact paths
     // only, so the ones that appear during the run are the tripwire's.
     deny.extend(g.git.iter().filter(|_| !no_tools).map(|p| format!("write_file({})", p.display())));
+    // And each config entry found below the top of them, by its exact path (#88 review, claude-1).
+    deny.extend(g.tool_config.iter().filter(|_| !no_tools).map(|p| format!("write_file({})", p.display())));
     // A read grant inside a write grant stays read-only, as on Claude Code
     // (#40 Y2-F04): the folder is denied by its exact path, which covers the tree.
     for r in super::codex::nested_read_only(g, workdir).into_iter().filter(|_| !no_tools) {
@@ -477,18 +479,20 @@ impl Executor for AntigravityExecutor {
             agy_regions(plan, &req.grants, &req.workdir)
                 .map_err(|e| ExecError::Spawn(format!("cannot tell what `reads: granted` must refuse: {e}")))?;
         }
+        let args = build_args(&req);
         if let Some(why) = crate::probe::antigravity_user_settings_problem() {
             return Err(ExecError::Spawn(why));
         }
         let spec = process::Spec {
             program,
-            args: build_args(&req),
+            args,
             cwd: Some(req.workdir.clone()),
             clear_env: Some(req.grants.env.for_tool(hangar_core::enums::Agent::Antigravity)),
             env: req.env.clone(),
             stdin: Some(stdin_message(&req)),
             timeout: req.timeout + std::time::Duration::from_secs(30),
         };
+        super::check_spec_size("Antigravity", &spec)?;
         let mut raw = std::fs::OpenOptions::new().create(true).append(true).open(req.run_dir.join(RAW_FILE)).ok();
         let mut state = StreamState::default();
         let out = process::run_streaming(spec, Some(&cancel), |line| {
@@ -629,6 +633,16 @@ mod tests {
         }
         assert!(!d.to_string().contains("write_file(/elsewhere)"), "{d}");
         assert!(!deny(true).to_string().contains("release-keys"), "a call with no tools has no write grants");
+    }
+
+    /// claude-1: a config entry found below the top of a writable folder before the run is denied by its exact path.
+    #[test]
+    fn config_entries_found_before_the_run_are_denied_for_writing() {
+        let g = Grants { tool_config: vec!["/work/sub/.codex".into()], ..Grants::default() };
+        let rule = json!("write_file(/work/sub/.codex)");
+        let deny = |no_tools| settings_json(&g, w(), no_tools)["permissions"]["deny"].clone();
+        assert!(deny(false).as_array().is_some_and(|d| d.contains(&rule)));
+        assert!(!deny(true).to_string().contains("/work/sub"), "a call with no tools writes nothing");
     }
 
     #[test]
@@ -820,6 +834,27 @@ mod tests {
         assert!(matches!(&e, ExecError::LinkedOut { names, .. } if names.len() == 1), "{e:?}");
         assert!(e.to_string().starts_with("Antigravity was not started") && e.to_string().contains("linked.txt"), "{e}");
         assert_eq!(std::fs::read_to_string(&out).expect("r"), "owner's");
+    }
+
+    /// #88 cr-5: settings too big for one argument stop the run before it starts, with the remedy.
+    #[tokio::test]
+    async fn settings_too_big_for_one_argument_stop_the_run_before_it_starts() {
+        let (d, g) = super::super::crowded::grants_with(1500);
+        let mut r = req(g);
+        (r.workdir, r.run_dir, r.binary) = (d.path().to_path_buf(), d.path().join("run"), "sh".into());
+        let e = AntigravityExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
+        assert!(matches!(&e, ExecError::ConfigTooLarge { .. }) && e.to_string().starts_with("Antigravity was not started"), "{e:?}");
+    }
+
+    /// #88 review: a huge environment variable is refused by name, not left to fail at spawn.
+    #[tokio::test]
+    async fn an_oversized_environment_variable_stops_the_run_by_name() {
+        let d = tempfile::tempdir().expect("d");
+        let mut r = req(Default::default());
+        (r.workdir, r.run_dir, r.binary) = (d.path().to_path_buf(), d.path().join("run"), "sh".into());
+        r.env.insert("HUGE_VAR".into(), "a".repeat(super::super::MAX_ARG_BYTES + 1));
+        let e = AntigravityExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
+        assert!(matches!(&e, ExecError::ConfigTooLarge { .. }) && e.to_string().contains("environment variable HUGE_VAR is"), "{e:?}");
     }
 }
 

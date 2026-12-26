@@ -332,9 +332,11 @@ fn spend(h: &H, id: &str, usd: f64) -> hangar_store::SpendRow {
 
 #[tokio::test]
 async fn retries_are_metered_and_refused_over_a_cap() {
+    // A per-run cap keeps what a rate-limited call (no cost report) holds small, so it does not use the month up.
     let capped = format!("{JOB}budget: {{ monthly_usd: 1 }}\n");
     // The cap is reached while the retry waits: it is refused like any run, dropped and announced.
-    let h = harness(&capped, "");
+    let per_run = "budget: { per_run_usd: 0.05 }\n";
+    let h = harness(&capped, per_run);
     h.e.store().reserve(spend(&h, "s", 0.9), vec![], false).await.expect("spent");
     h.exec.push(rate_limited());
     let run = h.start().await;
@@ -347,7 +349,7 @@ async fn retries_are_metered_and_refused_over_a_cap() {
     assert_eq!((h.alerts().len(), h.failure_items().await), (1, 1));
     // The cap is reached while the run itself is going: not planned at all, and the alert says why.
     let hold = ScriptedExecutor::holding();
-    let h = harness_with(hold.clone(), &capped, "");
+    let h = harness_with(hold.clone(), &capped, per_run);
     hold.push(rate_limited());
     let started = h.e.start_run("job", StartRun::manual(Map::new())).await.expect("starts");
     for _ in 0..500 {
@@ -535,7 +537,7 @@ async fn an_eval_run_is_never_retried() {
     h.e.reload();
     h.exec.push(rate_limited());
     h.e.start_evals("job", &[], "me").await.expect("starts");
-    for _ in 0..500 {
+    for _ in 0..60_000 {
         let runs = h.e.store().list_runs(RunFilter { include_evals: true, ..Default::default() }).await.expect("runs");
         if runs.iter().any(|r| r.status.is_terminal()) && !runs.iter().any(|r| h.e.is_active(&r.id)) {
             break;

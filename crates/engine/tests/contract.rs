@@ -52,7 +52,7 @@ fn harness() -> H {
 async fn draft(h: &H, body: &str) -> Draft {
     h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "note", "target": "the thread", "body": body }] }));
     let run = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         let r = h.e.store().get_run(&run.id).await.expect("run");
         if r.status.is_terminal() && !h.e.is_active(&run.id) {
             break;

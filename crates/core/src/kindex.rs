@@ -364,7 +364,9 @@ pub fn fts_query(q: &str) -> Option<String> {
 /// Whether a character is invisible or reorders text (zero-width, bidi
 /// controls, Unicode tags) or is a control character other than a line break
 /// or tab: never indexed, so the owner sees what an agent reads. The joiners
-/// (U+200C, U+200D) stay: Persian, Indic scripts and emoji spell with them.
+/// (U+200C, U+200D) are not listed here: Persian, Indic scripts and emoji spell
+/// with them, so [`hidden_in`] and [`strip_hidden`] judge them by their neighbours
+/// ([`joiner_spells`]); a caller with no text around (a name) refuses them itself.
 /// Blank glyphs (U+034F, U+115F/1160, U+3164, U+FFA0, U+2800), the Arabic
 /// letter mark (U+061C) and variation selectors can carry text no one sees
 /// (#40 Y6-F08). U+FE0E/FE0F (text/emoji presentation) are the exception here:
@@ -425,23 +427,79 @@ fn is_han(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3134f}')
 }
 
-/// The first character of `text` the owner cannot see (see [`hidden_after`]).
-pub fn hidden_in(text: &str) -> Option<char> {
+/// The joining script of `c` (Arabic-script, one Indic block, Myanmar or
+/// Khmer), as the start of its block, or `None` for anything else.
+fn joining_script(c: char) -> Option<u32> {
+    let u = u32::from(c);
+    match u {
+        0x0600..=0x06ff => Some(0x0600),
+        0x0750..=0x077f => Some(0x0600),
+        0x08a0..=0x08ff => Some(0x0600),
+        0xfb50..=0xfdff | 0xfe70..=0xfefe => Some(0x0600),
+        // The Indic blocks are 128 code points each: one script per block.
+        0x0900..=0x0dff => Some(u & !0x7f),
+        0x1000..=0x109f => Some(0x1000),
+        0x1780..=0x17ff => Some(0x1780),
+        _ => None,
+    }
+}
+
+/// Whether `c` is an emoji or the pictographic symbol an emoji sequence is
+/// built from (not an arrow or a box-drawing character).
+fn emoji_like(c: char) -> bool {
+    matches!(c, '\u{2600}'..='\u{27bf}' | '\u{2b1b}' | '\u{2b1c}' | '\u{2b50}' | '\u{2b55}' | '\u{fe0f}' | '\u{1f000}'..='\u{1faff}')
+}
+
+/// Whether the joiner `j` between `prev` and `next` is spelling and not a
+/// carrier. Spelling is inside one word of one joining script: both neighbours
+/// belong to the same script (a ZWNJ in Persian, a ZWJ after an Indic virama),
+/// or, for a ZWJ only, are emoji (one link of an emoji sequence). A joiner next
+/// to a space, the text's ends or another joiner, between two scripts (Latin
+/// and Arabic, Arabic and Devanagari), beside a digit or between two ASCII
+/// letters is hidden: it is one bit of invisible data per place it could stand.
+fn joiner_spells(j: char, prev: Option<char>, next: Option<char>) -> bool {
+    let (Some(p), Some(n)) = (prev, next) else { return false };
+    let same_script = matches!((joining_script(p), joining_script(n)), (Some(a), Some(b)) if a == b);
+    same_script && !p.is_ascii_digit() && !n.is_ascii_digit() || (j == '\u{200d}' && emoji_like(p) && emoji_like(n))
+}
+
+/// For each character of `chars`, whether the owner cannot see it.
+fn hidden_flags(chars: &[char]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(chars.len());
     let mut prev = None;
-    text.chars().find(|c| {
-        let hidden = hidden_after(prev, *c);
-        prev = Some(*c);
-        hidden
-    })
+    for (i, &c) in chars.iter().enumerate() {
+        let hidden =
+            if matches!(c, '\u{200c}' | '\u{200d}') { !joiner_spells(c, prev, chars.get(i + 1).copied()) } else { hidden_after(prev, c) };
+        out.push(hidden);
+        prev = Some(c);
+    }
+    out
+}
+
+/// The first character of `text` the owner cannot see (see [`hidden_after`];
+/// a joiner is seen only where a script or an emoji sequence spells with it).
+pub fn hidden_in(text: &str) -> Option<char> {
+    let chars: Vec<char> = text.chars().collect();
+    let flags = hidden_flags(&chars);
+    chars.iter().zip(flags).find(|(_, h)| *h).map(|(c, _)| *c)
 }
 
 /// `text` without what the owner cannot see: every hidden character plus the
 /// line and paragraph separators (U+0085 is a control already). Line breaks
 /// and tabs stay.
 pub fn strip_hidden(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let flags = hidden_flags(&chars);
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if !hidden_after(out.chars().last(), c) && !matches!(c, '\u{2028}' | '\u{2029}') {
+    for (i, &c) in chars.iter().enumerate() {
+        // `hidden_flags` judged a selector by what preceded it in the input;
+        // judge it again by what is kept, as a stripped carrier removes its selector.
+        let hidden = if matches!(c, '\u{200c}' | '\u{200d}') {
+            flags[i] || !joiner_spells(c, out.chars().last(), chars.get(i + 1).copied())
+        } else {
+            flags[i] || hidden_after(out.chars().last(), c)
+        };
+        if !hidden && !matches!(c, '\u{2028}' | '\u{2029}') {
             out.push(c);
         }
     }
@@ -793,6 +851,76 @@ fn decode(t: &str) -> String {
 mod tests {
     use super::*;
 
+    /// T05-F005: a joiner is seen only inside a script or an emoji sequence.
+    #[test]
+    fn t05_joiners_are_hidden_unless_a_script_or_emoji_spells_with_them() {
+        let (z, j) = ('\u{200c}', '\u{200d}');
+        for ok in [
+            format!("\u{645}\u{6cc}{z}\u{62e}\u{648}\u{627}\u{647}\u{645}"),
+            format!("\u{915}\u{94d}{j}\u{937}"),
+            format!("\u{1f469}{j}\u{1f4bb}"),
+            format!("\u{2764}\u{fe0f}{j}\u{1f525}"),
+            "plain text".to_string(),
+        ] {
+            assert_eq!(hidden_in(&ok), None, "{ok:?}");
+            assert_eq!(strip_hidden(&ok), ok);
+        }
+        for bad in [
+            format!("a{z}b"),
+            format!("a{j}b"),
+            format!("{z}a"),
+            format!("a{j}"),
+            format!("a {j} b"),
+            format!("\u{1f469}{j}{j}\u{1f4bb}"),
+            format!("\u{645}{j}a"),
+            format!("\u{645}{j}\u{1f4bb}"),
+        ] {
+            assert!(hidden_in(&bad).is_some(), "{bad:?}");
+            assert!(!strip_hidden(&bad).contains([z, j]), "{bad:?}");
+        }
+        let bits: String = "Looks good".chars().flat_map(|c| [c, z, c, j]).collect();
+        assert!(hidden_in(&bits).is_some());
+        assert_eq!(strip_hidden(&bits), "Looks good".chars().flat_map(|c| [c, c]).collect::<String>());
+    }
+
+    /// #88 review text-4/5: Persian ZWNJ beside Latin letters and digits is
+    /// spelling; joiners between emoji are valid ZWJ sequences only.
+    #[test]
+    fn review_text_persian_joiners_and_emoji_sequences() {
+        let (z, j) = ('\u{200c}', '\u{200d}');
+        for ok in [
+            format!("\u{645}\u{6cc}{z}\u{62e}\u{648}\u{627}\u{647}\u{645}"),
+            format!("\u{1f468}{j}\u{1f469}{j}\u{1f467}{j}\u{1f466}"),
+            format!("\u{1f468}\u{1f3fb}{j}\u{2695}\u{fe0f}"),
+        ] {
+            assert_eq!(hidden_in(&ok), None, "{ok:?}");
+            assert_eq!(strip_hidden(&ok), ok);
+        }
+        for bad in [
+            format!("ab{z}cd"),
+            format!("12{z}34"),
+            format!("a{z}1"),
+            format!("API{z}\u{647}\u{627}"),
+            format!("5{z}\u{62a}\u{627}"),
+            format!("\u{627}\u{6cc}\u{644}{z}2"),
+            format!("\u{915}{z}\u{645}"),
+            format!("\u{915}{j}\u{995}"),
+            format!("API{z}{z}\u{647}"),
+            format!("API{z}{j}\u{647}"),
+            format!("API{j}\u{647}"),
+            format!("\u{647}{z}"),
+            format!("\u{647}{z} a"),
+            format!("\u{1f468}{z}\u{1f469}"),
+            format!("\u{1f468}{j}{j}\u{1f469}"),
+            format!("\u{2190}{j}\u{2191}"),
+            format!("\u{a9}{j}\u{ae}"),
+            format!("\u{1f468}{j}{z}\u{1f469}"),
+        ] {
+            assert!(hidden_in(&bad).is_some(), "{bad:?}");
+            assert!(!strip_hidden(&bad).contains([z, j]), "{bad:?}");
+        }
+    }
+
     /// #40 Y6-F08: blank glyphs, the Arabic letter mark and variation selectors
     /// are hidden; emoji presentation selectors, joiners and plain text are not.
     #[test]
@@ -843,7 +971,13 @@ mod tests {
         assert_eq!(hidden_in("a\u{180d}"), Some('\u{180d}'));
         assert_eq!(hidden_in("\u{1820}\u{180e}"), Some('\u{180e}'), "the vowel separator is never shown");
         assert_eq!(hidden_in("a\u{e0100}"), Some('\u{e0100}'));
-        for ok in ["caf\u{e9} \u{2764}\u{fe0f} ok", "1\u{fe0f}\u{20e3}", "\u{2714}\u{fe0e}", "\u{1f468}\u{200d}\u{1f469}", "\u{200c}"] {
+        for ok in [
+            "caf\u{e9} \u{2764}\u{fe0f} ok",
+            "1\u{fe0f}\u{20e3}",
+            "\u{2714}\u{fe0e}",
+            "\u{1f468}\u{200d}\u{1f469}",
+            "\u{645}\u{200c}\u{6cc}",
+        ] {
             assert_eq!(hidden_in(ok), None, "{ok}");
             assert_eq!(strip_hidden(ok), ok);
             assert_eq!(normalize(ok), ok);

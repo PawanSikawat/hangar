@@ -350,6 +350,28 @@ await step("inbox-sendafter-paused", async () => {
   await shoot("sendafter-paused");
   await api("PUT", "/alerts/quiet/macos", { days: [], critical_through: true });
 });
+// Paused for the chat connection being down (mockup state "paused-connection-down", #88): a countdown whose chat Stop is
+// gone, with no chat reader running (the demo has no Telegram), says the connection is down, not that the Stop expired.
+// stateDb is declared further down the walk, so this step opens the database itself.
+await step("inbox-sendafter-paused-connection-down", async () => {
+  const d = await statusDraft("Status, next week");
+  const open = () => { const db = new DatabaseSync(join(home, "state/hangar.db")); db.exec("PRAGMA busy_timeout = 5000"); return db; };
+  const db = open();
+  const before = db.prepare("SELECT paused_for, delivered_via FROM send_countdowns WHERE draft_id = ?").get(d.id);
+  db.prepare("UPDATE send_countdowns SET state = 'paused', paused_for = 'stop_gone', delivered_via = 'telegram', remaining_secs = 360, due_at = NULL WHERE draft_id = ?").run(d.id);
+  db.close();
+  try {
+    await expect(async () => (await statusDraft("Status, next week")).countdown.connection_down === true, "the API says the connection is down");
+    await go("#/inbox");
+    await go(`#/inbox/${d.id}`);
+    await expect(() => b.eval("document.body.textContent.includes('Paused for the chat connection being down') && document.body.textContent.includes(\"connection to Telegram is down, so a Stop pressed there would not be read\") && document.body.textContent.includes('resumes when the connection to Telegram is back, or when you open it here') && !document.body.textContent.includes('expired')"), "says it is the connection, not an expired Stop");
+    await shoot("sendafter-paused-connection-down");
+  } finally {
+    const r = open();
+    r.prepare("UPDATE send_countdowns SET paused_for = ?, delivered_via = ? WHERE draft_id = ?").run(before.paused_for, before.delivered_via, d.id);
+    r.close();
+  }
+});
 // Ended: a snoozed draft is one a countdown never sends; the pass ends it with the reason.
 await step("inbox-sendafter-ended", async () => {
   const d = await statusDraft("Status, next week");
@@ -2420,6 +2442,57 @@ if (agyState?.status === "ready") {
     await shoot("inbox-need-verify");
   });
 }
+// States the demo does not reach by itself (#88): what runs in flight hold, a re-check that could not run, a pack source
+// that waits for Reindex. Each seeds the one row or call it needs, draws the page, and puts everything back.
+const stateDb = () => {
+  const db = new DatabaseSync(join(home, "state/hangar.db"));
+  db.exec("PRAGMA busy_timeout = 5000");
+  return db;
+};
+await step("overview-spend-held", async () => {
+  // A call in flight beside the owner's: a pending row, as a run mid-call leaves in the ledger.
+  const now = new Date();
+  const period = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  const db = stateDb();
+  db.prepare("INSERT INTO spend (id, at, period, kind, automation_id, run_id, tool, status, reserved) VALUES ('walk-held', ?, ?, 'triage', NULL, NULL, 'claude', 'pending', 10)").run(now.toISOString(), period);
+  db.close();
+  try {
+    await b.open(`${base}/?spend-held=${Date.now()}#/overview`);
+    await expect(() => b.eval("/held for runs in flight/.test(document.body.textContent)"), "the spend card shows what runs hold, apart from spend");
+    await shoot("overview-spend-held");
+  } finally {
+    const d = stateDb();
+    d.exec("DELETE FROM spend WHERE id = 'walk-held'");
+    d.close();
+  }
+});
+await step("agents-could-not-check", async () => {
+  const claude = (await api("GET", "/agents")).find((a) => a.id === "claude");
+  const version = claude?.verification?.version;
+  if (!version) throw new Error("the demo's Claude has no stored safety check to keep standing");
+  const note = { version, at: new Date(Date.now() - 2 * 3600 * 1000).toISOString(), reason: "the listed host did not answer, so the network lines could not be proven (offline?)", started_by: "hangar" };
+  const db = stateDb();
+  db.prepare("INSERT INTO app_state (key, value) VALUES ('verify-recheck:claude', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(note));
+  db.close();
+  try {
+    await b.open(`${base}/?could-not-check=${Date.now()}#/agents`);
+    await expect(() => b.eval("document.body.textContent.includes('The last re-check could not run.') && document.body.textContent.includes('its runs are not blocked')"), "the card says why, and that the earlier pass stands");
+    await b.eval("[...document.querySelectorAll('#view .card')].find((c) => c.textContent.includes('The last re-check could not run.')).scrollIntoView({ block: 'center' })");
+    await shoot("agents-could-not-check");
+  } finally {
+    const d = stateDb();
+    d.prepare("UPDATE app_state SET value = 'null' WHERE key = 'verify-recheck:claude'").run();
+    d.close();
+  }
+});
+// A remote source waits for Reindex: a refresh records it as waiting, not as a failure, and the page says so.
+await step("knowledge-pack-waiting", async () => {
+  await api("POST", "/knowledge/lumen-list/refresh");
+  await expect(async () => !!(await api("GET", "/knowledge/lumen-list")).state.waiting, "the refresh recorded the source as waiting");
+  await b.open(`${base}/?pack-waiting=${Date.now()}#/knowledge/lumen-list`);
+  await expect(() => b.eval("document.body.textContent.includes('A source waits for you.') && !document.body.textContent.includes('The last refresh failed.')"), "the page says a source waits, apart from a failure");
+  await shoot("knowledge-pack-waiting");
+});
 // Self-healing (#14): runs stopped by their own limits, raised in one click.
 // Two small automations: the fake stops "uv workspaces" at its cost cap, and
 // hangs on "PR #412" until a 1-second timeout ends it.

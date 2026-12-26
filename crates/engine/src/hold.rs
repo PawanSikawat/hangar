@@ -1023,14 +1023,14 @@ impl<S: crate::Scope> Engine<S> {
 
     /// The gate of the look at the git folders: one at a time in this process, and an exclusive `flock` on
     /// `state/git-gate.lock` against other processes on the home (the operating system lets it go when a process dies).
-    async fn git_gate(&self) -> std::result::Result<GitGate<'_>, GitRefusal> {
+    pub(crate) async fn git_gate(&self) -> std::result::Result<GitGate<'_>, GitRefusal> {
         self.git_gate_within(GATE_TRIES).await
     }
 
     /// A pause before a lock another process holds is tried again: on the engine's clock, so a test moves it on by
     /// advancing a manual clock, and also on the real one, because the lock is a real process's and is let go in real time
     /// whatever clock the engine reads (#88 review, r10-5).
-    async fn lock_pause(&self, d: std::time::Duration) {
+    pub(crate) async fn lock_pause(&self, d: std::time::Duration) {
         tokio::select! {
             () = self.inner.clock.sleep(d) => {}
             () = tokio::time::sleep(d) => {}
@@ -1286,7 +1286,8 @@ impl<S: crate::Scope> Engine<S> {
                     continue;
                 }
             }
-            let signals = self.resettle_git_signals(&id, None).await;
+            // Already under the gate of the look (`git_look_once`).
+            let signals = self.resettle_git_signals_held(&id, None).await;
             drop(lock);
             if !signals.is_empty() {
                 out.push((id, signals));
@@ -1346,7 +1347,33 @@ impl<S: crate::Scope> Engine<S> {
     /// repository made later (settle4-3). Returns what was done, for the caller to trip the run with. The record is
     /// removed only once every folder was looked through and every set-aside that was needed was done; otherwise it is
     /// kept, so the next retry or start tries again (settle4-4).
+    ///
+    /// It takes the gate of the look (across processes) for as long as it puts folders back: a run of another process
+    /// that takes its copy of the same repository waits for it, never copying files that are being rewritten (#88 review,
+    /// lifecycle2-1). When the gate cannot be had the record is kept for the next try and the owner is told.
     pub(crate) async fn resettle_git_signals(&self, run_id: &str, stopped_at: Option<std::time::SystemTime>) -> Vec<Tripwire> {
+        if std::fs::symlink_metadata(self.inner.layout.run_dir(run_id).join(GIT_RESETTLE)).is_err() {
+            return vec![];
+        }
+        let _gate = match self.git_gate().await {
+            Ok(g) => g,
+            Err(refusal) => {
+                tracing::warn!("run {run_id}: git folders could not be settled again now: {}", refusal.why);
+                return vec![Tripwire::new(
+                    tripwire::Kind::PlantedHook,
+                    self.inner.layout.run_dir(run_id).display().to_string(),
+                    format!(
+                        "git folders settled while a process of the run could not be stopped were not settled again yet: {}; the record is kept and they are tried again",
+                        refusal.why
+                    ),
+                )];
+            }
+        };
+        self.resettle_git_signals_held(run_id, stopped_at).await
+    }
+
+    /// [`Self::resettle_git_signals`] by a caller that already holds the gate of the look.
+    pub(crate) async fn resettle_git_signals_held(&self, run_id: &str, stopped_at: Option<std::time::SystemTime>) -> Vec<Tripwire> {
         let run_dir = self.inner.layout.run_dir(run_id);
         let record = run_dir.join(GIT_RESETTLE);
         if std::fs::symlink_metadata(&record).is_err() {
@@ -2546,6 +2573,43 @@ mod git_tests {
         std::fs::create_dir_all(e.layout().git_gate_lock()).expect("a folder where the lock file goes");
         let refused = e.git_gate().await.err().expect("refused");
         assert!(refused.why.contains("could not lock"), "{refused:?}");
+    }
+
+    /// lifecycle2-1: putting a dead run's git folders back takes the gate of the look, across processes: while another
+    /// holds it the settle waits (a copy of the same repository is not taken meanwhile), and when the gate cannot be had
+    /// the record stays and the owner is told.
+    #[tokio::test]
+    async fn settling_git_folders_again_waits_for_the_gate_of_the_look() {
+        let home = tempfile::tempdir().expect("home");
+        let (one, two) = (engine_in(home.path()), engine_in(home.path()));
+        let r = hangar_core::paths::real(home.path());
+        let ws = r.join("elsewhere/ws");
+        let before = look(&[&ws]);
+        let made = repo(&ws.join("made"), "[core]\n\tpager = x\n");
+        assert!(two.record_git_resettle("r1", before).await.is_none());
+        let record = two.layout().run_dir("r1").join(GIT_RESETTLE);
+        let held = one.git_gate().await.expect("another process looks");
+        let settles = {
+            let two = two.clone();
+            tokio::spawn(async move { two.resettle_git_signals("r1", None).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), two.clock().until_timers(1)).await.expect("it waits for the gate");
+        assert!(!settles.is_finished(), "it waits while the other looks");
+        assert!(made.exists() && record.exists(), "and has put nothing back meanwhile");
+        drop(held);
+        let signals = driven(&two, async { settles.await.expect("task") }).await;
+        assert_eq!(signals.len(), 1, "{signals:?}");
+        assert!(!made.exists() && !record.exists(), "once the gate is free it is done");
+        // A gate that cannot be had: the record is kept, and said.
+        let blocked = tempfile::tempdir().expect("home");
+        let e = engine_in(blocked.path());
+        std::fs::create_dir_all(e.layout().git_gate_lock()).expect("a folder where the lock file goes");
+        let file = e.layout().run_dir("r2").join(GIT_RESETTLE);
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&file, "{}").expect("record");
+        let said = e.resettle_git_signals("r2", None).await;
+        assert!(said.len() == 1 && said[0].kind.trips() && said[0].source.contains("could not lock"), "{said:?}");
+        assert!(file.exists(), "kept for the next try");
     }
 
     /// wiring9-2: a run killed in another process leaves its record: while its slot is locked it is alive (nothing is

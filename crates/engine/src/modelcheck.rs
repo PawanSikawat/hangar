@@ -297,6 +297,8 @@ impl Engine {
             rule: None,
             candidate_model: Some(TO.into()),
         };
+        // Registered before it is saved, so the sweep for dead processes never sees it unclaimed.
+        let own = crate::engine::OwnSet::new(&self.inner, &set.id);
         if !self.inner.store.start_eval_set(set.clone()).await? {
             return Err(EngineError::Conflict(format!("{automation_id}'s evals are already running")));
         }
@@ -304,7 +306,10 @@ impl Engine {
             .await;
         self.inner.bus.publish("eval", Some(automation_id));
         let (engine, id, a) = (self.clone(), set.id.clone(), automation_id.to_string());
-        tokio::spawn(async move { engine.run_model_set(&a, &id, files).await });
+        tokio::spawn(async move {
+            let _own = own;
+            engine.run_model_set(&a, &id, files).await
+        });
         Ok(set)
     }
 

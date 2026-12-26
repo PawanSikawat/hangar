@@ -80,7 +80,12 @@ impl Harness {
             })
             .await
             .expect("signal");
-        self.exec.push_json(json!({ "rule": rule, "rationale": "r", "expected": "e" }));
+        // The call reports its cost (nothing): one that does not counts at the cap it was given.
+        self.exec.push(Ok(hangar_engine::executor::ExecOutput {
+            structured: Some(json!({ "rule": rule, "rationale": "r", "expected": "e" })),
+            cost_usd: Some(0.0),
+            ..Default::default()
+        }));
         for a in then {
             self.exec.push_json(a.clone());
         }

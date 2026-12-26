@@ -91,6 +91,15 @@ fn fetches(h: &H) -> Vec<hangar_store::Fetch> {
     h.e.knowledge_index("web").expect("view").index.map(|i| i.fetches).unwrap_or_default()
 }
 
+/// The pack's health row (status, message, hint), through an automation that reads it.
+async fn knowledge_check(h: &H) -> (hangar_core::enums::CheckStatus, String, String) {
+    write(h.home.path(), "automations/reader/automation.yaml", "name: Reader\nknowledge: [web]\n");
+    h.e.reload();
+    let report = h.e.automation_health("reader").await;
+    let c = report.checks.iter().find(|c| c.id == "knowledge:web").unwrap_or_else(|| panic!("{:#?}", report.checks));
+    (c.status, c.detail.clone(), c.remedy.clone().unwrap_or_default())
+}
+
 const URL: &str = "  - { type: url, url: 'https://docs.example.org/scheduler.html' }\n";
 
 #[tokio::test]
@@ -405,4 +414,81 @@ async fn a_change_to_the_packs_other_sources_reads_remote_pages_again() {
     pack(&h, &format!("{URL}  - {{ type: dir, path: notes }}\n"));
     h.e.index_pack("web").await.expect("waits");
     assert_eq!(fetches(&h)[0].status, "waiting");
+}
+
+#[tokio::test]
+async fn a_refresh_whose_remote_fetch_failed_is_not_recorded_as_fresh() {
+    let h = harness(URL, "93.184.216.34");
+    // Never approved: the refresh cannot fetch it. That is waiting, not failing, and not fresh.
+    let said = h.e.refresh_knowledge("web").await.expect("a source waiting for Reindex is not a failed refresh");
+    assert!(said.contains("waiting for approval") && said.contains("Reindex"), "{said}");
+    let st = h.e.store().knowledge_state("web").await.expect("state");
+    assert!(st.refreshed_at.is_none() && st.error.is_none() && st.waiting.as_deref().is_some_and(|e| e.contains("waiting")), "{st:?}");
+    let checks = knowledge_check(&h).await;
+    assert_eq!(checks.0, hangar_core::enums::CheckStatus::Warn, "{checks:?}");
+    assert!(checks.1.contains("waiting for your approval") && !checks.1.contains("failed"), "{checks:?}");
+    assert!(checks.2.contains("Reindex"), "the hint names the button that approves: {checks:?}");
+    // The owner approves it: the pack is fresh as soon as it is fetched, without another refresh.
+    page(&h, "<html><body><h1>Scheduler</h1><p>It loops.</p></body></html>", "200 text/html");
+    h.e.reindex_pack("web").await.expect("approved and fetched");
+    let st = h.e.store().knowledge_state("web").await.expect("state");
+    assert!(st.refreshed_at.is_some() && st.waiting.is_none() && st.error.is_none(), "{st:?}");
+    assert_eq!(knowledge_check(&h).await.0, hangar_core::enums::CheckStatus::Pass);
+    // Waiting again (the owner changed the sources), then a refresh finds it approved and clears it.
+    let mut st = st;
+    st.waiting = Some("source 1 waiting: x".into());
+    st.refreshed_at = None;
+    h.e.store().set_knowledge_state("web", st).await.expect("set");
+    h.e.refresh_knowledge("web").await.expect("refreshed");
+    let ok = h.e.store().knowledge_state("web").await.expect("state");
+    assert!(ok.refreshed_at.is_some() && ok.error.is_none() && ok.waiting.is_none(), "{ok:?}");
+    // The login expires or the network drops: the refresh fails, keeps the old time, says why.
+    std::fs::write(h.fake.path().join("fail"), "").expect("fail");
+    let err = h.e.refresh_knowledge("web").await.expect_err("a failed fetch is a failed refresh");
+    assert!(err.to_string().contains("resolve host"), "{err}");
+    let st = h.e.store().knowledge_state("web").await.expect("state");
+    assert_eq!(st.refreshed_at, ok.refreshed_at, "a failed refresh does not advance the freshness");
+    assert!(st.error.as_deref().is_some_and(|e| e.contains("resolve host")), "{st:?}");
+    // A good fetch clears it.
+    std::fs::remove_file(h.fake.path().join("fail")).expect("rm");
+    h.e.refresh_knowledge("web").await.expect("refreshed");
+    assert!(h.e.store().knowledge_state("web").await.expect("state").error.is_none());
+}
+
+#[tokio::test]
+async fn a_refresh_whose_local_index_failed_is_not_recorded_as_fresh() {
+    let h = harness(URL, "93.184.216.34");
+    let docs = h.home.path().join("docs");
+    write(&docs, "a.md", "# A\ntext");
+    write(
+        h.home.path(),
+        "knowledge/loc/knowledge.yaml",
+        &format!("name: Loc\nsources:\n  - {{ type: dir, path: '{}' }}\naccess: lookup\n", docs.display()),
+    );
+    h.e.reload();
+    h.e.refresh_knowledge("loc").await.expect("refreshed");
+    assert!(h.e.store().knowledge_state("loc").await.expect("state").error.is_none());
+    std::fs::remove_dir_all(&docs).expect("rm");
+    let err = h.e.refresh_knowledge("loc").await.expect_err("the folder is gone");
+    let st = h.e.store().knowledge_state("loc").await.expect("state");
+    assert_eq!(
+        st.error.as_deref(),
+        Some(err.to_string().trim_start_matches("io error: ").trim_start_matches("i/o error: ")),
+        "{err} / {st:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_pack_is_not_recorded_as_fresh() {
+    let h = harness(URL, "93.184.216.34");
+    write(
+        h.home.path(),
+        "knowledge/loc/knowledge.yaml",
+        &format!("name: Loc\nsources:\n  - {{ type: dir, path: '{}' }}\naccess: lookup\n", h.home.path().display()),
+    );
+    h.e.reload();
+    let err = h.e.refresh_knowledge("loc").await.expect_err("a pack that holds the home is refused");
+    assert!(err.to_string().contains("refused") && err.to_string().contains("Hangar home"), "{err}");
+    let st = h.e.store().knowledge_state("loc").await.expect("state");
+    assert!(st.refreshed_at.is_none() && st.error.as_deref().is_some_and(|e| e.contains("Hangar home")), "{st:?}");
 }

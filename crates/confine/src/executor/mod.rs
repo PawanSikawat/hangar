@@ -39,6 +39,7 @@ pub use command::CommandExecutor;
 pub use scripted::ScriptedExecutor;
 
 use crate::confinement::Grants;
+use crate::process;
 
 /// The temp-folder variables of a run in `workdir`, and the folder made: temporary files go inside the run's own
 /// workspace, the one place every tool's sandbox lets it write, and never shared between runs. A real run and every
@@ -124,6 +125,89 @@ pub enum ExecError {
     /// folder could not be looked through); `message` says what to do.
     #[error("{message}")]
     LinkedOut { message: String, names: Vec<String> },
+    /// Not started: the folders the run may write hold so many tool-config entries that the tool's
+    /// settings would not fit in one command-line argument (`check_arg_size`). Refused rather than
+    /// listed in part, because a part-list would leave entries open.
+    #[error("{message}")]
+    ConfigTooLarge { message: String },
+}
+
+/// The largest single command-line argument Hangar passes to an AI tool (Linux refuses one over
+/// 128 KiB with E2BIG, so this leaves room).
+pub const MAX_ARG_BYTES: usize = 100 * 1024;
+
+/// The most all arguments plus the environment may hold together (macOS refuses over `ARG_MAX`,
+/// 1 MiB, for both; this leaves room for the kernel's own pointers and padding).
+pub const MAX_TOTAL_BYTES: usize = 768 * 1024;
+
+/// What an argument is, from the flag (or `-c` key) before it.
+fn arg_label(args: &[String], i: usize) -> String {
+    match i.checked_sub(1).map(|p| args[p].as_str()) {
+        Some("-c" | "--config") => format!("`-c {}`", args[i].split('=').next().unwrap_or_default()),
+        Some(prev) if prev.starts_with('-') => format!("`{prev}`"),
+        _ => format!("argument {}", i + 1),
+    }
+}
+
+/// Refuse a run whose tool arguments or environment would not fit what the system passes to a new
+/// program. Claude's `--settings` JSON and Codex's and Antigravity's profile arguments list every
+/// tool-config entry in the writable folders exactly, so they are never cut short: for those the
+/// owner is told both causes (a write grant with too many entries, or too long a domain or deny list).
+/// Any other oversized argument (the output schema, MCP servers) is named, with the setting of the
+/// automation to shrink, and so is any single environment variable over the same bound (Linux's
+/// `MAX_ARG_STRLEN` holds an environment string to it too).
+pub(crate) fn check_spec_size(tool: &str, spec: &process::Spec) -> Result<(), ExecError> {
+    let args = &spec.args;
+    let largest = args.iter().enumerate().max_by_key(|(_, a)| a.len());
+    if let Some((i, a)) = largest.filter(|(_, a)| a.len() > MAX_ARG_BYTES) {
+        let label = arg_label(args, i);
+        let (size, max) = (a.len() / 1024 + 1, MAX_ARG_BYTES / 1024);
+        let settings = label == "`--settings`" || label.starts_with("`-c permissions.") || label.starts_with("`-c default_permissions");
+        let message = if label == "`-c shell_environment_policy.set`" {
+            // Codex carries the run's environment variables in this one argument.
+            let named =
+                spec.env.iter().max_by_key(|(k, v)| k.len() + v.len()).map(|(k, _)| format!(" (the largest is {k})")).unwrap_or_default();
+            format!(
+                "{tool} was not started: the environment variables of this automation are {size} KiB together, at most {max} KiB fit{named}. Make their values smaller."
+            )
+        } else if settings {
+            format!(
+                "{tool} was not started: its settings are too large to list exactly ({size} KiB in {label}, at most {max} KiB fit): the folders it may write hold too many tool-config entries, or its allowed domains or deny list are too long. Narrow the write grant to fewer or smaller folders, or shorten the allowed domains and the deny list."
+            )
+        } else {
+            format!(
+                "{tool} was not started: {label} is {size} KiB, at most {max} KiB fit. A setting of this automation is too large (its output schema or MCP servers): make it smaller."
+            )
+        };
+        return Err(ExecError::ConfigTooLarge { message });
+    }
+    // What the child really gets: the passed environment, with the run's own variables over it.
+    let mut effective: std::collections::BTreeMap<&str, &str> =
+        spec.clear_env.iter().flatten().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    effective.extend(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    if let Some((k, v)) = effective.iter().max_by_key(|(k, v)| k.len() + v.len()).filter(|(k, v)| k.len() + v.len() + 1 > MAX_ARG_BYTES) {
+        return Err(ExecError::ConfigTooLarge {
+            message: format!(
+                "{tool} was not started: the environment variable {k} is {} KiB, at most {} KiB fit. Make its value smaller (an environment variable of this automation or one it passes through).",
+                (k.len() + v.len()) / 1024 + 1,
+                MAX_ARG_BYTES / 1024
+            ),
+        });
+    }
+    let env = effective.iter().map(|(k, v)| k.len() + v.len() + 2).sum::<usize>();
+    let total = args.iter().map(|a| a.len() + 1).sum::<usize>() + env;
+    if total > MAX_TOTAL_BYTES {
+        return Err(ExecError::ConfigTooLarge {
+            message: format!(
+                "{tool} was not started: its arguments ({} KiB) and environment ({} KiB) together are {} KiB, at most {} KiB fit. Make the automation's settings smaller: its output schema, MCP servers, environment variables, or the folders it may write.",
+                (total - env) / 1024 + 1,
+                env / 1024 + 1,
+                total / 1024 + 1,
+                MAX_TOTAL_BYTES / 1024
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Receives each line of the executor's transcript as it happens.
@@ -217,26 +301,39 @@ pub(crate) async fn refuse_linked_out(req: &ExecRequest, tool: &str, cancel: &Ca
 /// there is found by the look after the run, which settles it. `Err` says why the look was not complete (more entries
 /// than the limit, or too long): such a run is never started on a guess. A call with no tools writes nothing and finds
 /// none. The git folders, and the notes.
-pub(crate) fn scan_git(req: &ExecRequest) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+pub(crate) fn scan_git(req: &ExecRequest) -> Result<Scan, String> {
     scan_git_within(req, crate::links::SCAN_LIMIT, crate::links::SCAN_TIME)
 }
 
+/// What [`scan_git`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Scan {
+    /// The git folders, sorted.
+    pub git: Vec<PathBuf>,
+    /// The AI-tool config entries that exist already, sorted (claude-1: each is denied by its exact path too).
+    pub config: Vec<PathBuf>,
+    /// Notes for the run log.
+    pub notes: Vec<String>,
+}
+
 /// [`scan_git`] with its own limits.
-fn scan_git_within(req: &ExecRequest, limit: usize, budget: std::time::Duration) -> Result<(Vec<PathBuf>, Vec<String>), String> {
-    use crate::confinement::git_dirs_under_skipping;
+fn scan_git_within(req: &ExecRequest, limit: usize, budget: std::time::Duration) -> Result<Scan, String> {
+    use crate::confinement::dirs_under_skipping;
     if req.no_tools {
-        return Ok((vec![], vec![]));
+        return Ok(Scan::default());
     }
     let mut all = std::collections::BTreeSet::new();
+    let mut config = std::collections::BTreeSet::new();
     let mut notes = Vec::new();
     for dir in std::iter::once(&req.workdir).chain(req.grants.writable()) {
         if std::fs::metadata(dir).is_ok_and(|m| m.is_file()) {
             continue;
         }
-        match git_dirs_under_skipping(dir, limit, budget) {
-            Ok((found, skipped)) => {
-                all.extend(found);
-                notes.extend(skipped.iter().map(|p| {
+        match dirs_under_skipping(dir, limit, budget) {
+            Ok(found) => {
+                all.extend(found.git);
+                config.extend(found.config);
+                notes.extend(found.skipped.iter().map(|p| {
                     format!(
                         "Hangar could not read {}, so it did not look there for git folders before the run; a git folder made there is looked for and set aside after the run",
                         p.display()
@@ -255,13 +352,25 @@ fn scan_git_within(req: &ExecRequest, limit: usize, budget: std::time::Duration)
     // Every tool names a git folder by its exact path in a rule or a profile key, where `*`, `?`, `[`, `]`, `{`, `}` and
     // a backslash are pattern characters: a folder whose path holds one would be matched as something else or not at all
     // (#88 review, cr-3). Refused, like a granted folder with a wildcard, rather than guessed at.
+    // A config entry whose path a rule cannot name exactly is left to the glob rule beside it and the end-of-run check
+    // (which set it aside): the exact name is an addition, not the only protection, so it is no reason to refuse the run.
+    config.retain(|p| match crate::reads::unmatchable(p) {
+        Some(why) => {
+            notes.push(format!(
+                "Hangar did not deny {} by its exact path, as its path has {why}; the end-of-run check sets a change there aside",
+                crate::gitguard::tidy(&p.to_string_lossy(), crate::gitguard::NAME_SHOWN)
+            ));
+            false
+        }
+        None => true,
+    });
     if let Some((path, why)) = all.iter().find_map(|p| crate::reads::unmatchable(p).map(|why| (p, why))) {
         return Err(format!(
             "the run was not started: the git folder {} has {why} in its path, which the tool's rules cannot name exactly, so Hangar cannot keep it read-only. Rename the folder or give the automation a smaller writable folder.",
             crate::gitguard::tidy(&path.to_string_lossy(), crate::gitguard::NAME_SHOWN)
         ));
     }
-    Ok((all.into_iter().collect(), notes))
+    Ok(Scan { git: all.into_iter().collect(), config: config.into_iter().collect(), notes })
 }
 
 /// Why a look ended before it was done, in words.
@@ -283,9 +392,10 @@ pub(crate) async fn prepare_git(req: &mut ExecRequest, cancel: &CancellationToke
         () = cancel.cancelled() => return Err(ExecError::Cancelled),
         found = walk => found.map_err(|e| ExecError::Spawn(format!("the look for git folders failed: {e}")))?,
     };
-    let (git, notes) = found.map_err(ExecError::Spawn)?;
-    req.grants.git = git;
-    Ok(notes)
+    let scan = found.map_err(ExecError::Spawn)?;
+    req.grants.git = scan.git;
+    req.grants.tool_config = scan.config;
+    Ok(scan.notes)
 }
 
 /// The refusal for a folder that could not be looked through: which limit was reached, and what to do.
@@ -359,7 +469,7 @@ mod git_tests {
         prepare_git(&mut request, &CancellationToken::new()).await.expect("looked through");
         assert_eq!(request.grants.git, [grant.join("b/.git"), grant.join("b/c/.git"), ws.join("a/.git")]);
         request.no_tools = true;
-        assert_eq!(scan_git(&request), Ok((vec![], vec![])), "a call with no tools writes nothing");
+        assert_eq!(scan_git(&request), Ok(Scan::default()), "a call with no tools writes nothing");
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         request.no_tools = false;
@@ -412,6 +522,26 @@ mod git_tests {
         let g = Grants { dirs: vec![(grant.clone(), PathAccess::Write)], ..Grants::default() };
         let e = scan_git_within(&req(&ws, g), 1, std::time::Duration::from_secs(10)).expect_err("refused");
         assert!(e.contains("not started") && e.contains("more than 1 entries"), "{e}");
+    }
+
+    /// claude-1: the same look finds the config entries below the top, in the workspace and every write grant (not a
+    /// read grant), and one whose path a rule cannot name exactly is left to the glob rule, with a note.
+    #[tokio::test]
+    async fn the_config_entries_below_the_top_are_found_before_the_run() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = hangar_core::paths::real(d.path());
+        let (ws, grant, read) = (r.join("ws"), r.join("grant"), r.join("read"));
+        for dir in [ws.join("a/.codex"), grant.join("b/c/.agents"), read.join("d/.claude"), grant.join("odd[1]/.gemini")] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        std::fs::write(ws.join(".mcp.json"), "{}").expect("write");
+        let g = Grants { dirs: vec![(grant.clone(), PathAccess::Write), (read.clone(), PathAccess::Read)], ..Grants::default() };
+        let mut request = req(&ws, g);
+        let notes = prepare_git(&mut request, &CancellationToken::new()).await.expect("looked through");
+        assert_eq!(request.grants.tool_config, [grant.join("b/c/.agents"), ws.join(".mcp.json"), ws.join("a/.codex")]);
+        assert!(notes.len() == 1 && notes[0].contains("odd[1]") && notes[0].contains("exact path"), "{notes:?}");
+        request.no_tools = true;
+        assert_eq!(scan_git(&request), Ok(Scan::default()), "a call with no tools writes nothing");
     }
 
     #[test]
@@ -492,5 +622,130 @@ mod temp_env_tests {
         let blocked = tempfile::tempdir().expect("tempdir");
         std::fs::write(blocked.path().join(".tmp"), "a file where the folder goes").expect("w");
         assert!(run_temp_env(blocked.path()).is_err());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod crowded {
+    use super::*;
+    use crate::confinement::Grants;
+    use hangar_core::enums::PathAccess;
+
+    /// A writable folder holding `n` nested tool-config entries: a synthetic tree, no real tool. The
+    /// run's own scan finds them, so the settings list each one.
+    pub fn grants_with(n: usize) -> (tempfile::TempDir, Grants) {
+        let d = tempfile::tempdir().expect("tempdir");
+        for i in 0..n {
+            let dir = d.path().join(format!("pkg-{i:05}-with-a-long-enough-name-to-count"));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(dir.join(".mcp.json"), "{}").expect("w");
+        }
+        let mut g = Grants::default();
+        g.dirs.push((d.path().to_path_buf(), PathAccess::Write));
+        (d, g)
+    }
+
+    fn spec(args: &[&str], env: &[(&str, String)]) -> process::Spec {
+        process::Spec {
+            program: "x".into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            cwd: None,
+            env: env.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+            clear_env: None,
+            stdin: None,
+            timeout: std::time::Duration::from_secs(1),
+        }
+    }
+
+    fn refusal(s: &process::Spec) -> String {
+        let e = check_spec_size("T", s).expect_err("refused");
+        assert!(matches!(&e, ExecError::ConfigTooLarge { .. }));
+        e.to_string()
+    }
+
+    #[test]
+    fn settings_over_the_bound_are_refused_with_the_write_grant_remedy_and_one_at_it_is_not() {
+        let big = "a".repeat(MAX_ARG_BYTES + 1);
+        assert!(check_spec_size("T", &spec(&["--settings", &"a".repeat(MAX_ARG_BYTES)], &[])).is_ok());
+        assert!(check_spec_size("T", &spec(&[], &[])).is_ok());
+        for args in [vec!["x", "--settings", &big], vec!["-c", &format!("permissions.hangar.filesystem={big}")]] {
+            let m = refusal(&spec(&args, &[]));
+            assert!(
+                m.starts_with("T was not started")
+                    && m.contains("too many tool-config entries")
+                    && m.contains("Narrow the write grant")
+                    && m.contains("shorten the allowed domains"),
+                "{m}"
+            );
+        }
+        assert!(
+            refusal(&spec(&["-c", &format!("permissions.hangar.filesystem={big}")], &[])).contains("`-c permissions.hangar.filesystem`")
+        );
+    }
+
+    #[test]
+    fn another_oversized_argument_is_named_without_the_write_grant_remedy() {
+        let big = "a".repeat(MAX_ARG_BYTES + 1);
+        let m = refusal(&spec(&["--json-schema", &big], &[]));
+        assert!(
+            m.contains("`--json-schema` is") && m.contains("setting of this automation") && !m.contains("Narrow the write grant"),
+            "{m}"
+        );
+        let m = refusal(&spec(&["--mcp-config", &big], &[]));
+        assert!(m.contains("`--mcp-config`") && !m.contains("tool-config"), "{m}");
+        let m = refusal(&spec(
+            &["-c", &format!("shell_environment_policy.set={big}")],
+            &[("SMALL", "x".into()), ("HUGE_VAR", "y".repeat(500))],
+        ));
+        assert!(
+            m.contains("environment variables of this automation")
+                && m.contains("largest is HUGE_VAR")
+                && !m.contains("Narrow the write grant"),
+            "{m}"
+        );
+        let m = refusal(&spec(&["-c", &format!("shell_environment_policy.set={big}")], &[]));
+        assert!(m.contains("environment variables of this automation") && !m.contains("largest"), "{m}");
+        let m = refusal(&spec(&["x", &big], &[]));
+        assert!(m.contains("argument 2 is"), "{m}");
+    }
+
+    #[test]
+    fn arguments_and_environment_together_are_bounded() {
+        let part = "a".repeat(MAX_ARG_BYTES - 1);
+        let args: Vec<&str> = std::iter::repeat_n(part.as_str(), 5).collect();
+        assert!(check_spec_size("T", &spec(&args, &[])).is_ok());
+        let var = "b".repeat(90 * 1024);
+        let m = refusal(&spec(&args, &[("A", var.clone()), ("B", var.clone()), ("C", var)]));
+        assert!(m.starts_with("T was not started") && m.contains("together are") && m.contains("768 KiB"), "{m}");
+        let many: Vec<&str> = std::iter::repeat_n(part.as_str(), 8).collect();
+        assert!(refusal(&spec(&many, &[])).contains("together are"));
+    }
+
+    /// #88 review: the passed environment (`clear_env`, what the tools inherit) is counted, and a key in both is counted once.
+    #[test]
+    fn the_passed_environment_is_counted_and_a_variable_in_both_lists_once() {
+        let part = "a".repeat(MAX_ARG_BYTES - 1);
+        let args: Vec<&str> = std::iter::repeat_n(part.as_str(), 5).collect();
+        let mut s = spec(&args, &[]);
+        s.clear_env =
+            Some(vec![("A".into(), "b".repeat(90 * 1024)), ("B".into(), "b".repeat(90 * 1024)), ("C".into(), "b".repeat(90 * 1024))]);
+        assert!(refusal(&s).contains("together are"));
+        // The same keys given in both lists are one variable each: counted twice they would pass
+        // the bound (5 x 100 KiB + 2 x 150 KiB > 768 KiB), counted once they do not.
+        let val = "b".repeat(50 * 1024);
+        let mut s = spec(&args, &[("A", val.clone()), ("B", val.clone()), ("C", val.clone())]);
+        s.clear_env = Some(["A", "B", "C"].iter().map(|k| (k.to_string(), val.clone())).collect());
+        assert!(check_spec_size("T", &s).is_ok(), "{:?}", check_spec_size("T", &s));
+    }
+
+    #[test]
+    fn one_environment_variable_over_the_argument_bound_is_named() {
+        let big = "b".repeat(MAX_ARG_BYTES);
+        assert!(check_spec_size("T", &spec(&[], &[("OKAY", "b".repeat(MAX_ARG_BYTES - 10))])).is_ok());
+        let m = refusal(&spec(&[], &[("BIG_RUN_VAR", big.clone())]));
+        assert!(m.contains("environment variable BIG_RUN_VAR is") && m.contains("100 KiB"), "{m}");
+        let mut s = spec(&[], &[]);
+        s.clear_env = Some(vec![("PASSED_VAR".into(), big)]);
+        assert!(refusal(&s).contains("environment variable PASSED_VAR is"));
     }
 }

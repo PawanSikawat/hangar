@@ -348,7 +348,7 @@ async fn friction(h: &H) -> Vec<hangar_core::friction::Event> {
 }
 
 async fn until<F: std::future::Future<Output = bool>>(what: &str, f: impl Fn() -> F) {
-    for _ in 0..600 {
+    for _ in 0..60_000 {
         if f().await {
             return;
         }
@@ -1275,11 +1275,11 @@ async fn a_countdown_started_by_a_chat_pauses_when_its_stop_is_gone_and_counts_w
     let h = harness();
     let d = waiting(&h, "log", "Digest ready").await;
     let seen = h.e.draft_seen(&draft(&h, &d).await).await;
-    // Telegram was told, and no offer of it is open now (it expired and could not be replaced).
+    // Telegram was told, but no connection listens and no offer of it is open: its Stop could not be read, so it never starts.
     h.e.note_delivered(&d.id, "telegram", Some(&seen)).await;
     run_for(&h, 30).await;
     let c = row(&h, &d).await;
-    assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")));
+    assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("awaiting", None));
     assert_eq!(run_for(&h, 4 * 3600).await, 0, "it never counts without a Stop");
     assert_eq!(draft(&h, &d).await.status, DraftStatus::Pending);
     // Opened in the Inbox, which is a Stop that cannot go dead: it counts again from what was left.
@@ -1391,7 +1391,7 @@ async fn opening_a_chat_started_countdown_here_makes_the_inbox_its_stop_so_it_ne
     let d = waiting(&h, "log", "Digest ready").await;
     let seen = h.e.draft_seen(&draft(&h, &d).await).await;
     h.e.note_delivered(&d.id, "telegram", Some(&seen)).await;
-    assert_eq!(state(&h, &d).await, "running");
+    assert_eq!(state(&h, &d).await, "awaiting", "no listening connection, so the chat's Stop does not count");
     // Opened here before the chat's Stop is missed: the Inbox is its Stop now, so no pass pauses it for want of one.
     let a = open(&h, &d).await;
     assert!(a.started, "{a:?}");

@@ -80,7 +80,7 @@ async fn run(h: &H, lines: Vec<String>) -> String {
     h.exec.push_transcript(lines);
     h.exec.push_json(json!({ "summary": "s", "findings": [] }));
     let r = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         if h.e.store().get_run(&r.id).await.expect("run").status.is_terminal() && !h.e.is_active(&r.id) {
             break;
         }

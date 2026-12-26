@@ -47,7 +47,7 @@ function spendCard(l, automations) {
     icon: "pulse", title: "Spend this month", aside: `${MONTH(m.period)} · every AI-tool call Hangar made`, right: lnk("Settings", "#/settings"),
     body: html`<div class="pad stack">
       ${reached ? alert(`Budget reached: this home spent ${usd(t.usd)} of ${usd(cap)} this month.`, "New runs, triage, descriptions and analyses wait until next month or until you raise budget.monthly_usd in hangar.yaml. Verify safety and approved deliveries still run.", "bad") : ""}
-      <div><b class="${tone}">${usd(t.usd)}</b> <span class="muted">${cap != null ? `of ${usd(cap)} · ${pct}%` : "no monthly cap (budget.monthly_usd in hangar.yaml)"}</span>${cap != null ? html`<div class="meter"><i style="width:${pct}%;background:${fill}"></i></div>` : ""}<span class="muted">${mtokens(t.tokens)} tokens · ${t.unknown} call(s) with unknown cost${t.skipped ? ` · ${t.skipped} skipped by a cap` : ""}</span></div>
+      <div><b class="${tone}">${usd(t.usd)}</b> <span class="muted">${cap != null ? `of ${usd(cap)} · ${pct}%` : "no monthly cap (budget.monthly_usd in hangar.yaml)"}</span>${cap != null ? html`<div class="meter"><i style="width:${pct}%;background:${fill}"></i></div>` : ""}<span class="muted">${mtokens(t.tokens)} tokens · ${t.unknown} call(s) with unknown cost${t.skipped ? ` · ${t.skipped} skipped by a cap` : ""}${t.held > 0 ? ` · ${usd(t.held)} held for runs in flight` : ""}</span></div>
     </div>
     ${rows.length ? tbl(["Automation", ["This month", "nw"], ["Its cap", "nw"]], rows) : html`<div class="empty-line">No AI-tool calls this month.</div>`}
     ${m.by_tool.length ? html`<div class="pad muted">By tool: ${byTool}. By kind: ${byKind}.</div>` : ""}`,

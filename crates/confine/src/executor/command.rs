@@ -18,6 +18,11 @@ use crate::process;
 /// The file a command executor writes its result to.
 pub const RESULT_FILE: &str = "result.json";
 
+/// Absolute, because the child runs in another folder than Hangar does.
+fn abs(path: &std::path::Path) -> std::path::PathBuf {
+    hangar_core::layout::absolute(path.to_path_buf())
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CommandExecutor;
 
@@ -30,9 +35,9 @@ impl Executor for CommandExecutor {
         let base = req.env.get("HANGAR_AUTOMATION_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| req.workdir.clone());
         let mut spec = process::Spec::from_argv(command, &base, req.timeout).map_err(ExecError::Spawn)?;
         spec.env = req.env.clone();
-        spec.env.insert("HANGAR_WORKSPACE".into(), req.workdir.display().to_string());
+        spec.env.insert("HANGAR_WORKSPACE".into(), abs(&req.workdir).display().to_string());
         spec.env.insert("HANGAR_RUN_ID".into(), req.run_id.clone());
-        spec.env.insert("HANGAR_RUN_DIR".into(), req.run_dir.display().to_string());
+        spec.env.insert("HANGAR_RUN_DIR".into(), abs(&req.run_dir).display().to_string());
         spec.stdin = Some(req.prompt.clone());
         let out = process::run_streaming(spec, Some(&cancel), |l| on_line(l)).await.map_err(|e| ExecError::Spawn(e.to_string()))?;
         if out.timed_out {
@@ -44,7 +49,7 @@ impl Executor for CommandExecutor {
         if !out.success() {
             return Err(ExecError::Failed(format!("the command failed: {}", out.summary())));
         }
-        let structured = match tokio::fs::read_to_string(req.run_dir.join(RESULT_FILE)).await {
+        let structured = match tokio::fs::read_to_string(abs(&req.run_dir).join(RESULT_FILE)).await {
             Ok(text) => {
                 Some(serde_json::from_str::<Value>(&text).map_err(|e| ExecError::Failed(format!("{RESULT_FILE} is not JSON: {e}")))?)
             }
@@ -92,6 +97,23 @@ mod tests {
             .expect("runs");
         assert_eq!(out.structured, Some(serde_json::json!({"summary": "the prompt r1"})));
         assert_eq!(out.text, "done");
+    }
+
+    #[tokio::test]
+    async fn relative_run_and_workspace_folders_reach_the_child_as_absolute_paths() {
+        let auto = tempfile::tempdir().expect("tempdir");
+        // The folder lives under the system temp folder; the path the executor gets is relative to the
+        // process's folder, built by walking up from it (no scratch folder in the source tree).
+        let rel = tempfile::tempdir().expect("tempdir");
+        let cwd = std::env::current_dir().expect("cwd");
+        let up = cwd.components().count() - 1;
+        let rel_path: std::path::PathBuf =
+            std::iter::repeat_n("..", up).collect::<std::path::PathBuf>().join(rel.path().strip_prefix("/").expect("absolute"));
+        assert!(rel_path.is_relative());
+        let mut r = req(&rel_path, r#"echo '{"summary":"ok"}' > "$HANGAR_RUN_DIR/result.json"; test -d "$HANGAR_WORKSPACE""#);
+        r.env.insert("HANGAR_AUTOMATION_DIR".into(), auto.path().display().to_string());
+        let out = CommandExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect("runs");
+        assert_eq!(out.structured, Some(serde_json::json!({"summary": "ok"})));
     }
 
     #[tokio::test]

@@ -398,6 +398,9 @@ pub enum CountdownNote<'a> {
     /// It was paused for want of a Stop, and this message is its Stop: it counts again from now, and goes about `left`
     /// after this message unless stopped.
     NoStop(&'a str),
+    /// It was paused for want of a Stop because the connection that reads this chat is down: a Stop pressed here would not
+    /// be read, and it counts again (about `left` after that) once the connection is back or the draft is opened in Hangar.
+    ConnectionDown(&'a str),
 }
 
 /// [`message`] for a draft with a countdown (#75): the message says what silence does, so the one who reads it knows.
@@ -434,6 +437,9 @@ pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, coun
         ),
         CountdownNote::NoStop(left) => format!(
             "\n\nSend unless you stop it: it was paused because its Stop had run out. This message is its Stop, so it counts again from now and goes about {left} after this message unless you stop it. Press Stop to keep it waiting."
+        ),
+        CountdownNote::ConnectionDown(left) => format!(
+            "\n\nSend unless you stop it: it is paused because Hangar's connection to this chat is down, so a Stop pressed here would not be read. It counts again once the connection is back, and then goes about {left} later unless you stop it, or when you open it in Hangar. Nothing is sent meanwhile."
         ),
         CountdownNote::Paused { left, resumes_in } => {
             let when = resumes_in.map_or_else(String::new, |t| format!(" (it resumes in about {t})"));
@@ -927,5 +933,9 @@ mod tests {
             "{no_stop}"
         );
         assert!(!no_stop.contains("resumes") && !no_stop.contains("it is counting"), "{no_stop}");
+        // Paused because the connection is down: this message is not a Stop that works, and it says so.
+        let down = say(CountdownNote::ConnectionDown("30 min"));
+        assert!(down.contains("connection to this chat is down, so a Stop pressed here would not be read"), "{down}");
+        assert!(!down.contains("This message is its Stop") && !down.contains("Press Stop"), "{down}");
     }
 }

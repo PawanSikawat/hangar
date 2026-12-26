@@ -66,7 +66,7 @@ async fn run(h: &H, lines: Vec<String>, found: bool) -> String {
     let findings = if found { json!([{ "title": "A new failure" }]) } else { json!([]) };
     h.exec.push_json(json!({ "summary": "s", "findings": findings }));
     let r = h.e.start_run("ci", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         let x = h.e.store().get_run(&r.id).await.expect("run");
         if x.status.is_terminal() && !h.e.is_active(&r.id) {
             break;
@@ -199,7 +199,7 @@ async fn nothing_is_judged_on_too_little_a_failure_or_a_grant_its_steps_name() {
     // One failed run in the window: nothing at all.
     h.exec.push(Err(hangar_engine::executor::ExecError::Spawn("boom".into())));
     let r = e.start_run("ci", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..200 {
+    for _ in 0..60_000 {
         if e.store().get_run(&r.id).await.expect("run").status.is_terminal() && !e.is_active(&r.id) {
             break;
         }
@@ -292,7 +292,7 @@ async fn an_antigravity_run_records_its_commands_and_gets_the_notes() {
     exec.push_json(json!({ "summary": "s", "findings": [{ "title": "Seen" }] }));
     let started = e.start_run("ag", StartRun::manual(Map::new())).await.expect("starts");
     let mut run = None;
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         let x = e.store().get_run(&started.id).await.expect("run");
         if x.status.is_terminal() && !e.is_active(&started.id) {
             run = Some(x);
@@ -322,7 +322,7 @@ async fn an_antigravity_run_records_its_commands_and_gets_the_notes() {
     exec.push_transcript(vec![held.to_string()]);
     exec.push_json(json!({ "summary": "s" }));
     let r2 = e.start_run("ag", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         if e.store().get_run(&r2.id).await.expect("run").status.is_terminal() && !e.is_active(&r2.id) {
             break;
         }

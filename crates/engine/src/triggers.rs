@@ -225,6 +225,8 @@ impl Engine {
         self.spawn_digests();
         self.spawn_remote_upkeep();
         self.reload_if_changed();
+        // Runs whose process is gone (a foreground `hangar run` that was killed) are settled even while paused (#88 T06-F002).
+        self.sweep_orphaned_runs().await;
         if self.inner.store.paused_all().await.unwrap_or(false) {
             return;
         }
@@ -305,7 +307,10 @@ impl Engine {
                 let engine = self.clone();
                 let id = k.id.clone();
                 tokio::spawn(async move {
-                    let _ = engine.refresh_knowledge(&id).await;
+                    // The failure is on the pack's state and in the audit log; the log keeps it too.
+                    if let Err(e) = engine.refresh_knowledge(&id).await {
+                        tracing::warn!("scheduled refresh of knowledge {id} failed: {e}");
+                    }
                 });
             }
         }
@@ -609,6 +614,41 @@ impl Engine {
     }
 }
 
+/// How long a refresh waits for an index that is already running, and how often it looks.
+/// The waits are on the engine's [`Clock`](crate::clock::Clock), so a test advances them instead of waiting (#66).
+const INDEX_WAIT: (usize, std::time::Duration) = (240, std::time::Duration::from_millis(250));
+
+/// What an index pass after a refresh says about the pack.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refreshed {
+    /// Indexed, and every remote source fetched.
+    Fresh,
+    /// A remote source waits for the owner's Reindex: not a failure, and not fresh either.
+    Waiting(String),
+    /// The index failed or was refused, or a remote source failed to fetch.
+    Failed(String),
+}
+
+/// Why an index pass after a refresh leaves the pack stale, if it does: the index failed or was refused,
+/// or a remote source failed to fetch (a failure), or still waits for Reindex (waiting, #88 R10-F002).
+pub(crate) fn refresh_outcome(indexed: &crate::kindex::IndexReport, pack: Option<&hangar_store::PackIndex>) -> Refreshed {
+    if let Some(e) = &indexed.error {
+        return Refreshed::Failed(e.clone());
+    }
+    if let Some(why) = &indexed.refused {
+        return Refreshed::Failed(format!("refused: {why}"));
+    }
+    let fetches = pack.map(|p| p.fetches.as_slice()).unwrap_or_default();
+    let line = |f: &hangar_store::Fetch| format!("source {} {}: {}", f.source + 1, f.status, f.detail);
+    if let Some(f) = fetches.iter().find(|f| f.status == "failed") {
+        return Refreshed::Failed(line(f));
+    }
+    match fetches.iter().find(|f| f.status == "waiting") {
+        Some(f) => Refreshed::Waiting(line(f)),
+        None => Refreshed::Fresh,
+    }
+}
+
 impl<S: crate::Scope> Engine<S> {
     /// Refresh a knowledge pack's sources now.
     pub async fn refresh_knowledge(&self, id: &str) -> Result<String> {
@@ -621,30 +661,60 @@ impl<S: crate::Scope> Engine<S> {
         let now = self.now();
         let mut state = self.inner.store.knowledge_state(id).await?;
         state.last_attempt_at = Some(now);
-        let res = knowledge::refresh(k, &self.writable_paths()).await;
-        match &res {
-            Ok(_) => {
+        let pulled = knowledge::refresh(k, &self.writable_paths()).await;
+        // The index follows (#15): only files that changed are read again, and the
+        // remote sources are fetched. Its outcome counts: a fetch that failed or
+        // still waits is a refresh that failed (#88 R10-F002).
+        let indexed = self.index_pack_when_free(id).await;
+        let outcome = match (&pulled, &indexed) {
+            (Err(e), _) => Some(Refreshed::Failed(e.clone())),
+            (Ok(_), Some(Err(e))) => Some(Refreshed::Failed(e.to_string())),
+            (Ok(_), Some(Ok(r))) => Some(refresh_outcome(r, self.inner.kindex.pack(id).ok().flatten().as_ref())),
+            // An index that kept running is not this refresh's failure: the next refresh indexes what was pulled.
+            (Ok(_), None) => None,
+        };
+        let mut waiting = None;
+        let res: std::result::Result<String, String> = match (&outcome, pulled) {
+            (Some(Refreshed::Failed(e)), _) => Err(e.clone()),
+            (_, Err(e)) => Err(e),
+            (Some(Refreshed::Waiting(w)), Ok(r)) => {
+                waiting = Some(w.clone());
+                Ok(format!("{r}; waiting for approval, click Reindex: {w}"))
+            }
+            (Some(Refreshed::Fresh), Ok(r)) => Ok(r),
+            (None, Ok(r)) => Ok(format!("{r}; an index of the pack was still running, the next refresh indexes it")),
+        };
+        match (&res, &outcome) {
+            (Ok(_), Some(Refreshed::Fresh)) => {
                 state.refreshed_at = Some(now);
                 state.error = None;
+                state.waiting = None;
                 if let Some(v) = knowledge::version(k).await {
                     state.observe(&v, now);
                 }
             }
-            Err(e) => state.error = Some(e.clone()),
+            (Ok(_), Some(_)) => {
+                state.error = None;
+                state.waiting = waiting;
+            }
+            (Ok(_), None) => {}
+            (Err(e), _) => {
+                state.error = Some(e.clone());
+                state.waiting = None;
+            }
         }
+        let state_waiting = state.waiting.is_some();
         self.inner.store.set_knowledge_state(id, state).await?;
         self.audit(
             "hangar",
             "knowledge.refreshed",
             format!("knowledge:{id}"),
-            json!({ "ok": res.is_ok(), "detail": res.clone().unwrap_or_else(|e| e) }),
+            json!({ "ok": res.is_ok(), "detail": res.clone().unwrap_or_else(|e| e), "waiting": state_waiting }),
         )
         .await;
         self.inner.bus.publish("knowledge", Some(id));
-        // The index follows (#15): only files that changed are read again;
-        // then derived values the owner approved, in the background.
-        let indexed = self.index_pack(id).await;
-        if indexed.as_ref().is_ok_and(|r| r.refused.is_none() && r.error.is_none())
+        // Then derived values the owner approved, in the background.
+        if indexed.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|r| r.refused.is_none() && r.error.is_none()))
             && reg.knowledge.get(id).is_some_and(|k| k.spec.derive.is_some())
         {
             let (engine, pack) = (self.clone(), id.to_string());
@@ -653,10 +723,24 @@ impl<S: crate::Scope> Engine<S> {
             });
         }
         let res = match (res, indexed) {
-            (Ok(r), Ok(ix)) if ix.changed > 0 => Ok(format!("{r}; index: {} section(s) changed, generation {}", ix.changed, ix.generation)),
+            (Ok(r), Some(Ok(ix))) if ix.changed > 0 => {
+                Ok(format!("{r}; index: {} section(s) changed, generation {}", ix.changed, ix.generation))
+            }
             (res, _) => res,
         };
         res.map_err(EngineError::Io)
+    }
+
+    /// Index a pack, waiting a little for an index that is already running (the owner's Reindex, a start-up
+    /// index) instead of failing on it. `None` when it was still running after the wait.
+    async fn index_pack_when_free(&self, id: &str) -> Option<Result<crate::kindex::IndexReport>> {
+        for _ in 0..INDEX_WAIT.0 {
+            match self.index_pack(id).await {
+                Err(EngineError::Conflict(_)) => self.inner.clock.sleep(INDEX_WAIT.1).await,
+                r => return Some(r),
+            }
+        }
+        None
     }
 
     /// Pause or resume one automation's trigger.
@@ -875,14 +959,70 @@ pub(crate) mod tests {
         let r = home.path();
         std::fs::create_dir_all(r.join("knowledge/notes")).expect("mkdir");
         std::fs::write(r.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
-        std::fs::write(r.join("knowledge/notes/knowledge.yaml"), "name: Notes\nsources: [{ type: url, url: \"https://example.org\" }]\n")
-            .expect("pack");
+        std::fs::write(r.join("knowledge/notes/knowledge.yaml"), "name: Notes\nsources: [{ type: dir, path: \".\" }]\n").expect("pack");
         let e = Engine::builder(r).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
         let claim = crate::kindex::Busy::claim(&e.inner.refreshing, "notes").expect("claimed");
         assert!(matches!(e.refresh_knowledge("notes").await, Err(EngineError::Conflict(m)) if m.contains("already being refreshed")));
         assert!(e.inner.store.knowledge_state("notes").await.expect("state").last_attempt_at.is_none(), "the refused one wrote nothing");
         drop(claim);
-        assert_eq!(e.refresh_knowledge("notes").await.expect("refreshes"), "nothing to refresh");
+        assert_eq!(e.refresh_knowledge("notes").await.expect("refreshes"), "nothing to refresh; index: 1 section(s) changed, generation 1");
         assert!(e.inner.refreshing.lock().expect("lock").is_empty(), "the claim ends with the refresh");
+    }
+
+    /// Run `fut` to its end on a manual clock, moving the clock one wait at a time whenever a timer is asleep;
+    /// `each` sees the number of waits so far (no real time passes).
+    async fn driven<T>(clock: &crate::clock::Clock, fut: impl std::future::Future<Output = T>, mut each: impl FnMut(usize)) -> T {
+        let mut fut = std::pin::pin!(fut);
+        let mut waits = 0;
+        loop {
+            tokio::select! {
+                out = &mut fut => return out,
+                () = clock.until_timers(1) => {}
+            }
+            waits += 1;
+            each(waits);
+            let started = clock.timers_started();
+            clock.advance(INDEX_WAIT.1);
+            // The woken wait either ends the future or starts the next one.
+            tokio::select! {
+                out = &mut fut => return out,
+                () = clock.until_started(started + 1) => {}
+            }
+        }
+    }
+
+    fn pack_engine(r: &std::path::Path, clock: &crate::clock::Clock) -> Engine {
+        std::fs::create_dir_all(r.join("knowledge/notes")).expect("mkdir");
+        std::fs::write(r.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::write(r.join("knowledge/notes/knowledge.yaml"), "name: Notes\nsources: [{ type: dir, path: \".\" }]\n").expect("pack");
+        Engine::builder(r).store(hangar_store::Store::in_memory().expect("store")).clock(clock.clone()).build().expect("engine")
+    }
+
+    /// #88 review (misc-4, misc2-2): a refresh that meets a running index is neither failed nor fresh; it indexes once
+    /// the running one ends, and when that takes too long it leaves the state as it was. The waits are the manual clock's.
+    #[tokio::test]
+    async fn a_refresh_that_meets_a_running_index_is_not_recorded_as_failed() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let clock = crate::clock::Clock::manual();
+        let e = pack_engine(home.path(), &clock);
+        let claim = crate::kindex::Busy::claim(&e.inner.indexing, "notes").expect("claimed");
+        let mut ticks = 0;
+        let said = driven(&clock, e.refresh_knowledge("notes"), |n| ticks = n).await.expect("not an error");
+        assert!(said.contains("still running"), "{said}");
+        assert_eq!(ticks, INDEX_WAIT.0, "it waited out its whole budget on the clock");
+        let st = e.inner.store.knowledge_state("notes").await.expect("state");
+        assert!(st.error.is_none() && st.refreshed_at.is_none() && st.last_attempt_at.is_some(), "{st:?}");
+        // The index ends while the refresh waits: it indexes, and the pack is fresh.
+        let mut claim = Some(claim);
+        let said = driven(&clock, e.refresh_knowledge("notes"), |n| {
+            if n == 3 {
+                drop(claim.take());
+            }
+        })
+        .await
+        .expect("refreshes");
+        assert!(said.contains("index: 1 section(s) changed"), "{said}");
+        let st = e.inner.store.knowledge_state("notes").await.expect("state");
+        assert!(st.error.is_none() && st.refreshed_at.is_some(), "{st:?}");
     }
 }

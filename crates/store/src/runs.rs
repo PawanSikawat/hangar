@@ -242,6 +242,16 @@ impl Store {
     /// Mark runs that were queued or running when the app stopped as failed.
     /// Returns them so the engine can attach "investigate" items.
     pub async fn fail_interrupted_runs(&self) -> Result<Vec<Run>> {
+        self.fail_unfinished(None).await
+    }
+
+    /// Fail only these runs, and only those still queued or running (compare-and-set: one that finished meanwhile stays
+    /// as it ended): the runs of a process that is gone, found while Hangar is running.
+    pub async fn fail_interrupted_runs_of(&self, ids: Vec<String>) -> Result<Vec<Run>> {
+        self.fail_unfinished(Some(ids)).await
+    }
+
+    async fn fail_unfinished(&self, only: Option<Vec<String>>) -> Result<Vec<Run>> {
         let now = self.now();
         self.call(move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -249,7 +259,7 @@ impl Store {
             {
                 let mut stmt = tx.prepare(&format!("SELECT {COLUMNS} FROM runs WHERE status IN ('queued', 'running')"))?;
                 let runs = stmt.query_map([], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-                for mut run in runs {
+                for mut run in runs.into_iter().filter(|r| only.as_ref().is_none_or(|ids| ids.contains(&r.id))) {
                     run.status = RunStatus::Failed;
                     run.error = Some("Hangar stopped while this run was in progress.".into());
                     run.finished_at = Some(now);

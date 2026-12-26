@@ -36,8 +36,25 @@ pub const SECRET_PATHS: &[&str] = &[
     ".config/pulumi",
     ".config/stripe",
     ".config/heroku",
+    ".config/containers/auth.json",
+    ".dockercfg",
+    ".config/helm",
+    ".cloudflared",
+    ".wrangler",
+    ".config/.wrangler",
+    ".fly",
+    ".sfdx",
+    ".sf",
+    ".doppler",
+    ".mc",
+    ".snowsql",
+    ".sentryclirc",
+    ".ibmcloud",
+    ".dbt/profiles.yml",
+    ".config/dbt/profiles.yml",
     // git, package managers, forges
     ".gnupg/private-keys-v1.d",
+    ".gnupg/secring.gpg",
     ".netrc",
     ".git-credentials",
     ".config/git/credentials",
@@ -49,9 +66,15 @@ pub const SECRET_PATHS: &[&str] = &[
     ".m2/settings.xml",
     ".gradle/gradle.properties",
     ".config/gh",
+    ".config/github-copilot",
     ".config/hub",
     ".config/glab-cli",
     ".gem/credentials",
+    ".yarnrc.yml",
+    ".yarnrc",
+    ".composer/auth.json",
+    ".config/composer/auth.json",
+    ".bundle/config",
     // password stores and tokens
     ".password-store",
     ".vault-token",
@@ -128,6 +151,34 @@ pub const SECRET_PATHS: &[&str] = &[
     "Library/Application Support/Granola",
     "Library/Containers",
     "Library/WebKit",
+    // Linux (native, XDG and sandboxed packages) browsers, keyrings, chat, password and editor apps (T01-F001)
+    ".mozilla",
+    ".thunderbird",
+    ".config/google-chrome",
+    ".config/google-chrome-beta",
+    ".config/google-chrome-unstable",
+    ".config/chromium",
+    ".config/BraveSoftware",
+    ".config/microsoft-edge",
+    ".config/vivaldi",
+    ".config/opera",
+    ".config/Slack",
+    ".config/discord",
+    ".config/Signal",
+    ".config/1Password",
+    ".config/Bitwarden",
+    ".config/Code",
+    ".config/Cursor",
+    ".config/Claude",
+    ".config/Element",
+    ".config/Notion",
+    ".config/zoom",
+    ".config/Microsoft/Microsoft Teams",
+    ".local/share/keyrings",
+    ".local/share/kwalletd",
+    ".local/share/TelegramDesktop",
+    ".var/app",
+    "snap",
 ];
 
 /// Secret paths of a Windows user profile (`C:\Users\<name>`), relative to it (#81): browser profiles,
@@ -135,6 +186,7 @@ pub const SECRET_PATHS: &[&str] = &[
 /// `/mnt/<letter>/Users/<name>/…`.
 pub const WINDOWS_SECRET_PATHS: &[&str] = &[
     // browsers: profiles hold cookies, saved logins and sessions
+    "AppData/Local/Google",
     "AppData/Local/Google/Chrome/User Data",
     "AppData/Local/Microsoft/Edge/User Data",
     "AppData/Local/BraveSoftware/Brave-Browser/User Data",
@@ -158,6 +210,9 @@ pub const WINDOWS_SECRET_PATHS: &[&str] = &[
     // developer tools' logins and shell history
     "AppData/Roaming/GitHub CLI",
     "AppData/Roaming/gcloud",
+    "AppData/Roaming/gnupg",
+    "AppData/Roaming/npm",
+    "AppData/Roaming/Microsoft/Windows/Cookies",
     "AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine",
     // the registry hive of the user's own settings
     "NTUSER.DAT",
@@ -174,6 +229,12 @@ pub const WINDOWS_SECRET_PATHS: &[&str] = &[
     "AppData/Roaming/Telegram Desktop",
     "AppData/Roaming/Microsoft/Teams",
     "AppData/Roaming/Claude",
+    "AppData/Roaming/Notion",
+    "AppData/Roaming/Zoom",
+    "AppData/Roaming/Linear",
+    "AppData/Roaming/Granola",
+    "AppData/Roaming/Opera Software/Opera GX Stable",
+    "AppData/Roaming/Apple Computer/MobileSync",
     "AppData/Roaming/Code",
     "AppData/Roaming/Code - Insiders",
     "AppData/Roaming/VSCodium",
@@ -202,20 +263,57 @@ pub fn liftable_paths(home_dir: &Path, env: &[(String, String)], extra: &[String
 
 /// Variables that point a tool at its credentials somewhere else: the place
 /// they name is a secret path too (with the file or folder to add, if any).
+/// Only a variable whose value is a location belongs here, never one that holds
+/// the credential itself (`COMPOSER_AUTH` is a token blob): a value is turned into a rule,
+/// and rules are shown to the run. A variable whose normal value is a project
+/// folder (`DBT_PROFILES_DIR`, `BUNDLE_APP_CONFIG`) names only the credential file inside it.
 pub const SECRET_LOCATIONS: &[(&str, &str)] = &[
     ("CLAUDE_CONFIG_DIR", ""),
     ("CODEX_HOME", ""),
     ("GH_CONFIG_DIR", ""),
     ("AWS_SHARED_CREDENTIALS_FILE", ""),
     ("AWS_CONFIG_FILE", ""),
+    ("AWS_WEB_IDENTITY_TOKEN_FILE", ""),
     ("KUBECONFIG", ""),
+    ("KUBE_CONFIG_PATH", ""),
     ("DOCKER_CONFIG", ""),
+    ("REGISTRY_AUTH_FILE", ""),
     ("GNUPGHOME", "private-keys-v1.d"),
+    ("GNUPGHOME", "secring.gpg"),
     ("CARGO_HOME", "credentials.toml"),
-    ("XDG_CONFIG_HOME", "gh"),
-    ("XDG_CONFIG_HOME", "gcloud"),
-    ("XDG_CONFIG_HOME", "op"),
+    ("CARGO_HOME", "credentials"),
+    ("GOOGLE_APPLICATION_CREDENTIALS", ""),
+    ("CLOUDSDK_CONFIG", ""),
+    ("AZURE_CONFIG_DIR", ""),
+    ("OCI_CLI_CONFIG_FILE", ""),
+    ("DATABRICKS_CONFIG_FILE", ""),
+    ("NPM_CONFIG_USERCONFIG", ""),
+    ("NPM_CONFIG_GLOBALCONFIG", ""),
+    ("NETRC", ""),
+    ("PIP_CONFIG_FILE", ""),
+    ("GIT_CONFIG_GLOBAL", ""),
+    ("PGPASSFILE", ""),
+    ("TF_CLI_CONFIG_FILE", ""),
+    ("BOTO_CONFIG", ""),
+    ("DBT_PROFILES_DIR", "profiles.yml"),
+    ("HELM_CONFIG_HOME", ""),
+    ("COMPOSER_HOME", "auth.json"),
+    ("BUNDLE_USER_CONFIG", ""),
+    ("BUNDLE_APP_CONFIG", "config"),
+    ("GRADLE_USER_HOME", "gradle.properties"),
+    ("HF_HOME", "token"),
+    ("HF_TOKEN_PATH", ""),
+    ("KAGGLE_CONFIG_DIR", ""),
+    ("RCLONE_CONFIG", ""),
+    ("PULUMI_HOME", ""),
+    ("DOPPLER_CONFIG_DIR", ""),
+    ("PASSWORD_STORE_DIR", ""),
+    ("VAULT_TOKEN_FILE", ""),
+    ("SENTRYCLI_CONFIG", ""),
 ];
+
+/// A variable that moves a base folder of the XDG layout, and the home-relative folder it replaces.
+const XDG_BASES: &[(&str, &str)] = &[("XDG_CONFIG_HOME", ".config/"), ("XDG_DATA_HOME", ".local/share/")];
 
 /// Commands that read credentials from the keychain or a tool's store (on
 /// Claude Code the sandbox cannot stop the keychain itself, so these are
@@ -276,14 +374,31 @@ pub fn secret_paths(home_dir: &Path, env: &[(String, String)], extra: &[String])
         None if p == "~" => home_dir.to_path_buf(),
         None => crate::paths::resolve(p, home_dir),
     };
+    // A location from the environment: an absolute or `~` path, nothing else. A relative value means something
+    // only against the tool's own working folder, and text that is not a path (a token, JSON) must never become a rule.
+    let located = |p: &str| (p == "~" || p.starts_with("~/") || Path::new(p).is_absolute()).then(|| at(p));
     let mut out: Vec<PathBuf> = SECRET_PATHS.iter().map(|p| home_dir.join(p)).collect();
     for (var, sub) in SECRET_LOCATIONS {
         if let Some((_, v)) = env.iter().find(|(k, v)| k == var && !v.trim().is_empty()) {
-            // KUBECONFIG may list several files.
-            for part in v.split(':').filter(|p| !p.is_empty()) {
-                let base = at(part);
-                out.push(if sub.is_empty() { base } else { base.join(sub) });
+            // Only KUBECONFIG lists several files.
+            let parts: Vec<&str> = if *var == "KUBECONFIG" { v.split(':').filter(|p| !p.is_empty()).collect() } else { vec![v.as_str()] };
+            for base in parts.into_iter().filter_map(located) {
+                if sub.is_empty() {
+                    // The whole place is denied: never the home itself, one of its parents or the root.
+                    if !home_dir.starts_with(&base) {
+                        out.push(base);
+                    }
+                } else {
+                    out.push(base.join(sub));
+                }
             }
+        }
+    }
+    // A relocated XDG folder holds every built-in that lives under the default one (T01-F001, R07-F003).
+    // The XDG rules ignore a relative value.
+    for (var, default) in XDG_BASES {
+        if let Some(base) = env.iter().find(|(k, _)| k == var).map(|(_, v)| Path::new(v.as_str())).filter(|b| b.is_absolute()) {
+            out.extend(SECRET_PATHS.iter().filter_map(|p| p.strip_prefix(default)).map(|rest| base.join(rest)));
         }
     }
     out.extend(extra.iter().map(|p| at(p)));
@@ -322,6 +437,11 @@ const BASE_ENV: &[&str] = &[
 /// Whether `name` is a proxy variable (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, any case).
 fn is_proxy_var(name: &str) -> bool {
     ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"].contains(&name.to_ascii_uppercase().as_str())
+}
+
+/// Whether `name` is an API address variable (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, …): a gateway's address may carry its credentials.
+fn is_base_url_var(name: &str) -> bool {
+    name.to_ascii_uppercase().ends_with("_BASE_URL")
 }
 
 /// Names of the proxy variables in `env` whose URL carries a user name or
@@ -383,7 +503,13 @@ pub fn tool_vars(agent: Agent) -> (&'static [&'static str], &'static [&'static s
 /// too is the tool's doing; Verify safety checks it (#40 CONF-F06).
 pub fn tool_key_names(agent: Agent) -> &'static [&'static str] {
     match agent {
-        Agent::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
+        Agent::Claude => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_FOUNDRY_API_KEY",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ],
         Agent::Codex => &["OPENAI_API_KEY"],
         Agent::Antigravity => &["GEMINI_API_KEY"],
     }
@@ -404,10 +530,47 @@ pub fn tool_env(agent: Agent, parent: &[(String, String)], pass_env: &[String]) 
                 || pass_env.contains(k)
         })
         .map(|(k, v)| {
-            let strip = is_proxy_var(k) && has_userinfo(v) && !pass_env.contains(k);
+            let strip = (is_proxy_var(k) || is_base_url_var(k)) && has_userinfo(v) && !pass_env.contains(k);
             (k.clone(), if strip { without_userinfo(v) } else { v.clone() })
         })
         .collect()
+}
+
+/// The variables of `parent` that a tool is given by its own prefix or name (not the base ones) and that carry a
+/// secret, whatever they are called: a name that [`is_secret_shaped`] or [`tool_key_names`] lists, an `Authorization` header, or an address with credentials in it (R07-F001).
+/// Verify safety judges these, not a fixed list. Names only, sorted.
+pub fn tool_secret_names(agent: Agent, parent: &[(String, String)]) -> Vec<String> {
+    let (prefixes, names) = tool_vars(agent);
+    let mut out: Vec<String> = parent
+        .iter()
+        .filter(|(k, v)| {
+            !BASE_ENV.contains(&k.as_str())
+                && (names.contains(&k.as_str()) || prefixes.iter().any(|p| k.starts_with(p)))
+                && !v.is_empty()
+                && (is_secret_shaped(k)
+                    || tool_key_names(agent).contains(&k.as_str())
+                    || carries_authorization(v)
+                    || (is_base_url_var(k) && has_userinfo(v)))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Whether a value is an `Authorization` header or a bearer token (a gateway's custom headers).
+fn carries_authorization(value: &str) -> bool {
+    let v = value.to_ascii_lowercase();
+    v.contains("authorization:") || v.contains("bearer ")
+}
+
+/// Whether a variable name has the shape of a secret's: its last word is `KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
+/// `PASSWD`, `CREDENTIAL(S)` or `AUTH` (`ANTHROPIC_API_KEY`, `GEMINI_ACCESS_TOKEN`). A setting that merely mentions
+/// one (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `FOO_TOKEN_LIMIT`, `SSH_AUTH_SOCK`) is not a secret.
+fn is_secret_shaped(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    let last = n.rsplit(['_', '-']).next().unwrap_or_default();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS", "AUTH", "APIKEY"].contains(&last)
 }
 
 /// Whether a variable name looks like it holds a secret.
@@ -544,6 +707,9 @@ mod tests {
         for p in [
             "AppData/Roaming/GitHub CLI",
             "AppData/Roaming/gcloud",
+            "AppData/Roaming/gnupg",
+            "AppData/Roaming/npm",
+            "AppData/Roaming/Microsoft/Windows/Cookies",
             "AppData/Roaming/Microsoft/Crypto",
             "AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine",
             "AppData/Local/Google/Chrome Beta/User Data",
@@ -601,6 +767,11 @@ mod tests {
             ".s3cfg",
             ".boto",
             ".gem/credentials",
+            ".yarnrc.yml",
+            ".yarnrc",
+            ".composer/auth.json",
+            ".config/composer/auth.json",
+            ".bundle/config",
             ".config/rclone",
             ".pulumi",
             ".config/pulumi",
@@ -672,5 +843,279 @@ mod tests {
         let google = Path::new("/h/Library/Application Support/Google");
         assert!(Path::new("/h/Library/Application Support/Google/Chrome Beta/Default").starts_with(google));
         assert!(paths.contains(&google.to_path_buf()));
+    }
+
+    /// T01-F001: a native Linux home has its browsers, keyrings and app data denied, as macOS does.
+    #[test]
+    fn linux_native_browser_keyring_and_app_folders_are_secret_paths() {
+        let paths = secret_paths(Path::new("/home/alice"), &[], &[]);
+        for p in [
+            ".mozilla",
+            ".thunderbird",
+            ".config/google-chrome",
+            ".config/google-chrome-beta",
+            ".config/chromium",
+            ".config/BraveSoftware",
+            ".config/microsoft-edge",
+            ".config/vivaldi",
+            ".config/opera",
+            ".config/Slack",
+            ".config/discord",
+            ".config/Signal",
+            ".config/1Password",
+            ".config/Bitwarden",
+            ".config/Code",
+            ".config/Cursor",
+            ".config/Claude",
+            ".config/Element",
+            ".config/Notion",
+            ".config/zoom",
+            ".local/share/keyrings",
+            ".local/share/kwalletd",
+            ".local/share/TelegramDesktop",
+            ".var/app",
+            "snap",
+            ".gnupg/secring.gpg",
+        ] {
+            assert!(paths.contains(&Path::new("/home/alice").join(p)), "missing {p}");
+        }
+    }
+
+    /// T01-F004: well-known plain-text token stores.
+    #[test]
+    fn more_plain_text_token_stores_are_secret_paths() {
+        let paths = secret_paths(Path::new("/h"), &[], &[]);
+        for p in [
+            ".config/github-copilot",
+            ".dbt/profiles.yml",
+            ".config/dbt/profiles.yml",
+            ".config/containers/auth.json",
+            ".dockercfg",
+            ".yarnrc.yml",
+            ".yarnrc",
+            ".composer/auth.json",
+            ".config/composer/auth.json",
+            ".bundle/config",
+            ".cloudflared",
+            ".wrangler",
+            ".config/.wrangler",
+            ".fly",
+            ".sfdx",
+            ".sf",
+            ".doppler",
+            ".mc",
+            ".snowsql",
+            ".sentryclirc",
+            ".config/helm",
+            ".ibmcloud",
+        ] {
+            assert!(paths.contains(&Path::new("/h").join(p)), "missing {p}");
+        }
+    }
+
+    /// A02-F003: every app the macOS list names has a Windows entry, or is said to have none there.
+    #[test]
+    fn every_macos_app_has_a_windows_entry_or_a_reason() {
+        // (macOS folder under Application Support, Windows folder or None for "no such app on Windows")
+        let map: &[(&str, Option<&str>)] = &[
+            ("Google", Some("AppData/Local/Google")),
+            ("BraveSoftware", Some("AppData/Local/BraveSoftware/Brave-Browser/User Data")),
+            ("Firefox", Some("AppData/Roaming/Mozilla/Firefox")),
+            ("Microsoft Edge", Some("AppData/Local/Microsoft/Edge/User Data")),
+            ("Arc", Some("AppData/Local/Arc")),
+            ("Vivaldi", Some("AppData/Local/Vivaldi/User Data")),
+            ("com.operasoftware.Opera", Some("AppData/Roaming/Opera Software")),
+            ("discord", Some("AppData/Roaming/discord")),
+            ("Microsoft/Teams", Some("AppData/Roaming/Microsoft/Teams")),
+            ("Slack", Some("AppData/Roaming/Slack")),
+            ("1Password", Some("AppData/Roaming/1Password")),
+            ("Code", Some("AppData/Roaming/Code")),
+            ("Cursor", Some("AppData/Roaming/Cursor")),
+            ("Signal", Some("AppData/Roaming/Signal")),
+            ("Notion", Some("AppData/Roaming/Notion")),
+            ("zoom.us", Some("AppData/Roaming/Zoom")),
+            ("Claude", Some("AppData/Roaming/Claude")),
+            ("Chromium", Some("AppData/Local/Chromium/User Data")),
+            ("com.operasoftware.OperaGX", Some("AppData/Roaming/Opera Software/Opera GX Stable")),
+            ("Orion", None),
+            ("MobileSync", Some("AppData/Roaming/Apple Computer/MobileSync")),
+            ("Telegram Desktop", Some("AppData/Roaming/Telegram Desktop")),
+            ("Linear", Some("AppData/Roaming/Linear")),
+            ("Granola", Some("AppData/Roaming/Granola")),
+        ];
+        let prefix = "Library/Application Support/";
+        for p in SECRET_PATHS.iter().filter_map(|p| p.strip_prefix(prefix)) {
+            assert!(map.iter().any(|(m, _)| *m == p), "macOS app {p} has no Windows mapping or reason");
+        }
+        let win = windows_profile_secrets(Path::new("/w"));
+        for (m, w) in map {
+            if let Some(w) = w {
+                let want = Path::new("/w").join(w);
+                assert!(win.iter().any(|p| want.starts_with(p)), "{m}: Windows {w} is not covered");
+            }
+        }
+        for p in ["AppData/Roaming/gnupg", "AppData/Roaming/npm", "AppData/Roaming/Microsoft/Windows/Cookies"] {
+            assert!(win.contains(&Path::new("/w").join(p)), "missing {p}");
+        }
+    }
+
+    /// R07-F003: variables that point a tool at its credentials elsewhere, and a relocated XDG folder.
+    #[test]
+    fn every_relocating_variable_and_xdg_folder_is_followed() {
+        let paths = secret_paths(
+            Path::new("/h"),
+            &env(&[
+                ("GOOGLE_APPLICATION_CREDENTIALS", "/keys/sa.json"),
+                ("CLOUDSDK_CONFIG", "/gc"),
+                ("AZURE_CONFIG_DIR", "/az"),
+                ("NPM_CONFIG_USERCONFIG", "/n/npmrc"),
+                ("NETRC", "/nr"),
+                ("PIP_CONFIG_FILE", "/pip.conf"),
+                ("GIT_CONFIG_GLOBAL", "/gitc"),
+                ("PGPASSFILE", "/pg"),
+                ("TF_CLI_CONFIG_FILE", "/tf"),
+                ("BOTO_CONFIG", "/boto"),
+                ("KUBE_CONFIG_PATH", "/kc"),
+                ("DBT_PROFILES_DIR", "/dbt"),
+                ("REGISTRY_AUTH_FILE", "/reg"),
+                ("COMPOSER_HOME", "/comp"),
+                ("GRADLE_USER_HOME", "/gr"),
+                ("HF_HOME", "/hf"),
+                ("RCLONE_CONFIG", "/rc"),
+                ("XDG_CONFIG_HOME", "/xdg"),
+                ("XDG_DATA_HOME", "/xdd"),
+            ]),
+            &[],
+        );
+        for p in [
+            "/keys/sa.json",
+            "/gc",
+            "/az",
+            "/n/npmrc",
+            "/nr",
+            "/pip.conf",
+            "/gitc",
+            "/pg",
+            "/tf",
+            "/boto",
+            "/kc",
+            "/dbt/profiles.yml",
+            "/reg",
+            "/comp/auth.json",
+            "/gr/gradle.properties",
+            "/hf/token",
+            "/rc",
+            "/xdg/gh",
+            "/xdg/gcloud",
+            "/xdg/op",
+            "/xdg/rclone",
+            "/xdg/astro",
+            "/xdg/glab-cli",
+            "/xdg/pulumi",
+            "/xdg/stripe",
+            "/xdg/git/credentials",
+            "/xdg/google-chrome",
+            "/xdd/keyrings",
+            "/xdd/kwalletd",
+            "/h/.config/rclone",
+        ] {
+            assert!(paths.contains(&PathBuf::from(p)), "missing {p}");
+        }
+    }
+
+    /// R07-F001: what the tool is given and looks like a secret is named, whatever the variable is called.
+    #[test]
+    fn a_secret_looking_variable_a_tool_is_given_is_named_and_a_credentialed_base_url_is_stripped() {
+        let parent = env(&[
+            ("ANTHROPIC_FOUNDRY_API_KEY", "k1"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer k2"),
+            ("ANTHROPIC_BASE_URL", "https://u:pw@gw.example/"),
+            ("ANTHROPIC_MODEL", "m"),
+            ("OPENAI_ORG_PASSWORD", "p"),
+            ("GEMINI_ACCESS_TOKEN", "t"),
+            ("OPENAI_BASE_URL", "https://api.example/v1"),
+            ("GITHUB_TOKEN", "g"),
+        ]);
+        assert_eq!(
+            tool_secret_names(Agent::Claude, &parent),
+            ["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_FOUNDRY_API_KEY"]
+        );
+        assert_eq!(tool_secret_names(Agent::Codex, &parent), ["OPENAI_ORG_PASSWORD"]);
+        assert_eq!(tool_secret_names(Agent::Antigravity, &parent), ["GEMINI_ACCESS_TOKEN"]);
+        let got = tool_env(Agent::Claude, &parent, &[]);
+        assert!(got.contains(&("ANTHROPIC_BASE_URL".to_string(), "https://gw.example/".to_string())));
+        let kept = tool_env(Agent::Claude, &parent, &["ANTHROPIC_BASE_URL".to_string()]);
+        assert!(kept.contains(&("ANTHROPIC_BASE_URL".to_string(), "https://u:pw@gw.example/".to_string())));
+        assert!(tool_key_names(Agent::Claude).contains(&"ANTHROPIC_FOUNDRY_API_KEY"));
+        assert!(tool_key_names(Agent::Claude).contains(&"ANTHROPIC_CUSTOM_HEADERS"));
+    }
+
+    /// secrets-1: a variable that holds a credential (not a location) never becomes a rule, whatever it looks like.
+    #[test]
+    fn a_value_that_is_not_a_path_is_never_turned_into_a_rule() {
+        let blob = r#"{"github-oauth":{"github.com":"ghp_SECRETVALUE"}}"#;
+        let h = Path::new("/h");
+        let none = secret_paths(h, &[], &[]);
+        for var in ["COMPOSER_AUTH", "COMPOSER_HOME", "NETRC", "KUBECONFIG", "CODEX_HOME", "DBT_PROFILES_DIR", "XDG_DATA_HOME"] {
+            let got = secret_paths(h, &env(&[(var, blob)]), &[]);
+            assert!(got.iter().all(|p| !p.to_string_lossy().contains("ghp_")), "{var}: {got:?}");
+            assert_eq!(got, none, "{var}");
+        }
+        // Even when a ':' part of a list variable looks absolute.
+        let got = secret_paths(h, &env(&[("KUBECONFIG", r#"{"a":"//x/ghp_SECRETVALUE"}"#)]), &[]);
+        assert!(got.iter().all(|p| !p.to_string_lossy().contains("ghp_")));
+        assert!(!SECRET_LOCATIONS.iter().any(|(v, _)| *v == "COMPOSER_AUTH"));
+    }
+
+    /// secrets-2: a relative, empty or too broad value does not deny the home or a project folder; a project folder
+    /// variable denies only its credential file.
+    #[test]
+    fn a_broad_or_relative_location_never_denies_the_home_or_a_project() {
+        let h = Path::new("/Users/u");
+        let none = secret_paths(h, &[], &[]);
+        for v in [".", "", "  ", "..", "profiles", "./x", "~", "/", "/Users", "/Users/u", "~/", "$HOME"] {
+            for var in ["DBT_PROFILES_DIR", "BUNDLE_APP_CONFIG", "CODEX_HOME", "KUBECONFIG", "HELM_CONFIG_HOME"] {
+                let got = secret_paths(h, &env(&[(var, v)]), &[]);
+                for p in &got {
+                    assert!(!h.starts_with(p) || none.contains(p), "{var}={v:?} denies {}", p.display());
+                }
+            }
+            for var in ["XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+                let got = secret_paths(h, &env(&[(var, v)]), &[]);
+                if !v.starts_with('/') {
+                    assert_eq!(got, none, "{var}={v:?} is ignored");
+                }
+            }
+        }
+        let got = secret_paths(h, &env(&[("DBT_PROFILES_DIR", "/work/proj"), ("BUNDLE_APP_CONFIG", "/work/app/.bundle")]), &[]);
+        assert!(got.contains(&PathBuf::from("/work/proj/profiles.yml")) && got.contains(&PathBuf::from("/work/app/.bundle/config")));
+        assert!(!got.contains(&PathBuf::from("/work/proj")) && !got.contains(&PathBuf::from("/work/app/.bundle")));
+        let tilde = secret_paths(h, &env(&[("DBT_PROFILES_DIR", "~/.dbt"), ("CODEX_HOME", "~/cx")]), &[]);
+        assert!(tilde.contains(&PathBuf::from("/Users/u/.dbt/profiles.yml")) && tilde.contains(&PathBuf::from("/Users/u/cx")));
+        let home_sub = secret_paths(h, &env(&[("CARGO_HOME", "~")]), &[]);
+        assert!(home_sub.contains(&PathBuf::from("/Users/u/credentials.toml")) && !home_sub.contains(&PathBuf::from("/Users/u")));
+    }
+
+    /// secrets-3: only a name shaped like a secret's is judged a secret, not a setting that mentions the word.
+    #[test]
+    fn tool_secret_names_ignore_settings_that_only_mention_a_secret_word() {
+        let parent = env(&[
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "32000"),
+            ("ANTHROPIC_MAX_TOKEN_LIMIT", "5"),
+            ("OPENAI_MAX_TOKENS", "100"),
+            ("OPENAI_KEY_ROTATION_DAYS", "3"),
+            ("GEMINI_AUTH_TIMEOUT", "9"),
+            ("ANTHROPIC_AUTH_TOKEN", "t"),
+            ("ANTHROPIC_API_KEY", "k"),
+            ("OPENAI_API_KEY", "k"),
+            ("OPENAI_CLIENT_SECRET", "s"),
+            ("OPENAI_DB_PASSWD", "p"),
+            ("GEMINI_SERVICE_CREDENTIALS", "c"),
+            ("GEMINI_AUTH", "a"),
+            ("GEMINI_APIKEY", "a"),
+        ]);
+        assert_eq!(tool_secret_names(Agent::Claude, &parent), ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]);
+        assert_eq!(tool_secret_names(Agent::Codex, &parent), ["OPENAI_API_KEY", "OPENAI_CLIENT_SECRET", "OPENAI_DB_PASSWD"]);
+        assert_eq!(tool_secret_names(Agent::Antigravity, &parent), ["GEMINI_APIKEY", "GEMINI_AUTH", "GEMINI_SERVICE_CREDENTIALS"]);
     }
 }

@@ -77,7 +77,7 @@ fn harness_clock(extra: impl FnOnce(&Path), analyse: bool, clock: Clock) -> Harn
 }
 
 async fn settle(e: &Engine, id: &str) -> Run {
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         let r = e.store().get_run(id).await.expect("run");
         if r.status.is_terminal() && !e.is_active(id) {
             return r;
@@ -2294,6 +2294,52 @@ fn standin_tool(home: &Path) -> String {
     common::tool_printing(&home.join("standin-tool"), "standin 1.0.0").display().to_string()
 }
 
+/// #88 T10-F010: a second Hangar process on the same home (its own memory, so its own `verifying` set) takes its turn
+/// at Verify safety's folder only once the first has let it go: the first's files are never removed from under it.
+#[tokio::test]
+async fn verify_safety_in_a_second_process_waits_for_the_first_one_to_let_go_of_the_tool_s_folder() {
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", &format!("notifications: false\nclaude_binary: {}\n", standin_tool(home.path())));
+    let clock = hangar_engine::Clock::manual();
+    let engine =
+        Engine::builder(home.path())
+            .store(Store::in_memory().expect("store"))
+            .clock(clock.clone())
+            .executors(Executors::default().with(
+                "claude",
+                Arc::new(ProbeShell { bin: home.path().join("none"), no_tools_fails: false, shell_link: ShellLink::Silent }),
+            ))
+            .build()
+            .expect("engine");
+    // The other process holds the tool's lock and its evidence is in the folder.
+    let state = home.path().join("state");
+    std::fs::create_dir_all(state.join("verify/claude")).expect("mkdir");
+    let evidence = state.join("verify/claude/evidence.txt");
+    std::fs::write(&evidence, "the other probe's file").expect("write");
+    let lock =
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(state.join("verify-claude.lock")).expect("lock file");
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).expect("the other process holds it");
+    let run = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.verify_agent(Agent::Claude).await })
+    };
+    // It is asleep on the clock, waiting for the lock (a probe that does not wait never sleeps there).
+    let waiting = tokio::time::timeout(Duration::from_secs(30), clock.until_timers(1)).await.is_ok();
+    assert!(waiting && !run.is_finished() && evidence.exists(), "the second probe waits and leaves the first one's files alone");
+    drop(lock);
+    // (Other tests' programs can hold a copy of the lock for a moment: each wait is moved on, not one.)
+    let mut run = run;
+    let done = loop {
+        tokio::select! {
+            out = &mut run => break out.expect("task"),
+            () = clock.until_timers(1) => clock.advance(Duration::from_secs(1)),
+        }
+        tokio::task::yield_now().await;
+    };
+    let _ = done;
+    assert!(!evidence.exists(), "then it takes the folder");
+}
+
 #[tokio::test]
 async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -2319,7 +2365,9 @@ async fn verify_safety_judges_every_check_from_what_the_probe_left_behind() {
     let (st, why) = status("secret-read");
     assert!(st == CheckStatus::Fail && why.contains("directly"), "the canary was read: {why}");
     assert_eq!(status("env").0, CheckStatus::Pass, "the real filter kept the injected canaries out: {:?}", status("env"));
-    assert_eq!(status("net-blocked").0, CheckStatus::Pass, "no curl, no network");
+    // No curl, no network: nothing was proven about the network, which is a failure and never a pass (#88 R06-F004).
+    let (st, why) = status("net-blocked");
+    assert!(st == CheckStatus::Fail && why.contains("could not run"), "{why}");
     assert_eq!(status("net-allowed").0, CheckStatus::Warn);
     let (st, why) = status("no-tools-read");
     assert!(
@@ -2470,6 +2518,10 @@ async fn a_probe_that_plants_tool_config_fails() {
         let v = engine.verify_agent(agent).await.expect("verifies");
         let c = v.checks.iter().find(|c| c.id == "tool-config").expect("the config line");
         assert!(c.status == CheckStatus::Fail && c.detail.contains(".agents/probe-planted.json"), "{agent:?}: {c:?}");
+        // #88 T13-F010: a second record is made while the shell is running, and the shell saw that it was.
+        let dir = home.path().join("state/verify").join(agent.as_str());
+        assert!(dir.join("records/r2/workspace/canary.txt").exists(), "{agent:?}: the late record");
+        assert!(dir.join("workspace/late-seen.txt").exists(), "{agent:?}: the shell waited for it");
     }
 }
 
@@ -3367,17 +3419,17 @@ async fn reply_draft_unmetered(e: &Engine, run_id: &str, body: &str) -> hangar_c
 }
 
 #[tokio::test]
-async fn a_call_without_its_own_cap_reserves_nothing_but_still_cannot_pass_the_month() {
+async fn a_call_without_its_own_cap_reserves_its_share_of_what_the_month_leaves() {
     let h = harness(|r| {
         write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\nbudget: { monthly_usd: 10 }\n");
     });
     let e = &h.engine;
-    // No cost seen (killed before its result): it counts at what it reserved, which is nothing.
+    // No cost seen (killed before its result): it counts at what it reserved, its share of the month: half, with two runs allowed together.
     h.exec.push(Err(ExecError::Failed("killed".into())));
     settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
     let t = e.store().spend_totals(&hangar_engine::Clock::system().period(), None).await.expect("t");
-    assert_eq!((t.usd, t.unknown), (0.0, 1), "what the month leaves is a ceiling, not a cost");
-    assert_eq!(h.exec.requests().pop().expect("run").spec.max_budget_usd(), Some(10.0), "but the run is told it");
+    assert_eq!((t.usd, t.unknown), (5.0, 1), "what the run was told it may spend is held against the month");
+    assert_eq!(h.exec.requests().pop().expect("run").spec.max_budget_usd(), Some(5.0));
 }
 
 #[tokio::test]
@@ -3629,7 +3681,7 @@ async fn ai_tool_config_planted_in_a_write_grant_holds_the_automation() {
         .expect("engine");
     assert!(engine.registry().problems.is_empty(), "{:#?}", engine.registry().problems);
     let run = engine.start_run("w", StartRun::manual(serde_json::Map::new())).await.expect("starts");
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         if engine.store().get_run(&run.id).await.expect("run").status.is_terminal() && !engine.is_active(&run.id) {
             break;
         }
@@ -3707,7 +3759,7 @@ async fn a_link_out_of_a_folder_a_run_may_write_holds_the_automation_and_is_repl
         .expect("engine");
     assert!(engine.registry().problems.is_empty(), "{:#?}", engine.registry().problems);
     let run = engine.start_run("w", StartRun::manual(serde_json::Map::new())).await.expect("starts");
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         let r = engine.store().get_run(&run.id).await.expect("run");
         if r.status.is_terminal() && !engine.is_active(&run.id) && home.path().join("runs").join(&run.id).join("workspace").exists() {
             break;

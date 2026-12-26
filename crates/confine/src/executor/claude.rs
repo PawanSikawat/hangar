@@ -5,7 +5,7 @@
 //!   [`Grants`], and `--setting-sources project` keeps the user's own
 //!   allow-lists from widening them.
 //! - `--permission-mode dontAsk` denies anything not pre-approved.
-//! - The OS sandbox (`sandbox.enabled`, no unsandboxed fallback) confines every
+//! - The OS sandbox (`sandbox.enabled`, `sandbox.failIfUnavailable`, no unsandboxed fallback) confines every
 //!   shell command: writes only to the workspace and write grants (read-only
 //!   grants are denied by the `Edit`/`Write` deny rules, which the sandbox also
 //!   applies), and network only to `sandbox.network.allowedDomains`.
@@ -137,6 +137,20 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
             let base = path_pattern(dir);
             let base = base.trim_end_matches("/**");
             deny.insert(if *folder { format!("Edit({base}/**/{name}/**)") } else { format!("Edit({base}/**/{name})") });
+            // The Linux sandbox ignores a glob write denial (checked 2026-12-25, Claude Code 2.1.352: a shell wrote
+            // `.codex`, `.agents` and `.gemini` through them), but honours an exact path, also one that does not exist
+            // yet: so each name at the top of the folder is denied exactly as well (#88 T13-F010).
+            deny.insert(format!("Edit({base}/{name})"));
+        }
+    }
+    // Every config entry found below the top before the run (`executor::scan_git`), by its exact path as well: a sandbox
+    // that ignores the glob above still honours it, so on Linux a name made later is the Verify line's and the
+    // end-of-run check's (#88 review, claude-1). A folder is denied whole.
+    for p in &g.tool_config {
+        if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+            let own = format!("/{}", std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()).join(name).display());
+            deny.insert(format!("Edit({own})"));
+            deny.insert(format!("Edit({own}/**)"));
         }
     }
     // A repository's hooks, at any depth in the same folders: a run may not plant one in a repository it made itself
@@ -176,6 +190,14 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
             }
             crate::confinement::DenyRead::Pattern(p) => {
                 deny.insert(format!("Read(/{p})"));
+                // The Linux sandbox expands a glob denial once, when it starts, so a record made after that stays
+                // readable (checked 2026-12-25): the fixed part (`<home>/runs`) is denied as a whole too, as on
+                // Antigravity, and a run never needs it (#88 T13-F010).
+                let prefix = super::antigravity::pattern_prefix(p);
+                if prefix.components().count() > 2 {
+                    deny.insert(format!("Read(/{})", prefix.display()));
+                    deny.insert(format!("Read(/{}/**)", prefix.display()));
+                }
             }
         }
     }
@@ -192,6 +214,9 @@ pub fn settings_json(g: &Grants, workdir: &Path) -> Value {
         "permissions": { "allow": allow, "deny": deny },
         "sandbox": {
             "enabled": true,
+            // A sandbox that cannot start (Linux without bubblewrap or socat, or with user namespaces blocked) ends the
+            // run; the default is to run every shell command unconfined (checked 2026-12-25, 2.1.352; #88 T13-F003).
+            "failIfUnavailable": true,
             "autoAllowBashIfSandboxed": false,
             "allowUnsandboxedCommands": false,
             "network": { "allowedDomains": domains },
@@ -319,11 +344,16 @@ fn passing_cause(r: &Value) -> Option<hangar_core::model::Passing> {
 #[derive(Debug, Default)]
 struct StreamState {
     result: Option<Value>,
+    /// The stream said Claude Code refused to start because the OS sandbox is unavailable.
+    sandbox_unavailable: bool,
 }
 
 impl StreamState {
     fn observe(&mut self, line: &str) {
         let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+        if v.get("startup_failure_reason").and_then(Value::as_str) == Some("sandbox_required_unavailable") {
+            self.sandbox_unavailable = true;
+        }
         if v.get("type").and_then(Value::as_str) == Some("result") {
             self.result = Some(v);
         }
@@ -331,6 +361,13 @@ impl StreamState {
 
     fn finish(self, out: &process::Output) -> Result<ExecOutput, ExecError> {
         let Some(r) = self.result else {
+            if self.sandbox_unavailable {
+                return Err(ExecError::Failed(
+                    "Claude Code's OS sandbox did not start, so nothing ran (on Linux and WSL it needs bubblewrap and socat, \
+                     and user namespaces allowed)"
+                        .into(),
+                ));
+            }
             return Err(ExecError::Failed(format!("Claude ended without a result ({})", out.summary())));
         };
         let text = r.get("result").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -388,9 +425,10 @@ impl Executor for ClaudeExecutor {
         std::fs::create_dir_all(&req.run_dir)
             .and_then(|()| crate::tools::write_private(&system_file, req.system_prompt.as_bytes()))
             .map_err(|e| ExecError::Spawn(format!("cannot write {SYSTEM_PROMPT_FILE}: {e}")))?;
+        let args = build_args(&req, &system_file);
         let spec = process::Spec {
             program,
-            args: build_args(&req, &system_file),
+            args,
             cwd: Some(req.workdir.clone()),
             clear_env: Some(req.grants.env.for_tool(hangar_core::enums::Agent::Claude)),
             env: {
@@ -408,6 +446,7 @@ impl Executor for ClaudeExecutor {
             stdin: Some(req.prompt.clone()),
             timeout: req.timeout,
         };
+        super::check_spec_size("Claude Code", &spec)?;
         let mut state = StreamState::default();
         let out = process::run_streaming(spec, Some(&cancel), |line| {
             state.observe(line);
@@ -530,7 +569,14 @@ mod tests {
             let hooks = format!("Edit({dir}/**/.git/hooks/**)");
             assert!(deny.contains(&hooks), "a hook in a repository the run makes is refused at any depth: {hooks} in {deny:?}");
         }
-        assert_eq!(deny.len(), 1 + 2 + 2 * crate::confinement::TOOL_CONFIG.len(), "{deny:?}");
+        // Beside each glob, the exact path: the Linux sandbox ignores a glob write denial (#88 T13-F010).
+        for dir in ["//runs/r1/workspace", "//work"] {
+            for (name, _) in crate::confinement::TOOL_CONFIG {
+                let exact = format!("Edit({dir}/{name})");
+                assert!(deny.contains(&exact), "{exact} in {deny:?}");
+            }
+        }
+        assert_eq!(deny.len(), 1 + 2 + 4 * crate::confinement::TOOL_CONFIG.len(), "{deny:?}");
         g.deny_read = vec![
             crate::confinement::DenyRead::Path("/h/.ssh".into()),
             crate::confinement::DenyRead::Pattern("/home/runs/*/workspace/**".into()),
@@ -541,6 +587,8 @@ mod tests {
             "Read(//h/.ssh)",
             "Read(//h/.ssh/**)",
             "Read(//home/runs/*/workspace/**)",
+            "Read(//home/runs)",
+            "Read(//home/runs/**)",
             "Bash(security *)",
             "Bash(git credential *)",
             "Bash(gh auth token)",
@@ -548,6 +596,7 @@ mod tests {
             assert!(deny.contains(&rule.to_string()), "missing {rule}: {deny:?}");
         }
         assert_eq!(s["sandbox"]["enabled"], true);
+        assert_eq!(s["sandbox"]["failIfUnavailable"], true, "a sandbox that did not start is a failed run, not an unconfined one");
         assert_eq!(s["sandbox"]["allowUnsandboxedCommands"], false);
         assert_eq!(s["sandbox"]["autoAllowBashIfSandboxed"], false);
         assert_eq!(s["sandbox"]["network"]["allowedDomains"], json!(["pypi.org"]));
@@ -577,6 +626,25 @@ mod tests {
         }
     }
 
+    /// claude-1: each config entry found below the top before the run is denied by its exact path (a folder whole), on
+    /// the real path of its folder, beside the glob and the top-level names.
+    #[test]
+    fn config_entries_found_before_the_run_are_denied_by_their_exact_path() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = hangar_core::paths::real(d.path());
+        std::fs::create_dir_all(r.join("ws/sub/deep")).expect("mkdir");
+        let g = Grants { tool_config: vec![r.join("ws/sub/.codex"), r.join("ws/sub/deep/.mcp.json"), "/".into()], ..Grants::default() };
+        let deny: Vec<String> = serde_json::from_value(settings_json(&g, &r.join("ws"))["permissions"]["deny"].clone()).expect("list");
+        for rule in [
+            format!("Edit(/{}/ws/sub/.codex)", r.display()),
+            format!("Edit(/{}/ws/sub/.codex/**)", r.display()),
+            format!("Edit(/{}/ws/sub/deep/.mcp.json)", r.display()),
+        ] {
+            assert!(deny.contains(&rule), "{rule} in {deny:?}");
+        }
+        assert!(!deny.iter().any(|r| r == "Edit(/)" || r == "Edit(//**)"), "a path with no name adds nothing: {deny:?}");
+    }
+
     /// A git path with no parent folder or no name (the root) gets its pattern rules only, no made-up own-name rule; one
     /// with a name gets the own-name rules as well.
     #[test]
@@ -586,7 +654,13 @@ mod tests {
             serde_json::from_value(settings_json(&g, Path::new("/ws"))["permissions"]["deny"].clone()).expect("list")
         };
         let (root, named) = (rules("/"), rules("/ws/r/.git"));
-        let own = |v: &[String]| v.iter().filter(|r| !r.contains("/**/")).cloned().collect::<Vec<_>>();
+        // The workspace's own tool-config denials (#88 T13-F010) are not the git folder's rules.
+        let own = |v: &[String]| {
+            v.iter()
+                .filter(|r| !r.contains("/**/") && !r.starts_with("Edit(//ws/.") && !r.starts_with("Edit(//ws/_"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         assert_eq!(own(&root), ["Edit(//)", "Edit(///**)"], "the root has its pattern rules only");
         assert_eq!(own(&named), ["Edit(//ws/r/.git)", "Edit(//ws/r/.git/**)"]);
     }
@@ -798,6 +872,31 @@ mod tests {
         assert!(matches!(r, Err(ExecError::Cancelled | ExecError::LinkedOut { .. })), "{r:?}");
         assert_eq!(std::fs::read_to_string(&out).expect("r"), "owner's");
     }
+
+    /// #88 cr-5: settings too big for one argument stop the run before it starts, with the remedy.
+    #[tokio::test]
+    async fn settings_too_big_for_one_argument_stop_the_run_before_it_starts() {
+        let (d, g) = super::super::crowded::grants_with(1500);
+        let mut r = req();
+        (r.grants, r.workdir, r.run_dir, r.binary) = (g, d.path().to_path_buf(), d.path().join("run"), "sh".into());
+        let e = ClaudeExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
+        assert!(matches!(&e, ExecError::ConfigTooLarge { .. }) && e.to_string().starts_with("Claude Code was not started"), "{e:?}");
+    }
+
+    /// #88 review: a big output schema is named as the cause, not blamed on the write grant.
+    #[tokio::test]
+    async fn an_oversized_schema_is_named_and_not_blamed_on_the_write_grant() {
+        let d = tempfile::tempdir().expect("d");
+        let mut r = req();
+        (r.workdir, r.run_dir, r.binary) = (d.path().to_path_buf(), d.path().join("run"), "sh".into());
+        r.schema = serde_json::json!({"type": "object", "description": "a".repeat(super::super::MAX_ARG_BYTES + 10)});
+        let e = ClaudeExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
+        let m = e.to_string();
+        assert!(
+            matches!(&e, ExecError::ConfigTooLarge { .. }) && m.contains("`--json-schema`") && !m.contains("Narrow the write grant"),
+            "{m}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -955,5 +1054,20 @@ mod granted_tests {
         let e = ClaudeExecutor.execute(r, CancellationToken::new(), Box::new(|_| {})).await.expect_err("refused");
         assert!(matches!(&e, ExecError::Spawn(m) if m.contains("/ref/a*b")), "{e:?}");
         assert!(!ws.join(".tmp").exists(), "refused before the temp folder was made");
+    }
+
+    /// #88 T13-F003: a sandbox that could not start ends the run with a message that says so, from the stream's own
+    /// field, instead of an unexplained missing result.
+    #[test]
+    fn a_sandbox_that_did_not_start_is_named() {
+        let out = process::Output { code: Some(1), stdout: String::new(), stderr: String::new(), timed_out: false, cancelled: false };
+        let mut st = StreamState::default();
+        st.observe(r#"{"type":"system","subtype":"init","startup_failure_reason":"sandbox_required_unavailable"}"#);
+        let e = st.finish(&out).expect_err("no result");
+        assert!(matches!(&e, ExecError::Failed(m) if m.contains("sandbox did not start") && m.contains("bubblewrap")), "{e:?}");
+        let mut other = StreamState::default();
+        other.observe(r#"{"type":"system","subtype":"init","startup_failure_reason":"something_else"}"#);
+        let e = other.finish(&out).expect_err("no result");
+        assert!(matches!(&e, ExecError::Failed(m) if m.contains("ended without a result")), "{e:?}");
     }
 }

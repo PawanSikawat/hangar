@@ -64,7 +64,9 @@ impl<S: crate::Scope> Engine<S> {
                 GrantKind::Host => (Grant::Host, HostName::parse(&fix.value).map(|h| h.as_str().to_string())),
             };
             let Ok(value) = value else { continue };
-            let runs_with = 1 + earlier.iter().filter(|c| c.contains(&g.cause)).count();
+            // A host that is only an offer (a tail after command output the call's input does not name) is
+            // never repeat evidence, so it cannot build a recommendation.
+            let runs_with = if g.offer_only { 1 } else { 1 + earlier.iter().filter(|c| c.contains(&g.cause)).count() };
             let facts = Facts::Refused {
                 automation: run.automation_id.clone(),
                 grant,
@@ -100,7 +102,8 @@ impl<S: crate::Scope> Engine<S> {
                 continue;
             }
             let transcript = std::fs::read_to_string(self.inner.layout.run_dir(&r.id).join("transcript.jsonl")).unwrap_or_default();
-            out.push(crate::overview_run::scan(&transcript, &granted).3.into_keys().collect());
+            let (.., refused, offers) = crate::overview_run::scan_offers(&transcript, &granted);
+            out.push(refused.into_keys().filter(|c| !matches!(c, Cause::Host(h) if offers.contains(h))).collect());
         }
         out
     }

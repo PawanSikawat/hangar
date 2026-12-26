@@ -127,6 +127,14 @@ pub struct ListenerStatus {
     pub last_reply: Option<DateTime<Utc>>,
     /// The last reply from the owner that Hangar read (#80): a snooze, a why, a reject, help; not a button press.
     pub last_owner_reply: Option<DateTime<Utc>>,
+    /// The last time the connection demonstrably worked: a poll Telegram answered, a frame Slack's socket delivered. A
+    /// `listening` state with no recent one is a connection that may have died silently, so a Stop pressed on it may not
+    /// be read (#88 review, countdown2-1).
+    pub last_ok: Option<DateTime<Utc>>,
+    /// The same moment on the monotonic clock, which is what freshness is judged on: a wall clock stepped back must not
+    /// keep a dead connection live (#88 review, count3-2). Never shown.
+    #[serde(skip)]
+    pub last_ok_mono: Option<crate::clock::Mono>,
 }
 
 /// A channel's interactivity as the page shows it: masked, with its connection.
@@ -691,7 +699,12 @@ impl<S: crate::Scope> Engine<S> {
             // Paused for want of a Stop: this very message is the Stop, so it counts again from now. No resume time is named.
             Some(c) if stop_gone => {
                 left = left_words(crate::send_after::resume_left(c));
-                Some(remote::CountdownNote::NoStop(left.as_str()))
+                // The connection that reads a press is down: this message is no Stop that works, and must not say it is.
+                if self.chat_reads_presses(channel) {
+                    Some(remote::CountdownNote::NoStop(left.as_str()))
+                } else {
+                    Some(remote::CountdownNote::ConnectionDown(left.as_str()))
+                }
             }
             // It is not counting now: a message that says it is would promise a send that is not coming. The resume is said
             // relatively (it is read on a phone, in another zone, maybe days from now).
@@ -1653,6 +1666,12 @@ impl<S: crate::Scope> Engine<S> {
             let keep = s.get(&channel).and_then(|o| o.last_press);
             let keep_reply = s.get(&channel).and_then(|o| o.last_reply);
             let keep_owner_reply = s.get(&channel).and_then(|o| o.last_owner_reply);
+            // Only a connection that works moves it: `listening` is set on a good poll or on Slack's hello.
+            let (last_ok, last_ok_mono) = if state == "listening" {
+                (Some(self.now()), Some(self.inner.clock.mono()))
+            } else {
+                (s.get(&channel).and_then(|o| o.last_ok), s.get(&channel).and_then(|o| o.last_ok_mono))
+            };
             let since = match s.get(&channel) {
                 Some(o) if o.state == state => o.since,
                 _ => self.now(),
@@ -1667,6 +1686,8 @@ impl<S: crate::Scope> Engine<S> {
                     last_press: keep,
                     last_reply: keep_reply,
                     last_owner_reply: keep_owner_reply,
+                    last_ok,
+                    last_ok_mono,
                 },
             );
             drop(s);
@@ -1825,6 +1846,17 @@ impl Engine {
         true
     }
 
+    /// The connection of `channel` delivered something just now (a frame of any kind): it works.
+    fn alive(&self, channel: ChannelKind) {
+        if let Ok(mut s) = self.inner.chat_state.status.lock()
+            && let Some(st) = s.get_mut(&channel)
+            && st.state == "listening"
+        {
+            st.last_ok = Some(self.now());
+            st.last_ok_mono = Some(self.inner.clock.mono());
+        }
+    }
+
     /// A message was heard on `channel` (any message: it proves the channel delivers them).
     fn heard(&self, channel: ChannelKind) {
         if let Ok(mut s) = self.inner.chat_state.status.lock()
@@ -1951,6 +1983,8 @@ impl Engine {
                 Some(Err(e)) => return Err(format!("the connection failed: {e}")),
                 None => return Err("the connection closed".into()),
             };
+            // Whatever Slack sent, pings included, shows the socket works.
+            self.alive(ChannelKind::Slack);
             let text = match msg {
                 Message::Text(t) => t,
                 Message::Close(_) => return Err("Slack closed the connection".into()),

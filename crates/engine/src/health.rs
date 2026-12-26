@@ -490,6 +490,14 @@ async fn knowledge_checks(k: &hangar_core::registry::Knowledge, store: &Store, n
             format!("last refresh failed: {}", state.error.unwrap_or_default()),
             Some("Refresh it from the Knowledge page".into()),
         ),
+        (_, _) if state.waiting.is_some() => result(
+            id,
+            "knowledge",
+            k.spec.name.clone(),
+            CheckStatus::Warn,
+            format!("waiting for your approval: {}", state.waiting.unwrap_or_default()),
+            Some("Reindex it from the Knowledge page to approve and fetch it".into()),
+        ),
         (Some(max), Some(at)) if now - at > chrono::Duration::hours(max as i64) => {
             let hours = (now - at).num_hours();
             result(

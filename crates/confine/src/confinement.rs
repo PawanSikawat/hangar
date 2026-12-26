@@ -354,7 +354,7 @@ fn enclosing_git_dir(dir: &Path) -> Option<PathBuf> {
 /// `Err` when it could not look everywhere (more than `limit` entries, longer than `budget`, or a folder it could not
 /// read): a folder not looked through is never assumed to hold none (#88 T01-F002).
 pub fn git_dirs_under(dir: &Path, limit: usize, budget: std::time::Duration) -> Result<Vec<PathBuf>, crate::links::Stop> {
-    walk_git_dirs(dir, limit, budget, None, |_| {})
+    walk_git_dirs(dir, limit, budget, None, None, |_| {})
 }
 
 /// [`git_dirs_under`] for the look BEFORE a run, over a folder the owner made: a folder that cannot be read is skipped
@@ -366,17 +366,41 @@ pub fn git_dirs_under_skipping(
     budget: std::time::Duration,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), crate::links::Stop> {
     let mut skipped = Vec::new();
-    let found = walk_git_dirs(dir, limit, budget, Some(&mut skipped), |_| {})?;
+    let found = walk_git_dirs(dir, limit, budget, Some(&mut skipped), None, |_| {})?;
     Ok((found, skipped))
 }
 
+/// What the look BEFORE a run finds under a folder the owner made (see [`dirs_under_skipping`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// Every git folder ([`git_dirs_under`]).
+    pub git: Vec<PathBuf>,
+    /// Every AI-tool config entry ([`TOOL_CONFIG`], in any spelling), at any depth, by its real parent folder and its
+    /// own name; a config folder is not entered.
+    pub config: Vec<PathBuf>,
+    /// The folders that could not be read.
+    pub skipped: Vec<PathBuf>,
+}
+
+/// [`git_dirs_under_skipping`], and the AI-tool config entries that exist already, in the same walk: a sandbox that
+/// ignores a glob write denial (Claude Code on Linux) still honours an exact path, so each name found is denied by it
+/// (#88 review, claude-1). A name made later by the run is the Verify line's and the tripwire's.
+pub fn dirs_under_skipping(dir: &Path, limit: usize, budget: std::time::Duration) -> Result<Found, crate::links::Stop> {
+    let mut found = Found::default();
+    found.git = walk_git_dirs(dir, limit, budget, Some(&mut found.skipped), Some(&mut found.config), |_| {})?;
+    found.config.sort();
+    Ok(found)
+}
+
 /// [`git_dirs_under`], calling `opening` with each folder (relative to `dir`) just before it is opened. With `skipped`,
-/// a folder that cannot be read is put there and the look goes on, instead of ending in `Unreadable`.
+/// a folder that cannot be read is put there and the look goes on, instead of ending in `Unreadable`. With `config`,
+/// every AI-tool config entry is put there (and a config folder is not entered).
 fn walk_git_dirs(
     dir: &Path,
     limit: usize,
     budget: std::time::Duration,
     mut skipped: Option<&mut Vec<PathBuf>>,
+    mut config: Option<&mut Vec<PathBuf>>,
     mut opening: impl FnMut(&Path),
 ) -> Result<Vec<PathBuf>, crate::links::Stop> {
     use crate::links::Stop;
@@ -421,7 +445,9 @@ fn walk_git_dirs(
             }
             let name = e.name.to_string_lossy().to_string();
             let path = rel.join(&e.name);
-            if is_git_dir(&name) || (e.kind == Kind::Dir && git_shaped_in(&root, &path)) {
+            if let (Some(config), true) = (config.as_mut(), is_tool_config(&name)) {
+                config.push(base.join(path));
+            } else if is_git_dir(&name) || (e.kind == Kind::Dir && git_shaped_in(&root, &path)) {
                 found.push(base.join(path));
             } else if e.kind == Kind::Dir {
                 stack.push(path);
@@ -549,6 +575,9 @@ pub struct Grants {
     /// ([`git_dirs_under`], filled by `executor::prepare_git`): Codex and Antigravity protect only the top-level
     /// `.git` of a writable folder, so each of these is listed as read-only by its exact path (#88 T01-F002).
     pub git: Vec<PathBuf>,
+    /// The AI-tool config entries found in the same look ([`dirs_under_skipping`]): each is denied by its exact path as
+    /// well, which a sandbox that ignores a glob write denial still honours (#88 review, claude-1).
+    pub tool_config: Vec<PathBuf>,
 }
 
 impl Grants {
@@ -911,6 +940,35 @@ mod denial_tests {
         assert_eq!(enclosing_git_dir(&linked.join("hooks")), Some(linked));
     }
 
+    /// claude-1: the look before a run lists every AI-tool config entry at any depth, in any spelling, without entering
+    /// a config folder, and still finds the git folders and the folders it cannot read.
+    #[test]
+    fn the_look_before_a_run_lists_the_config_entries_at_every_depth() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = real(d.path());
+        for dir in [".claude/inner/.codex", "a/b/.agents", "a/.Gemini", "repo/.git", "repo/sub/_agent", "plain"] {
+            std::fs::create_dir_all(r.join(dir)).expect("mkdir");
+        }
+        std::fs::write(r.join("a/.mcp.json"), "{}").expect("write");
+        symlink("x", r.join("plain/.codex")).expect("link");
+        let t = std::time::Duration::from_secs(10);
+        let found = dirs_under_skipping(d.path(), 1000, t).expect("looked through");
+        let rel = |v: &[PathBuf]| v.iter().map(|p| p.strip_prefix(&r).expect("inside").to_path_buf()).collect::<Vec<_>>();
+        assert_eq!(
+            rel(&found.config),
+            [".claude", "a/.Gemini", "a/.mcp.json", "a/b/.agents", "plain/.codex", "repo/sub/_agent"].map(PathBuf::from),
+            "{:?}",
+            found.config
+        );
+        assert_eq!(found.git, [r.join("repo/.git")]);
+        assert!(found.skipped.is_empty());
+        assert_eq!(dirs_under_skipping(&r.join("missing"), 10, t), Ok(Found::default()));
+        assert_eq!(dirs_under_skipping(d.path(), 3, t), Err(crate::links::Stop::Entries(3)), "the limits still refuse");
+        // The look for git folders alone is unchanged: it enters a config folder.
+        assert_eq!(git_dirs_under(d.path(), 1000, t).expect("looked"), [r.join("repo/.git")]);
+    }
+
     /// cr-5: the look before a run skips a folder it cannot read and says which; the look after a run does not.
     #[test]
     fn the_look_before_a_run_skips_what_it_cannot_read_and_the_look_after_does_not() {
@@ -969,7 +1027,7 @@ mod denial_tests {
         }
         let t = std::time::Duration::from_secs(10);
         let gone = r.join("target/tmp-1");
-        let found = walk_git_dirs(d.path(), 1000, t, None, |rel| {
+        let found = walk_git_dirs(d.path(), 1000, t, None, None, |rel| {
             if rel == Path::new("target/tmp-1") {
                 std::fs::remove_dir(&gone).expect("removed by another process");
             }
@@ -977,7 +1035,7 @@ mod denial_tests {
         .expect("a vanished folder is not unreadable");
         assert_eq!(found, [r.join("target/keep/.git")]);
         // The same for the folder that is the grant itself.
-        assert_eq!(walk_git_dirs(&r.join("target"), 1000, t, None, |_| {}).map(|f| f.len()), Ok(1));
+        assert_eq!(walk_git_dirs(&r.join("target"), 1000, t, None, None, |_| {}).map(|f| f.len()), Ok(1));
         // A folder that exists but cannot be read still refuses.
         let locked = r.join("other");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
@@ -1114,7 +1172,7 @@ mod denial_tests {
         }
     }
 
-    /// #81: off WSL the denied paths are what they were before the Windows list existed. Two pins, as hashes so any drift
+    /// #81: off WSL the denied paths are what they were before the Windows list existed (the home list re-pinned for T01-F001/F004). Two pins, as hashes so any drift
     /// shows: the home folder's secret list (as laid out for a home `/h`), and what is denied inside a Hangar home.
     #[test]
     fn the_denied_paths_off_wsl_are_pinned() {
@@ -1125,7 +1183,7 @@ mod denial_tests {
             hangar_core::secrets::secret_paths(Path::new("/h"), &[], &[]).iter().map(|p| p.display().to_string()).collect();
         assert_eq!(
             hash(&home_list),
-            "5c63274619fe04742676258909de734330ba3b52b7524a125583e94b2ab9deb4",
+            "7480ef28142f1ae145eea99afc65940f13a89a63126ee704d697c5c1ae57bbae",
             "the home folder's secret paths changed: {home_list:#?}"
         );
 

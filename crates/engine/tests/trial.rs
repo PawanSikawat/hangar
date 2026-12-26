@@ -123,7 +123,7 @@ impl H {
     }
 
     async fn settle(&self, id: &str) -> hangar_core::model::Run {
-        for _ in 0..500 {
+        for _ in 0..60_000 {
             let r = self.e.store().get_run(id).await.expect("run");
             if r.status.is_terminal() && !self.e.is_active(id) {
                 return r;

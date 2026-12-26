@@ -162,13 +162,15 @@ impl Store {
         .await
     }
 
-    /// The owner opened the draft in the Inbox while a countdown whose chat Stop is gone waits: the Inbox is its Stop now.
+    /// The owner opened the draft in the Inbox while a countdown whose chat Stop is gone (or whose chat connection is down, so
+    /// it never started) waits: the Inbox is its Stop now.
     pub async fn rehome_countdown_to_inbox(&self, draft_id: &str, seen: &str) -> Result<bool> {
         let (d, s) = (draft_id.to_string(), seen.to_string());
         self.call(move |c| {
             Ok(c.execute(
                 "UPDATE send_countdowns SET delivered_via = 'inbox', delivered_seen = ?2
-                  WHERE draft_id = ?1 AND state IN ('running', 'paused') AND delivered_via IS NOT 'inbox'",
+                  WHERE draft_id = ?1 AND delivered_via IS NOT 'inbox'
+                    AND (state IN ('running', 'paused') OR (state = 'awaiting' AND delivered_at IS NOT NULL))",
                 params![d, s],
             )? == 1)
         })

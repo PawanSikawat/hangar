@@ -327,6 +327,8 @@ impl<S: crate::Scope> Engine<S> {
                 broken.join("; ")
             )));
         }
+        // Marked as being carried out by this process before it can be `approved`, until this call is over.
+        let _delivering = crate::engine::Delivering::new(&self.inner, id);
         // Claim the decision first so a draft is never acted on twice.
         let next = if undo > 0 { DraftStatus::Sending } else { DraftStatus::Approved };
         if !self.inner.store.transition_draft(id, DraftStatus::Pending, next).await? {
@@ -440,6 +442,7 @@ impl<S: crate::Scope> Engine<S> {
     ) {
         self.scope.live_work(&self.inner).spawn(|engine| async move {
             engine.inner.clock.sleep(wait).await;
+            let _delivering = crate::engine::Delivering::new(&engine.inner, &id);
             // Claimed atomically, and only for this window: an Undo that won
             // the race left it `pending`, and an Undo then a new approval
             // started another window this timer must not cut short.
@@ -485,6 +488,7 @@ impl<S: crate::Scope> Engine<S> {
     /// Skip the rest of the undo window and send now. Claimed atomically, so
     /// the window's own timer (or a second click) finds nothing to send.
     pub async fn send_now(&self, id: &str) -> Result<Draft> {
+        let _delivering = crate::engine::Delivering::new(&self.inner, id);
         if !self.inner.store.transition_draft(id, DraftStatus::Sending, DraftStatus::Approved).await? {
             let d = self.inner.store.get_draft(id).await?;
             return Err(EngineError::Conflict(match d.status {
@@ -648,15 +652,30 @@ impl<S: crate::Scope> Engine<S> {
     /// its own: it fails, loudly, telling the owner to check the outbox
     /// (#40 OUT-F02). Compare-and-set, so only one recovery claims it.
     pub async fn fail_interrupted_deliveries(&self) -> usize {
+        self.fail_deliveries_in(None).await
+    }
+
+    /// [`Self::fail_interrupted_deliveries`] for the drafts of one run whose process is gone, found while Hangar runs
+    /// (a draft this process is carrying out is left alone: its delivery settles it).
+    pub(crate) async fn fail_interrupted_deliveries_of(&self, run_id: &str) -> usize {
+        self.fail_deliveries_in(Some(run_id.to_string())).await
+    }
+
+    async fn fail_deliveries_in(&self, run_id: Option<String>) -> usize {
         let approved = self
             .inner
             .store
-            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Approved], uncapped: true, ..Default::default() })
+            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Approved], uncapped: true, run_id, ..Default::default() })
             .await
             .unwrap_or_default();
         let msg = "Hangar stopped while carrying this out, so it may or may not have gone out. Check the outbox before doing it again.";
         let mut n = 0;
+        // Looked at after the list: a draft is marked before it is approved, so one listed here as approved is in it.
+        let ours = self.inner.delivering.lock().map(|m| m.keys().cloned().collect::<std::collections::HashSet<_>>()).unwrap_or_default();
         for mut d in approved {
+            if ours.contains(&d.id) {
+                continue;
+            }
             if self.inner.store.transition_draft(&d.id, DraftStatus::Approved, DraftStatus::Failed).await.unwrap_or(false) {
                 d.status = DraftStatus::Failed;
                 d.outcome = Some(msg.into());
@@ -1056,6 +1075,42 @@ fn window_claimed(r: hangar_store::Result<bool>, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t05_joiner_payload_passes_no_draft_field() {
+        let mut d = Draft {
+            id: "d".into(),
+            run_id: "r".into(),
+            automation_id: "a".into(),
+            action: "reply".into(),
+            target: None,
+            subject: None,
+            body: String::new(),
+            rationale: None,
+            policy: hangar_core::enums::Policy::Approve,
+            status: hangar_core::enums::DraftStatus::Pending,
+            outcome: None,
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+            send_at: None,
+            nothing_sent: false,
+            changed: vec![],
+            delivery: None,
+            shadow: false,
+        };
+        let payload: String = "Looks good to me, thanks".chars().flat_map(|c| [c, '\u{200c}', '\u{200d}']).collect();
+        d.body = payload.clone();
+        assert!(hidden_text(&d).iter().any(|r| r.contains("U+200C")));
+        d.body = "fine".into();
+        d.subject = Some(payload.clone());
+        assert!(!hidden_text(&d).is_empty());
+        d.subject = None;
+        d.rationale = Some(payload);
+        assert!(!hidden_text(&d).is_empty());
+        d.rationale = None;
+        d.body = "\u{1f469}\u{200d}\u{1f4bb} reviewed".into();
+        assert!(hidden_text(&d).is_empty());
+    }
 
     /// #40 Y6-F08: a draft body carrying selector-encoded bytes is flagged; an emoji is not.
     #[test]

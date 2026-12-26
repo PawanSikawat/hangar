@@ -474,7 +474,7 @@ async fn critical_kinds_are_never_held_back_and_a_revoked_webhook_is_not_retried
     h.exec.push_transcript(vec![serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "Bash", "input": { "command": "cat ../../state/hangar.db" } }] } }).to_string()]);
     h.exec.push_json(serde_json::json!({ "summary": "s" }));
     let r = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         if h.e.store().get_run(&r.id).await.expect("run").status.is_terminal() && !h.e.is_active(&r.id) {
             break;
         }

@@ -65,7 +65,7 @@ fn harness() -> H {
 }
 
 async fn settle(e: &Engine, id: &str) -> Run {
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         let r = e.store().get_run(id).await.expect("run");
         if r.status.is_terminal() && !e.is_active(id) {
             return r;

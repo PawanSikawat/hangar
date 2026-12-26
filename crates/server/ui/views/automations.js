@@ -812,7 +812,7 @@ export async function renderAutomations(host, params) {
         const amount = t.usd > 0 || !t.tokens ? `$${t.usd.toFixed(2)}` : `${t.tokens} tokens`;
         spendFact.className = cap != null && t.usd >= cap ? "bad" : "";
         spendFact.title = sp.enforced;
-        spendFact.textContent = cap != null ? `${amount} of $${cap.toFixed(2)} this month` : `${amount} this month`;
+        spendFact.textContent = (cap != null ? `${amount} of $${cap.toFixed(2)} this month` : `${amount} this month`) + (t.held > 0 ? ` · $${t.held.toFixed(2)} held for runs in flight` : "");
       }).catch(() => {});
     }
     showWhy(detail.querySelector(".why-host"), a.id, () => showDetail());

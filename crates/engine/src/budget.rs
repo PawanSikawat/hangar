@@ -12,6 +12,7 @@
 use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::registry::Registry;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::Datelike;
 use hangar_core::model::new_id;
@@ -23,6 +24,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::executor::{ExecError, ExecOutput, ExecRequest, Executor, LineSink};
 use crate::{Engine, Result};
+
+/// How often a call waiting for room looks at the ledger again, beside waking when a call in this process settles:
+/// every process on the home shares the ledger, and one process cannot wake another.
+const WAIT_POLL: Duration = Duration::from_secs(2);
+
+/// What a call that waited the whole of its timeout for room fails with.
+fn waited_out() -> ExecError {
+    ExecError::Failed("Waited for budget that runs in flight hold, and gave up when its timeout passed.".into())
+}
 
 /// What an AI-tool call is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -280,39 +290,24 @@ impl<S: crate::Scope> Engine<S> {
         // This handle's registry: a run's own snapshot from a run's handle, the live one for a call that is no run's.
         let run_reg = self.registry();
         let caps = Self::caps_in(&run_reg, automation_id);
-        // A Claude run's own cap: the tighter of its own, the home's per-run
-        // default, and what the month leaves (never more than the caps allow).
-        // It reserves only its own bound: what the month leaves is a ceiling,
-        // not a cost, and reserving it would stop every other call.
-        let mut reserved = 0.0;
-        // Which cap applies, and whose it is, so a stop names the setting (#14).
-        let mut applied: Option<(f64, hangar_core::model::CapSource)> = None;
+        // A Claude call's own cap: the tighter of its own and the home's per-run default. A call with none under a
+        // monthly cap is handed an equal share of what the month leaves (the remainder over `max_concurrent_runs`),
+        // reserved in the same transaction that checks the cap, so calls going together never pass it between them.
+        let mut own: Option<f64> = None;
+        let mut spec_cap = None;
+        let mut per_run = None;
+        let claude = matches!(req.spec, ExecutorSpec::Claude { .. });
+        if let ExecutorSpec::Claude { max_budget_usd, .. } = &req.spec {
+            spec_cap = *max_budget_usd;
+            per_run = if kind == Kind::Run { run_reg.settings.budget.per_run_usd } else { None };
+            own = [spec_cap, per_run].into_iter().flatten().reduce(f64::min);
+        }
         // A cap set on the run itself (a re-run's, an eval's) replaced the spec's.
         let run_cap = match (kind, run_id) {
             (Kind::Run, Some(id)) => self.inner.store.get_run(id).await.ok().and_then(|r| r.context.max_budget_usd).is_some(),
             _ => false,
         };
-        if let ExecutorSpec::Claude { max_budget_usd, .. } = &mut req.spec {
-            let spec_cap = *max_budget_usd;
-            let per_run = if kind == Kind::Run { run_reg.settings.budget.per_run_usd } else { None };
-            let own = [*max_budget_usd, per_run].into_iter().flatten().reduce(f64::min);
-            let left = if kind.capped() { self.inner.store.remaining(&period, caps.clone()).await.ok().flatten() } else { None };
-            *max_budget_usd = [own, left].into_iter().flatten().reduce(f64::min);
-            reserved = own.map_or(0.0, |o| left.map_or(o, |l| o.min(l)));
-            if let Some(cap) = *max_budget_usd {
-                use hangar_core::model::CapSource;
-                let from = if left.is_some_and(|l| own.is_none_or(|o| l < o)) {
-                    CapSource::Month
-                } else if run_cap {
-                    CapSource::Run
-                } else if spec_cap.is_some_and(|s| per_run.is_none_or(|p| s <= p)) {
-                    CapSource::Own
-                } else {
-                    CapSource::PerRun
-                };
-                applied = Some((cap, from));
-            }
-        }
+        let slots = run_reg.settings.max_concurrent_runs.max(1);
         let row = SpendRow {
             id: new_id(),
             at: self.now(),
@@ -322,20 +317,28 @@ impl<S: crate::Scope> Engine<S> {
             run_id: run_id.map(String::from),
             tool: req.spec.agent().map(|a| a.as_str().to_string()),
             status: "pending".into(),
-            reserved,
+            reserved: if claude { own.unwrap_or(0.0) } else { 0.0 },
             cost_usd: None,
             tokens: None,
         };
         let id = row.id.clone();
-        match self.inner.store.reserve(row.clone(), caps.clone(), kind.capped()).await {
-            Ok(None) => {}
-            Ok(Some((cap, spent))) => {
-                let r = self.reached(&cap, spent);
-                let _ = self.inner.store.reserve(SpendRow { status: "skipped".into(), reserved: 0.0, ..row }, vec![], false).await;
-                self.budget_reached(&r).await;
-                return Err(ExecError::Failed(r.message));
-            }
-            Err(e) => tracing::warn!("could not record a call in the spend ledger: {e}"),
+        let (reserved, waited) = self.reserve_call(&row, &caps, (kind, claude), own, slots, req.timeout, &cancel).await?;
+        // Time spent waiting for room counts against the call's timeout: `timeout_secs` bounds the whole call.
+        req.timeout = req.timeout.saturating_sub(waited);
+        let mut applied: Option<(f64, hangar_core::model::CapSource)> = None;
+        if let (ExecutorSpec::Claude { max_budget_usd, .. }, Some(cap)) = (&mut req.spec, reserved) {
+            use hangar_core::model::CapSource;
+            *max_budget_usd = Some(cap);
+            let from = if own.is_none_or(|o| cap < o) {
+                CapSource::Month
+            } else if run_cap {
+                CapSource::Run
+            } else if spec_cap.is_some_and(|s| per_run.is_none_or(|p| s <= p)) {
+                CapSource::Own
+            } else {
+                CapSource::PerRun
+            };
+            applied = Some((cap, from));
         }
         let seen: Arc<Mutex<(Option<f64>, Option<u64>)>> = Arc::default();
         let tap = Arc::clone(&seen);
@@ -358,9 +361,91 @@ impl<S: crate::Scope> Engine<S> {
         if let Err(e) = self.inner.store.settle_spend(&id, cost, tokens).await {
             tracing::warn!("could not settle a call in the spend ledger: {e}");
         }
+        // What it held is free (or spent): a call waiting for room may fit now.
+        self.inner.budget_freed.notify_waiters();
         self.warn_near(&period, &caps).await;
         self.inner.bus.publish("spend", None);
         out
+    }
+
+    /// Reserve a call in the ledger. Returns the cap the tool is to be handed (`None`: none applies). A capped Claude
+    /// call reserves its share and waits, up to its timeout, while calls going hold the room; "Budget reached" is
+    /// said only when the month is really spent.
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_call(
+        &self,
+        row: &SpendRow,
+        caps: &[Cap],
+        (kind, claude): (Kind, bool),
+        own: Option<f64>,
+        slots: usize,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(Option<f64>, Duration), ExecError> {
+        let share = claude && kind.capped();
+        let applies = |reserved: f64| (own.is_some() || (share && !caps.is_empty())).then_some(reserved);
+        if !share {
+            return match self.inner.store.reserve(row.clone(), caps.to_vec(), kind.capped() && !claude).await {
+                Ok(None) => Ok((applies(row.reserved), Duration::ZERO)),
+                Ok(Some((cap, spent))) => Err(self.refuse(row, &cap, spent).await),
+                Err(e) => {
+                    tracing::warn!("could not record a call in the spend ledger: {e}");
+                    Ok((applies(row.reserved), Duration::ZERO))
+                }
+            };
+        }
+        // The wait is bounded by the call's timeout, measured on the engine's clock; what it takes is taken from the
+        // tool's own timeout (see `metered`). A reservation is never dropped while it is being written: cancel and the
+        // timeout are honoured between attempts, and a reservation that lands as one of them fires is released.
+        let started = self.inner.clock.mono();
+        let waited = || self.inner.clock.mono().since(started);
+        let deadline = self.inner.clock.sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            let freed = self.inner.budget_freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            match self.inner.store.reserve_share(row.clone(), caps.to_vec(), own, slots).await {
+                Ok(hangar_store::Reservation::Held(amount)) => {
+                    if cancel.is_cancelled() || waited() >= timeout {
+                        let timed_out = !cancel.is_cancelled();
+                        if let Err(e) = self.inner.store.release_spend(&row.id).await {
+                            tracing::warn!("could not release a reservation in the spend ledger: {e}");
+                        }
+                        self.inner.budget_freed.notify_waiters();
+                        return Err(if timed_out { waited_out() } else { ExecError::Cancelled });
+                    }
+                    return Ok((applies(amount), waited()));
+                }
+                Ok(hangar_store::Reservation::Spent(cap, spent)) => return Err(self.refuse(row, &cap, spent).await),
+                Ok(hangar_store::Reservation::Full { .. }) => {
+                    // Woken by a settle in this process, or by the poll: the ledger is shared with every other process on
+                    // the home (a foreground run or eval), which cannot notify this one.
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(ExecError::Cancelled),
+                        () = &mut deadline => {
+                            let _ = self.inner.store.reserve(SpendRow { status: "skipped".into(), reserved: 0.0, ..row.clone() }, vec![], false).await;
+                            return Err(waited_out());
+                        }
+                        () = &mut freed => {}
+                        () = self.inner.clock.sleep(WAIT_POLL) => {}
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("could not record a call in the spend ledger: {e}");
+                    return Ok((applies(row.reserved), waited()));
+                }
+            }
+        }
+    }
+
+    /// A call refused because a cap's month is spent: recorded as skipped, the owner told once.
+    async fn refuse(&self, row: &SpendRow, cap: &Cap, spent: f64) -> ExecError {
+        let r = self.reached(cap, spent);
+        let _ = self.inner.store.reserve(SpendRow { status: "skipped".into(), reserved: 0.0, ..row.clone() }, vec![], false).await;
+        self.budget_reached(&r).await;
+        ExecError::Failed(r.message)
     }
 
     /// Notify once per scope per month when spend passes 80% of a cap.
@@ -400,7 +485,7 @@ impl<S: crate::Scope> Engine<S> {
         let enforced = match exec.agent() {
             Some(hangar_core::enums::Agent::Claude) => match per_run {
                 Some(c) => format!("each run stops at ${c:.2} (Claude Code's --max-budget-usd)"),
-                None => "no per-run cap: set `max_budget_usd` or `budget.per_run_usd`".into(),
+                None => "no per-run cap: set `max_budget_usd` or `budget.per_run_usd`. Under a monthly budget each run is handed an equal share of what the month leaves".into(),
             },
             Some(t) => format!("{} reports no dollars: each run is bounded by its timeout, and shows its tokens", t.name()),
             None => "a command: no AI-tool spend".into(),
@@ -467,5 +552,55 @@ mod tests {
         assert_eq!(clock.period().len(), 7);
         assert_eq!(next_month(chrono::NaiveDate::from_ymd_opt(2026, 12, 5).expect("date")), "1 January");
         assert_eq!(next_month(chrono::NaiveDate::from_ymd_opt(2026, 3, 31).expect("date")), "1 April");
+    }
+
+    fn pending(id: &str, period: &str) -> SpendRow {
+        SpendRow {
+            id: id.into(),
+            at: chrono::Utc::now(),
+            period: period.into(),
+            kind: "run".into(),
+            automation_id: None,
+            run_id: None,
+            tool: Some("claude".into()),
+            status: "pending".into(),
+            reserved: 0.0,
+            cost_usd: None,
+            tokens: None,
+        }
+    }
+
+    /// A reservation that lands as a stop or the timeout fires is given back: nothing stays pending, and no second row
+    /// is written under the same id.
+    #[tokio::test]
+    async fn a_reservation_that_lands_as_the_call_is_stopped_or_times_out_is_released() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("hangar.yaml"), "notifications: false\n").expect("settings");
+        let clock = crate::Clock::manual();
+        let e = Engine::builder(home.path())
+            .store(hangar_store::Store::in_memory().expect("store"))
+            .clock(clock.clone())
+            .build()
+            .expect("engine");
+        let caps = vec![Cap { automation_id: None, monthly_usd: 10.0 }];
+        let period = clock.period();
+        let go = |id: &'static str, timeout: Duration, cancel: CancellationToken| {
+            let (e, caps, period) = (e.clone(), caps.clone(), period.clone());
+            async move { e.reserve_call(&pending(id, &period), &caps, (Kind::Run, true), None, 2, timeout, &cancel).await }
+        };
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        assert!(matches!(go("stopped", Duration::from_secs(60), stopped).await, Err(ExecError::Cancelled)));
+        let late = go("late", Duration::ZERO, CancellationToken::new()).await;
+        assert!(matches!(&late, Err(ExecError::Failed(m)) if m.contains("Waited for budget")), "{late:?}");
+        for id in ["stopped", "late"] {
+            let r = e.store().spend_row(id).await.expect("row").expect("a row");
+            assert_eq!((r.status.as_str(), r.reserved), ("skipped", 0.0), "{id}");
+        }
+        let t = e.store().spend_totals(&period, None).await.expect("totals");
+        assert_eq!((t.held, t.skipped, t.calls), (0.0, 2, 0), "nothing is held or pending");
+        // A call that is let through waited no time on a manual clock.
+        let ok = go("ok", Duration::from_secs(60), CancellationToken::new()).await.expect("held");
+        assert_eq!(ok, (Some(5.0), Duration::ZERO));
     }
 }

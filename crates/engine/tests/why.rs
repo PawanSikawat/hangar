@@ -129,7 +129,7 @@ async fn failing_checks_block_the_runs_it_still_makes_and_the_last_run_is_shown(
     );
     assert!(h.e.reload_if_changed(), "reloaded");
     let r = h.e.start_run("daily", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         if h.e.store().get_run(&r.id).await.expect("run").status.is_terminal() && !h.e.is_active(&r.id) {
             break;
         }

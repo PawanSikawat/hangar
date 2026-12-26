@@ -31,6 +31,7 @@ import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContrac
 const VIA = { inbox: "the Inbox", telegram: "Telegram", slack: "Slack" };
 const cap = (t) => String(t || "").replace(/^./, (c) => c.toUpperCase());
 const PAUSE = { quiet: "quiet hours", away: "away time", paused: "everything being paused", unreadable: "settings Hangar could not read", stopped: "Hangar not running", stop_gone: "the Stop in the chat being gone" };
+const PAUSE_DOWN = "the chat connection being down";
 
 /** The Inbox row's note of a countdown (#75). */
 function cdTag(d) {
@@ -58,7 +59,8 @@ function cdBanner(d, left, held) {
   if (pending && c.state === "paused") {
     const left = cdWords(c.resume_left_secs ?? c.left_secs ?? 0);
     const sendsAt = cdResumeSends(c);
-    const head = `Paused for ${PAUSE[c.paused_for] || "a while"}${c.paused_until ? ` until ${hm(c.paused_until)}` : ""}. ${left} left.`;
+    const head = `Paused for ${(c.connection_down && PAUSE_DOWN) || PAUSE[c.paused_for] || "a while"}${c.paused_until ? ` until ${hm(c.paused_until)}` : ""}. ${left} left.`;
+    if (c.paused_for === "stop_gone" && c.connection_down) return alert(head, `Hangar's connection to ${VIA[c.delivered_via] || "the chat"} is down, so a Stop pressed there would not be read. The countdown does not run without a Stop that is read. It counts again when the connection is back and the chat's message still has its Stop, or when you open this draft here; Stop and Send work here now.`, "warn");
     if (c.paused_for === "stop_gone") return alert(head, "The message in the chat that showed this draft with Stop expired, and Hangar could not post a fresh one. The countdown does not run without a Stop you can press. It counts again when a new message with Stop is posted, or when you open this draft here; Stop and Send work here now.", "warn");
     const when = c.paused_until ? `It resumes at ${hm(c.paused_until)} with the ${left} it had left${sendsAt ? `, and sends at ${hm(sendsAt)}` : ""} unless you stop it.` : `It resumes with the ${left} it had left, and sends unless you stop it.`;
     return alert(head, `The countdown does not run while you cannot be told. ${when} Stop and Send work now.`, "warn");
@@ -81,7 +83,7 @@ function cdCard(d) {
     body: html`<div class="pad stack">
       <div class="meter"><i id="cd-bar" style="width:${pct}%"></i></div>
       ${grid(3, [
-        kv(c.state === "awaiting" ? "Will send after" : c.state === "paused" ? "Time left (kept)" : "Time left", c.state === "awaiting" ? c.delay : cdWords(left), running ? `sends at ${hm(c.sends_at)}` : c.state === "paused" ? (c.paused_until ? `resumes at ${hm(c.paused_until)}` : "resumes when you can be told") : c.state === "awaiting" ? "of a delivered notification" : ""),
+        kv(c.state === "awaiting" ? "Will send after" : c.state === "paused" ? "Time left (kept)" : "Time left", c.state === "awaiting" ? c.delay : cdWords(left), running ? `sends at ${hm(c.sends_at)}` : c.state === "paused" ? (c.paused_until ? `resumes at ${hm(c.paused_until)}` : c.paused_for === "stop_gone" ? (c.connection_down ? `resumes when the connection to ${VIA[c.delivered_via] || "the chat"} is back, or when you open it here` : "resumes when a Stop is live again, or when you open it here") : "resumes when you can be told") : c.state === "awaiting" ? "of a delivered notification" : ""),
         kv("Counting since", c.delivered_at ? hm(c.delivered_at) : "not yet", c.delivered_via ? (c.delivered_via === "inbox" ? "you opened it here" : `${VIA[c.delivered_via] || c.delivered_via} showed it with Stop`) : "not opened here, and no Slack or Telegram offer posted"),
         kv("It goes", "as Send does", "the same check as Send, against exactly this text"),
       ])}</div>`,

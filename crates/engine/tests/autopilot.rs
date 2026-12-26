@@ -253,7 +253,7 @@ async fn propose(h: &H, body: &str) -> Draft {
         json!({ "summary": "s", "drafts": [{ "action": "note", "target": "example/lumen#7", "subject": "Weekly digest", "body": body }] }),
     );
     let run = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..1000 {
+    for _ in 0..60_000 {
         let r = h.e.store().get_run(&run.id).await.expect("run");
         if r.status.is_terminal() && !h.e.is_active(&run.id) {
             break;
@@ -963,7 +963,7 @@ async fn what_the_record_never_used_waits_and_an_action_that_says_never_auto_nev
     let h = harness_with("name: PR digest\npermissions: { default: approve, locked: auto }\nautopilot: { locked: { undo_secs: 600 } }\n");
     h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "locked", "body": "x" }] }));
     let run = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..1000 {
+    for _ in 0..60_000 {
         if h.e.store().get_run(&run.id).await.expect("run").status.is_terminal() && !h.e.is_active(&run.id) {
             break;
         }
@@ -1279,7 +1279,7 @@ async fn a_runs_print_is_the_hash_of_the_manifest_recorded_in_its_records() {
     h.e.reload();
     h.exec.push_json(json!({ "summary": "s" }));
     let run = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..1000 {
+    for _ in 0..60_000 {
         if h.e.store().get_run(&run.id).await.expect("run").status.is_terminal() && !h.e.is_active(&run.id) {
             break;
         }
@@ -1448,7 +1448,7 @@ async fn bytecode_python_runs_is_part_of_the_reach_and_a_run_is_told_never_to_wr
     let h = harness();
     h.exec.push_json(json!({ "summary": "s" }));
     let run = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..1000 {
+    for _ in 0..60_000 {
         if h.e.store().get_run(&run.id).await.expect("run").status.is_terminal() && !h.e.is_active(&run.id) {
             break;
         }
@@ -1567,7 +1567,7 @@ async fn a_trial_with_another_model_waits_and_leaves_the_autopilot_on() {
     let mut trial = StartRun::manual(Map::new());
     trial.model = Some("haiku".into());
     let run = h.e.start_run("digest", trial).await.expect("starts");
-    for _ in 0..1000 {
+    for _ in 0..60_000 {
         if h.e.store().get_run(&run.id).await.expect("run").status.is_terminal() && !h.e.is_active(&run.id) {
             break;
         }

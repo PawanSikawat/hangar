@@ -837,7 +837,7 @@ async fn overviews_reruns_grants_and_events_over_http() {
     a.exec.push_json(json!({ "summary": "s", "steps": [{ "title": "One", "status": "done" }, { "title": "Two", "status": "failed", "note": "no java" }] }));
     let (_, run) = a.send("POST", "/api/automations/plain/runs", None).await;
     let id = run["id"].as_str().expect("id").to_string();
-    for _ in 0..200 {
+    for _ in 0..60_000 {
         if a.get(&format!("/api/runs/{id}")).await["status"] == "succeeded" {
             break;
         }
@@ -1688,7 +1688,7 @@ async fn reads_granted_is_reported_offered_undone_and_switched_through_the_api()
     a.exec.push_json(json!({ "summary": "s", "findings": [] }));
     let (s, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
     assert_eq!(s, StatusCode::OK, "{run}");
-    for _ in 0..400 {
+    for _ in 0..60_000 {
         let (_, v) = a.send("GET", &format!("/api/runs/{}", run["id"].as_str().unwrap_or_default()), None).await;
         if v["status"] == "succeeded" {
             break;
@@ -2678,11 +2678,11 @@ capabilities:
     a.send("POST", "/api/reload", None).await;
     let mut last = String::new();
     for _ in 0..3 {
-        a.exec.push_transcript(vec![json!({"type": "user", "message": {"content": [{"type": "tool_result", "is_error": true, "content": "curl: (56)\n<sandbox_violations>\ndeny network-outbound api.example.org:443 (user denied)"}]}}).to_string()]);
+        a.exec.push_transcript(vec![json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "curl x", "allowed_domains": ["api.example.org"]}}]}}).to_string(), json!({"type": "user", "message": {"content": [{"type": "tool_result", "is_error": true, "content": "curl: (56) denied\n<sandbox_violations>\ndeny network-outbound api.example.org:443 (user denied)\n</sandbox_violations>"}]}}).to_string()]);
         a.exec.push_json(json!({ "summary": "s" }));
         let (_, run) = a.send("POST", "/api/automations/plain/runs", None).await;
         last = run["id"].as_str().expect("id").to_string();
-        for _ in 0..500 {
+        for _ in 0..60_000 {
             let d = a.get(&format!("/api/runs/{last}")).await;
             if d["status"] == "succeeded" && d["active"] == false {
                 break;

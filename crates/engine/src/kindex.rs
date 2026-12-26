@@ -481,8 +481,33 @@ impl<S: crate::Scope> Engine<S> {
                 self.audit("hangar", "knowledge.indexed", format!("knowledge:{id}"), json!(r)).await;
             }
         }
+        if owner && remote {
+            if let Ok(r) = &res {
+                self.settle_waiting(id, r).await;
+            }
+        }
         self.inner.bus.publish("knowledge", Some(id));
         res
+    }
+
+    /// The owner's Reindex approved and fetched what a refresh was waiting for: the pack is fresh again, now (a
+    /// refresh that also failed to pull keeps its error, and stays not fresh).
+    async fn settle_waiting(&self, id: &str, r: &IndexReport) {
+        let Ok(mut state) = self.inner.store.knowledge_state(id).await else { return };
+        if state.waiting.is_none() {
+            return;
+        }
+        let done =
+            crate::triggers::refresh_outcome(r, self.inner.kindex.pack(id).ok().flatten().as_ref()) == crate::triggers::Refreshed::Fresh;
+        if !done {
+            return;
+        }
+        state.waiting = None;
+        if state.error.is_none() {
+            state.refreshed_at = Some(self.now());
+        }
+        let _ = self.inner.store.set_knowledge_state(id, state).await;
+        self.inner.bus.publish("knowledge", Some(id));
     }
 
     /// Fetch a pack's remote sources, when the owner started them (now or

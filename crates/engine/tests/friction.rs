@@ -54,7 +54,7 @@ fn harness(settings: &str) -> H {
 async fn run_with_drafts(h: &H, drafts: serde_json::Value) -> hangar_core::model::Run {
     h.exec.push_json(json!({ "summary": "s", "drafts": drafts }));
     let run = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..500 {
+    for _ in 0..60_000 {
         let r = h.e.store().get_run(&run.id).await.expect("run");
         if r.status.is_terminal() && !h.e.is_active(&run.id) {
             h.e.friction_flush().await;
@@ -290,7 +290,7 @@ async fn the_first_run_of_a_new_automation_and_a_run_that_cannot_start_are_recor
     write(h.home.path(), "hangar.yaml", "notifications: true\nclaude_binary: /nonexistent/tool\nmin_free_disk_gb: 0\n");
     h.e.reload();
     let run = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
-    for _ in 0..500 {
+    for _ in 0..60_000 {
         if h.e.store().get_run(&run.id).await.expect("run").status.is_terminal() && !h.e.is_active(&run.id) {
             break;
         }

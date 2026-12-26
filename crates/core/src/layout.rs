@@ -50,6 +50,12 @@ pub fn default_home() -> PathBuf {
     std::env::var_os(HOME_ENV).map(PathBuf::from).unwrap_or_else(|| crate::paths::expand_home("~/Hangar"))
 }
 
+/// The path made absolute against the current directory (it need not exist), so a path handed to a
+/// child that runs elsewhere still means the same place.
+pub fn absolute(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
 /// Paths inside one home directory.
 #[derive(Debug, Clone)]
 pub struct Layout {
@@ -58,7 +64,7 @@ pub struct Layout {
 
 impl Layout {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self { root: absolute(root.into()) }
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -122,6 +128,11 @@ impl Layout {
     pub fn git_gate_lock(&self) -> PathBuf {
         self.root.join(STATE_DIR).join("git-gate.lock")
     }
+    /// The lock file of one tool's Verify safety (`state/verify-<tool>.lock`): held, by `flock`, by the one process whose
+    /// check works in `state/verify/<tool>/`, so two Hangar processes on a home never clear each other's evidence (#88 T10-F010).
+    pub fn verify_lock(&self, agent: crate::enums::Agent) -> PathBuf {
+        self.root.join(STATE_DIR).join(format!("verify-{}.lock", agent.as_str()))
+    }
     /// The folder of slot `n`, one per concurrent run.
     pub fn live_slot(&self, n: usize) -> PathBuf {
         self.live().join(format!("{LIVE_SLOT_PREFIX}{n}"))
@@ -176,5 +187,19 @@ mod live_tests {
         let mut all: Vec<String> = l.live_runs().into_iter().map(|(id, _)| id).collect();
         all.sort();
         assert_eq!(all, ["r-old", "r1"], "an empty slot holds no run, and a slot is not a run");
+    }
+}
+
+#[cfg(test)]
+mod absolute_tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_home_becomes_absolute_in_every_derived_path() {
+        let layout = Layout::new("some/home");
+        assert!(layout.root().is_absolute());
+        assert!(layout.automation_dir("x").is_absolute());
+        assert!(layout.settings().is_absolute());
+        assert!(Layout::new("/abs/home").root().ends_with("abs/home"));
     }
 }

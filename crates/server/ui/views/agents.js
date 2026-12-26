@@ -58,6 +58,7 @@ function agentCard(a) {
       : html`
         ${signedOut ? html`<div class="pad">${alert("Not signed in.", html`Sign in once in a terminal, then press Check again: <code>${LOGIN[a.id]}</code>`, "warn")}</div>` : ""}
         ${a.unchecked?.length ? html`<div class="pad">${alert(`Verify safety has ${a.unchecked.length} ${a.unchecked.length === 1 ? "check" : "checks"} this version has not run.`, html`Added since it was last verified: ${a.unchecked.join("; ")}. Its runs are not blocked; press Verify safety to run them.`, "warn")}</div>` : ""}
+        ${a.could_not_check ? html`<div class="pad">${alert("The last re-check could not run.", html`${ago(a.could_not_check.at, " ago")}: ${a.could_not_check.reason}. The earlier pass of ${a.could_not_check.version} still stands, and its runs are not blocked; press Verify safety again when it can.`, "warn")}</div>` : ""}
         ${a.status === "blocked" && a.user_settings_problem ? html`<div class="pad">${alert(`Hangar will not run ${a.name} automations.`, a.user_settings_problem, "bad")}</div>` : ""}
         ${a.status === "blocked" && !a.user_settings_problem && a.problem ? html`<div class="pad">${alert(`Hangar will not run ${a.name} until its safety check passes.`, a.problem.replace(/^failed its safety check: /, ""), "bad")}</div>` : ""}
         ${a.status === "unverified" && a.auto_verify && !a.verifying ? html`<div class="pad">${alert("Not verified on this machine yet.", "Hangar checks a new version by itself when a run needs it, or press Verify safety now.", "warn")}</div>` : ""}

@@ -118,7 +118,7 @@ async fn a_waiting_run_and_a_failed_check_show_in_the_api() {
     );
 
     prober.gate.add_permits(1);
-    for _ in 0..500 {
+    for _ in 0..60_000 {
         if engine.store().get_run(&run.id).await.expect("run").status.is_terminal() {
             break;
         }

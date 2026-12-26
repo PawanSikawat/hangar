@@ -70,6 +70,9 @@ pub struct CountdownView {
     /// Why it is paused (`quiet`, `away`, `paused`) and until when, when that is known.
     pub paused_for: Option<String>,
     pub paused_until: Option<DateTime<Utc>>,
+    /// While paused as `stop_gone`: whether it is the chat's connection that is down (a Stop there is not read), rather
+    /// than the offer having run out.
+    pub connection_down: bool,
     /// Which notification started it: `macos` (this computer) or a channel.
     pub delivered_via: Option<String>,
     pub delivered_at: Option<DateTime<Utc>>,
@@ -264,6 +267,10 @@ impl<S: crate::Scope> Engine<S> {
             self.inner.bus.publish("draft", Some(draft_id));
             return Ok(SeenAnswer { started: true, why: None, until: None });
         }
+        // Told in a chat that could not count it: the Inbox is its Stop now, and it starts.
+        if row.delivered_at.is_some() && self.inner.store.rehome_countdown_to_inbox(draft_id, seen).await.unwrap_or(false) {
+            self.countdown_pass_one(draft_id).await;
+        }
         self.note_delivered(draft_id, "inbox", Some(seen)).await;
         let started = self.inner.store.countdown(draft_id).await?.is_some_and(|c| c.state == "running");
         Ok(SeenAnswer { started, why: (!started).then_some("waiting"), until: None })
@@ -399,6 +406,10 @@ impl<S: crate::Scope> Engine<S> {
                             }
                             return false;
                         }
+                        // Told in a chat whose connection is down: a Stop pressed there would not be read, so it waits.
+                        if !self.has_live_stop(&row).await {
+                            return false;
+                        }
                         if self.countdown_unwatched(now).await.is_some() {
                             return false;
                         }
@@ -460,13 +471,25 @@ impl<S: crate::Scope> Engine<S> {
     /// started by a chat), and for a chat while an offer of it that its buttons can still answer is open. Which channels
     /// carry a Stop is `ChannelKind::carries_stop`, decided for every kind there, so a delivery named for a channel that
     /// carries none (a desktop notification, #72) is never read as a chat whose Stop must be kept alive.
+    ///
+    /// A chat's Stop is live only while the connection that reads its press demonstrably works (`listening`): a press
+    /// a paused connection cannot read is a press Hangar would not know about when the time comes.
     async fn has_live_stop(&self, row: &Countdown) -> bool {
-        let chat = row
-            .delivered_via
-            .as_deref()
-            .and_then(|v| v.parse::<hangar_core::alerts::ChannelKind>().ok())
-            .is_some_and(hangar_core::alerts::ChannelKind::carries_stop);
-        !chat || self.has_live_offer(&row.draft_id).await
+        let chat =
+            row.delivered_via.as_deref().and_then(|v| v.parse::<hangar_core::alerts::ChannelKind>().ok()).filter(|k| k.carries_stop());
+        match chat {
+            None => true,
+            Some(kind) => self.chat_reads_presses(kind) && self.has_live_offer(&row.draft_id).await,
+        }
+    }
+
+    /// Whether the connection of `kind` is `listening` and has worked recently: within three of its poll intervals (never
+    /// less than 30 s), on the engine's monotonic clock (a wall clock stepped back keeps nothing live). A connection that died silently (a route that goes nowhere, a half-open
+    /// socket) still reads `listening` until its own timeout, and a Stop pressed on it is not read.
+    pub(crate) fn chat_reads_presses(&self, kind: hangar_core::alerts::ChannelKind) -> bool {
+        let fresh = std::time::Duration::from_secs(self.inner.chat.poll_secs.saturating_mul(3).max(30));
+        self.chat_status(kind)
+            .is_some_and(|s| s.state == "listening" && s.last_ok_mono.is_some_and(|ok| self.inner.clock.mono().since(ok) <= fresh))
     }
 
     async fn countdown_end_firing(&self, draft_id: &str, state: &str, why: &str) {
@@ -667,6 +690,14 @@ impl<S: crate::Scope> Engine<S> {
         if row.state == "paused" {
             paused_until = self.countdown_unwatched(now).await.and_then(|u| u.until);
         }
+        let connection_down = row.state == "paused"
+            && row.paused_for.as_deref() == Some("stop_gone")
+            && row
+                .delivered_via
+                .as_deref()
+                .and_then(|v| v.parse::<hangar_core::alerts::ChannelKind>().ok())
+                .filter(|k| k.carries_stop())
+                .is_some_and(|k| !self.chat_reads_presses(k));
         CountdownView {
             state: row.state.clone(),
             stoppable: matches!(row.state.as_str(), "running" | "paused") || (row.state == "awaiting" && row.delivered_at.is_some()),
@@ -677,6 +708,7 @@ impl<S: crate::Scope> Engine<S> {
             left_secs,
             paused_for: row.paused_for.clone(),
             paused_until,
+            connection_down,
             delivered_via: row.delivered_via.clone(),
             delivered_at: row.delivered_at,
             why: row.why.clone(),

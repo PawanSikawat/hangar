@@ -273,6 +273,7 @@ export async function renderKnowledge(host, params) {
       <div class="descline-host"></div>
       <div class="tagline-host"></div>
       ${k.state.error ? alert("The last refresh failed.", ticks(k.state.error), "warn") : ""}
+      ${k.state.waiting ? alert("A source waits for you.", "Hangar fetches a new or changed remote source only when you start it, so the last refresh kept the pack as it was. Press Reindex to fetch it; nothing has failed.", "info") : ""}
       ${k.sources.some((x) => x.exists === false) ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
       <div id="index-slot"></div>
       ${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", "Present"], k.sources.map((s) => [s.kind, html`<span class="mono">${s.path || s.label}</span>`, s.exists == null ? "—" : s.exists ? html`<span class="ok">yes</span>` : html`<span class="bad">missing</span>`])) })}

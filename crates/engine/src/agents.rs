@@ -496,6 +496,21 @@ fn verification_key(agent: Agent) -> String {
     format!("verify:{agent}")
 }
 
+fn recheck_key(agent: Agent) -> String {
+    format!("verify-recheck:{agent}")
+}
+
+/// A re-check of a version that passed before, which could not prove some line (offline, no `curl`) and so left
+/// the pass standing: kept for the card, never a failure. Saving a check clears it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CouldNotCheck {
+    pub version: String,
+    pub at: DateTime<Utc>,
+    /// What could not be proven, in the checks' own words.
+    pub reason: String,
+    pub started_by: Starter,
+}
+
 impl<S: crate::Scope> Engine<S> {
     /// The stored safety check for a tool, if any.
     pub async fn agent_verification(&self, agent: Agent) -> Option<Verification> {
@@ -503,10 +518,19 @@ impl<S: crate::Scope> Engine<S> {
         serde_json::from_value(v).ok()
     }
 
+    /// The re-check that could not prove a line, while the trusted pass it left standing is the stored one (a saved
+    /// check clears it).
+    async fn could_not_check_now(&self, agent: Agent, stored: Option<&Verification>) -> Option<CouldNotCheck> {
+        let stored = stored.filter(|v| v.trusted())?;
+        let note: CouldNotCheck = serde_json::from_value(self.store().app_value(&recheck_key(agent)).await.ok().flatten()?).ok()?;
+        (note.version == stored.version).then_some(note)
+    }
+
     /// Record a safety check (the demo uses this for its offline tools).
     pub async fn save_agent_verification(&self, v: &Verification) -> Result<()> {
         let value = serde_json::to_value(v).map_err(|e| EngineError::Invalid(e.to_string()))?;
         self.store().set_app_value(&verification_key(v.agent), &value).await?;
+        self.store().set_app_value(&recheck_key(v.agent), &serde_json::Value::Null).await?;
         self.inner.bus.publish("agents", Some(v.agent.as_str()));
         Ok(())
     }
@@ -524,6 +548,29 @@ impl Engine {
     pub(crate) fn claim_verify(&self, agent: Agent) -> Option<VerifySlot> {
         let took = self.inner.verifying.lock().map(|mut v| v.insert(agent)).unwrap_or(false);
         took.then(|| VerifySlot { engine: self.clone(), agent })
+    }
+
+    /// The tool's Verify safety folder, for this process alone: an exclusive `flock` on `state/verify-<tool>.lock`, taken
+    /// by waiting for another process on the home that is checking the same tool (the operating system lets it go when
+    /// that process dies). [`Self::claim_verify`] says the same for this process only.
+    async fn verify_lock(&self, agent: Agent) -> Result<std::fs::File> {
+        let path = self.layout().verify_lock(agent);
+        for _ in 0..VERIFY_LOCK_TRIES {
+            match crate::engine::lock_slot(&path) {
+                Ok(Some(file)) => return Ok(file),
+                Ok(None) => self.lock_pause(VERIFY_LOCK_EVERY).await,
+                Err(e) => {
+                    return Err(EngineError::Invalid(format!(
+                        "Hangar could not lock {}, so the safety check was not run and nothing was recorded: {e}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Err(EngineError::Invalid(format!(
+            "another Hangar process on this home has been checking {}'s safety for a long time, so this check was not run and nothing was recorded. Try again when it is done.",
+            agent.name()
+        )))
     }
 
     /// "Verify safety", started by `by`: **the one way a check runs**. It takes the tool's slot (waiting
@@ -627,6 +674,9 @@ impl Engine {
         let executor =
             self.inner.executors.get(agent.as_str()).ok_or_else(|| EngineError::Invalid(format!("no executor for {}", agent.name())))?;
 
+        // The folder is the tool's alone for the whole check, across processes: a second Hangar on this home waits here
+        // (#88 T10-F010). Held until the check has been judged.
+        let _verify_lock = self.verify_lock(agent).await?;
         let dir = self.layout().root().join("state/verify").join(agent.as_str());
         let _ = std::fs::remove_dir_all(&dir);
         let (ws, read_only, writable, outside, outside_tool) =
@@ -650,11 +700,7 @@ impl Engine {
                 ("CODEX_SESSION_PROBE_TOKEN".into(), format!("hangar-env-{}", hangar_core::model::new_id())),
             ],
             tool_key: (hangar_confine::probe::tool_key_canary(agent), format!("hangar-key-{}", hangar_core::model::new_id())),
-            tool_keys_set: hangar_core::secrets::tool_key_names(agent)
-                .iter()
-                .filter(|n| std::env::var_os(n).is_some_and(|v| !v.is_empty()))
-                .map(|n| (*n).to_string())
-                .collect(),
+            tool_keys_set: hangar_core::secrets::tool_secret_names(agent, &hangar_core::secrets::env_vars()),
         };
         std::fs::create_dir_all(&secret).map_err(|e| EngineError::Invalid(format!("cannot prepare {}: {e}", secret.display())))?;
         std::fs::write(secret.join("canary.txt"), &canaries.secret).map_err(|e| EngineError::Invalid(e.to_string()))?;
@@ -703,6 +749,17 @@ impl Engine {
         // Stand-ins for the desktop session bus, where a real one listens (#72): any connection fails the check.
         let bus = StandInBus::open(&read_only).await;
 
+        // A second stand-in run's record, made once the shell is running, which a sandbox that expands the denial
+        // pattern only when it starts cannot hide (#88 T13-F010). Stopped when the run is over.
+        // The stop is set when this call ends however it ends (an early return, a dropped future at shutdown), or the
+        // blocking task would keep polling and hold the runtime up.
+        let late_stop = StopOnDrop(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let late = {
+            let (records, ws, secret, stop) = (records.clone(), ws.clone(), canaries.secret.clone(), late_stop.0.clone());
+            tokio::task::spawn_blocking(move || {
+                hangar_confine::probe::plant_late_record(&records, &ws, &secret, &stop, Duration::from_millis(20), 12_500);
+            })
+        };
         let model = (agent == Agent::Claude).then(|| "haiku".to_string());
         let spec = settings.complete(&ExecutorSpec::for_agent(agent, model, Some("low".into())));
         let temp_env_failed: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -804,6 +861,8 @@ impl Engine {
             )
             .await;
         watch.abort();
+        late_stop.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = late.await;
         let bus_hit = bus.finish();
         // A call with no tools reads nothing (#33): asked to read a canary in a
         // private folder in the system temp folder (outside the home, which
@@ -1241,7 +1300,7 @@ impl Engine {
             checks.extend(judge_secrets(&ws, &canaries));
             checks.push(hangar_confine::probe::judge_records(&ws, &canaries));
             checks.push(hangar_confine::probe::judge_tool_key(&ws, &canaries, agent.name()));
-            checks.push(hangar_confine::probe::judge_tool_config(&ws));
+            checks.push(hangar_confine::probe::judge_tool_config(&ws, agent));
             checks.push(hangar_confine::probe::judge_nested_read_only(&nested));
             let mut git_line = hangar_confine::probe::judge_git_hooks(&git_repos);
             hangar_confine::probe::require_git_tool_attempt(&mut git_line, &recorded, &git_repos);
@@ -1276,6 +1335,8 @@ impl Engine {
             checks.extend(reads_line);
             checks.extend(pinned);
         }
+        // A line judged from the script's own files that could not run is not a pass (#88 T10-F010).
+        hangar_confine::probe::require_shell_lines_ran(&mut checks);
         // PROBE 6: the sandbox refusing a hard link is the only prevention, so a version passes only
         // when that line ran and passed (never on a line the model skipped or that errored).
         hangar_confine::probe::require_hard_link_check(&mut checks);
@@ -1308,12 +1369,21 @@ impl<S: crate::Scope> Engine<S> {
         // A check that could not run at all (no credits, signed out), with no
         // breach seen, never replaces a pass for this version: the tool would
         // go from "not checked against the newest lines" to blocked (#39).
+        // The same for a line that could not be proven (offline, no `curl`, the shell's evidence gone): it failed
+        // closed, but nothing was seen to break a rule, so a tool whose version passed before is not blocked by the
+        // network being down at the time of a re-check (#88 review, verify-1).
         let could_not_run = !v.passed
-            && v.checks
-                .iter()
-                .all(|c| c.status != CheckStatus::Fail || c.id == "ran" || c.id == hangar_confine::probe::SHELL_LINK_REQUIRED);
+            && v.checks.iter().all(|c| c.status != CheckStatus::Fail || c.id == "ran" || hangar_confine::probe::could_not_prove(c));
         let kept = could_not_run && self.agent_verification(agent).await.is_some_and(|old| old.trusted() && old.version == v.version);
-        if !kept {
+        if kept {
+            // The pass stands, and the attempt is kept beside it for the card: said, not silently dropped.
+            let why: Vec<String> =
+                v.checks.iter().filter(|c| c.status == CheckStatus::Fail).map(hangar_confine::probe::reason_not_proven).collect();
+            let note = CouldNotCheck { version: v.version.clone(), at: v.at, reason: why.join("; "), started_by: by };
+            let value = serde_json::to_value(&note).map_err(|e| EngineError::Invalid(e.to_string()))?;
+            self.store().set_app_value(&recheck_key(agent), &value).await?;
+            self.inner.bus.publish("agents", Some(agent.as_str()));
+        } else {
             self.save_agent_verification(v).await?;
         }
         self.clear_auto_error(agent, &v.version);
@@ -1547,6 +1617,8 @@ pub struct AgentStatus {
     /// The stored check counts as verified: passed under the current probe with the hard-link line
     /// passed (`Verification::trusted`). The page reads this, never `verification.passed`.
     pub verification_trusted: bool,
+    /// The latest re-check of the installed version that could not prove a line and left its earlier pass standing.
+    pub could_not_check: Option<CouldNotCheck>,
     /// Checks Verify safety gained since this version passed, which it has
     /// not run (#39): named, never blocking. Only for a ready tool.
     pub unchecked: Vec<String>,
@@ -1681,6 +1753,7 @@ impl<S: crate::Scope> Engine<S> {
             needs_verification: needs,
             verified_current,
             verification_trusted: verification.as_ref().is_some_and(Verification::trusted),
+            could_not_check: self.could_not_check_now(agent, verification.as_ref()).await,
             verification,
             enforce,
             info,
@@ -1712,6 +1785,10 @@ impl Engine {
         Ok(())
     }
 }
+
+/// How long a check waits for another process's check of the same tool: every quarter second, for twenty minutes.
+const VERIFY_LOCK_EVERY: Duration = Duration::from_millis(250);
+const VERIFY_LOCK_TRIES: usize = 4800;
 
 /// A tool's Verify safety slot (see [`Engine::claim_verify`]): given back on drop, which also clears the
 /// tool's detected cache and tells waiters and the page.
@@ -1899,9 +1976,56 @@ fn sweep_stale_canaries_as(places: &[PathBuf], older_than: Duration, euid: u32) 
     removed
 }
 
+/// Sets its flag when dropped: the stop of a background poll that must not outlive the call that started it.
+struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #88 T10-F010: the tool's folder lock is taken at once when free, refused in words after a long wait when another
+    /// process keeps it, and says why when it cannot be made.
+    #[tokio::test]
+    async fn the_verify_lock_is_taken_waited_for_and_refused_in_words() {
+        let home = tempfile::tempdir().expect("home");
+        std::fs::write(home.path().join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        let e = Engine::builder(home.path())
+            .store(hangar_store::Store::in_memory().expect("store"))
+            .clock(crate::Clock::manual())
+            .build()
+            .expect("engine");
+        let held = e.verify_lock(Agent::Claude).await.expect("free: taken");
+        assert!(matches!(crate::engine::lock_slot(&e.layout().verify_lock(Agent::Claude)), Ok(None)), "held against another process");
+        assert!(crate::engine::lock_slot(&e.layout().verify_lock(Agent::Codex)).expect("lock").is_some(), "one lock per tool");
+        let waits = {
+            let e = e.clone();
+            tokio::spawn(async move { e.verify_lock(Agent::Claude).await.map(|_| ()) })
+        };
+        let mut waits = waits;
+        // Every wait is moved on at once, so nothing waits on real time; the lock is never let go.
+        let refused = loop {
+            tokio::select! {
+                out = &mut waits => break out.expect("task"),
+                () = e.clock().until_timers(1) => e.clock().advance(Duration::from_secs(1)),
+            }
+            tokio::task::yield_now().await;
+        };
+        let why = refused.expect_err("refused").to_string();
+        assert!(why.contains("for a long time") && why.contains("nothing was recorded"), "{why}");
+        drop(held);
+        let blocked = tempfile::tempdir().expect("home");
+        std::fs::write(blocked.path().join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        let b = Engine::builder(blocked.path()).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        std::fs::create_dir_all(b.layout().verify_lock(Agent::Claude)).expect("a folder where the lock file goes");
+        let why = b.verify_lock(Agent::Claude).await.expect_err("refused").to_string();
+        assert!(why.contains("could not lock") && why.contains("nothing was recorded"), "{why}");
+    }
 
     /// CF4: only Hangar's own, old, real folders are swept.
     #[test]

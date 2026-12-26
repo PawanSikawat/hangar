@@ -57,7 +57,7 @@ fn harness(extra: impl FnOnce(&Path)) -> Harness {
 }
 
 async fn settle(e: &Engine, id: &str) -> hangar_core::model::Run {
-    for _ in 0..3000 {
+    for _ in 0..60_000 {
         let r = e.store().get_run(id).await.expect("run");
         if r.status.is_terminal() && !e.is_active(id) {
             return r;

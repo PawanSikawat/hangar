@@ -249,7 +249,8 @@ async fn a_workspace_that_could_not_be_moved_is_moved_once_hangar_can_write() {
     let run = h.e.start_run("vote", StartRun::manual(Map::new())).await.expect("starts");
     // One run at a time: it works in the only slot (#40 CONF-F04).
     let (live, records) = (h.e.layout().live_dir_in(0, &run.id), h.home.path().join("runs").join(&run.id));
-    until("the run to be working", async || live.exists() && records.exists()).await;
+    // Working: its manifest and transcript are in its records, so only the end of the run meets the read-only folder.
+    until("the run to be working", async || live.exists() && records.join("transcript.jsonl").exists()).await;
     let _restore = Writable(records.clone());
     let mode = |m: u32| std::fs::set_permissions(&records, std::fs::Permissions::from_mode(m)).expect("chmod");
     mode(0o500);

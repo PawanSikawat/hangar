@@ -904,6 +904,11 @@ const MIGRATIONS: &[&str] = &[
        AND id NOT IN (SELECT offer_id FROM alert_deliveries WHERE offer_id IS NOT NULL AND state = 'offering');
     DROP VIEW offer_alert_68;
     "#,
+    // 55: A pack whose remote source waits for the owner's approval is not failing (#88 review): what it waits for is kept
+    // apart from `error`, so health can say "approve it" and the page does not call it a failed refresh.
+    r#"
+    ALTER TABLE knowledge_state ADD COLUMN waiting TEXT;
+    "#,
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {

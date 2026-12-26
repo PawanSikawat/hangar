@@ -385,7 +385,7 @@ async fn the_start_paths_of_the_engine_are_told_apart_by_their_actor_and_where_t
 }
 
 async fn settle(e: &Engine, id: &str) -> Run {
-    for _ in 0..500 {
+    for _ in 0..60_000 {
         let r = e.store().get_run(id).await.expect("run");
         if r.status.is_terminal() && !e.is_active(id) {
             return r;

@@ -115,6 +115,19 @@ async fn interrupted_runs_are_failed_on_restart() {
 }
 
 #[tokio::test]
+async fn only_the_named_unfinished_runs_are_failed() {
+    let s = Store::in_memory().expect("store");
+    let (gone, alive, done) = (run("vote", RunStatus::Running), run("vote", RunStatus::Running), run("vote", RunStatus::Succeeded));
+    for r in [&gone, &alive, &done] {
+        s.save_run(r.clone()).await.expect("save");
+    }
+    let failed = s.fail_interrupted_runs_of(vec![gone.id.clone(), done.id.clone()]).await.expect("fail");
+    assert_eq!(failed.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [gone.id.as_str()], "a finished run stays as it ended");
+    assert_eq!(s.get_run(&alive.id).await.expect("alive").status, RunStatus::Running, "one not named is left alone");
+    assert_eq!(s.get_run(&done.id).await.expect("done").status, RunStatus::Succeeded);
+}
+
+#[tokio::test]
 async fn items_sort_by_urgency_and_filter_by_tag_and_text() {
     let s = Store::in_memory().expect("store");
     let mut done = item("Done thing", Priority::Required, ItemStatus::Done);
@@ -354,7 +367,7 @@ async fn engine_state_round_trips() {
     assert!(!s.mark_event_seen("vote", "e1").await.expect("again"));
     assert!(s.has_seen_events("vote").await.expect("seen"));
 
-    let k = KnowledgeState { refreshed_at: Some(Utc::now()), ..Default::default() };
+    let k = KnowledgeState { refreshed_at: Some(Utc::now()), waiting: Some("source 1 waiting".into()), ..Default::default() };
     s.set_knowledge_state("repo", k.clone()).await.expect("set");
     assert_eq!(s.knowledge_state("repo").await.expect("get"), k);
 
@@ -605,8 +618,9 @@ async fn the_spend_ledger_reserves_under_caps_and_settles_every_call() {
     let caps =
         |vote: f64| vec![Cap { automation_id: None, monthly_usd: 10.0 }, Cap { automation_id: Some("vote".into()), monthly_usd: vote }];
     assert_eq!(s.reserve(row("a", "vote", 2.0), caps(3.0), true).await.expect("reserve"), None);
-    // While it runs, its reservation counts: a second one sees $2 of $3 spent.
-    assert_eq!(s.remaining("2026-12", caps(3.0)).await.expect("left"), Some(1.0));
+    // While it runs, its reservation is held, not spent: what the month leaves is unchanged.
+    assert_eq!(s.remaining("2026-12", caps(3.0)).await.expect("left"), Some(3.0));
+    assert_eq!(s.spend_totals("2026-12", None).await.expect("totals").held, 2.0);
     s.settle_spend("a", Some(3.5), Some(1200)).await.expect("settle");
     let refused = s.reserve(row("b", "vote", 2.0), caps(3.0), true).await.expect("checked").expect("refused");
     assert_eq!((refused.0.automation_id.as_deref(), refused.1), (Some("vote"), 3.5));
@@ -627,6 +641,157 @@ async fn the_spend_ledger_reserves_under_caps_and_settles_every_call() {
     assert_eq!(s.spend_by("2026-12", "kind").await.expect("kind")[0].0, "run");
     assert_eq!(s.remaining("2026-12", vec![]).await.expect("none"), None, "no cap, no limit");
     assert_eq!(s.spend_totals("2026-11", None).await.expect("other month").calls, 0);
+}
+
+#[tokio::test]
+async fn a_call_without_a_cap_reserves_a_share_and_held_money_is_not_spent() {
+    use hangar_store::{Cap, Reservation, SpendRow};
+    let s = Store::in_memory().expect("store");
+    let row = |id: &str, automation: Option<&str>| SpendRow {
+        id: id.into(),
+        at: Utc::now(),
+        period: "2026-12".into(),
+        kind: "run".into(),
+        automation_id: automation.map(String::from),
+        run_id: None,
+        tool: Some("claude".into()),
+        status: "pending".into(),
+        reserved: 0.0,
+        cost_usd: None,
+        tokens: None,
+    };
+    let home = vec![Cap { automation_id: None, monthly_usd: 10.0 }];
+    // Two runs may go together: each is reserved half of what the month leaves.
+    assert_eq!(s.reserve_share(row("a", None), home.clone(), None, 2).await.expect("a"), Reservation::Held(5.0));
+    assert_eq!(s.reserve_share(row("b", None), home.clone(), None, 2).await.expect("b"), Reservation::Held(5.0));
+    let t = s.spend_totals("2026-12", None).await.expect("totals");
+    assert_eq!((t.usd, t.held, t.calls, t.unknown), (0.0, 10.0, 2, 2), "held is not spent");
+    assert_eq!(s.remaining("2026-12", home.clone()).await.expect("left"), Some(10.0));
+    // A third does not fit beside them: it waits (nothing is written), the month is not spent.
+    match s.reserve_share(row("c", None), home.clone(), None, 2).await.expect("c") {
+        Reservation::Full { spent, held, .. } => assert_eq!((spent, held), (0.0, 10.0)),
+        other => panic!("{other:?}"),
+    }
+    assert!(s.spend_row("c").await.expect("row").is_none());
+    // a settles at $1: it is spent, its hold is gone, and the next call gets its share of what is left, read in the
+    // transaction, but no more than is free beside b.
+    s.settle_spend("a", Some(1.0), None).await.expect("settle");
+    assert_eq!(s.reserve_share(row("c", None), home.clone(), None, 2).await.expect("c"), Reservation::Held(4.0));
+    // b ends without a cost: it counts at its share, as spent.
+    s.settle_spend("b", None, None).await.expect("unknown");
+    let t = s.spend_totals("2026-12", None).await.expect("totals");
+    assert_eq!((t.usd, t.held), (6.0, 4.0));
+    // A cap of the call's own is reserved as it is, but never more than the month leaves.
+    s.settle_spend("c", Some(0.0), None).await.expect("c");
+    assert_eq!(s.reserve_share(row("d", None), home.clone(), Some(1.0), 2).await.expect("d"), Reservation::Held(1.0));
+    assert_eq!(
+        s.reserve_share(row("e", None), home.clone(), Some(50.0), 2).await.expect("e"),
+        Reservation::Full { cap: home[0].clone(), spent: 6.0, held: 1.0 }
+    );
+    s.settle_spend("d", Some(0.0), None).await.expect("d");
+    assert_eq!(s.reserve_share(row("e", None), home.clone(), Some(50.0), 2).await.expect("e"), Reservation::Held(4.0));
+    // The tighter cap sets the share, and a spent month is refused whatever is held.
+    let both = vec![home[0].clone(), Cap { automation_id: Some("x".into()), monthly_usd: 1.0 }];
+    s.settle_spend("e", Some(0.0), None).await.expect("e");
+    assert_eq!(s.reserve_share(row("f", Some("x")), both.clone(), None, 2).await.expect("f"), Reservation::Held(0.5));
+    assert_eq!(
+        s.reserve_share(row("g", Some("y")), both.clone(), None, 1).await.expect("g"),
+        Reservation::Held(3.5),
+        "another automation sees the home's cap only"
+    );
+    s.settle_spend("f", Some(1.0), None).await.expect("f");
+    assert_eq!(
+        s.reserve_share(row("h", Some("x")), both, None, 2).await.expect("h"),
+        Reservation::Spent(Cap { automation_id: Some("x".into()), monthly_usd: 1.0 }, 1.0)
+    );
+    // No cap and no cap of its own: nothing to reserve.
+    assert_eq!(s.reserve_share(row("i", None), vec![], None, 2).await.expect("i"), Reservation::Held(0.0));
+    // A fixed row is refused only by a spent month.
+    assert!(
+        s.reserve(row("j", Some("x")), vec![Cap { automation_id: Some("x".into()), monthly_usd: 1.0 }], true)
+            .await
+            .expect("checked")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_share_too_small_to_work_waits_or_counts_as_spent_and_a_released_hold_frees_its_room() {
+    use hangar_store::{Cap, MIN_SHARE_USD, Reservation, SpendRow};
+    let s = Store::in_memory().expect("store");
+    let row = |id: &str| SpendRow {
+        id: id.into(),
+        at: Utc::now(),
+        period: "2026-12".into(),
+        kind: "run".into(),
+        automation_id: None,
+        run_id: None,
+        tool: Some("claude".into()),
+        status: "pending".into(),
+        reserved: 0.0,
+        cost_usd: None,
+        tokens: None,
+    };
+    let home = vec![Cap { automation_id: None, monthly_usd: 10.0 }];
+    // Many slots: the share is never below the floor while the month leaves that much.
+    assert_eq!(s.reserve_share(row("a"), home.clone(), None, 1000).await.expect("a"), Reservation::Held(MIN_SHARE_USD));
+    // A hold leaving less free than the floor makes the call wait, not start with a sliver.
+    s.reserve(SpendRow { reserved: 9.6, ..row("big") }, vec![], false).await.expect("big");
+    match s.reserve_share(row("b"), home.clone(), None, 2).await.expect("b") {
+        Reservation::Full { held, .. } => assert!((held - 9.85).abs() < 1e-9),
+        other => panic!("{other:?}"),
+    }
+    assert!(s.spend_row("b").await.expect("row").is_none(), "waiting writes nothing");
+    // Releasing a hold gives its room back and leaves a skipped row, once.
+    assert!(s.release_spend("big").await.expect("release"));
+    assert!(!s.release_spend("big").await.expect("again"), "only a pending row is released");
+    assert!(!s.release_spend("nothing").await.expect("none"));
+    let t = s.spend_totals("2026-12", None).await.expect("totals");
+    assert_eq!((t.held, t.skipped), (MIN_SHARE_USD, 1));
+    // $9.90 spent: $0.10 is left, less than a run can work with, so the month counts as spent.
+    s.settle_spend("a", Some(9.9), None).await.expect("a");
+    match s.reserve_share(row("c"), home.clone(), None, 2).await.expect("c") {
+        Reservation::Spent(_, spent) => assert!((spent - 9.9).abs() < 1e-9),
+        other => panic!("{other:?}"),
+    }
+    // A cap of its own that fits what is left is the owner's choice and goes ahead.
+    assert_eq!(s.reserve_share(row("d"), home.clone(), Some(0.05), 2).await.expect("d"), Reservation::Held(0.05));
+    assert!(matches!(s.reserve_share(row("e"), home, Some(1.0), 2).await.expect("e"), Reservation::Spent(..)));
+}
+
+#[tokio::test]
+async fn reservations_made_together_never_pass_the_cap_between_them() {
+    use hangar_store::{Cap, Reservation, SpendRow};
+    let s = Store::in_memory().expect("store");
+    let caps = vec![Cap { automation_id: None, monthly_usd: 10.0 }];
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let (s, caps) = (s.clone(), caps.clone());
+        tasks.push(tokio::spawn(async move {
+            let row = SpendRow {
+                id: format!("r{i}"),
+                at: Utc::now(),
+                period: "2026-12".into(),
+                kind: "run".into(),
+                automation_id: None,
+                run_id: None,
+                tool: Some("claude".into()),
+                status: "pending".into(),
+                reserved: 0.0,
+                cost_usd: None,
+                tokens: None,
+            };
+            s.reserve_share(row, caps, None, 2).await.expect("reserve")
+        }));
+    }
+    let mut held = 0.0;
+    for t in tasks {
+        if let Reservation::Held(x) = t.await.expect("task") {
+            held += x;
+        }
+    }
+    assert_eq!(held, 10.0, "two shares fit, the rest wait");
+    assert_eq!(s.spend_totals("2026-12", None).await.expect("totals").held, 10.0);
 }
 
 #[tokio::test]
@@ -1357,4 +1522,33 @@ async fn a_start_takes_every_claim_but_this_engines_and_an_engine_id_is_not_take
         Some("e1:live"),
         "untouched"
     );
+}
+
+#[tokio::test]
+async fn a_cap_below_the_floor_hands_out_the_whole_cap_until_it_is_spent() {
+    use hangar_store::{Cap, Reservation, SpendRow};
+    let s = Store::in_memory().expect("store");
+    let row = |id: &str| SpendRow {
+        id: id.into(),
+        at: Utc::now(),
+        period: "2026-12".into(),
+        kind: "run".into(),
+        automation_id: None,
+        run_id: None,
+        tool: Some("claude".into()),
+        status: "pending".into(),
+        reserved: 0.0,
+        cost_usd: None,
+        tokens: None,
+    };
+    let small = vec![Cap { automation_id: None, monthly_usd: 0.2 }];
+    // A fresh month under a $0.20 cap is not spent: the share is the whole cap.
+    assert_eq!(s.reserve_share(row("a"), small.clone(), None, 1).await.expect("a"), Reservation::Held(0.2));
+    // While it is held, a second call waits instead of being refused.
+    assert!(matches!(s.reserve_share(row("b"), small.clone(), None, 1).await.expect("b"), Reservation::Full { .. }));
+    // It settles at $0.05: less than the cap is left, so the month counts as spent.
+    s.settle_spend("a", Some(0.05), None).await.expect("settle");
+    assert!(matches!(s.reserve_share(row("c"), small.clone(), None, 1).await.expect("c"), Reservation::Spent(_, _)));
+    // A call with a cap of its own that fits what is left is still handed it.
+    assert_eq!(s.reserve_share(row("d"), small, Some(0.1), 1).await.expect("d"), Reservation::Held(0.1));
 }

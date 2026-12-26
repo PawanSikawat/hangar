@@ -42,6 +42,14 @@ fn write(root: &Path, rel: &str, text: &str) {
     std::fs::write(p, text).expect("write");
 }
 
+/// The long poll Telegram is asked for is five minutes here (the stand-in answers at once), so a Stop in its chat counts as
+/// live for 15 minutes of the manual clock after the last answered poll (three intervals): a test that moves the clock a
+/// day on does not have to wait for a poll at every step (`polled`).
+fn slow_poll(mut kit: ChatKit) -> ChatKit {
+    kit.poll_secs = 300;
+    kit
+}
+
 // ---- the stand-ins --------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -79,6 +87,10 @@ struct State {
     send_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     /// The gated `sendMessage`, once released, answers an error.
     fail_gated: bool,
+    /// `getUpdates` is taken and never answered while this is set (a route that goes nowhere): the connection still looks
+    /// like it is listening. How many polls hung.
+    hang_polls: bool,
+    hung: usize,
 }
 
 #[derive(Clone)]
@@ -208,6 +220,12 @@ async fn serve_http(st: Arc<Mutex<State>>, mut s: TcpStream) {
             }
         }
     }
+    if path.ends_with("getUpdates") && st.lock().expect("lock").hang_polls {
+        st.lock().expect("lock").hung += 1;
+        while st.lock().expect("lock").hang_polls {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     if path.ends_with("getUpdates") && answer["result"].as_array().is_some_and(Vec::is_empty) {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -297,6 +315,11 @@ async fn harness_manual() -> H {
 }
 
 async fn harness_clock(extra: impl FnOnce(&Path), clock: hangar_engine::Clock) -> H {
+    harness_polling(extra, clock, 300).await
+}
+
+/// [`harness_clock`] with the long poll of Telegram as given (a connection counts as live for three of them, at least 30 s).
+async fn harness_polling(extra: impl FnOnce(&Path), clock: hangar_engine::Clock, poll_secs: u64) -> H {
     let fake = Fake::start().await;
     let home = tempfile::tempdir().expect("tempdir");
     let r = home.path();
@@ -316,7 +339,11 @@ async fn harness_clock(extra: impl FnOnce(&Path), clock: hangar_engine::Clock) -
         .executors(Executors::default().with("claude", Arc::new(exec.clone())))
         .notifier(Arc::new(notifier.clone()))
         .alert_sender(Arc::new(sender.clone()))
-        .chat_kit(ChatKit::local(&fake.http, &fake.http, resolver()))
+        .chat_kit({
+            let mut kit = slow_poll(ChatKit::local(&fake.http, &fake.http, resolver()));
+            kit.poll_secs = poll_secs;
+            kit
+        })
         .clock(clock.clone())
         .build()
         .expect("engine");
@@ -2607,6 +2634,7 @@ async fn a_send_nobody_stopped_says_so_in_the_chat_message() {
     let mut sent = 0;
     for _ in 0..60 {
         h.clock.advance(Duration::from_secs(30));
+        polled(&h).await;
         sent += h.e.pass_countdowns().await;
     }
     assert_eq!(sent, 1);
@@ -2716,8 +2744,22 @@ async fn a_stop_pressed_on_a_countdown_that_was_told_but_could_not_count_yet_end
 async fn watch(h: &H, secs: u64) {
     for _ in 0..secs / 60 {
         h.clock.advance(Duration::from_secs(60));
+        polled(h).await;
         h.e.pass_countdowns().await;
     }
+}
+
+/// A listener that works polls as time goes by: a Telegram connection has answered a poll since the clock last moved, so a
+/// Stop in its chat counts as live (a connection that has not is not trusted with one).
+async fn polled(h: &H) {
+    let recent = |s: &hangar_engine::remote::ListenerStatus| s.last_ok.is_some_and(|t| t + chrono::Duration::minutes(5) >= h.clock.now());
+    if h.e.chat_status(ChannelKind::Telegram).is_none_or(|s| recent(&s)) {
+        return;
+    }
+    until(|| {
+        h.e.chat_status(ChannelKind::Telegram).is_some_and(|s| s.state == "listening" && s.last_ok.is_some_and(|t| t >= h.clock.now()))
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -2852,7 +2894,150 @@ async fn a_message_for_a_countdown_paused_for_want_of_a_stop_says_it_is_the_stop
     until(|| h.fake.calls("sendMessage").len() == 2).await;
     let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
     assert!(fresh.contains("This message is its Stop, so it counts again from now"), "{fresh}");
+    let view = h.e.countdown_view(&h.e.store().get_draft(&d.id).await.expect("draft")).await.expect("view");
+    assert!(!view.connection_down, "the connection works: only the offer ran out");
     assert!(!fresh.contains("resumes") && !fresh.contains("it is counting"), "{fresh}");
+}
+
+/// countdown2-1: a chat's Stop counts only while its connection has worked lately. A poll that hangs leaves the state at
+/// `listening`, but a Stop pressed on that connection would not be read: the countdown pauses instead of sending, and
+/// goes on once polls are answered again.
+#[tokio::test]
+async fn a_chat_stop_on_a_connection_that_went_quiet_does_not_let_the_countdown_send() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    until_state(&h, &d.id, "running").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    // The route dies: the next poll is never answered, and the status still says `listening`.
+    h.fake.set(|s| s.hang_polls = true);
+    until(|| h.fake.set(|s| s.hung) >= 1).await;
+    assert_eq!(h.e.chat_status(ChannelKind::Telegram).map(|s| s.state), Some("listening"));
+    // Hangar watches the whole half hour pass (and more): nothing is sent unseen, and the pause is for the Stop.
+    let mut sent = 0;
+    for _ in 0..70 {
+        h.clock.advance(Duration::from_secs(30));
+        sent += h.e.pass_countdowns().await;
+    }
+    assert_eq!(sent, 0, "a Stop that could not be read does not let it send");
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("row");
+    assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")), "{c:?}");
+    // The banner says it is the connection: the offer has not run out, and its buttons are not "gone".
+    let view = h.e.countdown_view(&h.e.store().get_draft(&d.id).await.expect("draft")).await.expect("view");
+    assert!(view.connection_down, "{view:?}");
+    // Polls are answered again: the Stop is live and it counts again, from what it had left.
+    h.fake.set(|s| s.hang_polls = false);
+    until(|| h.e.chat_status(ChannelKind::Telegram).is_some_and(|s| s.last_ok.is_some_and(|t| t >= h.clock.now()))).await;
+    h.clock.advance(Duration::from_secs(30));
+    polled(&h).await;
+    h.e.pass_countdowns().await;
+    assert_eq!(state_of(&h, &d).await, "running");
+    let view = h.e.countdown_view(&h.e.store().get_draft(&d.id).await.expect("draft")).await.expect("view");
+    assert!(!view.connection_down, "{view:?}");
+}
+
+/// A Telegram countdown home whose long poll is the real default (25 s, so a connection is live for 75 s), the route
+/// dying after its last answered poll. The hung poll is in, so nothing refreshes what the connection last did.
+async fn default_poll_home_with_dead_route() -> (H, Draft) {
+    let h = harness_polling(|r| countdown_files(r, "30m"), hangar_engine::Clock::manual(), 25).await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    until_state(&h, &d.id, "running").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    h.fake.set(|s| s.hang_polls = true);
+    until(|| h.fake.set(|s| s.hung) >= 1).await;
+    (h, d)
+}
+
+/// count3-3: at the default poll interval a connection that last answered 75 s ago still counts; one second more and its
+/// Stop is not trusted.
+#[tokio::test]
+async fn a_connection_counts_for_exactly_three_default_polls_after_its_last_good_one() {
+    let (h, d) = default_poll_home_with_dead_route().await;
+    h.clock.advance(Duration::from_secs(75));
+    h.e.pass_countdowns().await;
+    assert_eq!(state_of(&h, &d).await, "running", "75 s after the last answered poll is still live");
+    h.clock.advance(Duration::from_secs(1));
+    h.e.pass_countdowns().await;
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("row");
+    assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")), "{c:?}");
+    h.fake.set(|s| s.hang_polls = false);
+}
+
+/// count3-2: freshness is judged on the monotonic clock. The wall clock stepped back (modelled as the monotonic reading
+/// running on while the wall time stays) must not keep a connection that stopped answering live.
+#[tokio::test]
+async fn a_wall_clock_stepped_back_does_not_keep_a_dead_connection_live() {
+    let (h, d) = default_poll_home_with_dead_route().await;
+    h.clock.advance_mono_only(Duration::from_secs(3600));
+    h.e.pass_countdowns().await;
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("row");
+    assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")), "{c:?}");
+    h.fake.set(|s| s.hang_polls = false);
+}
+
+/// count3-3: Slack. Every frame its socket delivers (the owner pressed nothing) shows it works, so a countdown keeps
+/// running for as long as frames arrive, far past the time a silent connection is trusted; when they stop it pauses
+/// with the connection said to be down.
+#[tokio::test]
+async fn a_slack_countdown_runs_while_frames_arrive_and_pauses_when_they_stop() {
+    let h = harness_clock(|r| countdown_files(r, "3h"), hangar_engine::Clock::manual()).await;
+    slack_on(&h).await;
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| !h.fake.calls("chat.postMessage").is_empty()).await;
+    until_state(&h, &d.id, "running").await;
+    let seen = |h: &H| h.e.chat_status(ChannelKind::Slack).and_then(|s| s.last_ok_mono);
+    // Half an hour of a socket that keeps delivering frames: past the 15 minutes a silent one would be trusted.
+    for _ in 0..30 {
+        let before = seen(&h);
+        h.clock.advance(Duration::from_secs(60));
+        h.fake.ws_send(&json!({ "type": "ping_like" }).to_string());
+        until(|| seen(&h) > before).await;
+        h.e.pass_countdowns().await;
+    }
+    assert_eq!(state_of(&h, &d).await, "running", "frames keep the Stop live");
+    // The frames stop; the socket is quiet but not closed.
+    for _ in 0..20 {
+        h.clock.advance(Duration::from_secs(60));
+        h.e.pass_countdowns().await;
+    }
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("row");
+    assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")), "{c:?}");
+    let view = h.e.countdown_view(&h.e.store().get_draft(&d.id).await.expect("draft")).await.expect("view");
+    assert!(view.connection_down, "{view:?}");
+}
+
+/// countdown2-2: a message posted for a countdown paused because the connection is down does not say it is a Stop that
+/// counts again from now; one posted because the offer ran out still does.
+#[tokio::test]
+async fn a_message_for_a_countdown_paused_by_a_dead_connection_says_the_connection_is_down() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    until_state(&h, &d.id, "running").await;
+    offers_posted(&h.e, &d.id, 1).await;
+    h.fake.set(|s| s.hang_polls = true);
+    until(|| h.fake.set(|s| s.hung) >= 1).await;
+    for _ in 0..40 {
+        h.clock.advance(Duration::from_secs(30));
+        h.e.pass_countdowns().await;
+    }
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("row");
+    assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")));
+    // The old offer is finished and a message is posted anyway (posting works, reading presses does not).
+    let offer = h.e.store().offers_for(&d.id).await.expect("offers").remove(0);
+    assert!(h.e.store().finish_offer(&offer.id).await.expect("closed"));
+    h.e.offer_checked(&d.id).await;
+    until(|| h.fake.calls("sendMessage").len() == 2).await;
+    let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
+    assert!(fresh.contains("connection to this chat is down, so a Stop pressed here would not be read"), "{fresh}");
+    assert!(!fresh.contains("This message is its Stop"), "{fresh}");
+    h.fake.set(|s| s.hang_polls = false);
 }
 
 // ---- a countdown draft offered on Telegram and on the desktop at once (#72 with #75) ---------------
@@ -3007,7 +3192,9 @@ async fn a_countdown_needs_a_live_stop_offer_only_when_a_chat_started_it() {
         let d = propose_log(&h, &format!("Digest by {via}")).await;
         let seen = h.e.draft_seen(&d).await;
         h.e.note_delivered(&d.id, via, Some(&seen)).await;
-        until_state(&h, &d.id, "running").await;
+        if without_a_stop.contains(&via) {
+            until_state(&h, &d.id, "running").await;
+        }
         for _ in 0..3 {
             h.e.pass_countdowns().await;
         }
@@ -3015,7 +3202,8 @@ async fn a_countdown_needs_a_live_stop_offer_only_when_a_chat_started_it() {
         if without_a_stop.contains(&via) {
             assert_eq!((c.state.as_str(), c.delivered_via.as_deref()), ("running", Some(via)), "{via}: {c:?}");
         } else {
-            assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")), "{via}: {c:?}");
+            // A chat with no live offer and no listening connection never gets to count.
+            assert_eq!((c.state.as_str(), c.delivered_via.as_deref()), ("awaiting", Some(via)), "{via}: {c:?}");
         }
         // Rejected, so the next draft does not supersede a live countdown.
         h.e.reject_draft(&d.id, None).await.expect("rejected");
@@ -4885,4 +5073,66 @@ async fn a_check_that_finishes_while_the_plain_message_is_being_sent_still_gets_
     // The message is out a moment before its poster settles the row.
     let alert = approval_alert_id(&h, &d.id).await;
     row_becomes(&h, &alert, "offered").await;
+}
+
+// ---- a chat Stop counts only while its connection works ----------------------------------------
+
+async fn until_listener(h: &H, state: &str) {
+    for _ in 0..3000 {
+        if h.e.chat_status(ChannelKind::Telegram).is_some_and(|s| s.state == state) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the connection never became {state}");
+}
+
+async fn run_countdowns(h: &H, steps: usize) {
+    for _ in 0..steps {
+        h.clock.advance(Duration::from_secs(30));
+        h.e.pass_countdowns().await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_countdown_whose_chat_connection_goes_down_pauses_and_counts_again_when_it_is_back() {
+    let h = countdown_home().await;
+    telegram_on(&h).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until_state(&h, &d.id, "running").await;
+    // Telegram stops answering the poll: a Stop pressed now would never be read.
+    h.fake.set(|s| s.retry_after = Some(3600));
+    until_listener(&h, "paused").await;
+    run_countdowns(&h, 80).await;
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("a countdown");
+    assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")));
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending, "nothing is sent unstoppable");
+    // The connection comes back: the countdown counts again from where it was.
+    h.fake.set(|s| s.retry_after = None);
+    h.clock.advance(Duration::from_secs(4000));
+    until_listener(&h, "listening").await;
+    for _ in 0..200 {
+        h.e.pass_countdowns().await;
+        if h.e.store().countdown(&d.id).await.expect("read").is_some_and(|c| c.state == "running") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.e.store().countdown(&d.id).await.expect("read").map(|c| c.state).as_deref(), Some("running"));
+}
+
+#[tokio::test]
+async fn an_offer_posted_while_the_chat_connection_is_down_does_not_start_the_countdown() {
+    let h = countdown_home().await;
+    h.fake.set(|s| s.retry_after = Some(3600));
+    telegram_on(&h).await;
+    until_listener(&h, "paused").await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offers_posted(&h.e, &d.id, 1).await;
+    run_countdowns(&h, 80).await;
+    let c = h.e.store().countdown(&d.id).await.expect("read").expect("a countdown");
+    assert_eq!(c.state, "awaiting");
+    assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
 }
