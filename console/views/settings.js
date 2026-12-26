@@ -115,17 +115,16 @@ const awayModel = ({ on = false, critical = true, error = "", deadlines = AWAY_D
 // Away form, unread (#88): what the form says about the deadlines it could not list. awayForm (away.js) draws only the list,
 // so an empty list reads as "nothing will lapse" whether the server found none or failed to read some. The build adds
 // both lines to awayForm; here they are put in after the fact, because away.js is a copy of the app's file.
-const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+// The server says what it could not read (AwayView.unread: "waiting drafts", "held alerts"), not how many.
 export function unreadText(u) {
-  const parts = [u.drafts ? plural(u.drafts, "waiting draft", "waiting drafts") : "", u.alerts ? plural(u.alerts, "held alert", "held alerts") : ""].filter(Boolean);
-  return `Could not read ${parts.join(" and ")}; some deadlines may be missing.`;
+  return `Could not read the ${u.join(" or the ")}; some deadlines may be missing.`;
 }
 function awayNotes(m) {
   const opt = document.querySelector(".away-form .away-opt");
   if (!opt) return;
   const bits = [];
-  if (!m.deadlines.length && !m.unread) bits.push('<div class="snz-note away-none">No waiting draft has a deadline, so nothing will lapse while you are away.</div>');
-  if (m.unread) bits.push(`<div class="away-unread" role="status"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg><span>${unreadText(m.unread)}${m.deadlines.length ? "" : " Nothing is listed below, which does not mean nothing will lapse."}</span></div>`);
+  if (!m.deadlines.length && !(m.unread && m.unread.length)) bits.push('<div class="snz-note away-none">No waiting draft has a deadline, so nothing will lapse while you are away.</div>');
+  if (m.unread && m.unread.length) bits.push(`<div class="away-unread" role="status"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg><span>${unreadText(m.unread)}${m.deadlines.length ? "" : " Nothing is listed below, which does not mean nothing will lapse."}</span></div>`);
   opt.insertAdjacentHTML("afterend", bits.join(""));
 }
 
@@ -159,8 +158,8 @@ view("settings", {
     away: { label: "Away: the switch, what it does, what you get on return", covers: ["PUT /away", "critical alerts break through by default", "deadlines inside the period named, not decided", "the message each channel gets"], narrow: true, render: () => page({ away: awayModel() }) },
     "away-on": { label: "Away until Fri 18:00", covers: ["GET /away", "Back now", "Change…", "what is held so far"], narrow: true, render: () => page({ away: awayModel({ on: true }) }) },
     "away-critical-off": { label: "Away with critical alerts turned off for the period", covers: ["explicit, per period", "deadlines then wait too, and it says so"], render: () => page({ away: awayModel({ critical: false }) }) },
-    "away-unread-empty": { label: "Away: nothing listed, but part of what waits could not be read (a warning, not the empty state)", covers: ["AwayView.unread", "empty list is not read as nothing will lapse"], narrow: true, render: () => page({ away: awayModel({ deadlines: [], unread: { drafts: 2, alerts: 1 } }) }) },
-    "away-unread-deadlines": { label: "Away: deadlines listed, and a note that more may be missing", covers: ["AwayView.unread", "the list is partial"], narrow: true, render: () => page({ away: awayModel({ unread: { drafts: 2, alerts: 0 } }) }) },
+    "away-unread-empty": { label: "Away: nothing listed, but part of what waits could not be read (a warning, not the empty state)", covers: ["AwayView.unread", "empty list is not read as nothing will lapse"], narrow: true, render: () => page({ away: awayModel({ deadlines: [], unread: ["waiting drafts", "held alerts"] }) }) },
+    "away-unread-deadlines": { label: "Away: deadlines listed, and a note that more may be missing", covers: ["AwayView.unread", "the list is partial"], narrow: true, render: () => page({ away: awayModel({ unread: ["waiting drafts"] }) }) },
     "away-no-deadlines": { label: "Away: no waiting draft has a deadline", covers: ["the deadline note when there is nothing to name"], render: () => page({ away: awayModel({ deadlines: [] }) }) },
     "away-error": { label: "The away state cannot be read: loud, and nothing is held", covers: ["state/away.json unreadable", "never written over"], render: () => page({ away: awayModel({ error: "state/away.json cannot be read (expected value at line 1)." }) }) },
     "away-invalid": { label: "A time in the past is refused in the form, which keeps what was typed", covers: ["checked before anything is sent", "the problem in the form's own line"], render: () => page({ away: awayModel({ preset: "pick", at: "2020-01-01T10:00", formError: "Pick a time in the future." }) }) },
