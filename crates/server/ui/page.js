@@ -5,6 +5,7 @@ import { navigate } from "./router.js";
 import { html, raw, v, ic, alert, btn, esc } from "./components.js";
 import { copyText, fmtAge, formatTs } from "./utils.js";
 import { enterGate } from "./question-keys.js";
+import { heldKey } from "./key-guard.js";
 
 // ---- shape ----------------------------------------------------------------------
 // The body is one of two shapes: `split` (list + detail) or `canvas` (one
@@ -340,6 +341,8 @@ function listKeys(e) {
   }
   const custom = pageKeyMap[e.key] || globalKeyMap[e.key];
   // A page key that returns `false` passes the key on (the Inbox's j/k mean the list's outside a batch).
+  // One press is one action: a held key (auto-repeat) never starts a run or decides an item again.
+  if (custom && heldKey(e)) { e.preventDefault(); return; }
   if (custom) { const done = custom(e); if (done !== false) { e.preventDefault(); return; } }
   const list = document.querySelector("#view .list");
   if (e.key === "/" ) {

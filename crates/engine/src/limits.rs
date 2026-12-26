@@ -286,10 +286,10 @@ impl<S: crate::Scope> Engine<S> {
                     _ => {}
                 }
             }
-            if let (Some(s), true) = (s, repeated) {
-                if let Err(e) = self.suggest_limit(id, s).await {
-                    tracing::warn!("could not judge {id}'s soft limits: {e}");
-                }
+            if let (Some(s), true) = (s, repeated)
+                && let Err(e) = self.suggest_limit(id, s).await
+            {
+                tracing::warn!("could not judge {id}'s soft limits: {e}");
             }
         }
     }

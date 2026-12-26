@@ -7,7 +7,7 @@ import { html, raw, v, ic, join, row, dhead, head, card, kv, grid, btn, empty, a
 
 /** "pr-review, pr-digest" as links to the automations. */
 const autoLinks = (ids) => join(ids.map((a) => lnk(a, `#/automations/${a}`)), ", ");
-import { layout, load, patch, ago, at, toast, hashFor, pageKeys, dialog } from "../page.js";
+import { layout, load, patch, ago, at, toast, hashFor, pageKeys, dialog, heldWhileEditing } from "../page.js";
 import { tagQuery, filterDefs, renderFilterBar, noMatch, wireNoMatch, tagLine, tagHref } from "../tags.js";
 
 /** The list filter to carry into links, so opening an item keeps it. */
@@ -16,6 +16,7 @@ const KEYS = html`<div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><sp
 /** Whether the user is typing in the detail pane (a live reload must not redraw it then). */
 const busy = (detail) => !!document.activeElement && detail.contains(document.activeElement);
 import { onChange } from "../live.js";
+import { serialDraw, slotFor } from "../redraw.js";
 import { setCrumbs, libCrumbs } from "../shell.js";
 import { md } from "../md.js";
 import { descLine } from "../describe.js";
@@ -275,7 +276,7 @@ export async function renderKnowledge(host, params) {
       ${k.state.error ? alert("The last refresh failed.", ticks(k.state.error), "warn") : ""}
       ${k.state.waiting ? alert("A source waits for you.", "Hangar fetches a new or changed remote source only when you start it, so the last refresh kept the pack as it was. Press Reindex to fetch it; nothing has failed.", "info") : ""}
       ${k.sources.some((x) => x.exists === false) ? alert("A source is missing.", "Automations that link this pack fail their health check until it is back.", "bad") : ""}
-      <div id="index-slot"></div>
+      <div id="index-slot" data-pack="${k.id}"></div>
       ${card({ icon: "folder", title: "Sources", body: tbl(["Kind", "Where", "Present"], k.sources.map((s) => [s.kind, html`<span class="mono">${s.path || s.label}</span>`, s.exists == null ? "—" : s.exists ? html`<span class="ok">yes</span>` : html`<span class="bad">missing</span>`])) })}
       ${card({ icon: "bot", title: "Used by", body: k.used_by.length ? html`<div class="pad chipset">${k.used_by.map((a) => lnk(a, `#/automations/${a}`))}</div>` : html`<div class="empty-line">No automation links it yet.</div>` })}
       ${k.state.versions?.length ? card({ icon: "layers", title: "Versions", aside: "the last 7; runs record the one they read", body: tbl(["Version", "Since", "Read by"], k.state.versions.map((x) => [
@@ -318,7 +319,8 @@ export async function renderKnowledge(host, params) {
 
   /** The index, search and a node (#15), drawn after the pack itself. */
   async function drawIndex(k) {
-    const slot = detail.querySelector("#index-slot");
+    // Derive and Reindex finish minutes later: the cards go to the pack that started them, never to the one open now.
+    const slot = slotFor(detail, k.id);
     if (!slot) return;
     const node = p.query.get("node");
     const q = p.query.get("search") || "";
@@ -364,24 +366,27 @@ export async function renderKnowledge(host, params) {
 /** Connectors: what each access level grants, and who uses them. */
 export async function renderConnectors(host) {
   const { detail } = layout(host, "canvas");
-  const draw = async () => {
-    const cs = await load(detail, () => api("/connectors"), { skel: skelDetail(2), what: "connectors" });
+  // The skeleton is for the first draw only; a live change replaces the page in place (scroll stays).
+  const d = serialDraw(async (first) => {
+    const cs = await load(detail, () => api("/connectors"), { skel: first ? skelDetail(2) : "", what: "connectors" });
     if (!cs) return;
     detail.innerHTML = v(html`
       ${head("Connectors", [html`defined in <span class="mono">connectors.yaml</span>`], "Services automations may use. An automation asks for one at a level (read, draft, write, destructive); levels are cumulative, and only the tools listed up to that level are allowed.")}
       ${cs.length ? cs.map((c) => card({ icon: "plug", title: c.name, tag: c.id, aside: c.description, right: c.check ? html`<span class="muted">checked by</span> <span class="mono">${c.check.command.join(" ")}</span>` : html`<span class="muted">no check: unverified</span>`,
         body: tbl(["Level", "Grants"], Object.entries(c.levels).map(([lvl, tools]) => [pill(lvl, lvl === "read" ? "" : lvl === "destructive" ? "bad" : "warn"), html`<span class="chipset">${tools.map((t) => chip(t, "mono"))}</span>`])),
         note: c.used_by.length ? html`Used by ${autoLinks(c.used_by)}` : "Not used by any automation." })) : empty("No connectors.", "Define services in connectors.yaml.", { icon: "plug" })}`);
-  };
-  await draw();
-  return onChange(["registry"], draw);
+  }, heldWhileEditing(detail));
+  await d.run();
+  return onChange(["registry"], d.live);
 }
 
 /** Actions: the outward actions an approved draft can carry out. */
 export async function renderActions(host) {
   const { detail } = layout(host, "canvas");
-  const draw = async () => {
-    const as = await load(detail, () => api("/actions"), { skel: skelDetail(2), what: "actions" });
+  // The skeleton is for the first draw only; draws are one at a time and a live one waits during an edit.
+  const draw = () => d.run();
+  const d = serialDraw(async (first) => {
+    const as = await load(detail, () => api("/actions"), { skel: first ? skelDetail(2) : "", what: "actions" });
     if (!as) return;
     detail.innerHTML = v(html`
       ${head("Actions", [html`defined in <span class="mono">actions.yaml</span>`], "Automations never act outward themselves. They propose drafts naming one of these actions; each automation's permissions decide whether it runs automatically, waits in your inbox, or is refused. A contract is checked by Hangar on every draft: one that breaks it is refused, whatever the policy.")}
@@ -435,7 +440,7 @@ export async function renderActions(host) {
     }
     bindSettings(slot, byId, () => draw());
     wireOffers(slot, offers, () => draw());
-  };
-  await draw();
-  return onChange(["registry", "suggestion", "proposal"], draw);
+  }, heldWhileEditing(detail));
+  await d.run();
+  return onChange(["registry", "suggestion", "proposal"], d.live);
 }

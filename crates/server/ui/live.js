@@ -9,6 +9,7 @@
 // another takes the lock and the connection over.
 
 import { token } from "./api.js";
+import { coalescer } from "./coalesce.js";
 
 const handlers = new Set();
 let source = null;
@@ -74,19 +75,13 @@ function setConnected(v) {
 
 export const onConnection = (f) => { statusListeners.add(f); f(connected); return () => statusListeners.delete(f); };
 
-/** Call `fn(change)` (at most every `ms`) when a change of one of `kinds` arrives.
- *  `"*"` changes (reconnects) reach every subscriber. Returns `stop()`. */
+/** Call `fn(change)` (at most every `ms`) when a change of one of `kinds` arrives. If several different
+ *  changes came in the window, `change` is `{ kind: "*", id: null, changes }`: a handler that tests
+ *  `c.id`/`c.kind` for its open record then refetches rather than miss one. `"*"` changes (reconnects)
+ *  reach every subscriber. Returns `stop()`. */
 export function onChange(kinds, fn, ms = 250) {
-  let timer = null;
-  let last = null;
-  const h = {
-    kinds: kinds ? [...kinds, "*"] : null,
-    schedule(change) {
-      last = change;
-      if (timer) return;
-      timer = setTimeout(() => { timer = null; fn(last); }, ms);
-    },
-  };
+  const c = coalescer(fn, ms);
+  const h = { kinds: kinds ? [...kinds, "*"] : null, schedule: c.add };
   handlers.add(h);
-  return () => { clearTimeout(timer); handlers.delete(h); };
+  return () => { c.stop(); handlers.delete(h); };
 }

@@ -331,6 +331,38 @@ async fn a_manual_run_and_its_draft_flow_through_the_api() {
 }
 
 #[tokio::test]
+async fn one_draft_is_read_by_id_whatever_the_lists_cap_and_the_audit_log_pages_back() {
+    let a = app();
+    a.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "body": "+1" }] }));
+    let (_, run) = a.send("POST", "/api/automations/vote/runs", Some(json!({ "inputs": {} }))).await;
+    let id = run["id"].as_str().expect("id").to_string();
+    for _ in 0..3000 {
+        if a.get(&format!("/api/runs/{id}")).await["active"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let listed = a.get("/api/drafts?limit=1").await;
+    let draft = listed[0]["id"].as_str().expect("draft id").to_string();
+    let after = a.get(&format!("/api/drafts?before={draft}&limit=1000")).await;
+    assert!(after.as_array().expect("list").iter().all(|d| d["id"] != draft.as_str()), "the cursor draft is not repeated");
+    let one = a.get(&format!("/api/drafts/{draft}")).await;
+    assert_eq!((one["id"].as_str(), one["seen"].is_string(), one["run_title"].as_str()), (Some(draft.as_str()), true, Some("Vote")));
+    let (s, _) = a.send("GET", "/api/drafts/nope", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let all = a.get("/api/audit?limit=1000").await;
+    let all = all.as_array().expect("rows");
+    assert!(all.len() >= 3, "{all:?}");
+    let page = a.get("/api/audit?limit=1").await;
+    let cursor = page[0]["id"].as_str().expect("id");
+    let older = a.get(&format!("/api/audit?limit=1000&before={cursor}")).await;
+    let ids: Vec<_> = older.as_array().expect("older").iter().map(|e| e["id"].as_str().expect("id")).collect();
+    let want: Vec<_> = all.iter().skip(1).map(|e| e["id"].as_str().expect("id")).collect();
+    assert_eq!(ids, want, "the page back starts right after the cursor");
+}
+
+#[tokio::test]
 async fn the_inbox_count_is_what_the_inbox_lists() {
     let a = app();
     let needs = a.get("/api/needs").await;
@@ -730,6 +762,12 @@ async fn tags_are_set_on_definitions_and_counted() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     let (s, _) = app.send("PUT", "/api/skills/missing/tags", Some(json!({ "tags": [] }))).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // R04-F002: with `expected`, a save built from tags the file no longer holds is a conflict; one that matches is saved.
+    let (s, v) = app.send("PUT", "/api/automations/vote/tags", Some(json!({ "tags": ["rc"], "expected": ["stale"] }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (s, v) = app.send("PUT", "/api/automations/vote/tags", Some(json!({ "tags": ["rc"], "expected": ["rc", "lumen"] }))).await;
+    assert_eq!((s, &v["tags"]), (StatusCode::OK, &json!(["rc"])), "{v}");
 }
 
 #[tokio::test]
@@ -793,6 +831,49 @@ async fn ai_tools_are_listed_chosen_per_automation_and_per_run() {
     assert_eq!(a.get("/api/agents").await[1]["model"], "gpt-x");
     let (s, _) = a.send("PUT", "/api/agents/cursor", Some(json!({}))).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// T09-F004: on a `reads: granted` home the automation's confinement view is what a run is told, read plan and
+/// read denials included, for every AI tool, and it shows the knowledge lookup rules a run gets.
+#[tokio::test]
+async fn the_confinement_view_of_a_granted_home_shows_the_read_plan_and_the_denials() {
+    let a = app();
+    write(
+        a._home.path(),
+        "hangar.yaml",
+        "reads: granted\nclaude_binary: sh\nagents:\n  codex: { binary: no-codex-here }\n  antigravity: { binary: no-agy-here }\n",
+    );
+    write(
+        a._home.path(),
+        "knowledge/notes/knowledge.yaml",
+        "name: Notes\npurpose: Background.\nsources: [{ type: url, url: https://example.org }]\naccess: lookup\n",
+    );
+    write(
+        a._home.path(),
+        "automations/looker/automation.yaml",
+        "name: Looker\nknowledge: [notes]\ncapabilities:\n  tools:\n    - name: uname\n      run_by: hangar\n      commands:\n        - { id: say, description: Says a word., args: [hello, '{word}'], params: { word: { one_of: [hello, world] } } }\n",
+    );
+    write(a._home.path(), "automations/plain/automation.yaml", "name: Plain\n");
+    a.send("POST", "/api/reload", None).await;
+    let strs = |v: &serde_json::Value| v.as_array().expect("array").iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>();
+    let d = a.get("/api/automations/looker").await;
+    let allow = strs(&d["confinement"]["allow"]);
+    for bare in ["Read", "Glob", "Grep"] {
+        assert!(!allow.iter().any(|r| r == bare), "no bare {bare} on a granted home: {allow:?}");
+    }
+    assert!(allow.iter().any(|r| r.starts_with("Read(")), "its read regions show: {allow:?}");
+    assert!(allow.iter().any(|r| r.contains("hangar_knowledge") && r.ends_with("knowledge_search")), "the lookup rules show: {allow:?}");
+    assert!(allow.iter().any(|r| r == "mcp__hangar_tools__uname_say"), "the Hangar-run tool's rule shows: {allow:?}");
+    let (s, v) = a.send("PUT", "/api/automations/plain/agent", Some(json!({ "agent": "antigravity" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let d = a.get("/api/automations/plain").await;
+    let both: Vec<String> = strs(&d["confinement"]["allow"]).into_iter().chain(strs(&d["confinement"]["deny"])).collect();
+    assert!(both.iter().any(|r| r.starts_with("read_file(")), "Antigravity's read regions show: {both:?}");
+    let (s, v) = a.send("PUT", "/api/automations/plain/agent", Some(json!({ "agent": "codex", "effort": "low" }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let d = a.get("/api/automations/plain").await;
+    let flags = strs(&d["confinement"]["flags"]).join("\n");
+    assert!(flags.contains(".ssh"), "Codex's read denials show: {flags}");
 }
 
 #[tokio::test]
@@ -3430,6 +3511,7 @@ async fn approving_from_notifications_is_a_switch_the_server_refuses_where_butto
         agent: hangar_core::enums::Agent::Claude,
         version: "9.8.7".into(),
         probe: hangar_engine::agents::PROBE,
+        env: String::new(),
         at: chrono::Utc::now(),
         passed: true,
         checks: vec![check("ran"), check("session-bus"), hangar_engine::agents::standin_hard_link_check("refused")],

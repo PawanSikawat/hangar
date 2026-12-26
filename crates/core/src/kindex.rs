@@ -248,10 +248,10 @@ pub fn sections(doc_key: &str, text: &str, markdown: bool) -> Vec<Section> {
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
     // Front matter stays in the document node.
-    if lines.first().is_some_and(|l| l.trim_end() == "---") {
-        if let Some(end) = lines.iter().skip(1).position(|l| matches!(l.trim_end(), "---" | "...")) {
-            i = end + 2;
-        }
+    if lines.first().is_some_and(|l| l.trim_end() == "---")
+        && let Some(end) = lines.iter().skip(1).position(|l| matches!(l.trim_end(), "---" | "..."))
+    {
+        i = end + 2;
     }
     let mut heads: Vec<(usize, String, usize, usize)> = Vec::new(); // (level, title, start line, body start)
     let mut fence: Option<(char, usize)> = None;
@@ -308,7 +308,8 @@ pub fn sections(doc_key: &str, text: &str, markdown: bool) -> Vec<Section> {
         if out.len() > MAX_SECTIONS {
             break;
         }
-        let end = heads.get(n + 1).map_or(lines.len(), |h| h.2);
+        // The last section kept runs to the end of the file: what is past the cap stays in it (#88 R10-F004).
+        let end = if out.len() == MAX_SECTIONS { lines.len() } else { heads.get(n + 1).map_or(lines.len(), |h| h.2) };
         while path.last().is_some_and(|(l, _)| *l >= *level) {
             path.pop();
         }
@@ -1028,6 +1029,15 @@ mod tests {
         assert!(s[1].key.len() <= MAX_KEY, "{}", s[1].key.len());
         let many: String = (0..MAX_SECTIONS + 50).map(|i| format!("# H{i}\nx\n")).collect();
         assert_eq!(sections("0/m.md", &many, true).len(), MAX_SECTIONS + 1);
+        // #88 R10-F004: the text of the headings past the cap is in the last section, not in none.
+        let long: String = (0..MAX_SECTIONS + 100).map(|i| format!("## h{i}\nbody{i}\n")).collect();
+        let nodes = sections("0/c.md", &long, true);
+        assert_eq!(nodes.len(), MAX_SECTIONS + 1);
+        let all: String = nodes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n");
+        for i in [1, MAX_SECTIONS - 1, MAX_SECTIONS, MAX_SECTIONS + 50, MAX_SECTIONS + 99] {
+            assert!(all.contains(&format!("body{i}\n")) || all.ends_with(&format!("body{i}")), "body{i} is kept");
+        }
+        assert!(nodes.last().is_some_and(|n| n.text.contains(&format!("body{}", MAX_SECTIONS + 99))), "in the last section");
     }
 
     /// #40 Z4-F01: the credential files a project folder holds are secret

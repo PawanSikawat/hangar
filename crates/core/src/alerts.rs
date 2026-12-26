@@ -789,6 +789,12 @@ impl Interactive {
         }
     }
 
+    /// Whether the offers would go to a conversation other people can read: a Slack channel that is not a direct message
+    /// with the app. An offer carries the draft's full text, so such a setting carries no decisions.
+    pub fn in_shared_channel(&self) -> bool {
+        matches!(self, Interactive::Slack { channel, .. } if !channel.starts_with('D'))
+    }
+
     /// Checked when the owner enters it. An id, never a name: a `@name` can be
     /// taken over by someone else.
     pub fn validate(&self) -> Result<(), String> {
@@ -815,8 +821,8 @@ impl Interactive {
                 if !tok(app_token, "xapp-") {
                     return Err("a Slack app-level token starts with xapp-".into());
                 }
-                if !upper(channel, &['C', 'D', 'G'], 3) {
-                    return Err("a Slack channel id looks like D02ABCD8Q (a direct message) or C02ABCD8Q".into());
+                if !upper(channel, &['D'], 3) {
+                    return Err("an offer carries the draft's text, so it goes to a direct message with the app: its id looks like D02ABCD8Q (a channel id, C or G, is not accepted)".into());
                 }
                 Ok(())
             }
@@ -1333,9 +1339,14 @@ mod tests {
             slack("U02ABCD8Q", "xoxp-1234567890-abcdefghijkl", app, "D02ABCD8Q"),
             slack("U02ABCD8Q", bot, "xapp-short", "D02ABCD8Q"),
             slack("U02ABCD8Q", bot, app, "#general"),
+            // A channel or a group message has other readers than the owner.
+            slack("U02ABCD8Q", bot, app, "C02ABCD8Q"),
+            slack("U02ABCD8Q", bot, app, "G02ABCD8Q"),
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
+        assert!(!ok.in_shared_channel() && !tg("5123456789").in_shared_channel());
+        assert!(slack("U02ABCD8Q", bot, app, "C02ABCD8Q").in_shared_channel());
         let shown = format!("{ok:?} {:?}", tg("5123456789"));
         assert!(!shown.contains("xoxb") && !shown.contains("xapp"), "{shown}");
     }

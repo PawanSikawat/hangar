@@ -22,6 +22,8 @@ pub struct DraftFilter {
     pub policy: Option<hangar_core::enums::Policy>,
     /// Only drafts that are, or are not, shadow drafts.
     pub shadow: Option<bool>,
+    /// The id of the oldest draft already shown: only drafts created before it (the Inbox's "Load older").
+    pub before: Option<String>,
 }
 
 /// One action's drafts for one automation (#23): see
@@ -159,6 +161,14 @@ impl Store {
         .await
     }
 
+    /// The owner decided this draft by hand: it was proposed as `auto` and held for them (unchecked, over a limit,
+    /// the action switched), and their approval is theirs, not the automation's own send. `policy` is how a draft
+    /// was decided, which is what the recap, Today and the autopilot view count by. Returns whether it changed.
+    pub async fn decided_by_owner(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.call(move |c| Ok(c.execute("UPDATE drafts SET policy = 'approve' WHERE id = ?1 AND policy = 'auto'", params![id])? == 1)).await
+    }
+
     pub async fn get_draft(&self, id: &str) -> Result<Draft> {
         let id = id.to_string();
         self.call(move |c| {
@@ -275,12 +285,16 @@ impl Store {
                 sql.push_str(" AND shadow = ?");
                 args.push(Sql::Integer(i64::from(s)));
             }
+            if let Some(b) = f.before {
+                sql.push_str(" AND (created_at, id) < (SELECT created_at, id FROM drafts WHERE id = ?)");
+                args.push(Sql::Text(b));
+            }
             let order = if let Some(t) = f.decided_after {
                 sql.push_str(" AND decided_at IS NOT NULL AND julianday(decided_at) > julianday(?)");
                 args.push(Sql::Text(t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)));
                 " ORDER BY julianday(decided_at) DESC LIMIT ?"
             } else {
-                " ORDER BY created_at DESC LIMIT ?"
+                " ORDER BY created_at DESC, id DESC LIMIT ?"
             };
             sql.push_str(order);
             args.push(Sql::Integer(if f.uncapped { -1 } else { f.limit.unwrap_or(200).min(5000) as i64 }));

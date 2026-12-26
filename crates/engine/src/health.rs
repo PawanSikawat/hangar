@@ -369,8 +369,9 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str, now: chrono::Da
                 format!("{} does not exist", p.display()),
                 Some(format!("mkdir -p {}", p.display())),
             ),
-            Ok(m) if *access == PathAccess::Write && m.permissions().readonly() => {
-                result(id, "path", raw.clone(), CheckStatus::Fail, "not writable", Some(format!("chmod u+w {}", p.display())))
+            Ok(m) if !can_use(&p, &m, *access) => {
+                let (what, fix) = if *access == PathAccess::Write { ("not writable", "u+w") } else { ("not readable", "u+r") };
+                result(id, "path", raw.clone(), CheckStatus::Fail, what, Some(format!("chmod {fix} {}", p.display())))
             }
             // Runs with tools are denied the system temp folders as a whole (#40 Y5-F02); opening the
             // way to a grant there would open the folder around it (#40 Z3-F06), so it cannot be read.
@@ -531,6 +532,8 @@ pub async fn app(reg: &Registry, free_gb: Option<f64>, desktop: &crate::notify::
     let mut checks = Vec::new();
     checks.push(disk_check(reg.settings.min_free_disk_gb, free_gb));
     checks.extend(desktop_check(desktop));
+    // Whether a run's leftover processes can be looked for at all (#88 T13-F008).
+    checks.extend(process_check(tokio::task::spawn_blocking(hangar_confine::survivors::can_look).await.unwrap_or(Ok(()))));
     // Under WSL, what is denied on the Windows drives (#81).
     let wsl = hangar_core::wsl::detect();
     checks.extend(crate::windows::windows_check(wsl, &hangar_core::windrives::scan_real(wsl), hangar_core::wsl::interop_on()));
@@ -588,6 +591,30 @@ pub async fn app(reg: &Registry, free_gb: Option<f64>, desktop: &crate::notify::
         )
     });
     HealthReport::new("app", checks)
+}
+
+/// Whether Hangar can look for processes a run left running (#88 T13-F008): through the kernel's `/proc`, or the
+/// `ps` and `lsof` programs. A row only when it cannot: without it a run's background commands may go unseen, and the
+/// owner would otherwise learn it from an Inbox item per run. Names what to install.
+pub fn process_check(look: Result<(), String>) -> Option<CheckResult> {
+    let why = look.err()?;
+    Some(result(
+        "processes".into(),
+        "system",
+        "Looking for processes a run left running",
+        CheckStatus::Fail,
+        why,
+        Some(process_remedy(cfg!(target_os = "linux")).into()),
+    ))
+}
+
+/// What to do about it, in this platform's words (#88 mcr-9).
+fn process_remedy(linux: bool) -> &'static str {
+    if linux {
+        "Install the procps and lsof packages (`apt install procps lsof`), then restart Hangar"
+    } else {
+        "Make sure `ps` and `lsof` can run from Hangar's environment (they come with macOS), then restart Hangar"
+    }
 }
 
 /// Whether alerts can show as desktop notifications (#51). `None` when this home does not use
@@ -716,9 +743,108 @@ fn parse_df_available_kb(text: &str) -> Option<u64> {
     text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()
 }
 
+fn is_pipe_or_socket(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    let t = m.file_type();
+    t.is_fifo() || t.is_socket()
+}
+
+/// Whether this user can really use a path grant, asked of the kernel (`access(2)`, which weighs the owner, the
+/// groups, ACLs and a read-only mount) without opening or creating anything: a grant on a pipe or device is not
+/// opened (an open of a FIFO with no peer never returns, R12-F001), a cloud placeholder is not downloaded and
+/// concurrent checks of one folder cannot collide. A pipe or a socket is not a grant a run can use; a device
+/// (`/dev/null`, a terminal) is judged by `access(2)` like a file. The permission bits
+/// alone say nothing about the owner or the mount (R12-F001).
+fn can_use(p: &Path, m: &std::fs::Metadata, access: PathAccess) -> bool {
+    use rustix::fs::Access;
+    if is_pipe_or_socket(m) {
+        return false;
+    }
+    let wanted = match (access, m.is_dir()) {
+        (PathAccess::Write, true) => Access::WRITE_OK | Access::EXEC_OK,
+        (PathAccess::Write, false) => Access::WRITE_OK,
+        _ => Access::READ_OK,
+    };
+    rustix::fs::access(p, wanted).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_grant_is_tested_for_real_access_not_for_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let set = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let meta = |p: &Path| std::fs::metadata(p).expect("meta");
+        assert!(can_use(dir.path(), &meta(dir.path()), PathAccess::Write));
+        assert!(can_use(dir.path(), &meta(dir.path()), PathAccess::Read));
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 0, "nothing is created to check a grant");
+        // Group and others may write, the owner (this user) may not: like a folder owned by someone else.
+        // `readonly()` is false for it, which is what let the old check pass.
+        set(dir.path(), 0o577);
+        if std::fs::File::create(dir.path().join("root-check")).is_ok() {
+            return; // root ignores permission bits: nothing to show
+        }
+        let m = meta(dir.path());
+        assert!(!m.permissions().readonly());
+        assert!(!can_use(dir.path(), &m, PathAccess::Write), "0577 is not writable for its owner");
+        assert!(can_use(dir.path(), &m, PathAccess::Read));
+        set(dir.path(), 0o333); // writable but not listable
+        assert!(!can_use(dir.path(), &meta(dir.path()), PathAccess::Read));
+        set(dir.path(), 0o755);
+        let f = dir.path().join("f");
+        std::fs::write(&f, "x").expect("write");
+        assert!(can_use(&f, &meta(&f), PathAccess::Write) && can_use(&f, &meta(&f), PathAccess::Read));
+        assert_eq!(std::fs::read_to_string(&f).expect("read"), "x", "the file is untouched");
+        set(&f, 0o444);
+        assert!(!can_use(&f, &meta(&f), PathAccess::Write));
+        set(&f, 0o222);
+        assert!(!can_use(&f, &meta(&f), PathAccess::Read));
+        set(&f, 0o644);
+    }
+
+    /// Audit #88 (triggers2-4): a write grant on a device that takes writes passes, like it did before.
+    #[cfg(unix)]
+    #[test]
+    fn a_grant_on_a_device_is_judged_by_access_like_a_file() {
+        let m = std::fs::metadata("/dev/null").expect("meta");
+        assert!(can_use(Path::new("/dev/null"), &m, PathAccess::Write) && can_use(Path::new("/dev/null"), &m, PathAccess::Read));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("s.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let m = std::fs::metadata(&sock).expect("meta");
+        assert!(!can_use(&sock, &m, PathAccess::Write), "a socket is not usable");
+    }
+
+    /// R12-F001 (review): a grant on a pipe is judged without opening it (an open waits for a peer for ever), and
+    /// checks of one folder at once do not disturb each other.
+    #[cfg(unix)]
+    #[test]
+    fn a_grant_on_a_pipe_is_not_opened_and_checks_of_one_folder_do_not_collide() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("feed.txt");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = fifo.clone();
+        // A hang guard only: the answer comes at once.
+        std::thread::spawn(move || {
+            let m = std::fs::metadata(&p).expect("meta");
+            let _ = tx.send((can_use(&p, &m, PathAccess::Read), can_use(&p, &m, PathAccess::Write)));
+        });
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the check did not return: it waits on the pipe");
+        assert_eq!(answer, (false, false), "a pipe is not a file or folder a run can use");
+        let m = std::fs::metadata(dir.path()).expect("meta");
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (d, m) = (dir.path().to_path_buf(), m.clone());
+                std::thread::spawn(move || (0..50).all(|_| can_use(&d, &m, PathAccess::Write)))
+            })
+            .collect();
+        assert!(handles.into_iter().all(|h| h.join().expect("thread")), "no check reports a writable folder as failed");
+    }
 
     #[test]
     fn a_proxy_password_is_stripped_or_warned_about_without_showing_it() {
@@ -730,6 +856,18 @@ mod tests {
         assert_eq!(c.status, CheckStatus::Pass, "stripped from what the tools get");
         assert!(c.detail.contains("without") && !c.detail.contains("hunter2"), "{}", c.detail);
         assert!(proxy_credentials_check(&[("HTTPS_PROXY".to_string(), "http://proxy.example:3128".to_string())], &[]).is_none());
+    }
+
+    /// #88 T13-F008: a machine that cannot look for a run's leftover processes fails Health and names the packages.
+    #[test]
+    fn a_machine_that_cannot_look_for_leftover_processes_fails_health_and_names_the_packages() {
+        assert!(process_check(Ok(())).is_none(), "no row when it works");
+        let c = process_check(Err("Hangar cannot read which processes run".into())).expect("a row");
+        assert_eq!((c.status, c.id.as_str()), (CheckStatus::Fail, "processes"));
+        assert!(c.detail.contains("which processes") && c.remedy.as_deref() == Some(process_remedy(cfg!(target_os = "linux"))), "{c:?}");
+        let (linux, other) = (process_remedy(true), process_remedy(false));
+        assert!(linux.contains("procps") && linux.contains("lsof") && linux.contains("apt"), "{linux}");
+        assert!(!other.contains("apt") && !other.contains("procps") && other.contains("lsof"), "{other}");
     }
 
     #[test]
@@ -842,6 +980,35 @@ mod tests {
         assert_eq!(report.status, CheckStatus::Fail);
         let tool = report.checks.iter().find(|c| c.id == "tool:no-such-tool-xyz").expect("present");
         assert_eq!(tool.remedy.as_deref(), Some("brew install no-such-tool-xyz"));
+    }
+
+    /// R12-F001: a write grant to a folder this user cannot write fails, though some other class has the write bit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_grant_to_a_folder_this_user_cannot_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().expect("tempdir");
+        let work = tempfile::tempdir().expect("tempdir");
+        fs::set_permissions(work.path(), fs::Permissions::from_mode(0o577)).expect("chmod");
+        if fs::File::create(work.path().join("root-check")).is_ok() {
+            return; // root ignores permission bits
+        }
+        fs::create_dir_all(t.path().join("automations/a")).expect("mkdir");
+        let yaml = format!(
+            "name: A\nexecutor: {{ type: command, command: [sh, -c, 'true'] }}\ncapabilities:\n  paths: {{ {}: write }}\n",
+            work.path().display()
+        );
+        fs::write(t.path().join("automations/a/automation.yaml"), yaml).expect("write");
+        let reg = Registry::load(t.path());
+        let report = automation(&reg, &Store::in_memory().expect("store"), "a", chrono::Utc::now()).await;
+        let c = report.checks.iter().find(|c| c.category == "path").expect("path check");
+        assert_eq!((c.status, c.detail.as_str()), (CheckStatus::Fail, "not writable"));
+        assert!(c.remedy.as_deref().is_some_and(|r| r.starts_with("chmod u+w")));
+        fs::set_permissions(work.path(), fs::Permissions::from_mode(0o333)).expect("chmod");
+        let report = automation(&reg, &Store::in_memory().expect("store"), "a", chrono::Utc::now()).await;
+        let c = report.checks.iter().find(|c| c.category == "path").expect("path check");
+        assert_ne!(c.detail, "not readable", "a write grant is not a read check");
+        fs::set_permissions(work.path(), fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 
     #[tokio::test]

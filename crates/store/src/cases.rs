@@ -55,6 +55,21 @@ impl Store {
         .await
     }
 
+    /// Clear a case's flag unless an item tagged `tag` of it is still open (#88 T07-F004): decided and written in one
+    /// statement, so an item saved meanwhile keeps the flag. True when the flag was cleared.
+    pub async fn clear_case_flag_unless_waiting(&self, case_id: &str, tag: &str) -> Result<bool> {
+        let (id, tag) = (case_id.to_string(), tag.to_lowercase());
+        self.call(move |c| {
+            Ok(c.execute(
+                "UPDATE cases SET flag = NULL WHERE id = ?1 AND NOT EXISTS
+                   (SELECT 1 FROM action_items WHERE case_id = ?1 AND status NOT IN ('done', 'dropped')
+                      AND EXISTS (SELECT 1 FROM json_each(action_items.tags) WHERE value = ?2))",
+                params![id, tag],
+            )? == 1)
+        })
+        .await
+    }
+
     /// Move a case from one status to another, only if it is still in `from`
     /// (a compare-and-set, #40 RUN-F06). `closed` is the closing record (or
     /// `None` when reopening). True if it moved.
@@ -99,6 +114,9 @@ impl Store {
         let id = id.to_string();
         self.call(move |c| {
             let n = c.execute("DELETE FROM cases WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM runs WHERE case_id = ?1)", params![id])?;
+            if n == 1 {
+                crate::empty_log(c);
+            }
             Ok(n == 1)
         })
         .await

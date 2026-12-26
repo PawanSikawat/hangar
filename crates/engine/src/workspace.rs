@@ -19,6 +19,9 @@ use crate::manifest::{FileEntry, hash_hex};
 
 /// The skills Hangar copied into a run's workspace, one id per line, in the run's records.
 pub const LINKED_SKILLS_FILE: &str = "linked-skills.txt";
+/// The AI-tool config in a run's workspace when it started (`hangar_confine::confinement::write_config_baseline`), in the
+/// run's records: at settle, only what is new or differs from it is set aside (#88 mcr-1).
+pub const CONFIG_BEFORE_FILE: &str = "config-before.json";
 /// Where a run's linked skills are, relative to its workspace: Claude Code loads them from
 /// there; the prompt names each one's path for Codex and Antigravity.
 pub const SKILLS_DIR: &str = ".claude/skills";
@@ -26,6 +29,11 @@ pub const PROMPT_FILE: &str = "prompt.md";
 pub const SYSTEM_PROMPT_FILE: &str = "system-prompt.md";
 pub const TRANSCRIPT_FILE: &str = "transcript.jsonl";
 pub const WORKSPACE_DIR: &str = "workspace";
+/// The most a run's `transcript.jsonl` holds (#88 T10-F001): past it the run's lines are not kept, one marker line says
+/// so, and the run is held like one whose transcript could not be written. Every reader looks at no more than this.
+pub const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
+/// What a reader takes: the cap and the one marker line written after it.
+const TRANSCRIPT_READ_LIMIT: u64 = MAX_TRANSCRIPT_BYTES + 4096;
 
 /// Paths of one run's directory: its records in `root`, and the folder it
 /// works in (`live/<id>` while it runs, `root/workspace` once it ended).
@@ -80,6 +88,16 @@ impl RunDir {
         Ok(files)
     }
 
+    /// Record the AI-tool config the workspace holds now, before the run starts (after a re-run's copy of the earlier
+    /// workspace is in): at settle, config that is still the same is not the run's and stays (#88 mcr-1).
+    pub fn record_config_before(&self) -> std::io::Result<()> {
+        hangar_confine::confinement::write_config_baseline(
+            &self.workspace(),
+            &self.root.join(CONFIG_BEFORE_FILE),
+            hangar_confine::links::SCAN_LIMIT,
+        )
+    }
+
     /// Move a finished run's folder from `live/` into its records, and turn
     /// any symlink in it that leads out of it into a plain note, so a re-run's
     /// `previous/` copy cannot bring it back (#40 Y5-F01). Walks files, so
@@ -108,7 +126,8 @@ impl RunDir {
         let skills: Option<Vec<String>> = std::fs::read_to_string(root.join(LINKED_SKILLS_FILE))
             .ok()
             .map(|t| t.lines().filter(|l| !l.is_empty()).map(String::from).collect());
-        let (quarantine, mut refused) = Self::move_into_records(live, root, skills.as_deref())?;
+        let before = hangar_confine::confinement::read_config_baseline(&root.join(CONFIG_BEFORE_FILE));
+        let (quarantine, mut refused) = Self::move_into_records(live, root, skills.as_deref(), before.as_ref())?;
         refused.extend(trimmed.refused.iter().cloned());
         Ok(Trimmed { quarantine, refused, ..trimmed })
     }
@@ -118,6 +137,7 @@ impl RunDir {
         live: &Path,
         root: &Path,
         skills: Option<&[String]>,
+        before: Option<&hangar_confine::confinement::ConfigLook>,
     ) -> std::io::Result<(hangar_confine::confinement::Quarantine, Vec<PathBuf>)> {
         if std::fs::symlink_metadata(live).is_err() {
             return Ok(Default::default());
@@ -144,6 +164,7 @@ impl RunDir {
         let mut quarantine = hangar_confine::confinement::quarantine_tool_config(
             live,
             skills,
+            before,
             hangar_confine::links::SCAN_LIMIT,
             hangar_confine::links::SCAN_TIME,
         );
@@ -480,16 +501,41 @@ fn stage_tree(
     Ok(())
 }
 
-/// Read a transcript from line `from` on. Returns the lines and the next offset.
+/// Read a transcript from line `from` on. Returns the lines and the next offset. The file is read as a stream, one
+/// line at a time, and no further than [`MAX_TRANSCRIPT_BYTES`], so a transcript never has to fit in memory.
 pub fn read_transcript(path: &Path, from: usize, max: usize) -> std::io::Result<(Vec<String>, usize)> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    use std::io::{BufRead as _, Read as _};
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], from)),
         Err(e) => return Err(e),
     };
-    let lines: Vec<String> = text.lines().skip(from).take(max).map(String::from).collect();
+    let mut reader = std::io::BufReader::new(file.take(TRANSCRIPT_READ_LIMIT));
+    let mut lines = Vec::new();
+    let mut buf = Vec::new();
+    let mut at = 0usize;
+    while lines.len() < max {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        if at >= from {
+            let line = String::from_utf8_lossy(&buf);
+            lines.push(line.trim_end_matches(['\n', '\r']).to_string());
+        }
+        at += 1;
+    }
     let next = from + lines.len();
     Ok((lines, next))
+}
+
+/// A transcript's text for a reader that scans it: at most [`MAX_TRANSCRIPT_BYTES`] of the start (a cut in the middle of
+/// a character is decoded lossily), empty when there is none.
+pub fn read_transcript_text(path: &Path) -> String {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    let _ = std::fs::File::open(path).and_then(|f| f.take(TRANSCRIPT_READ_LIMIT).read_to_end(&mut bytes));
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[cfg(test)]
@@ -529,6 +575,32 @@ mod tests {
         );
         assert!(!rd.workspace().join(".claude/skills/verify/scripts/loop/scripts").exists(), "a symlink loop is not followed");
         assert_eq!(fs::read_to_string(rd.root.join(PROMPT_FILE)).expect("read"), "task");
+    }
+
+    #[test]
+    fn settling_leaves_config_the_run_started_with_and_sets_aside_what_it_wrote() {
+        // #88 mcr-1: a copy brought in before the run stays; a file the run wrote or edited is set aside.
+        let t = tempfile::tempdir().expect("tempdir");
+        let (live, root) = (t.path().join("live/r1"), t.path().join("runs/r1"));
+        fs::create_dir_all(live.join("repo")).expect("mkdir");
+        fs::write(live.join("repo/AGENTS.md"), "docs").expect("write");
+        fs::write(live.join("CLAUDE.md"), "docs").expect("write");
+        let rd = RunDir::live(root.clone(), live.clone());
+        fs::create_dir_all(&root).expect("mkdir");
+        rd.record_config_before().expect("recorded");
+        fs::write(live.join("CLAUDE.md"), "edited").expect("write");
+        fs::write(live.join("GEMINI.md"), "planted").expect("write");
+        let done = RunDir::settle(&live, &root).expect("settles");
+        let mut moved = done.quarantine.moved.clone();
+        moved.sort();
+        assert_eq!(moved, [PathBuf::from("CLAUDE.md"), PathBuf::from("GEMINI.md")]);
+        assert_eq!(fs::read_to_string(root.join("workspace/repo/AGENTS.md")).expect("kept"), "docs");
+        // With no record (a run prepared before it existed) every entry is set aside, as before.
+        let (live2, root2) = (t.path().join("live/r2"), t.path().join("runs/r2"));
+        fs::create_dir_all(&live2).expect("mkdir");
+        fs::write(live2.join("AGENTS.md"), "x").expect("write");
+        let done = RunDir::settle(&live2, &root2).expect("settles");
+        assert_eq!(done.quarantine.moved, [PathBuf::from("AGENTS.md")]);
     }
 
     #[test]
@@ -816,6 +888,11 @@ mod tests {
         fs::write(&p, "a\nb\nc\n").expect("write");
         assert_eq!(read_transcript(&p, 1, 1).expect("reads"), (vec!["b".to_string()], 2));
         assert_eq!(read_transcript(&p, 3, 10).expect("reads"), (vec![], 3));
+        assert_eq!(read_transcript_text(&p), "a\nb\nc\n");
+        assert_eq!(read_transcript_text(&t.path().join("none")), "", "a missing transcript reads as empty");
+        // Bytes that are not text are decoded lossily; a CRLF ends a line like an LF.
+        fs::write(&p, b"x\xff\r\ny\n").expect("write");
+        assert_eq!(read_transcript(&p, 0, 10).expect("reads").0, vec!["x\u{fffd}".to_string(), "y".to_string()]);
     }
 
     /// #40 X2-F01, X2-F06: a run's workspace is copied for a re-run without

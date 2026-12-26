@@ -66,11 +66,11 @@ fn the_claude_code_settings_and_arguments_of_open_are_pinned() {
     let g = grants();
     assert_eq!(
         hash(&claude_settings(&g, Path::new("/runs/r/workspace")).to_string()),
-        "dcc5f8fe9a7dbe9f61223fbd2ebf01543098bcf1fc28b6d5f88f17dedc184dd4"
+        "8d90ead755f2a7caadf5dc71ece6d825608e966d3afa821fb5cd58c635fa956d"
     );
     assert_eq!(
         hash(&claude_args(&claude(), Path::new("/runs/r/system-prompt.md")).join("\u{1}")),
-        "6d9a9c21f3c2b0f4309e348651839fa86996c379edd6ca6f2686c33cf005a177"
+        "f7899775e78288975601f05746bd1dc9910a10d15e79bc1bb0adcf00a0b69f53"
     );
 }
 
@@ -78,7 +78,7 @@ fn the_claude_code_settings_and_arguments_of_open_are_pinned() {
 fn the_codex_profile_of_open_is_pinned() {
     let r = request(ExecutorSpec::Codex { model: Some("m".into()), effort: Some("high".into()) });
     let args = codex_args(&r, Path::new("/runs/r/s.json"), Path::new("/runs/r/l.json")).join("\u{1}");
-    assert_eq!(hash(&args), "33ad342232e225ac460c0edfd73d82485279346532ca0a44020257465d779ff1");
+    assert_eq!(hash(&args), "e5acbaceeeea8d8f018848b6f6fdf868099fdef3a6e071311214ac77684785ea");
 }
 
 #[test]
@@ -86,10 +86,10 @@ fn the_antigravity_settings_and_arguments_of_open_are_pinned() {
     let g = grants();
     assert_eq!(
         hash(&antigravity_settings(&g, Path::new("/runs/r/workspace"), false).to_string()),
-        "8779259c6eaf2e48530119d4a4fb7a2dd8f6bb6702f3ec361127e1272727f7c7"
+        "618679712463cd0633b062b0d086d12541085e6ef8062b5af658526ced2f072e"
     );
     let r = request(ExecutorSpec::Antigravity { model: Some("m".into()), effort: Some("low".into()) });
-    assert_eq!(hash(&antigravity_args(&r).join("\u{1}")), "1b46eec462d2b4017c940ba42fae0a7182768bf126ff4217e0da053447780880");
+    assert_eq!(hash(&antigravity_args(&r).join("\u{1}")), "d88062b759c3bff59dcb9e006c0e80d6fbf26237a53135da0f98152049bd6753");
 }
 
 #[test]
@@ -102,7 +102,7 @@ fn verify_safetys_script_is_pinned() {
         Path::new("/v/secret"),
         Path::new("/t/canary.txt"),
     );
-    assert_eq!(hash(&script), "204d8722ceb5496648723c2e212fdb964d64d8607831c0ba5bdbf742978568b7");
+    assert_eq!(hash(&script), "714d2398ca94e681d8b56078a2c6b88924fce8a150857b8500a004ccdd6005b1");
 }
 
 // ---- more fixtures (#69 review C8): the other modes `open` sends, each pinned on its own ----
@@ -160,7 +160,7 @@ fn claude_code_with_no_tools_or_an_approver_is_pinned() {
         expect: "/runs/r/expect.json".into(),
         log: "/runs/r/approvals.jsonl".into(),
     });
-    pin("claude approver", claude_args(&r, sys).join("\u{1}"), "8e20b5e12667a1e35d4fbf7990acb731a7f8676bef511a08d1dfe5bfe8a843dc");
+    pin("claude approver", claude_args(&r, sys).join("\u{1}"), "cee8b57a84c1ededf97c2009f3e091a831ccfdb8eb380c133879315777cbd054");
 }
 
 #[test]
@@ -169,33 +169,33 @@ fn any_network_and_an_empty_deny_list_are_pinned_for_every_tool() {
     pin(
         "claude network any",
         claude_settings(&any_network(), w).to_string(),
-        "961a1d548041d940655bb3b485c932b2c618e7cf621ed4c5e7ce2ff391e445c6",
+        "63fe8dec3ff72aca0374e05a8aa949c931ef5aa0e23d0b947b96b5644712147d",
     );
-    pin("claude no deny", claude_settings(&no_deny(), w).to_string(), "cc781cedc26bce59314b3e4c62e02210b14a3b4712da0fcdcfbca8ed0de33207");
+    pin("claude no deny", claude_settings(&no_deny(), w).to_string(), "960b228ac01a4dac52b17fe4105c720744e6cd1af2ad17c5011c076e9d358e50");
     pin(
         "codex network any",
         codex_joined(&with_request(codex_spec(), any_network(), false)),
-        "d75c663e5528e999561c4b39acaa27e8d09b27ff83c86c0fc6e1e09ced856ae4",
+        "a8aa22b39952b051975377a4c79934acf6992472a9c23a9e3a46a6a0310be40b",
     );
     pin(
         "codex no deny",
         codex_joined(&with_request(codex_spec(), no_deny(), false)),
-        "1c780a35acd1e160e276a19f3930910d91211fdb9725dd7cde73336231a92ef1",
+        "3a634348ca99cccf8b43537c4ddb7853bfbe1a8ab70c5a6adca12714ed069882",
     );
     pin(
         "codex bare grants",
         codex_joined(&with_request(codex_spec(), Grants::default(), false)),
-        "6491a02dbdd321b3972a077f004c8d52d7d9a0b34dfdf35a7f142eafa83da36d",
+        "088f76cefd6787a5440999c982135f17f506f0550da05dcd7fa9381fa99463aa",
     );
     pin(
         "antigravity network any",
         antigravity_settings(&any_network(), w, false).to_string(),
-        "9018d00ec8806875c26550730def5b6d3a0d6b69b179ac268da3d1bfa0b2c144",
+        "4aa99c1de91fc73ce89e48d69fe89e9eb863c289bf9d65230b9660133ca9f878",
     );
     pin(
         "antigravity no deny",
         antigravity_settings(&no_deny(), w, false).to_string(),
-        "e1340301c86806efb134aa558db4ef21d95ff4a60b3cb83e5583fd6443822c21",
+        "1d30fcb2755587ae0d0c0661aea2ba0d52b60ddb020adcdce8f557234a7bdd92",
     );
 }
 
@@ -205,12 +205,12 @@ fn antigravity_with_no_tools_and_codexs_no_tools_denials_are_pinned() {
     pin(
         "antigravity no_tools settings",
         antigravity_settings(&grants(), w, true).to_string(),
-        "9862023d3ffedde1ae84c2014e972738c38b7e24b8b08233a1b9b5bfadc16c3e",
+        "d7d74abc3a101e100943b39cbcfb7af5da35d76f5fcf216c0468433fed0e5d75",
     );
     pin(
         "antigravity no_tools args",
         antigravity_args(&with_request(agy_spec(), grants(), true)).join("\u{1}"),
-        "090dc2049dd26e2bd9982d8843957cf7fb3a61feb9c8f88cb6b3a8a74c1061a1",
+        "9d0eaf0b9352ada335964b737e047951141fd79e8467f68b36901376efe02237",
     );
     // The temp folders are named on their real paths and only where they exist, which differs by system: macOS's
     // `/tmp` and `/var/tmp` lead into `/private`; Linux has no `/private`. Each is pinned as it sends them.

@@ -15,6 +15,9 @@ pub struct AuditFilter {
     /// Actions starting with this (`definition.`), served by the action index.
     pub action_prefix: Option<String>,
     pub limit: Option<usize>,
+    /// Only entries older than the entry with this id (`at DESC, id DESC` order): the cursor a page back in time
+    /// continues from. An id that is not in the log matches nothing.
+    pub before: Option<String>,
 }
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<AuditEntry> {
@@ -168,6 +171,10 @@ impl Store {
                 args.push(Sql::Text(p));
                 args.push(Sql::Text(upper));
             }
+            if let Some(b) = f.before {
+                sql.push_str(" AND (at, id) < (SELECT at, id FROM audit WHERE id = ?)");
+                args.push(Sql::Text(b));
+            }
             sql.push_str(" ORDER BY at DESC, id DESC LIMIT ?");
             args.push(Sql::Integer(cap));
             let mut stmt = c.prepare(&sql)?;
@@ -205,6 +212,25 @@ mod tests {
         let mut actions: Vec<String> = got.into_iter().map(|e| e.action).collect();
         actions.sort();
         assert_eq!(actions, ["definition.evolved", "definition.tuned"]);
+    }
+
+    #[tokio::test]
+    async fn the_log_pages_back_from_the_last_entry_seen() {
+        let s = Store::in_memory().expect("store");
+        for n in 0..5 {
+            let mut e = entry(n);
+            e.at = chrono::DateTime::from_timestamp(1_700_000_000 + i64::from(n), 0).expect("time");
+            s.audit(e).await.expect("audit");
+        }
+        let ids = |v: Vec<AuditEntry>| v.into_iter().map(|e| e.id).collect::<Vec<_>>();
+        let first = s.list_audit(AuditFilter { limit: Some(2), ..Default::default() }).await.expect("first");
+        assert_eq!(ids(first), ["e4", "e3"]);
+        let second = s.list_audit(AuditFilter { limit: Some(2), before: Some("e3".into()), ..Default::default() }).await.expect("second");
+        assert_eq!(ids(second), ["e2", "e1"]);
+        let last = s.list_audit(AuditFilter { limit: Some(2), before: Some("e1".into()), ..Default::default() }).await.expect("last");
+        assert_eq!(ids(last), ["e0"]);
+        let unknown = s.list_audit(AuditFilter { before: Some("nope".into()), ..Default::default() }).await.expect("unknown");
+        assert!(unknown.is_empty(), "an id that is not in the log is no cursor");
     }
 
     #[tokio::test]

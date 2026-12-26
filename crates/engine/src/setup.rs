@@ -589,10 +589,10 @@ impl Engine {
             self.set_default_agent(tool).await.map_err(|e| e.to_string())?;
         }
         for id in &p.starters {
-            if let Err(e) = self.setup_write_starter(id).await {
-                if let Ok(mut m) = self.inner.setup.lock() {
-                    m.notes.insert(id.clone(), shorten(&e.to_string()));
-                }
+            if let Err(e) = self.setup_write_starter(id).await
+                && let Ok(mut m) = self.inner.setup.lock()
+            {
+                m.notes.insert(id.clone(), shorten(&e.to_string()));
             }
         }
         Ok(())
@@ -656,10 +656,10 @@ impl Engine {
         if let Some(b) = blockers.first() {
             return not_run(format!("{} is not trusted yet, so nothing was tried: {}", agent.name(), b.detail));
         }
-        if let Some(r) = reg.resolve(id) {
-            if let Some(why) = hangar_core::compat::incompatibilities(&r, agent).first() {
-                return not_run(format!("{} cannot run it: it {why}", agent.name()));
-            }
+        if let Some(r) = reg.resolve(id)
+            && let Some(why) = hangar_core::compat::incompatibilities(&r, agent).first()
+        {
+            return not_run(format!("{} cannot run it: it {why}", agent.name()));
         }
         let mut req = StartRun::manual(Default::default());
         req.title = Some("Starter".into());
@@ -790,6 +790,7 @@ mod tests {
             agent: Agent::Claude,
             version: version(&bin).await.expect("version"),
             probe: PROBE,
+            env: String::new(),
             at: Utc::now(),
             passed,
             checks,

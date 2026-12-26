@@ -71,6 +71,10 @@ struct State {
     retry_after: Option<u64>,
     /// editMessageText and chat.update answer this slowly.
     slow_ms: u64,
+    /// Edits wait until this is notified (a hang guard of 30 s ends the wait, and says so in `edit_hold_expired`): a
+    /// test shows a call does not wait on the chat by what has happened when it returns, never by how long it took.
+    edit_hold: Option<Arc<tokio::sync::Notify>>,
+    edit_hold_expired: bool,
     /// Only the first edit is slow (so a later one could overtake it if nothing held it back).
     slow_first: bool,
     edits: usize,
@@ -91,6 +95,11 @@ struct State {
     /// like it is listening. How many polls hung.
     hang_polls: bool,
     hung: usize,
+    /// `getUpdates` keeps updates until the offset passes them and returns at most `limit` (100 when it is not asked), as
+    /// Telegram does; the answer has `update_id` first, as Telegram's has.
+    tg_real: bool,
+    /// The `limit` of every `getUpdates` asked, in order (only while `tg_real`).
+    limits: Vec<u64>,
 }
 
 #[derive(Clone)]
@@ -133,6 +142,18 @@ impl Fake {
         f(&mut self.st.lock().expect("lock"))
     }
 
+    /// From now on an edit waits until the returned handle is notified.
+    fn hold_edits(&self) -> Arc<tokio::sync::Notify> {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        self.set(|s| s.edit_hold = Some(hold.clone()));
+        hold
+    }
+
+    /// Whether an edit gave up waiting for its release: a call that returned only after the guard waited on the chat.
+    fn hold_expired(&self) -> bool {
+        self.set(|s| s.edit_hold_expired)
+    }
+
     /// What the message says now: the text of the edit that completed last.
     fn final_text(&self, key: &str) -> Option<String> {
         self.st.lock().expect("lock").finals.get(key).cloned()
@@ -140,6 +161,10 @@ impl Fake {
 
     fn set_down(&self, down: bool) {
         self.st.lock().expect("lock").down = down;
+    }
+
+    fn limits(&self) -> Vec<u64> {
+        self.st.lock().expect("lock").limits.clone()
     }
 
     fn connects(&self) -> usize {
@@ -184,6 +209,7 @@ async fn serve_http(st: Arc<Mutex<State>>, mut s: TcpStream) {
     let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
     let bearer = head.lines().find_map(|l| l.strip_prefix("Authorization: Bearer ")).map(|t| t.trim().to_string());
     let body: Value = serde_json::from_slice(&raw[head_end..head_end + len]).unwrap_or(Value::Null);
+    let mut raw_answer: Option<String> = None;
     let (mut status, mut answer) = {
         let mut g = st.lock().expect("lock");
         if !path.ends_with("getUpdates") {
@@ -195,6 +221,22 @@ async fn serve_http(st: Arc<Mutex<State>>, mut s: TcpStream) {
             (500, json!({ "ok": false, "description": "stand-in is down" }))
         } else if let (true, Some(n)) = (path.ends_with("getUpdates"), g.retry_after) {
             (429, json!({ "ok": false, "description": "Too Many Requests", "parameters": { "retry_after": n } }))
+        } else if path.ends_with("getUpdates") && g.tg_real {
+            let off = body["offset"].as_i64().unwrap_or(0);
+            let limit = body["limit"].as_u64();
+            g.limits.push(limit.unwrap_or(100));
+            g.updates.retain(|u| u["update_id"].as_i64().is_none_or(|n| n >= off));
+            let page: Vec<Value> = g.updates.iter().take(limit.unwrap_or(100).min(100) as usize).cloned().collect();
+            let items: Vec<String> = page
+                .iter()
+                .map(|u| {
+                    let mut rest = u.clone();
+                    let id = rest.as_object_mut().and_then(|o| o.remove("update_id")).unwrap_or(Value::Null);
+                    format!("{{\"update_id\":{id},{}", &rest.to_string()[1..])
+                })
+                .collect();
+            raw_answer = Some(format!("{{\"ok\":true,\"result\":[{}]}}", items.join(",")));
+            (200, json!({ "ok": true, "result": page }))
         } else if path.ends_with("getUpdates") {
             let all: Vec<Value> = g.updates.drain(..).collect();
             (200, json!({ "ok": true, "result": all }))
@@ -238,13 +280,19 @@ async fn serve_http(st: Arc<Mutex<State>>, mut s: TcpStream) {
         if slow > 0 {
             tokio::time::sleep(Duration::from_millis(slow)).await;
         }
+        let hold = st.lock().expect("lock").edit_hold.clone();
+        if let Some(hold) = hold
+            && tokio::time::timeout(Duration::from_secs(30), hold.notified()).await.is_err()
+        {
+            st.lock().expect("lock").edit_hold_expired = true;
+        }
         // The edit takes effect when its response is done.
         let key = body["message_id"].as_i64().map(|n| n.to_string()).or_else(|| body["ts"].as_str().map(str::to_string));
         if let (Some(key), Some(text)) = (key, body["text"].as_str()) {
             st.lock().expect("lock").finals.insert(key, text.to_string());
         }
     }
-    let text = answer.to_string();
+    let text = raw_answer.unwrap_or_else(|| answer.to_string());
     let reply = format!(
         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
@@ -1491,12 +1539,12 @@ async fn a_slow_press_does_not_stop_the_connection_and_a_flood_of_them_is_told_t
     let mut changed = d.clone();
     changed.body = "other".into();
     assert!(h.e.store().update_draft(changed, DraftStatus::Pending).await.expect("edited"));
-    h.fake.set(|s| s.slow_ms = 800);
+    let hold = h.fake.hold_edits();
     h.fake.ws_send(&slack_press(SLACK_USER, SLACK_CHAT, "hangar_approve", &approve, "slow1"));
-    let sent = std::time::Instant::now();
     h.fake.ws_send(&json!({ "type": "events_api", "envelope_id": "next1" }).to_string());
     until(|| h.fake.acks().iter().any(|a| a["envelope_id"] == "next1")).await;
-    assert!(sent.elapsed() < Duration::from_millis(500), "the next envelope was acknowledged after {:?}", sent.elapsed());
+    assert!(!h.fake.hold_expired(), "the next envelope was acknowledged while the edit was still waiting on the chat");
+    hold.notify_one();
     until(|| h.fake.calls("chat.update").len() == 1).await;
 
     // Nine presses at once on Telegram, each slow: eight are handled, the ninth is told to wait.
@@ -1699,9 +1747,17 @@ async fn a_changed_bot_or_channel_closes_the_open_offers_and_a_removed_channel_d
     assert!(h.fake.calls("editMessageText")[0].body["text"].as_str().unwrap_or_default().contains("channel changed"));
     let used = h.fake.calls("editMessageText")[0].path.clone();
     assert!(used.contains(TOKEN) && !used.contains(new_bot), "the closing edit used the bot that posted the message: {used}");
-    assert!(
-        h.e.remote_view(&h.e.store().get_draft(&d1.id).await.expect("draft")).await.offered_on.iter().all(|c| *c != ChannelKind::Telegram)
-    );
+    // The offer is closed in the store just after the edit goes out: wait for it (a hang guard, not a time bound).
+    let mut closed = false;
+    for _ in 0..60_000 {
+        let view = h.e.remote_view(&h.e.store().get_draft(&d1.id).await.expect("draft")).await;
+        if view.offered_on.iter().all(|c| *c != ChannelKind::Telegram) {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(closed, "the Telegram offer was closed");
     // A new draft is offered through the new bot.
     propose(&h, "reply", "Re: two", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
@@ -1753,10 +1809,10 @@ async fn reopening_a_failed_chat_approval_clears_it_and_undo_does_not_wait_on_th
     let mut failed = h.e.store().get_draft(&d.id).await.expect("draft");
     failed.nothing_sent = true;
     assert!(h.e.store().update_draft(failed, DraftStatus::Failed).await.expect("marked"));
-    h.fake.set(|s| s.slow_ms = 1500);
-    let started = std::time::Instant::now();
+    let hold = h.fake.hold_edits();
     h.e.reopen_draft(&d.id).await.expect("reopened");
-    assert!(started.elapsed() < Duration::from_millis(700), "reopening waited on the chat: {:?}", started.elapsed());
+    assert!(!h.fake.hold_expired(), "reopening waited on the chat");
+    hold.notify_one();
     assert_eq!(h.e.store().decided_via(&d.id).await.expect("via"), None);
     until(|| h.fake.calls("editMessageText").len() == 2).await;
     assert!(h.fake.calls("editMessageText")[1].body["text"].as_str().unwrap_or_default().contains("undone in Hangar"));
@@ -1782,10 +1838,10 @@ async fn undoing_a_chat_approval_returns_at_once_whatever_the_chat_takes() {
     tg_press(&h, 1, OWNER, OWNER, &tg_buttons(&h.fake.calls("sendMessage")[0])[0].1);
     status_is(&h.e, &d.id, DraftStatus::Sending).await;
     until(|| h.fake.calls("editMessageText").len() == 1).await;
-    h.fake.set(|s| s.slow_ms = 1500);
-    let started = std::time::Instant::now();
+    let hold = h.fake.hold_edits();
     h.e.undo_send(&d.id).await.expect("undone");
-    assert!(started.elapsed() < Duration::from_millis(700), "undo waited on the chat: {:?}", started.elapsed());
+    assert!(!h.fake.hold_expired(), "undo waited on the chat");
+    hold.notify_one();
     until(|| h.fake.calls("editMessageText").len() == 2).await;
 }
 
@@ -3791,11 +3847,7 @@ async fn the_slack_steps_for_replies_are_those_of_the_configured_kind_of_convers
         .await
         .expect("telegram");
     h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("telegram interactive");
-    for (channel, want) in [
-        ("D02ABCD8Q", vec![("message.im", "im:history")]),
-        ("C02ABCD8Q", vec![("message.channels", "channels:history"), ("message.groups", "groups:history")]),
-        ("G02ABCD8Q", vec![("message.groups", "groups:history"), ("message.mpim", "mpim:history")]),
-    ] {
+    for (channel, want) in [("D02ABCD8Q", vec![("message.im", "im:history")])] {
         h.e.set_alert_interactive(ChannelKind::Slack, SLACK_USER.into(), Some(BOT.into()), Some(APP.into()), Some(channel.into()))
             .await
             .expect("interactive");
@@ -3821,24 +3873,6 @@ async fn why_is_not_shown_for_a_draft_a_chat_may_not_carry_and_a_shared_channel_
     assert!(t.starts_with("Not shown here: its automation is held") && t.ends_with("Open it in Hangar."), "{t}");
     assert!(!t.contains("You asked to weigh in") && !t.contains("The run"), "nothing of the draft: {t}");
     assert!(audit_of(&h.e, &format!("draft:{}", d.id)).await.iter().any(|a| a.action == "remote.refused" && a.detail["by"] == "reply"));
-
-    // In a shared channel (not a direct message) the run's own summary stays out; the reason the offer showed does not.
-    let h = harness().await;
-    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK_WEBHOOK.into() }), vec![Kind::RunFailed])
-        .await
-        .expect("channel");
-    h.e.set_alert_interactive(ChannelKind::Slack, SLACK_USER.into(), Some(BOT.into()), Some(APP.into()), Some("C0SHARED".into()))
-        .await
-        .expect("interactive");
-    h.e.spawn_chat();
-    let d = propose_summary(&h, "reply", "Re: shared", "text", "SECRET-RUN-SUMMARY").await;
-    offers_posted(&h.e, &d.id, 1).await;
-    let ts = h.e.store().offers_for(&d.id).await.expect("offers")[0].message_ref.clone();
-    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
-    h.fake.ws_send(&slack_say(SLACK_USER, "C0SHARED", Some(&ts), "1.1", "why", "e1", json!({})));
-    until(|| h.fake.calls("chat.postMessage").iter().any(|c| c.body.get("thread_ts").is_some())).await;
-    let said = text_of(&h.fake.calls("chat.postMessage").into_iter().find(|c| c.body.get("thread_ts").is_some()).expect("answer"));
-    assert!(said.contains("You asked to weigh in.") && !said.contains("SECRET-RUN-SUMMARY") && !said.contains("The run:"), "{said}");
 }
 
 #[tokio::test]
@@ -5135,4 +5169,166 @@ async fn an_offer_posted_while_the_chat_connection_is_down_does_not_start_the_co
     let c = h.e.store().countdown(&d.id).await.expect("read").expect("a countdown");
     assert_eq!(c.state, "awaiting");
     assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
+}
+
+// ---- remote-chat audit: A05-F005, T03-F002, T03-F004 -----------------------------------------
+
+/// A05-F005: every offer carries the draft's text into the chat, so for Slack the chat must be a direct message with the app
+/// (`D...`), as Telegram's must be the owner's own private chat. A channel set before this rule stops carrying decisions.
+#[tokio::test]
+async fn slack_decisions_are_only_for_a_direct_message_with_the_app() {
+    let h = harness().await;
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK_WEBHOOK.into() }), vec![Kind::RunFailed])
+        .await
+        .expect("channel");
+    for shared in ["C02ABCD8Q", "G02ABCD8Q"] {
+        let err =
+            h.e.set_alert_interactive(ChannelKind::Slack, SLACK_USER.into(), Some(BOT.into()), Some(APP.into()), Some(shared.into()))
+                .await
+                .expect_err(shared);
+        assert!(err.to_string().contains("direct message"), "{shared}: {err}");
+    }
+    assert!(h.e.alert_settings().expect("settings").channels[&ChannelKind::Slack].interactive.is_none());
+    h.e.set_alert_interactive(ChannelKind::Slack, SLACK_USER.into(), Some(BOT.into()), Some(APP.into()), Some(SLACK_CHAT.into()))
+        .await
+        .expect("a direct message");
+
+    // A setting saved while shared channels were accepted: no connection, no offer, the plain alert instead.
+    let file = h.home.path().join("state/alerts.json");
+    let old = std::fs::read_to_string(&file).expect("settings file");
+    assert!(old.contains(SLACK_CHAT));
+    std::fs::write(&file, old.replace(SLACK_CHAT, "C02ABCD8Q")).expect("rewrite");
+    h.e.spawn_chat();
+    let d = propose(&h, "reply", "Re: private", "text only the owner may read").await;
+    let _ = d;
+    until(|| !h.sender.requests().is_empty()).await;
+    assert!(h.fake.calls("chat.postMessage").is_empty(), "no draft text was posted into a shared channel");
+    assert!(h.e.chat_status(ChannelKind::Slack).is_none(), "no connection is kept for it");
+    let view = h.e.alerts_view().await;
+    let slack = view.channels.iter().find(|c| c.channel == ChannelKind::Slack).expect("slack card");
+    assert!(slack.interactive.is_none(), "Alerts shows deciding from Slack as off, as it is");
+}
+
+/// 100 messages from a stranger, each a big one (a Telegram answer escapes what is not ASCII), then the owner's press.
+fn strangers_then_a_press(h: &H, each: usize, strangers: i64, approve: &str) {
+    let text = "😀".repeat(each);
+    for n in 1..=strangers {
+        h.fake.push_update(json!({
+            "update_id": n,
+            "message": { "message_id": n, "from": { "id": 777, "is_bot": false }, "chat": { "id": 777 }, "text": text }
+        }));
+    }
+    tg_press(h, strangers + 1, OWNER, OWNER, approve);
+}
+
+async fn an_offer_in_telegram(h: &H) -> (Draft, String) {
+    telegram_on(h).await;
+    let d = propose(h, "reply", "Re: x", "text").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
+    (d, approve)
+}
+
+/// T03-F002: a stranger's big messages cannot keep the owner's press from being read: updates are asked for in small pages, and
+/// an answer that is cut is asked again for one update, which is skipped when it alone is too big to read.
+#[tokio::test]
+async fn a_strangers_big_messages_do_not_stop_the_owners_press_being_read() {
+    let h = harness().await;
+    h.fake.set(|s| s.tg_real = true);
+    let (d, approve) = an_offer_in_telegram(&h).await;
+    // 100 messages of 4000 characters: over 1 MiB together, each a few KiB.
+    strangers_then_a_press(&h, 4000, 100, &approve);
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+    assert!(h.fake.limits().iter().all(|l| *l <= 20), "asked for a small page: {:?}", h.fake.limits());
+    assert_eq!(h.e.chat_status(ChannelKind::Telegram).map(|s| s.state), Some("listening"));
+}
+
+#[tokio::test]
+async fn a_page_too_big_to_read_is_asked_again_one_update_at_a_time_and_one_too_big_alone_is_skipped() {
+    let h = harness().await;
+    h.fake.set(|s| s.tg_real = true);
+    let (d, approve) = an_offer_in_telegram(&h).await;
+    // Twelve messages of 100 KiB each (more than a page of them holds), one of 2 MiB, then the owner.
+    let big = "x".repeat(100 * 1024);
+    for n in 1..=12 {
+        h.fake.push_update(json!({ "update_id": n, "message": { "message_id": n, "from": { "id": 777, "is_bot": false }, "chat": { "id": 777 }, "text": big } }));
+    }
+    h.fake.push_update(json!({ "update_id": 13, "message": { "message_id": 13, "from": { "id": 777, "is_bot": false }, "chat": { "id": 777 }, "text": "y".repeat(2 << 20) } }));
+    tg_press(&h, 14, OWNER, OWNER, &approve);
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+    assert!(h.fake.limits().contains(&1), "an answer that was cut was asked again for one update: {:?}", h.fake.limits());
+    assert!(h.fake.limits().iter().filter(|l| **l == 1).count() < 40, "and went back to pages after it");
+}
+
+/// T03-F004: a Slack press is answered in the offer's thread, whatever it came to: refused, too late, busy, or done.
+fn slack_press_on(user: &str, chat: &str, action: &str, value: &str, eid: &str, ts: &str) -> String {
+    json!({
+        "type": "interactive", "envelope_id": eid,
+        "payload": { "type": "block_actions", "user": { "id": user }, "channel": { "id": chat }, "message": { "ts": ts },
+            "actions": [{ "action_id": action, "value": value }] }
+    })
+    .to_string()
+}
+
+fn thread_answers(h: &H) -> Vec<String> {
+    h.fake
+        .calls("chat.postMessage")
+        .iter()
+        .filter(|c| c.body["thread_ts"].is_string())
+        .map(|c| c.body["text"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn every_slack_button_press_is_answered_in_the_offers_thread() {
+    let h = harness().await;
+    slack_on(&h).await;
+    let d = propose(&h, "reply", "Re: x", "text").await;
+    until(|| h.fake.calls("chat.postMessage").len() == 1).await;
+    let post = h.fake.calls("chat.postMessage").remove(0);
+    let (approve, reject) = (
+        post.body["blocks"][1]["elements"][0]["value"].as_str().unwrap_or_default().to_string(),
+        post.body["blocks"][1]["elements"][1]["value"].as_str().unwrap_or_default().to_string(),
+    );
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
+    let ts = "1700.0001";
+    // A button nobody made: refused, and said.
+    h.fake.ws_send(&slack_press_on(SLACK_USER, SLACK_CHAT, "hangar_approve", "a.nonsense", "e1", ts));
+    until(|| thread_answers(&h).len() == 1).await;
+    assert_eq!(h.fake.calls("chat.postMessage").last().map(|c| c.body["thread_ts"].clone()), Some(json!(ts)));
+    // The approval: said too; then the same button again (used) and the sibling.
+    h.fake.ws_send(&slack_press_on(SLACK_USER, SLACK_CHAT, "hangar_approve", &approve, "e2", ts));
+    status_is(&h.e, &d.id, DraftStatus::Sent).await;
+    until(|| thread_answers(&h).len() == 2).await;
+    h.fake.ws_send(&slack_press_on(SLACK_USER, SLACK_CHAT, "hangar_approve", &approve, "e3", ts));
+    h.fake.ws_send(&slack_press_on(SLACK_USER, SLACK_CHAT, "hangar_reject", &reject, "e4", ts));
+    until(|| thread_answers(&h).len() == 4).await;
+    assert!(thread_answers(&h).iter().all(|t| !t.is_empty()));
+    // A stranger gets no word (and costs nothing).
+    h.fake.ws_send(&slack_press_on("U0STRANGER", SLACK_CHAT, "hangar_reject", &reject, "e5", ts));
+    until(|| h.fake.acks().iter().any(|a| a["envelope_id"] == "e5")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(thread_answers(&h).len(), 4);
+}
+
+#[tokio::test]
+async fn a_slack_press_that_finds_hangar_busy_is_told_to_wait() {
+    let h = harness().await;
+    slack_on(&h).await;
+    let mut buttons = vec![];
+    for i in 0..9 {
+        let d = propose(&h, "reply", &format!("Re: thread {i}"), "text").await;
+        until(|| h.fake.calls("chat.postMessage").len() == i + 1).await;
+        let mut changed = d.clone();
+        changed.body = "other".into();
+        assert!(h.e.store().update_draft(changed, DraftStatus::Pending).await.expect("edited"));
+        buttons
+            .push(h.fake.calls("chat.postMessage")[i].body["blocks"][1]["elements"][0]["value"].as_str().unwrap_or_default().to_string());
+    }
+    until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
+    h.fake.set(|s| s.slow_ms = 1000);
+    for (i, b) in buttons.iter().enumerate() {
+        h.fake.ws_send(&slack_press_on(SLACK_USER, SLACK_CHAT, "hangar_approve", b, &format!("b{i}"), "1700.0001"));
+    }
+    until(|| thread_answers(&h).iter().any(|t| t.starts_with("Hangar is busy"))).await;
 }

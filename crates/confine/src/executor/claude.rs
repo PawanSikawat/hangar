@@ -577,6 +577,11 @@ mod tests {
             }
         }
         assert_eq!(deny.len(), 1 + 2 + 4 * crate::confinement::TOOL_CONFIG.len(), "{deny:?}");
+        // An instruction file is denied for editing only: no rule stops a run reading one (#88 mcr-5).
+        for rule in &deny {
+            let names_one = crate::confinement::INSTRUCTION_FILES.iter().any(|n| rule.contains(n));
+            assert!(!names_one || rule.starts_with("Edit("), "{rule}");
+        }
         g.deny_read = vec![
             crate::confinement::DenyRead::Path("/h/.ssh".into()),
             crate::confinement::DenyRead::Pattern("/home/runs/*/workspace/**".into()),
@@ -657,7 +662,12 @@ mod tests {
         // The workspace's own tool-config denials (#88 T13-F010) are not the git folder's rules.
         let own = |v: &[String]| {
             v.iter()
-                .filter(|r| !r.contains("/**/") && !r.starts_with("Edit(//ws/.") && !r.starts_with("Edit(//ws/_"))
+                .filter(|r| {
+                    !r.contains("/**/")
+                        && !crate::confinement::TOOL_CONFIG
+                            .iter()
+                            .any(|(name, _)| **r == format!("Edit(//ws/{name})") || **r == format!("Edit(//ws/{name}/**)"))
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         };

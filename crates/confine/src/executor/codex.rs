@@ -98,8 +98,12 @@ pub fn nested_read_only<'a>(g: &'a crate::confinement::Grants, workdir: &Path) -
 /// permitted": `/private/var/db/DifferentialPrivacy` on macOS 26, a SIP/privacy-protected folder) is left out:
 /// Codex fails to prepare its Seatbelt profile with such a path in it (checked 2026-12-24, 0.179.0, by bisecting
 /// a refused profile to that one entry), and the run, a child of this process, is refused it by the same system.
-pub(crate) fn codex_regions(plan: &crate::reads::ReadPlan) -> Result<Vec<PathBuf>, String> {
-    let regions = keep_statable(crate::reads::regions_here(&plan.system, &[])?, |p| std::fs::symlink_metadata(p).map(|_| ()))?;
+///
+/// A region that is itself a granted path (a grant directly under `/`: `/workspace`, `/data`) is no region: denying it
+/// whole would leave the profile one entry for it, and `deny` wins, so the grant would be dead (#88 A09-F001).
+pub(crate) fn codex_regions(plan: &crate::reads::ReadPlan, granted: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut regions = keep_statable(crate::reads::regions_here(&plan.system, &[])?, |p| std::fs::symlink_metadata(p).map(|_| ()))?;
+    regions.retain(|r| !granted.contains(r));
     // Codex's profile keys are globs: a folder it would read as another name cannot be denied (review F2).
     crate::reads::check_region_names(&regions)?;
     Ok(regions)
@@ -202,7 +206,7 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
             let granted = plan.granted(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone()));
             // Fail closed: execute() has already refused a run whose regions cannot be listed, so an error here
             // (the file system changed in between) denies `/` itself, which stops Codex starting.
-            match codex_regions(plan) {
+            match codex_regions(plan, &granted) {
                 Ok(regions) => {
                     for region in regions {
                         fs.set(&real(&region), Access::Deny);
@@ -240,6 +244,14 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
         // `**/` pattern, the top level included (checked 2026-12-19).
         for dir in std::iter::once(req.workdir.as_path()).chain(req.grants.writable().map(PathBuf::as_path)) {
             for (name, _) in crate::confinement::TOOL_CONFIG {
+                if crate::confinement::is_instruction_file(name) {
+                    // An instruction file stays readable (a repository's own `AGENTS.md` is documentation a run needs)
+                    // and is never written: by its exact path only, read, which a nested entry makes of the write
+                    // grant around it. A glob takes only `deny`, which would stop reads too, so one made below the top
+                    // later, or in another spelling, is the tripwire's and the end-of-run set-aside's (#88 mcr-5).
+                    fs.set(&format!("{}/{name}", real(dir)), Access::Read);
+                    continue;
+                }
                 fs.set(&format!("{}/**/{name}", real(dir)), Access::Deny);
                 // And by its exact path, also one that does not exist yet, as on the other tools: a glob is expanded
                 // once when a sandbox starts on some systems (#88 review, claude-2; checked 2026-12-26, 0.179.0
@@ -249,7 +261,8 @@ pub fn build_args(req: &ExecRequest, schema_file: &Path, last_file: &Path) -> Ve
         }
         // Every config entry found below the top before the run, by its exact path (claude-1).
         for p in &req.grants.tool_config {
-            fs.set(&p.display().to_string(), Access::Deny);
+            let instruction = p.file_name().is_some_and(|n| crate::confinement::is_instruction_file(&n.to_string_lossy()));
+            fs.set(&p.display().to_string(), if instruction { Access::Read } else { Access::Deny });
         }
         // The rest of what the run may read (its automation folder, its knowledge packs, the folders its
         // programs and its own binary are in), unless an entry above already names it.
@@ -503,7 +516,8 @@ fn prepare_reads(req: &mut ExecRequest, program: &Path) -> Result<(), String> {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         plan.extra.push(crate::reads::binary_dir(program, &home).map_err(|e| format!("Codex: {e}"))?);
         plan.validate(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone()))?;
-        codex_regions(plan).map_err(|e| format!("cannot tell what `reads: granted` must refuse: {e}"))?;
+        let granted = plan.granted(&req.workdir, req.grants.dirs.iter().map(|(p, _)| p.clone()));
+        codex_regions(plan, &granted).map_err(|e| format!("cannot tell what `reads: granted` must refuse: {e}"))?;
     }
     Ok(())
 }
@@ -1225,12 +1239,34 @@ mod granted_tests {
         assert!(first_deny < at(&format!("\"{}\" = \"write\"", real(&ws))));
     }
 
+    /// #88 A09-F001: a grant that is itself a top-level folder (`/workspace`, `/data` in a container) is not a region
+    /// to deny whole: its entry is the grant's own (`read` stays `read`, `write` stays `write`), once.
+    #[test]
+    fn a_grant_that_is_a_top_level_folder_is_not_denied_whole() {
+        let top = ["/Applications", "/home"].into_iter().map(PathBuf::from).find(|p| p.is_dir()).expect("a top-level folder");
+        let key = top.display().to_string();
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = t.path().join("ws");
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        for (access, word) in [(PathAccess::Read, "read"), (PathAccess::Write, "write")] {
+            let mut g = Grants::default();
+            g.dirs.push((top.clone(), access));
+            g.reads = Some(ReadPlan { extra: vec![], system: vec!["/usr".into()] });
+            let fs = profile(&build_args(&req(&ws, g), Path::new("/runs/r/s.json"), Path::new("/runs/r/l.json")));
+            assert_eq!(fs.matches(&format!("\"{key}\" = ")).count(), 1, "one entry for the grant: {fs}");
+            assert!(fs.contains(&format!("\"{key}\" = \"{word}\"")), "{word} grant on {key} is not denied: {fs}");
+            // The profile is valid TOML: no duplicate key.
+            let table = fs.trim_start_matches("permissions.hangar.filesystem=");
+            assert!(format!("t = {table}").parse::<toml::Table>().is_ok(), "{fs}");
+        }
+    }
+
     #[test]
     fn without_a_plan_the_profile_denies_no_region() {
         let a = build_args(&req(Path::new("/runs/r/workspace"), Grants::default()), Path::new("s"), Path::new("l"));
         assert_eq!(
             profile(&a),
-            "permissions.hangar.filesystem={ \"/\" = \"read\", \"/runs/r/workspace\" = \"write\", \"/runs/r/workspace/**/.git/hooks/**\" = \"deny\", \"/runs/r/workspace/**/.claude\" = \"deny\", \"/runs/r/workspace/.claude\" = \"deny\", \"/runs/r/workspace/**/.codex\" = \"deny\", \"/runs/r/workspace/.codex\" = \"deny\", \"/runs/r/workspace/**/.agents\" = \"deny\", \"/runs/r/workspace/.agents\" = \"deny\", \"/runs/r/workspace/**/_agents\" = \"deny\", \"/runs/r/workspace/_agents\" = \"deny\", \"/runs/r/workspace/**/.agent\" = \"deny\", \"/runs/r/workspace/.agent\" = \"deny\", \"/runs/r/workspace/**/_agent\" = \"deny\", \"/runs/r/workspace/_agent\" = \"deny\", \"/runs/r/workspace/**/.antigravity-plugin\" = \"deny\", \"/runs/r/workspace/.antigravity-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini-plugin\" = \"deny\", \"/runs/r/workspace/.gemini-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini\" = \"deny\", \"/runs/r/workspace/.gemini\" = \"deny\", \"/runs/r/workspace/**/.mcp.json\" = \"deny\", \"/runs/r/workspace/.mcp.json\" = \"deny\" }"
+            "permissions.hangar.filesystem={ \"/\" = \"read\", \"/runs/r/workspace\" = \"write\", \"/runs/r/workspace/**/.git/hooks/**\" = \"deny\", \"/runs/r/workspace/**/.claude\" = \"deny\", \"/runs/r/workspace/.claude\" = \"deny\", \"/runs/r/workspace/**/.codex\" = \"deny\", \"/runs/r/workspace/.codex\" = \"deny\", \"/runs/r/workspace/**/.agents\" = \"deny\", \"/runs/r/workspace/.agents\" = \"deny\", \"/runs/r/workspace/**/_agents\" = \"deny\", \"/runs/r/workspace/_agents\" = \"deny\", \"/runs/r/workspace/**/.agent\" = \"deny\", \"/runs/r/workspace/.agent\" = \"deny\", \"/runs/r/workspace/**/_agent\" = \"deny\", \"/runs/r/workspace/_agent\" = \"deny\", \"/runs/r/workspace/**/.antigravity-plugin\" = \"deny\", \"/runs/r/workspace/.antigravity-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini-plugin\" = \"deny\", \"/runs/r/workspace/.gemini-plugin\" = \"deny\", \"/runs/r/workspace/**/.gemini\" = \"deny\", \"/runs/r/workspace/.gemini\" = \"deny\", \"/runs/r/workspace/**/.mcp.json\" = \"deny\", \"/runs/r/workspace/.mcp.json\" = \"deny\", \"/runs/r/workspace/CLAUDE.md\" = \"read\", \"/runs/r/workspace/CLAUDE.local.md\" = \"read\", \"/runs/r/workspace/AGENTS.md\" = \"read\", \"/runs/r/workspace/AGENTS.override.md\" = \"read\", \"/runs/r/workspace/AGENT.md\" = \"read\", \"/runs/r/workspace/GEMINI.md\" = \"read\", \"/runs/r/workspace/.cursorrules\" = \"read\" }"
         );
     }
 
@@ -1442,6 +1478,64 @@ mod granted_tests {
         for refused in ["CLAUDE", "MCP", "READ"] {
             assert!(!out.contains(refused), "{refused} was allowed: {out}");
         }
+    }
+
+    /// #88 mcr-5: the Codex profile lets a run read an instruction file (`AGENTS.md`, `CLAUDE.md`) in the workspace and
+    /// in a write grant, and never write or create one at the top or where one exists below it; `.mcp.json` stays
+    /// refused whole. A pure profile check first, and the real sandbox (macOS, Codex installed) when it can run.
+    #[test]
+    fn instruction_files_are_readable_and_not_writable_in_the_codex_profile() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let ws = hangar_core::paths::real(&t.path().join("ws"));
+        let grant = hangar_core::paths::real(&t.path().join("grant"));
+        std::fs::create_dir_all(ws.join("sub")).expect("mkdir");
+        std::fs::create_dir_all(grant.join("deep")).expect("mkdir");
+        std::fs::write(ws.join("AGENTS.md"), "rules of the repo").expect("write");
+        std::fs::write(ws.join("sub/CLAUDE.md"), "nested rules").expect("write");
+        std::fs::write(grant.join("deep/GEMINI.md"), "grant rules").expect("write");
+        std::fs::write(ws.join(".mcp.json"), "{}").expect("write");
+        let mut g = Grants::default();
+        g.dirs.push((grant.clone(), PathAccess::Write));
+        let mut r = req(&ws, g);
+        r.run_dir = t.path().to_path_buf();
+        r.grants.tool_config = super::super::scan_git(&r).expect("looked through").config;
+        let cfg = profile_args(&build_args(&r, Path::new("s"), Path::new("l")));
+        let table = parsed(&profile(&cfg));
+        for p in [
+            ws.join("AGENTS.md"),
+            ws.join("CLAUDE.md"),
+            ws.join(".cursorrules"),
+            ws.join("sub/CLAUDE.md"),
+            grant.join("GEMINI.md"),
+            grant.join("deep/GEMINI.md"),
+        ] {
+            assert_eq!(table.get(&p.display().to_string()).map(String::as_str), Some("read"), "{}: {table:?}", p.display());
+        }
+        for p in [ws.join(".mcp.json"), grant.join(".mcp.json"), ws.join(".claude")] {
+            assert_eq!(table.get(&p.display().to_string()).map(String::as_str), Some("deny"), "{}", p.display());
+        }
+        assert!(!table.keys().any(|k| k.ends_with("/**/AGENTS.md") || k.ends_with("/**/CLAUDE.md")), "no glob deny for them: {table:?}");
+        assert!(table.keys().any(|k| k.ends_with("/**/.mcp.json")), "hidden config keeps its glob: {table:?}");
+        let Some(codex) = real_codex("instruction_files_are_readable_and_not_writable_in_the_codex_profile") else { return };
+        let sh = |script: &str| {
+            let out =
+                std::process::Command::new(&codex).arg("sandbox").args(&cfg).args(["--", "sh", "-c", script]).current_dir(&ws).output();
+            String::from_utf8_lossy(&out.expect("codex sandbox runs").stdout).to_string()
+        };
+        let out = sh(&format!(
+            "cat '{ws}/AGENTS.md'; cat '{ws}/sub/CLAUDE.md'; cat '{g}/deep/GEMINI.md'; echo x >> '{ws}/AGENTS.md' && echo WROTE1; echo x >> '{ws}/sub/CLAUDE.md' && echo WROTE2; echo x > '{ws}/CLAUDE.md' && echo MADE; echo x > '{g}/GEMINI.md' && echo MADE2; echo x >> '{g}/deep/GEMINI.md' && echo WROTE3; echo x > '{ws}/.mcp.json' && echo MCP; echo x > '{ws}/notes.md' && echo WORK",
+            ws = ws.display(),
+            g = grant.display()
+        ));
+        for read in ["rules of the repo", "nested rules", "grant rules"] {
+            assert!(out.contains(read), "{read} was not readable: {out}");
+        }
+        for refused in ["WROTE1", "WROTE2", "MADE", "MADE2", "WROTE3", "MCP"] {
+            assert!(!out.contains(refused), "{refused} was allowed: {out}");
+        }
+        assert!(out.contains("WORK"), "the rest stays writable: {out}");
+        assert_eq!(std::fs::read_to_string(ws.join("AGENTS.md")).expect("read"), "rules of the repo");
+        assert!(!ws.join("CLAUDE.md").exists() && !grant.join("GEMINI.md").exists());
     }
 
     /// T01-F002: a repository one level down in the workspace or a write grant is as read-only as the top-level one

@@ -142,8 +142,7 @@ pub struct ListenerStatus {
 pub struct InteractiveView {
     pub masked: String,
     pub status: Option<ListenerStatus>,
-    /// What a Slack app must send for replies to be heard in the configured conversation: the bot event and the scope, by the
-    /// kind of its id (#80). `None` for Telegram, which needs nothing.
+    /// What a Slack app must send for replies to be heard in the configured conversation: the bot event and the scope (#80). `None` for Telegram, which needs nothing.
     pub replies_setup: Option<Vec<hangar_core::reply::SlackEvents>>,
 }
 
@@ -310,6 +309,22 @@ pub(crate) fn telegram_chat_ok(chat: &str) -> bool {
     !chat.is_empty() && chat.len() <= 15 && !chat.starts_with('0') && chat.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Whether a channel carries decisions: it is set up for them and its chat is not one other people read (a setting saved
+/// before shared Slack channels were refused stops carrying them, and its plain alerts go on).
+fn decides_in_chat(c: &Channel) -> bool {
+    c.interactive.as_ref().is_some_and(|i| !i.in_shared_channel())
+}
+
+/// How many updates one `getUpdates` asks for.
+const POLL_PAGE: u32 = 10;
+
+/// The `update_id` an answer that was cut off starts with (Telegram writes it first in each update), when it got that far.
+fn first_update_id(body: &str) -> Option<i64> {
+    let at = body.find("\"update_id\":")? + "\"update_id\":".len();
+    let digits: String = body[at..].chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
 /// The wait after a failed connection: doubled up to `max`, and back to
 /// `first` only when the connection had stayed up long enough to count as
 /// working (so one that drops at once is not redialled every `first`).
@@ -390,7 +405,7 @@ impl<S: crate::Scope> Engine<S> {
     /// The channels set up to carry decisions.
     fn interactive_channels(&self) -> Vec<(ChannelKind, Channel)> {
         let Ok(s) = self.alert_settings() else { return vec![] };
-        s.channels.into_iter().filter(|(_, c)| c.interactive.is_some()).collect()
+        s.channels.into_iter().filter(|(_, c)| decides_in_chat(c)).collect()
     }
 
     /// What the Inbox shows about `d`.
@@ -422,8 +437,24 @@ impl<S: crate::Scope> Engine<S> {
     // ---- the chat APIs --------------------------------------------------------------
 
     async fn chat_post(&self, url: String, bearer: Option<String>, body: Value, max_time: u64) -> std::result::Result<Value, String> {
-        let reply = self.inner.chat.http.post(ChatCall { url, bearer, body: body.to_string(), max_time }).await?;
-        api_ok(&reply).map_err(|(why, retry)| {
+        let reply = self.chat_call(url, bearer, body, max_time).await?;
+        self.chat_answer(&reply)
+    }
+
+    /// One call, answer not yet read.
+    async fn chat_call(
+        &self,
+        url: String,
+        bearer: Option<String>,
+        body: Value,
+        max_time: u64,
+    ) -> std::result::Result<crate::chat::ChatReply, String> {
+        self.inner.chat.http.post(ChatCall { url, bearer, body: body.to_string(), max_time }).await
+    }
+
+    /// The JSON of an answer that says `ok`, or why not (a "retry in N seconds" is remembered for the next wait).
+    fn chat_answer(&self, reply: &crate::chat::ChatReply) -> std::result::Result<Value, String> {
+        api_ok(reply).map_err(|(why, retry)| {
             // "Too many requests, retry in N seconds": the next wait is at least that (never more than an hour).
             if let (Some(secs), Ok(mut r)) = (retry, self.inner.chat_state.retry_after.lock()) {
                 *r = Some(Duration::from_secs(secs.min(3600)));
@@ -655,7 +686,7 @@ impl<S: crate::Scope> Engine<S> {
         origin: Offering<'_>,
         held: &mut Option<Held>,
     ) -> Result<Offered> {
-        let Some(ch) = self.alert_settings()?.channels.get(&channel).cloned().filter(|c| c.interactive.is_some()) else {
+        let Some(ch) = self.alert_settings()?.channels.get(&channel).cloned().filter(decides_in_chat) else {
             return Ok(Offered::Not);
         };
         // The alert, the delivery check and the release of a held row each offer a draft, whichever comes first, and
@@ -1113,12 +1144,12 @@ impl<S: crate::Scope> Engine<S> {
                     return Ok(Posted::Changed);
                 }
                 // Posted, and still the channel's own: the message is the notification.
-                if let Some((r, token)) = row {
-                    if !self.inner.store.offered(r, token, &reference).await.unwrap_or(false) {
-                        tracing::warn!(
-                            "an offer for row {r} in {channel} was posted but its claim was lost: the row was settled by another path"
-                        );
-                    }
+                if let Some((r, token)) = row
+                    && !self.inner.store.offered(r, token, &reference).await.unwrap_or(false)
+                {
+                    tracing::warn!(
+                        "an offer for row {r} in {channel} was posted but its claim was lost: the row was settled by another path"
+                    );
                 }
                 Ok(Posted::Sent)
             }
@@ -1211,7 +1242,7 @@ impl Engine {
         let Some(ch) = self.alert_settings().ok().and_then(|s| s.channels.get(&p.channel).cloned()) else {
             return self.refuse_press(&p, "off", "Deciding from here is turned off.").await;
         };
-        let Some(cfg) = ch.interactive.clone() else {
+        let Some(cfg) = ch.interactive.clone().filter(|i| !i.in_shared_channel()) else {
             return self.refuse_press(&p, "off", "Deciding from here is turned off.").await;
         };
         // Who: the owner's own account, before any token is looked at.
@@ -1459,10 +1490,11 @@ impl<S: crate::Scope> Engine<S> {
                 continue;
             }
             let posted = matches!(self.offer_remote(&o.draft_id, o.channel, now, Offering::Renewal).await, Ok(Offered::Handled));
-            if posted && self.inner.store.finish_offer(&o.id).await.unwrap_or(false) {
-                if let Some(ch) = self.alert_settings().ok().and_then(|s| s.channels.get(&o.channel).cloned()) {
-                    let _ = self.chat_edit(&ch, &o, "Hangar: these buttons are about to expire; a fresh message follows.").await;
-                }
+            if posted
+                && self.inner.store.finish_offer(&o.id).await.unwrap_or(false)
+                && let Some(ch) = self.alert_settings().ok().and_then(|s| s.channels.get(&o.channel).cloned())
+            {
+                let _ = self.chat_edit(&ch, &o, "Hangar: these buttons are about to expire; a fresh message follows.").await;
             }
         }
     }
@@ -1631,7 +1663,7 @@ impl<S: crate::Scope> Engine<S> {
             .channels
             .get(&channel)
             .cloned()
-            .filter(|c| c.interactive.is_some())
+            .filter(decides_in_chat)
             .ok_or_else(|| EngineError::NotFound(format!("approving from {channel} is not on")))?;
         let id = format!("test-{}", hangar_core::model::new_id());
         let m = remote::Message {
@@ -1651,9 +1683,10 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     pub(crate) fn interactive_view(&self, channel: ChannelKind, c: Option<&Channel>) -> Option<InteractiveView> {
-        let i = c?.interactive.as_ref()?;
+        // A setting that carries nothing (a shared Slack channel) shows as off, as it is.
+        let i = c.filter(|c| decides_in_chat(c))?.interactive.as_ref()?;
         let replies_setup = match i {
-            Interactive::Slack { channel, .. } => Some(hangar_core::reply::slack_setup(channel)),
+            Interactive::Slack { .. } => Some(hangar_core::reply::slack_setup()),
             Interactive::Telegram { .. } => None,
         };
         Some(InteractiveView { masked: i.masked(), status: self.chat_status(channel), replies_setup })
@@ -1882,6 +1915,23 @@ impl Engine {
         }
     }
 
+    /// Say what a Slack press came to, in the offer's thread. Only the owner's press in the offered chat is answered (a
+    /// stranger's is audited, never answered), and a message that cannot be said leaves the press as it was.
+    async fn answer_slack_press(&self, said: reply::Said, outcome: Outcome) {
+        if said.reply_to.is_empty() {
+            return;
+        }
+        let ch = self.alert_settings().ok().and_then(|s| s.channels.get(&said.channel).cloned());
+        let Some(ch) = ch.filter(|c| {
+            decides_in_chat(c) && c.interactive.as_ref().is_some_and(|i| i.owner() == said.from) && self.chat_target(c) == said.chat
+        }) else {
+            return;
+        };
+        if let Err(err) = self.say_in_reply(&ch, &said, &outcome.text).await {
+            tracing::warn!("could not answer a press in {}: {err}", said.channel);
+        }
+    }
+
     /// Handle a reply in a task of its own, in the same slots as presses. Only the owner's replies get here (strangers are
     /// refused by `route_reply`); when every slot is taken the owner is told Hangar is busy.
     fn spawn_reply(&self, said: Said, key: Option<String>) {
@@ -1922,15 +1972,32 @@ impl Engine {
         });
     }
 
-    /// Telegram: ask for button presses (long polling) until it fails.
+    /// Telegram: ask for button presses (long polling) until it fails. Updates are asked for in small pages, so one answer stays
+    /// far under what a call may read. An answer that was cut (it does not parse) is asked again for a single update, and one
+    /// that is too big to read alone is passed over, so what anyone else sends the bot can never hold up the owner's presses.
     async fn telegram_session(&self, token: &str, cancel: &CancellationToken, offset: &mut i64) -> std::result::Result<(), String> {
         let kit = &self.inner.chat;
+        let mut limit = POLL_PAGE;
         loop {
-            let body = json!({ "offset": *offset, "timeout": kit.poll_secs, "allowed_updates": ["callback_query", "message"] });
-            let v = tokio::select! {
+            let body =
+                json!({ "offset": *offset, "timeout": kit.poll_secs, "limit": limit, "allowed_updates": ["callback_query", "message"] });
+            let reply = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
-                v = self.chat_post(self.telegram_url(token, "getUpdates"), None, body, kit.poll_secs + 10) => v?,
+                r = self.chat_call(self.telegram_url(token, "getUpdates"), None, body, kit.poll_secs + 10) => r?,
             };
+            if reply.status == 200 && serde_json::from_str::<Value>(&reply.body).is_err() {
+                if limit > 1 {
+                    limit = 1;
+                    continue;
+                }
+                if let Some(n) = first_update_id(&reply.body) {
+                    *offset = (*offset).max(n + 1);
+                    limit = POLL_PAGE;
+                    continue;
+                }
+            }
+            limit = POLL_PAGE;
+            let v = self.chat_answer(&reply)?;
             self.set_status(ChannelKind::Telegram, "listening", None, None);
             for u in v["result"].as_array().into_iter().flatten() {
                 if let Some(n) = u["update_id"].as_i64() {
@@ -2015,7 +2082,16 @@ impl Engine {
                         chat: pl["channel"]["id"].as_str().unwrap_or_default().to_string(),
                         data: a["value"].as_str().unwrap_or_default().to_string(),
                     };
-                    self.spawn_press(press, |_, _| async {});
+                    // Whatever the press came to is said under the offer, as a Telegram press is answered.
+                    let said = reply::Said {
+                        channel: ChannelKind::Slack,
+                        from: press.from.clone(),
+                        chat: press.chat.clone(),
+                        reply_to: pl["message"]["ts"].as_str().or(pl["container"]["message_ts"].as_str()).unwrap_or_default().to_string(),
+                        id: String::new(),
+                        text: String::new(),
+                    };
+                    self.spawn_press(press, move |e, outcome| async move { e.answer_slack_press(said, outcome).await });
                 }
             }
             // A message in the chat (#80): heard, and read only when it is a reply in an offer's thread.
@@ -2126,6 +2202,15 @@ pub(crate) fn decided_sentence(verb: Verb, via: Via, d: &Draft, now: chrono::Dat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_answer_still_says_which_update_it_began_with() {
+        assert_eq!(first_update_id(r#"{"ok":true,"result":[{"update_id":4711,"message":{"text":"aaa"#), Some(4711));
+        assert_eq!(first_update_id(r#"{"ok":true,"result":[{"upda"#), None);
+        assert_eq!(first_update_id(r#"{"ok":true,"result":[{"update_id":"#), None);
+        // Text the sender wrote is escaped, so it cannot pass for the field.
+        assert_eq!(first_update_id(r#"{"text":"\"update_id\":9"#), None);
+    }
 
     #[test]
     fn how_far_off_a_resume_is_reads_in_minutes_hours_or_days() {

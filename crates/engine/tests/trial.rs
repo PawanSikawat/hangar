@@ -398,3 +398,21 @@ async fn a_trial_that_can_say_nothing_more_ends_when_the_card_reads_it() {
     assert_eq!(t.trial.status, TrialStatus::Stopped, "no real run needed");
     assert!(t.trial.reason.is_some_and(|r| r.contains("changed")));
 }
+
+/// #88 R11-F001: a twin is held to the cap the offer shows, also when the automation names none.
+#[tokio::test]
+async fn a_twin_carries_the_per_run_cap_the_offer_shows() {
+    let h = harness(
+        "name: Note\nexecutor: { type: claude, model: opus, effort: low }\npermissions: { default: approve }\nlifecycle: single\n",
+        "",
+    );
+    let offer = h.e.model_view("note").await.expect("view").trial_offer.expect("offered");
+    assert_eq!((offer.cap_usd, offer.bound_usd), (1.0, 6.0));
+    h.e.start_trial("note", "me").await.expect("starts");
+    h.run().await;
+    let asked = h.x.asked.lock().expect("asked").clone();
+    let cap_of = |model: &str| {
+        asked.iter().find(|r| matches!(&r.spec, ExecutorSpec::Claude { model: Some(m), .. } if m == model)).map(|r| r.spec.max_budget_usd())
+    };
+    assert_eq!(cap_of("sonnet"), Some(Some(1.0)), "the twin's own cap is the offer's");
+}

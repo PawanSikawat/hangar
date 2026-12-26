@@ -13,6 +13,16 @@ use anyhow::Result;
 use hangar_engine::Engine;
 use hangar_engine::setup::Detection;
 
+/// Text from a tool or a run, made safe for one terminal line: hidden and bidirectional characters
+/// go (`strip_hidden`), then every control character (escape sequences) goes and line breaks become spaces.
+fn safe(text: &str) -> String {
+    hangar_core::kindex::strip_hidden(text)
+        .chars()
+        .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
 /// Ask `question`; an empty answer or the end of input is `default`.
 fn ask(input: &mut dyn BufRead, out: &mut dyn Write, question: &str, default: bool) -> Result<bool> {
     write!(out, "{question} [{}] ", if default { "Y/n" } else { "y/N" })?;
@@ -29,7 +39,7 @@ fn ask(input: &mut dyn BufRead, out: &mut dyn Write, question: &str, default: bo
 fn show_found(out: &mut dyn Write, d: &Detection) -> Result<()> {
     writeln!(out, "\nFound on this machine (nothing has been changed):")?;
     for t in &d.tools {
-        let why = t.reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default();
+        let why = t.reason.as_deref().map(|r| format!(": {}", safe(r))).unwrap_or_default();
         writeln!(out, "  {:<12} {}{why}", t.name, t.state.replace('_', " "))?;
     }
     writeln!(out, "  {:<12} {}", "GitHub CLI", d.gh.replace('_', " "))?;
@@ -57,7 +67,10 @@ pub async fn run(engine: &Engine, input: &mut dyn BufRead, out: &mut dyn Write, 
         if d.starters.is_empty() {
             writeln!(out, "\nNo starter fits yet: starters read GitHub (`gh auth login`) or a connector of your Claude account.")?;
         } else {
-            writeln!(out, "\nStarters (read only, paused, capped; each is tried on your real data in shadow first, nothing is sent):")?;
+            writeln!(
+                out,
+                "\nStarters (read only, paused, capped at $5 a month on Claude Code, by timeout on Codex and Antigravity; each is tried on your real data in shadow first, nothing is sent):"
+            )?;
             for s in &d.starters {
                 writeln!(out, "  {}: {}", s.name, s.summary)?;
             }
@@ -94,7 +107,7 @@ pub async fn run(engine: &Engine, input: &mut dyn BufRead, out: &mut dyn Write, 
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
         if let Some(k) = view.skipped.iter().find(|k| k.tool == tool) {
-            writeln!(out, "\n{name} was passed over: {}. Nothing was written. Offering the next tool.", k.reason)?;
+            writeln!(out, "\n{name} was passed over: {}. Nothing was written. Offering the next tool.", safe(&k.reason))?;
             continue;
         }
         let mut good = Vec::new();
@@ -103,7 +116,7 @@ pub async fn run(engine: &Engine, input: &mut dyn BufRead, out: &mut dyn Write, 
             match &s.trial {
                 Some(t) if s.tried.as_ref().is_some_and(|x| x.good) => {
                     for d in &t.drafts {
-                        writeln!(out, "  shadow draft (not saved, never sent): {}", d.body.replace('\n', " "))?;
+                        writeln!(out, "  shadow draft (not saved, never sent): {}", safe(&d.body))?;
                     }
                     if t.drafts.is_empty() {
                         writeln!(out, "  it finished and proposed no draft")?;
@@ -113,7 +126,7 @@ pub async fn run(engine: &Engine, input: &mut dyn BufRead, out: &mut dyn Write, 
                 _ => writeln!(
                     out,
                     "  could not be tried: {}",
-                    s.trial.as_ref().and_then(|t| t.why.clone()).or_else(|| s.note.clone()).unwrap_or_default()
+                    safe(&s.trial.as_ref().and_then(|t| t.why.clone()).or_else(|| s.note.clone()).unwrap_or_default())
                 )?,
             }
         }
@@ -177,6 +190,7 @@ mod tests {
                 agent,
                 version: version(&self.1.join("bin").join(agent.as_str())).await.expect("version"),
                 probe: PROBE,
+                env: String::new(),
                 at: Utc::now(),
                 passed: passes,
                 checks: vec![
@@ -297,6 +311,22 @@ mod tests {
         for id in ["first-pr-digest", "first-review-queue"] {
             assert!(e.store().trigger_state(id).await.expect("state").paused, "{id}");
         }
+    }
+
+    #[tokio::test]
+    async fn t10_f007_escape_sequences_in_a_shadow_draft_never_reach_the_terminal() {
+        let (_home, e, exec) = engine(true, false, true);
+        let evil = serde_json::json!({ "summary": "Looked.", "drafts": [{ "action": "note-to-self", "body": "ok \u{1b}[2J\u{1b}]0;pwned\u{7} a\u{202e}b\nc" }] });
+        exec.push_json(evil.clone());
+        exec.push_json(evil);
+        let out = go(&e, "", true).await;
+        assert!(!out.contains('\u{1b}') && !out.contains('\u{7}') && !out.contains('\u{202e}'), "{out:?}");
+        assert!(out.contains("shadow draft (not saved, never sent): ok [2J]0;pwned ab c"), "{out:?}");
+    }
+
+    #[test]
+    fn t10_f007_safe_drops_controls_and_keeps_words() {
+        assert_eq!(safe("a\u{1b}[2Jb\nc\td\u{85}e"), "a[2Jb c de");
     }
 
     #[tokio::test]

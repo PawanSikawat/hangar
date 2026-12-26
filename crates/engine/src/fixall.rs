@@ -1131,10 +1131,10 @@ impl Engine {
         if rows.is_empty() {
             return Err(EngineError::NotFound(format!("batch {batch}")));
         }
-        if let Some(id) = only {
-            if !rows.iter().any(|r| r.id == id) {
-                return Err(EngineError::NotFound(format!("fix {id}")));
-            }
+        if let Some(id) = only
+            && !rows.iter().any(|r| r.id == id)
+        {
+            return Err(EngineError::NotFound(format!("fix {id}")));
         }
         let mut results = Vec::new();
         // Undo all leaves alone what is already undone or was refused; one fix named on its own is answered, whatever its state.

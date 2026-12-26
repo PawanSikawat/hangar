@@ -161,10 +161,10 @@ impl ReadPlan {
         let granted = self.granted(workdir, dirs);
         // Claude Code's `Read` rules match without regard to letter case on macOS, so granting `Proj` would also let the
         // file tool read a sibling `proj` (F-B).
-        if cfg!(target_os = "macos") {
-            if let Some(clash) = granted.iter().find_map(|p| case_clash(p, &|d| list_names(d))) {
-                return Err(clash);
-            }
+        if cfg!(target_os = "macos")
+            && let Some(clash) = granted.iter().find_map(|p| case_clash(p, &|d| list_names(d)))
+        {
+            return Err(clash);
         }
         match granted.iter().find_map(|p| unmatchable(p).map(|why| (p, why))) {
             Some((p, why)) => Err(format!(

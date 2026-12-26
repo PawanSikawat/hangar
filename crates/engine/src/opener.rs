@@ -110,10 +110,10 @@ pub async fn open_on_wsl(page: &Path, path_var: &OsStr, remove_after: Option<u64
         let _ = command(&cleanup_launch(page, secs, own_path), None).spawn();
     }
     let has = |name: &str| which::which_in(name, Some(path_var), "/").is_ok();
-    if let Some(view) = wslview_launch(page, has) {
-        if started(&view, path_var).await {
-            return Opened::Wslview;
-        }
+    if let Some(view) = wslview_launch(page, has)
+        && started(&view, path_var).await
+    {
+        return Opened::Wslview;
     }
     let windows = if has("explorer.exe") { windows_path_of(page, path_var).await } else { None };
     match explorer_launch(windows.as_deref(), has) {

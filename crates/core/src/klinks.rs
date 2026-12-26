@@ -59,11 +59,11 @@ pub fn targets(text: &str) -> Vec<String> {
             in_list = list_item(t);
         }
         blank = false;
-        if indent < 4 {
-            if let Some(dest) = definition(t) {
-                out.push(dest.to_string());
-                continue;
-            }
+        if indent < 4
+            && let Some(dest) = definition(t)
+        {
+            out.push(dest.to_string());
+            continue;
         }
         inline(line, &mut out);
     }
@@ -179,10 +179,10 @@ pub fn resolve(from: &str, raw: &str) -> Option<Link> {
         return None;
     }
     // A scheme (`http:`, `mailto:`, `file:` …) is never a link inside a pack.
-    if let Some(colon) = raw.find(':') {
-        if raw[..colon].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
-            return None;
-        }
+    if let Some(colon) = raw.find(':')
+        && raw[..colon].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
     }
     // Split at the first raw `#`, before decoding: `%23` is part of a name.
     let (path, anchor) = match raw.split_once('#') {
@@ -233,10 +233,10 @@ pub fn links<'a>(doc: &str, texts: impl IntoIterator<Item = &'a str>) -> Vec<Lin
             if read > MAX_PER_DOC {
                 return out;
             }
-            if let Some(l) = resolve(doc, &raw) {
-                if !out.contains(&l) {
-                    out.push(l);
-                }
+            if let Some(l) = resolve(doc, &raw)
+                && !out.contains(&l)
+            {
+                out.push(l);
             }
         }
     }

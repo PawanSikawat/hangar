@@ -458,10 +458,10 @@ impl<S: crate::Scope> Engine<S> {
             if let Err(e) = self.keep_end(&mut c, answer) {
                 c.problem = Some(e.to_string());
             }
-        } else if c.last.settled() || ended {
-            if let Err(e) = self.finish_talk(&mut c).await {
-                c.problem = Some(e.to_string());
-            }
+        } else if (c.last.settled() || ended)
+            && let Err(e) = self.finish_talk(&mut c).await
+        {
+            c.problem = Some(e.to_string());
         }
         (c, None)
     }

@@ -120,10 +120,11 @@ impl<S: crate::Scope> Engine<S> {
     async fn resolve_stale_items(&self, case_id: &str) {
         let f = ItemFilter { case_id: Some(case_id.to_string()), ..ItemFilter::unresolved() };
         for item in self.inner.store.list_items(f).await.unwrap_or_default() {
-            if item.tags.iter().any(|t| t == ENGINE_TAG) && item.title.starts_with(STALE_PREFIX) {
-                if let Some(done) = self.close_item_if_open(&item.id, ItemStatus::Done, None).await {
-                    self.inner.bus.publish("item", Some(&done.id));
-                }
+            if item.tags.iter().any(|t| t == ENGINE_TAG)
+                && item.title.starts_with(STALE_PREFIX)
+                && let Some(done) = self.close_item_if_open(&item.id, ItemStatus::Done, None).await
+            {
+                self.inner.bus.publish("item", Some(&done.id));
             }
         }
     }

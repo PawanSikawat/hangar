@@ -262,10 +262,10 @@ impl<S: crate::Scope> Engine<S> {
             let paused_all = store.paused_all().await.map_err(|e| e.to_string())?;
             let mut out = Vec::new();
             for a in reg.automations.values().filter(|a| a.spec.enabled && !paused_all) {
-                if let TriggerSpec::Schedule { cron, .. } = &a.spec.trigger {
-                    if !store.trigger_state(&a.id).await.map_err(|e| e.to_string())?.paused {
-                        out.push((a.id.clone(), cron.clone()));
-                    }
+                if let TriggerSpec::Schedule { cron, .. } = &a.spec.trigger
+                    && !store.trigger_state(&a.id).await.map_err(|e| e.to_string())?.paused
+                {
+                    out.push((a.id.clone(), cron.clone()));
                 }
             }
             Ok(out)
@@ -274,11 +274,12 @@ impl<S: crate::Scope> Engine<S> {
         let mut countdown_sent = std::collections::HashSet::new();
         let mut done_extra = Vec::new();
         for id in store.countdown_sent_since(since).await.unwrap_or_default() {
-            if let Ok(d) = store.get_draft(&id).await {
-                if matches!(d.status, DraftStatus::Sent | DraftStatus::Drafted) && d.decided_at.is_some_and(|t| t > since) {
-                    countdown_sent.insert(id);
-                    done_extra.push(d);
-                }
+            if let Ok(d) = store.get_draft(&id).await
+                && matches!(d.status, DraftStatus::Sent | DraftStatus::Drafted)
+                && d.decided_at.is_some_and(|t| t > since)
+            {
+                countdown_sent.insert(id);
+                done_extra.push(d);
             }
         }
         let mut countdowns = std::collections::HashMap::new();

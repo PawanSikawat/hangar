@@ -103,6 +103,10 @@ impl DerivedStore {
         // A deleted row's bytes are overwritten, not left in the free page (#40 Z4-F04).
         conn.pragma_update(None, "secure_delete", true)?;
         let _: std::result::Result<String, _> = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0));
+        let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if found > VERSION {
+            return Err(StoreError::Newer { what: "the derived-values store", found, known: VERSION });
+        }
         conn.execute_batch(SCHEMA)?;
         conn.pragma_update(None, "user_version", VERSION)?;
         Ok(DerivedStore { conn: Arc::new(Mutex::new(conn)) })
@@ -370,5 +374,17 @@ mod tests {
         s.drop("p", None).expect("drop");
         assert!(s.values("p", "summary").expect("values").is_empty() && s.approved("p", "summary").expect("a").is_none());
         assert!(DerivedStore::in_memory().is_ok());
+    }
+
+    #[test]
+    fn a_store_from_a_newer_hangar_is_refused_and_its_version_kept() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let path = t.path().join("derived.db");
+        drop(DerivedStore::open(&path).expect("store"));
+        Connection::open(&path).expect("open").pragma_update(None, "user_version", VERSION + 1).expect("version");
+        let err = DerivedStore::open(&path).expect_err("refused").to_string();
+        assert!(err.contains("newer Hangar"), "{err}");
+        let v: i64 = Connection::open(&path).expect("open").query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
+        assert_eq!(v, VERSION + 1);
     }
 }

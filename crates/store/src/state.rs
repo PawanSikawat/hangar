@@ -237,6 +237,73 @@ impl Store {
         .await
     }
 
+    /// The signs of a run that tripped, written together so no reader sees one without the other (#88 T07-F004): the hold
+    /// (an automation already held stays held for its first run), the flag on the run's case, and the run's items. Any part
+    /// may be absent. Returns the run the automation is held for, when it was held here.
+    pub async fn record_signs(
+        &self,
+        hold: Option<(&str, &str)>,
+        flag: Option<(&str, &str)>,
+        items: Vec<hangar_core::model::ActionItem>,
+    ) -> Result<Option<String>> {
+        let hold = hold.map(|(a, r)| (a.to_string(), r.to_string()));
+        let flag = flag.map(|(case, text)| (case.to_string(), text.to_string()));
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let held = match hold {
+                Some((a, r)) => {
+                    tx.execute(
+                        "INSERT INTO trigger_state (automation_id, paused, tripped_by) VALUES (?1, 0, ?2)
+                         ON CONFLICT(automation_id) DO UPDATE SET tripped_by = coalesce(trigger_state.tripped_by, excluded.tripped_by)",
+                        params![a, r],
+                    )?;
+                    tx.query_row("SELECT tripped_by FROM trigger_state WHERE automation_id = ?", [&a], |row| {
+                        row.get::<_, Option<String>>(0)
+                    })?
+                }
+                None => None,
+            };
+            if let Some((case, text)) = flag {
+                tx.execute("UPDATE cases SET flag = ?2 WHERE id = ?1", params![case, text])?;
+            }
+            for i in &items {
+                crate::items::write_item(&tx, i)?;
+            }
+            tx.commit()?;
+            Ok(held)
+        })
+        .await
+    }
+
+    /// Lift an automation's hold, deciding from what is stored at this moment (#88 T07-F004): if another run of it still has
+    /// an open required item tagged `tag`, the hold passes to that run; otherwise it is cleared. `None` when it was not
+    /// held; `Some(next)` otherwise, with the run it now waits for. One transaction: an item saved meanwhile is seen.
+    pub async fn lift_hold(&self, automation_id: &str, run_id: &str, tag: &str) -> Result<Option<Option<String>>> {
+        let (a, run, tag) = (automation_id.to_string(), run_id.to_string(), tag.to_lowercase());
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let held: Option<String> =
+                tx.query_row("SELECT tripped_by FROM trigger_state WHERE automation_id = ?1", [&a], |r| r.get(0)).optional()?.flatten();
+            if held.is_none() {
+                return Ok(None);
+            }
+            let next: Option<String> = tx
+                .query_row(
+                    "SELECT run_id FROM action_items
+                      WHERE automation_id = ?1 AND run_id IS NOT NULL AND run_id <> ?2 AND priority = 'required'
+                        AND status NOT IN ('done', 'dropped') AND EXISTS (SELECT 1 FROM json_each(action_items.tags) WHERE value = ?3)
+                      ORDER BY created_at DESC LIMIT 1",
+                    params![a, run, tag],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            tx.execute("UPDATE trigger_state SET tripped_by = ?2 WHERE automation_id = ?1", params![a, next])?;
+            tx.commit()?;
+            Ok(Some(next))
+        })
+        .await
+    }
+
     /// Record an event as seen. Returns true the first time only.
     pub async fn mark_event_seen(&self, automation_id: &str, event_id: &str) -> Result<bool> {
         let now = self.now();

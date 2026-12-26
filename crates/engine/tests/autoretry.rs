@@ -413,6 +413,21 @@ async fn the_next_run_of_the_automation_makes_a_pending_retry_give_way_and_stops
     assert_eq!((h.alerts().len(), h.failure_items().await), (1, 1), "announced once, by the one that stopped it");
 }
 
+/// T09-F002: the automatic retry runs on the model of the run it follows.
+#[tokio::test]
+async fn an_automatic_retry_keeps_the_model_of_the_run_it_follows() {
+    let h = harness(JOB, "");
+    h.exec.push(rate_limited());
+    let first = h.e.start_run("job", StartRun { model: Some("opus".into()), ..StartRun::manual(Map::new()) }).await.expect("starts");
+    let first = h.settle(&first.id).await;
+    assert_eq!(first.model.as_deref(), Some("opus"));
+    h.after(3600).await;
+    let runs = h.runs().await;
+    assert_eq!(runs.len(), 2, "the retry ran");
+    let retry = h.settle(&runs[1].id).await;
+    assert_eq!((retry.trigger, retry.agent, retry.model.as_deref()), (TriggerKind::Retry, first.agent, Some("opus")));
+}
+
 #[tokio::test]
 async fn the_owners_own_retry_takes_over_a_pending_one_without_a_word() {
     let h = harness(JOB, "");
@@ -528,6 +543,30 @@ async fn only_an_ai_tools_run_is_retried_on_a_timeout() {
     assert!(run.agent.is_none() && run.status == RunStatus::Failed, "{run:?}");
     assert!(h.e.store().auto_retry_after(&run.id).await.expect("row").is_none());
     assert_eq!(h.alerts().len(), 1);
+}
+
+/// T11-F003: a command executor gets the run's inputs and event as files, never in its environment, where another
+/// process of the owner can read them while it runs.
+#[tokio::test]
+async fn a_command_executor_gets_inputs_and_event_as_files_not_in_its_environment() {
+    let h = harness("name: Job\ninputs: [{ name: topic }]\nexecutor: { type: command, command: [sh, ./run.sh] }\n", "");
+    h.exec.push_json(json!({ "summary": "ok" }));
+    let inputs = json!({ "topic": "private topic" }).as_object().cloned().unwrap_or_default();
+    let event = json!({ "title": "private mail text", "body": "x".repeat(100) });
+    let run =
+        h.e.start_run("job", StartRun { trigger: TriggerKind::Event, event: Some(event.clone()), ..StartRun::manual(inputs) })
+            .await
+            .expect("starts");
+    h.settle(&run.id).await;
+    let req = h.exec.requests().pop().expect("ran");
+    for (k, v) in &req.env {
+        assert!(!v.contains("private"), "{k} carries run text");
+        assert!(!matches!(k.as_str(), "HANGAR_INPUTS" | "HANGAR_EVENT"), "{k} is not given inline");
+    }
+    let inputs_file = std::fs::read_to_string(&req.env["HANGAR_INPUTS_FILE"]).expect("inputs file");
+    assert!(inputs_file.contains("private topic"), "{inputs_file}");
+    let event_file = std::fs::read_to_string(&req.env["HANGAR_EVENT_FILE"]).expect("event file");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&event_file).expect("json"), event);
 }
 
 #[tokio::test]

@@ -127,6 +127,21 @@ async fn a_failed_run_reaches_slack_in_hangars_own_words_and_the_mac_with_its_de
     assert!(!serde_json::to_string(&v).expect("json").contains("secretpart"), "the secret is never shown");
 }
 
+/// T06-F005: a foreground command waits for the alerts its run raised: once it has drained, the channel got the post
+/// and the row is settled, not left claimed for a lease to lapse.
+#[tokio::test]
+async fn draining_the_background_leaves_the_failed_runs_alert_delivered() {
+    let h = harness();
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::RunFailed]).await.expect("set up");
+    fail(&h, "boom").await;
+    assert!(h.e.drain_background(Duration::from_secs(30)).await, "everything finished");
+    assert_eq!(h.sender.requests().len(), 1, "posted before the command exits");
+    let rows = h.e.store().list_alerts(Some(Kind::RunFailed), None, 10).await.expect("alerts");
+    assert_eq!(rows[0].sent_to, ["slack"]);
+    // Nothing is left going: a second drain returns at once.
+    assert!(h.e.drain_background(Duration::from_millis(1)).await);
+}
+
 #[tokio::test]
 async fn muted_kinds_skip_the_mac_and_unrouted_kinds_skip_the_channel() {
     let h = harness();

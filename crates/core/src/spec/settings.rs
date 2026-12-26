@@ -182,10 +182,10 @@ impl Settings {
             if let Some(why) = a.model.as_deref().and_then(crate::outside::model_problem) {
                 p.push(format!("`agents.{agent}.model`: {why}"));
             }
-            if let Some(e) = &a.effort {
-                if !agent.efforts().contains(&e.as_str()) {
-                    p.push(format!("`agents.{agent}.effort`: unknown effort `{e}` ({})", agent.efforts().join(", ")));
-                }
+            if let Some(e) = &a.effort
+                && !agent.efforts().contains(&e.as_str())
+            {
+                p.push(format!("`agents.{agent}.effort`: unknown effort `{e}` ({})", agent.efforts().join(", ")));
             }
         }
         p

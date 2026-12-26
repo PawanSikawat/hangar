@@ -152,10 +152,10 @@ impl AutomationSpec {
             p.push("`name` is empty".into());
         }
         p.extend(crate::spec::settings::check_usd("budget.monthly_usd", self.budget.as_ref().map(|b| b.monthly_usd)));
-        if let Some(n) = self.shadow {
-            if n == 0 || n > 100 {
-                p.push(format!("shadow: {n} must be between 1 and 100 runs"));
-            }
+        if let Some(n) = self.shadow
+            && (n == 0 || n > 100)
+        {
+            p.push(format!("shadow: {n} must be between 1 and 100 runs"));
         }
         if self.timeout_secs == Some(0) {
             p.push("`timeout_secs` must be above 0".into());
@@ -192,6 +192,13 @@ impl AutomationSpec {
             }
             if let Err(e) = slug::validate(&input.name) {
                 p.push(format!("inputs: {e}"));
+            }
+            // A schedule or an event starts the run with no inputs (#88 R01-F004): one that must be given has nothing to give it.
+            if input.required && input.default.is_none() && !matches!(self.trigger, TriggerSpec::Manual) {
+                p.push(format!(
+                    "inputs: `{}` is required but has no `default`, and a schedule or an event starts the run with no inputs",
+                    input.name
+                ));
             }
         }
         for (i, step) in self.steps.iter().enumerate() {
@@ -573,25 +580,25 @@ impl ExecutorSpec {
     }
 
     fn validate(&self, p: &mut Vec<String>) {
-        if let ExecutorSpec::Claude { max_budget_usd: Some(b), .. } = self {
-            if *b <= 0.0 || !b.is_finite() {
-                p.push("executor: `max_budget_usd` must be a positive number".into());
-            }
+        if let ExecutorSpec::Claude { max_budget_usd: Some(b), .. } = self
+            && (*b <= 0.0 || !b.is_finite())
+        {
+            p.push("executor: `max_budget_usd` must be a positive number".into());
         }
-        if let (Some(agent), Some(e)) = (self.agent(), self.effort()) {
-            if !agent.efforts().contains(&e) {
-                p.push(format!("executor: {} has no effort `{e}` ({})", agent.name(), agent.efforts().join(", ")));
-            }
+        if let (Some(agent), Some(e)) = (self.agent(), self.effort())
+            && !agent.efforts().contains(&e)
+        {
+            p.push(format!("executor: {} has no effort `{e}` ({})", agent.name(), agent.efforts().join(", ")));
         }
-        if let Some(m) = self.model() {
-            if let Some(why) = crate::outside::model_problem(m) {
-                p.push(format!("executor: {why}"));
-            }
+        if let Some(m) = self.model()
+            && let Some(why) = crate::outside::model_problem(m)
+        {
+            p.push(format!("executor: {why}"));
         }
-        if let ExecutorSpec::Command { command } = self {
-            if command.first().is_none_or(|c| c.trim().is_empty()) {
-                p.push("executor: `command` needs a program".into());
-            }
+        if let ExecutorSpec::Command { command } = self
+            && command.first().is_none_or(|c| c.trim().is_empty())
+        {
+            p.push("executor: `command` needs a program".into());
         }
     }
 }
@@ -897,7 +904,7 @@ trigger:
   closes_case: { title: '^\[RESULT\]' }
 executor: { type: claude, effort: high, max_budget_usd: 5 }
 inputs:
-  - { name: rc, required: true, description: RC version }
+  - { name: rc, required: true, default: rc1, description: RC version }
 steps:
   - title: Verify signatures
     instructions: Check every .asc file.
@@ -1111,5 +1118,23 @@ inputs: [{ name: a }, { name: a }]
         let bad: AutomationSpec = crate::yaml::from_str("name: A\nautopilot: { 'No Good': { undo_secs: 0 } }\n").expect("spec");
         let p = bad.validate();
         assert!(p.iter().any(|m| m.starts_with("autopilot:")) && p.iter().any(|m| m.contains("undo window")), "{p:?}");
+    }
+
+    /// #88 R01-F004: a schedule or an event starts a run with no inputs, so an input it must be given and that has no default
+    /// is a definition problem, while a manual automation (the owner types it) is fine.
+    #[test]
+    fn a_required_input_without_a_default_needs_a_manual_trigger() {
+        let inputs = "inputs: [{ name: rc, required: true }]";
+        let manual: AutomationSpec = yaml::from_str(&format!("name: x\n{inputs}")).expect("parses");
+        assert!(manual.validate().is_empty());
+        for trigger in
+            ["trigger: { type: schedule, cron: '0 * * * *' }", "trigger: { type: event, source: { type: command, command: [a] } }"]
+        {
+            let spec: AutomationSpec = yaml::from_str(&format!("name: x\n{inputs}\n{trigger}")).expect("parses");
+            assert!(spec.validate().iter().any(|p| p.contains("`rc` is required but has no `default`")), "{trigger}");
+            let with_default: AutomationSpec =
+                yaml::from_str(&format!("name: x\ninputs: [{{ name: rc, required: true, default: main }}]\n{trigger}")).expect("parses");
+            assert!(with_default.validate().is_empty(), "{trigger}");
+        }
     }
 }

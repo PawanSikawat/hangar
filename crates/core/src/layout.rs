@@ -15,10 +15,13 @@
 //!   knowledge/<id>/knowledge.yaml
 //!   state/hangar.db             runtime records (never hand-edited)
 //!   runs/<run-id>/              each run's workspace, prompt and transcript
+//!   live/                       in-flight run working folders
+//!   exports/                    friction exports
+//!   .gitignore                  keeps the four runtime folders out of git
 //! ```
 //!
-//! Everything except `state/` and `runs/` is definitions: user-written, safe to
-//! version in a local git repository.
+//! Everything except `state/`, `runs/`, `live/` and `exports/` is definitions: user-written, safe to
+//! version in a local git repository (the home's `.gitignore` leaves the runtime folders out).
 
 use std::path::{Path, PathBuf};
 
@@ -43,7 +46,23 @@ pub const RUNS_DIR: &str = "runs";
 pub const LIVE_SLOT_PREFIX: &str = "slot-";
 
 /// Directories holding runtime data rather than definitions.
-pub const RUNTIME_DIRS: &[&str] = &[STATE_DIR, RUNS_DIR];
+pub const RUNTIME_DIRS: &[&str] = &[STATE_DIR, RUNS_DIR, "live", "exports"];
+
+/// The home's `.gitignore`: the runtime folders hold the database, alert tokens, session hashes,
+/// transcripts and fetched text, which must never reach a repository.
+pub const GITIGNORE_TEXT: &str =
+    "# Written by Hangar: runtime data (database, alert tokens, run records). Never commit these.\nstate/\nruns/\nlive/\nexports/\n";
+
+/// Write the home's `.gitignore` if there is none (an owner's own is never touched). Returns
+/// whether it wrote one.
+pub fn write_gitignore(root: &Path) -> std::io::Result<bool> {
+    use std::io::Write as _;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(root.join(".gitignore")) {
+        Ok(mut f) => f.write_all(GITIGNORE_TEXT.as_bytes()).map(|()| true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 
 /// The default home: `$HANGAR_HOME`, else `~/Hangar`.
 pub fn default_home() -> PathBuf {

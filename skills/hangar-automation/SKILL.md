@@ -53,8 +53,9 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
   `auto`, `approve` or `never`. Give an action a `contract:` (recipients,
   targets, link hosts, length, phrases, `only_for`) for what must hold on every
   draft, whoever approves it; `auto` is only reasonable behind one. A new
-  automation with any `auto` action gets `shadow: 5`: its auto drafts wait
-  for the owner until five runs' drafts were approved as written.
+  automation with any `auto` action needs `shadow: 5` written into it (nothing
+  adds it for you): its auto drafts then wait for the owner until five runs'
+  drafts were approved as written.
 - **AI tool and budget**: leave `executor` out for the home's default tool, or
   `claude` / `codex` / `antigravity` with model and effort (`max_budget_usd`
   is Claude only), and a `timeout_secs`; or `command` for a script that writes
@@ -114,8 +115,14 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
 
 1. `hangar check`: no problem may mention the new file, and its health must
    not fail. Fix and re-run until clean.
-2. Try one run with a small budget (lower `max_budget_usd`, a cheaper
-   `model`) via `hangar run <id> -i name=value`, or the Run button in the app.
+2. Try it with `hangar eval <id>` (its drafts are never acted on). A real run
+   (`hangar run <id> -i name=value`, or the Run button) can send for real: it
+   carries out `auto` drafts and lets a connector above `read` act. Never do
+   a real run of an automation that has an `auto` policy, a connector above
+   `read` or a command executor unless the owner has said to; offer it, say
+   what it can send, and otherwise try a `read`-only or `approve` copy. When a
+   real run is agreed, use a small budget (lower `max_budget_usd`, a cheaper
+   `model`) and an input that names nothing real you could not afford to touch.
 3. Read the run page: the transcript (did it use the skill? any permission
    denials?), findings, items and drafts. Tighten the steps, guidelines or
    grants, then raise the budget back.
@@ -129,7 +136,8 @@ never from memory: run `hangar docs automation` (and `hangar docs home`,
 ## Done means
 
 - `hangar check` is clean for the automation.
-- One run produced the expected kind of result, and every denial in it is
+- One trial (an eval, or a real run the owner agreed to) produced the expected
+  kind of result, and every denial in it is
   understood (either the grant was missing on purpose, or it was added).
 - The report to the user names the file, the trigger, what it may do outward
-  and with which policy, and what the test run cost.
+  and with which policy, and what the trial cost.

@@ -581,6 +581,75 @@ async fn an_autopilot_draft_inside_its_contract_waits_out_the_undo_window_then_g
     assert_eq!(h.e.registry().automations["digest"].spec.permissions.policy_for("note"), Policy::Auto);
 }
 
+/// An autopilot draft in its undo window whose timer is gone (the process that started the window was a foreground
+/// `hangar run`, which exited): the window ended `ago` seconds back.
+async fn window_without_timer(h: &H, ago: i64) -> Draft {
+    let d = decide(h, 0, Opt { auto: true, status: Some(DraftStatus::Sending), ..Default::default() }).await;
+    let mut lapsed = d.clone();
+    lapsed.send_at = Some(h.clock.now() - chrono::Duration::seconds(ago));
+    lapsed.outcome = Some(hangar_engine::autopilot::AUTO_NOTE.into());
+    assert!(h.e.store().update_draft(lapsed, DraftStatus::Sending).await.expect("saved"));
+    d
+}
+
+#[tokio::test]
+async fn an_autopilot_window_nobody_is_timing_ends_at_the_next_tick_with_the_automations_own_send() {
+    let h = harness();
+    on(&h).await;
+    let d = window_without_timer(&h, 5).await;
+    h.e.tick().await;
+    wait_for("the send", || async { h.e.store().get_draft(&d.id).await.expect("draft").status == DraftStatus::Sent }).await;
+    let audit = h.e.store().list_audit(Default::default()).await.expect("audit");
+    assert!(audit.iter().any(|a| a.action == "draft.sent" && a.actor == "digest"), "as the automation, not the owner");
+    assert!(audit.iter().any(|a| a.action == "draft.approved" && a.actor == "digest"), "with its row first");
+}
+
+#[tokio::test]
+async fn a_window_nobody_is_timing_is_still_held_back_when_the_automation_was_held_meanwhile() {
+    let h = harness();
+    on(&h).await;
+    let d = window_without_timer(&h, 5).await;
+    write(h.home.path(), "automations/digest/automation.yaml", &file(&h).replace("note: auto", "note: approve"));
+    h.e.reload();
+    h.e.tick().await;
+    wait_for("the draft back with the owner", || async {
+        h.e.store().get_draft(&d.id).await.expect("draft").status == DraftStatus::Pending
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_owners_approved_window_that_ended_long_ago_with_no_timer_goes_back_to_the_inbox_unsent() {
+    let h = harness();
+    let d = decide(&h, 0, Opt { status: Some(DraftStatus::Sending), ..Default::default() }).await;
+    let mut lapsed = d.clone();
+    lapsed.send_at = Some(h.clock.now() - chrono::Duration::seconds(600));
+    h.e.store().update_draft(lapsed, DraftStatus::Sending).await.expect("saved");
+    h.e.tick().await;
+    let back = h.e.store().get_draft(&d.id).await.expect("draft");
+    assert_eq!((back.status, back.send_at), (DraftStatus::Pending, None));
+    assert!(back.outcome.as_deref().is_some_and(|o| o.contains("nothing was sent")), "{:?}", back.outcome);
+    // Just late (a timer a moment behind) is left to its timer.
+    let fresh = decide(&h, 0, Opt { status: Some(DraftStatus::Sending), ..Default::default() }).await;
+    let mut late = fresh.clone();
+    late.send_at = Some(h.clock.now() - chrono::Duration::seconds(3));
+    h.e.store().update_draft(late, DraftStatus::Sending).await.expect("saved");
+    h.e.tick().await;
+    assert_eq!(h.e.store().get_draft(&fresh.id).await.expect("draft").status, DraftStatus::Sending);
+}
+
+#[tokio::test]
+async fn an_autopilot_send_whose_audit_row_cannot_be_written_waits_for_the_owner() {
+    let h = harness();
+    on(&h).await;
+    h.e.store().fail_writes(&["audit"], true).await.expect("breaks");
+    let d = propose(&h, "Digest ready").await;
+    h.e.store().fail_writes(&["audit"], false).await.expect("heals");
+    assert_eq!(d.status, DraftStatus::Pending, "no row, no window, no send");
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("audit log")), "{:?}", d.outcome);
+    assert!(d.send_at.is_none());
+}
+
 #[tokio::test]
 async fn a_draft_outside_the_contract_waits_for_the_owner_and_does_not_switch_it_back() {
     let h = harness();
@@ -1042,6 +1111,19 @@ async fn an_approval_from_a_chat_counts_like_one_in_the_inbox() {
 }
 
 #[tokio::test]
+async fn a_send_now_that_cannot_be_recorded_leaves_the_draft_yours_not_marked_automatic() {
+    let h = harness();
+    on(&h).await;
+    let d = propose(&h, "Digest ready").await;
+    assert_eq!(d.outcome.as_deref(), Some(hangar_engine::autopilot::AUTO_NOTE));
+    h.e.store().fail_writes(&["audit"], true).await.expect("fails");
+    h.e.send_now(&d.id).await.expect_err("the send is not on record, so it does not go");
+    h.e.store().fail_writes(&["audit"], false).await.expect("works");
+    let back = h.e.store().get_draft(&d.id).await.expect("d");
+    assert_eq!((back.status, back.outcome), (DraftStatus::Pending, None), "pending and no longer marked as an automatic send");
+}
+
+#[tokio::test]
 async fn an_automatic_send_is_marked_until_you_undo_it_and_then_it_is_yours_to_decide() {
     let h = harness();
     on(&h).await;
@@ -1496,6 +1578,10 @@ async fn earned_with_a_busy_folder() -> (H, std::path::PathBuf, tempfile::TempDi
 
 /// Make `file` change as it is read, `times` times (the hook is removed after).
 fn change_while_read(file: &std::path::Path, times: usize) {
+    // Written once first, so the walk's cache of hashes (which serves a file unchanged for a few seconds, as on a busy
+    // machine by now) does not hold it: the walk reads it, and the hook runs.
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    std::fs::write(file, text).expect("write");
     let (file, left) = (file.to_path_buf(), std::sync::Arc::new(std::sync::Mutex::new(times)));
     hangar_engine::manifest::set_walk_hook(Some(std::sync::Arc::new(move |p: &std::path::Path| {
         let mut left = left.lock().expect("lock");

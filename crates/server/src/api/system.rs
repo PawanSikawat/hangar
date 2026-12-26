@@ -155,10 +155,16 @@ pub struct AuditQuery {
     subject: Option<String>,
     actor: Option<String>,
     limit: Option<usize>,
+    /// The id of the oldest entry already shown: the page continues with the entries before it.
+    before: Option<String>,
 }
 
 pub async fn audit(State(e): State<Engine>, Query(q): Query<AuditQuery>) -> ApiResult<Vec<hangar_core::model::AuditEntry>> {
-    Ok(Json(e.store().list_audit(AuditFilter { subject: q.subject, actor: q.actor, limit: q.limit, action_prefix: None }).await?))
+    Ok(Json(
+        e.store()
+            .list_audit(AuditFilter { subject: q.subject, actor: q.actor, limit: q.limit, action_prefix: None, before: q.before })
+            .await?,
+    ))
 }
 
 pub async fn reload(State(e): State<Engine>) -> Json<Value> {

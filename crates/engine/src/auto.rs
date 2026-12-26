@@ -138,10 +138,10 @@ impl Engine {
             return Err("its AI tool does not cap what each eval run may cost".into());
         }
         let most = cap * files.len() as f64 * 3.0;
-        if let Some(left) = self.month_left(Some(automation_id)).await.map_err(|e| e.to_string())? {
-            if left < most {
-                return Err(format!("this month's budget has ${left:.2} left and the check may cost up to ${most:.2}"));
-            }
+        if let Some(left) = self.month_left(Some(automation_id)).await.map_err(|e| e.to_string())?
+            && left < most
+        {
+            return Err(format!("this month's budget has ${left:.2} left and the check may cost up to ${most:.2}"));
         }
         self.check_proposal(&p.id, BY_HANGAR).await.map(|_| ()).map_err(|e| e.to_string())
     }

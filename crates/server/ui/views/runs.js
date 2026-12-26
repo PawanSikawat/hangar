@@ -6,8 +6,9 @@ import {
   html, raw, v, row, tabs, dhead, head, card, btn, empty, alert, skelRows, skelDetail, tbl, code, pill, lnk, label, meta,
   runRing, runPill, closurePill, pri, own, itemStatus, ticks, checkRing, field, input, grid, kv, check, diff,
 } from "../components.js";
-import { layout, load, patch, hashFor, ago, at, toast, dialog } from "../page.js";
+import { layout, load, patch, hashFor, ago, at, toast, dialog, heldWhileEditing } from "../page.js";
 import { onChange } from "../live.js";
+import { serialDraw, stamp } from "../redraw.js";
 import { setCrumbs } from "../shell.js";
 import { fmtDuration, usd } from "../utils.js";
 import { md } from "../md.js";
@@ -174,7 +175,10 @@ export async function renderRuns(host, params) {
     await refresh();
     if (p.id && c && (c.id === p.id || c.kind !== "run")) {
       try {
-        const r = await api(`/runs/${p.id}`);
+        const want = p.id;
+        const r = await api(`/runs/${want}`);
+        // The owner opened another run while this one was read: it is not drawn into that page.
+        if (p.id !== want) return;
         const open = [...detail.querySelectorAll("details[open]")].map((d) => d.id);
         const tx = detail.querySelector("#tx");
         renderRun(detail, r, { back: { href: hashFor("#/runs", p.query), label: "Runs" }, keepTranscript: tx });
@@ -283,6 +287,9 @@ const BLOCKED_HANDLERS = { retry: null, checks: null, recheck: null };
 
 /** The run detail, shared by the runs page and deep links. */
 function renderRun(el, r, { back, keepTranscript = null }) {
+  // Answers that come back later (the overview, a re-check) belong to this drawing of this run only: they are
+  // dropped when the pane has been drawn again, for another run or this one.
+  const current = stamp(el);
   setCrumbs(["Work", { label: "Runs", href: "#/runs" }, r.title]);
   const active = r.active;
   const facts = [
@@ -379,6 +386,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
           await post(`/automations/${r.automation_id}/health`);
           toast("Checked again", "ok");
           const fresh = await api(`/runs/${r.id}`);
+          if (!current()) return undefined;
           renderRun(el, fresh, { back, keepTranscript: el.querySelector("#tx") });
           return undefined;
         } catch (e) { toast(e.message, "bad"); return false; }
@@ -388,6 +396,7 @@ function renderRun(el, r, { back, keepTranscript = null }) {
   // The overview reads the transcript, so it arrives after the page.
   if (active || r.status === "queued") return;
   api(`/runs/${r.id}/overview`).then((o) => {
+    if (!current()) return;
     const slot = el.querySelector("#ov-slot");
     if (!slot) return;
     slot.innerHTML = v(html`${overviewCard(r, o)}${refusedCard(o)}`);
@@ -401,7 +410,8 @@ function renderRun(el, r, { back, keepTranscript = null }) {
         leave: () => { toast("Left as is: its next run is refused the same way", "info"); return undefined; },
       }, { id: `${r.id}:${g.label}`, primary: k === 0 && !r.question });
     });
-    el.querySelector("[data-rerun]")?.addEventListener("click", () => rerunDialog(r, o));
+    const rerun = el.querySelector("[data-rerun]");
+    if (rerun) rerun.onclick = () => rerunDialog(r, o);
     const deadline = o.deadline || r.case?.deadline;
     const pendingDrafts = r.drafts.filter((d) => d.status === "pending").length;
     const left = deadline ? hoursLeft(deadline.at) : null;
@@ -540,8 +550,11 @@ function caseLifecycle(c) {
 
 export async function renderCase(host, params) {
   const { detail } = layout(host, "canvas");
-  const draw = async () => {
-    const c = await load(detail, () => api(`/cases/${params.id}`), { skel: skelDetail(2), what: "this case" });
+  // The skeleton is for the first draw only, so the Close / Reopen button stays put under the pointer while a run of
+  // the case works; later draws replace the page in place, one at a time, and a live one waits during an edit.
+  const draw = () => d.run();
+  const d = serialDraw(async (first) => {
+    const c = await load(detail, () => api(`/cases/${params.id}`), { skel: first ? skelDetail(2) : "", what: "this case" });
     if (!c) return;
     setCrumbs(["Work", { label: "Runs", href: "#/runs" }, c.title]);
     const runs = c.runs.map((r) => ({ cells: [runPill(r.status), lnk(r.title, `#/runs/${r.id}`), label(r.trigger), at(r.created_at), r.summary || r.error || ""], href: `#/runs/${r.id}` }));
@@ -575,8 +588,8 @@ export async function renderCase(host, params) {
       } catch (e) { toast(e.message, "bad"); }
       draw();
     });
-  };
-  await draw();
-  return onChange(["case", "run", "item"], draw, 500);
+  }, heldWhileEditing(detail));
+  await d.run();
+  return onChange(["case", "run", "item"], d.live, 500);
 }
 

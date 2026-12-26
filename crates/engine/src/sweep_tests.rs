@@ -327,3 +327,22 @@ async fn a_draft_sent_now_is_marked_while_it_is_delivered() {
     parked_delivery_is_left_alone(&e, &exec, &run, &draft.id).await;
     sending.await.expect("task").expect("sent");
 }
+
+/// #88 T06-F006: an autopilot's window opens only with its audit row written; otherwise the owner decides.
+#[tokio::test]
+async fn an_autopilot_window_whose_row_cannot_be_written_never_opens() {
+    let home = tempfile::tempdir().expect("home");
+    let e = engine(home.path());
+    let run = orphan(&e).await;
+    let mut d = pending(&e, &run.id, "later");
+    d.policy = Policy::Auto;
+    d.status = DraftStatus::Sending;
+    d.send_at = Some(e.now() + chrono::Duration::seconds(30));
+    e.store().save_draft(d.clone()).await.expect("draft");
+    e.store().fail_writes(&["audit"], true).await.expect("breaks");
+    e.begin_auto_window(d.clone(), 30).await;
+    e.store().fail_writes(&["audit"], false).await.expect("heals");
+    let back = e.store().get_draft(&d.id).await.expect("draft");
+    assert_eq!((back.status, back.send_at), (DraftStatus::Pending, None));
+    assert!(back.outcome.as_deref().is_some_and(|o| o.contains("audit log")), "{:?}", back.outcome);
+}

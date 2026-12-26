@@ -566,16 +566,15 @@ impl<S: crate::Scope> Engine<S> {
     /// checked again first: one whose file or evidence changed goes stale.
     pub async fn suggestions(&self, automation_id: Option<&str>, statuses: &[SuggestionStatus]) -> Result<Vec<SuggestionView>> {
         for s in self.inner.store.suggestions(automation_id, &[SuggestionStatus::Pending]).await? {
-            if let Some(why) = self.no_longer(&s).await {
-                if self
+            if let Some(why) = self.no_longer(&s).await
+                && self
                     .inner
                     .store
                     .transition_suggestion(&s.id, SuggestionStatus::Pending, SuggestionStatus::Stale, Some(why.clone()))
                     .await?
-                {
-                    self.audit("hangar", "suggestion.stale", format!("suggestion:{}", s.id), json!({ "why": why })).await;
-                    self.inner.bus.publish("suggestion", Some(&s.id));
-                }
+            {
+                self.audit("hangar", "suggestion.stale", format!("suggestion:{}", s.id), json!({ "why": why })).await;
+                self.inner.bus.publish("suggestion", Some(&s.id));
             }
         }
         let mut out = Vec::new();

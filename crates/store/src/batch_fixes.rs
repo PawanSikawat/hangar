@@ -152,7 +152,14 @@ impl Store {
     /// A fix whose file was never written: its journal row goes. True when this call removed a `pending` row.
     pub async fn drop_pending_batch_fix(&self, id: &str) -> Result<bool> {
         let id = id.to_string();
-        self.call(move |c| Ok(c.execute("DELETE FROM batch_fixes WHERE id = ?1 AND state = 'pending'", params![id])? == 1)).await
+        self.call(move |c| {
+            let did = c.execute("DELETE FROM batch_fixes WHERE id = ?1 AND state = 'pending'", params![id])? == 1;
+            if did {
+                crate::empty_log(c);
+            }
+            Ok(did)
+        })
+        .await
     }
 
     /// Mark one fix undone, once: true when this call did it (a compare-and-set on its state).

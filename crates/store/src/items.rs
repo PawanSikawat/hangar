@@ -68,7 +68,7 @@ pub struct TriageCorrection {
 }
 
 /// Insert an item, or update everything but its id, origin and creation.
-fn write_item(c: &rusqlite::Connection, i: &ActionItem) -> rusqlite::Result<usize> {
+pub(crate) fn write_item(c: &rusqlite::Connection, i: &ActionItem) -> rusqlite::Result<usize> {
     c.execute(
         &format!(
             "INSERT INTO action_items ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
@@ -77,7 +77,8 @@ fn write_item(c: &rusqlite::Connection, i: &ActionItem) -> rusqlite::Result<usiz
                owner = excluded.owner, status = excluded.status, tags = excluded.tags, due = excluded.due,
                source_url = excluded.source_url, how = excluded.how, prompt = excluded.prompt,
                blocked_on = excluded.blocked_on, drop_reason = excluded.drop_reason,
-               triage = excluded.triage, updated_at = excluded.updated_at, resolved_at = excluded.resolved_at"
+               triage = excluded.triage, updated_at = excluded.updated_at, resolved_at = excluded.resolved_at,
+               once_key = CASE WHEN excluded.status IN ('done', 'dropped') THEN NULL ELSE action_items.once_key END"
         ),
         params![
             i.id,
@@ -104,9 +105,78 @@ fn write_item(c: &rusqlite::Connection, i: &ActionItem) -> rusqlite::Result<usiz
     )
 }
 
+/// [`Store::save_item_once`]'s statement: the plain insert, which does nothing when the key (or the id) is taken.
+fn write_item_once(c: &rusqlite::Connection, i: &ActionItem, key: &str) -> rusqlite::Result<bool> {
+    let n = c.execute(
+        &format!(
+            "INSERT INTO action_items ({COLUMNS}, once_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+             ON CONFLICT DO NOTHING"
+        ),
+        params![
+            i.id,
+            i.run_id,
+            i.case_id,
+            i.automation_id,
+            i.title,
+            i.detail,
+            i.priority.as_str(),
+            i.owner.as_str(),
+            i.status.as_str(),
+            to_json(&i.tags),
+            i.due.map(|d| d.format("%Y-%m-%d").to_string()),
+            i.source_url.as_ref().map(|u| u.as_str()),
+            i.how,
+            i.prompt,
+            i.blocked_on,
+            i.drop_reason,
+            to_json(&i.triage),
+            i.created_at,
+            i.updated_at,
+            i.resolved_at,
+            key,
+        ],
+    )?;
+    Ok(n == 1)
+}
+
 impl Store {
     pub async fn save_item(&self, item: ActionItem) -> Result<()> {
         self.save_items(vec![item]).await
+    }
+
+    /// Save an item that is raised once while it is unresolved, whoever asks (`key`): an insert that does nothing when an
+    /// unresolved item holds the key, so two processes settling at once raise one. `true` when this call made the row, and
+    /// only then is the caller the one that said it. A resolved item gives its key up, so the next occurrence is new
+    /// (#88 mcr-7).
+    pub async fn save_item_once(&self, item: ActionItem, key: &str) -> Result<bool> {
+        let key = key.to_string();
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let made = write_item_once(&tx, &item, &key)?;
+            tx.commit()?;
+            Ok(made)
+        })
+        .await
+    }
+
+    /// Claim a once-only notice (`key`, see [`Store::claim_once`]) and save its items in one transaction: the claim is
+    /// kept only when the items are, so a save that fails (a full disk) loses no notice, the next attempt makes it. `true`
+    /// when this call took the claim and saved the items; `false` (nothing written) when the notice was already given.
+    pub async fn save_items_claiming_once(&self, items: Vec<ActionItem>, key: &str, at: chrono::DateTime<chrono::Utc>) -> Result<bool> {
+        let key = key.to_string();
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let n = tx.execute("INSERT INTO once (key, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING", rusqlite::params![key, at])?;
+            if n != 1 {
+                return Ok(false);
+            }
+            for i in &items {
+                write_item(&tx, i)?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
     }
 
     /// Save several items in one transaction.

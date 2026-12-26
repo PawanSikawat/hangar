@@ -77,3 +77,65 @@ fn a_fix_is_put_back_when_the_problem_stays_or_something_stops_loading() {
     let (_d, settings) = home(&[("hangar.yaml", "default_agent: nobody\n")]);
     assert!(put_back_reason(FileKind::Settings, "hangar.yaml", "k", &settings, &settings).is_some_and(|w| w.contains("nobody")));
 }
+
+/// R03-F002: a put-back that cannot be written says the file is left as the fix made it, and the registry is
+/// reloaded onto what is on disk.
+#[tokio::test]
+async fn a_fix_that_cannot_be_put_back_says_the_file_is_left_as_edited() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(root.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+    let file = "automations/note/automation.yaml";
+    std::fs::create_dir_all(root.join("automations/note")).expect("mkdir");
+    let path = root.join(file);
+    let broken = "name: Note\ndescription: Writes: a note\nsteps:\n  - { title: Read, instructions: Read it. }\n";
+    std::fs::write(&path, broken).expect("write");
+    let e = Engine::builder(root).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+    let problem = e.registry().problems.iter().find(|p| p.file == file).cloned().expect("a problem");
+    let key = deffix::problem_key(&problem);
+    // A fix that leaves the problem where it is, kept for Apply.
+    let worse = &format!("{broken}# the model's note\n");
+    let (id, hash) = ("kept".to_string(), sha(broken));
+    e.inner.fixes.lock().expect("lock").push(Kept {
+        id: id.clone(),
+        key: key.clone(),
+        hash: hash.clone(),
+        text: worse.into(),
+        tool: "Claude Code".into(),
+        at: e.inner.clock.mono(),
+    });
+    let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = writes.clone();
+    let save = path.clone();
+    crate::definitions::ON_STEP.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |step| {
+            if step == crate::definitions::Step::Written {
+                counted.set(counted.get() + 1);
+                if counted.get() == 2 {
+                    std::fs::write(&save, "name: Saved by the owner\n").expect("save");
+                }
+            }
+        }));
+    });
+    let err = e.apply_fix(file, &key, &hash, Some(&id)).await.expect_err("not kept");
+    crate::definitions::ON_STEP.with(|h| *h.borrow_mut() = None);
+    assert_eq!(writes.get(), 2, "the fix, then the put-back");
+    let EngineError::Invalid(m) = &err else { panic!("{err:?}") };
+    assert!(m.contains("left as edited") && m.contains("changed on disk meanwhile") && !m.contains("Nothing was changed"), "{m}");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "name: Saved by the owner\n", "the owner's save is kept");
+    // The plain path still puts the file back and says nothing was changed.
+    std::fs::write(&path, broken).expect("restore");
+    e.reload();
+    let id2 = "kept2".to_string();
+    e.inner.fixes.lock().expect("lock").push(Kept {
+        id: id2.clone(),
+        key: key.clone(),
+        hash: hash.clone(),
+        text: worse.into(),
+        tool: "Claude Code".into(),
+        at: e.inner.clock.mono(),
+    });
+    let err = e.apply_fix(file, &key, &hash, Some(&id2)).await.expect_err("put back");
+    assert!(err.to_string().contains("was put back") && err.to_string().contains("Nothing was changed"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), broken);
+}

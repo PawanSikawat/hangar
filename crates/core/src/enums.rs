@@ -214,7 +214,8 @@ str_enum! {
         Ignored => "ignored",
         /// Closed its case (matched the lifecycle's `close`).
         Closed => "closed",
-        /// Its case is closed, or the lifecycle ignores updates.
+        /// Its case is closed, the lifecycle ignores updates, or its run could not start (the owner is told, and Run on this
+        /// starts it once fixed).
         Skipped => "skipped",
     }
 }

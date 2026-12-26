@@ -35,16 +35,53 @@ for (const line of diff.split("\n")) {
   }
 }
 
-// Test code: `tests/` folders, and lines from a `#[cfg(test)]` module to the
-// end of the file (the convention here: test modules come last).
+// Test code: `tests/` folders, and the lines of each `#[cfg(test)] mod name { ... }`
+// (to its closing brace). A `#[cfg(test)]` on anything else (a helper inside an
+// impl, say) marks only that item, which stays code to cover, and code after a
+// test module is code too.
 // A module in its own file (`#[cfg(test)] mod tests;` in the parent) is a
 // `tests.rs` or `*_tests.rs`.
 const isTestFile = (f) =>
   /(^|\/)tests\//.test(f) || /(^|\/)(build|benches)\//.test(f) || /(^|\/)([a-z_]*_)?tests\.rs$/.test(f);
-const testStart = (f) => {
-  const lines = readFileSync(resolve(root, f), "utf8").split("\n");
-  const i = lines.findIndex((l) => /^\s*#\[cfg\(test\)\]/.test(l));
-  return i < 0 ? Infinity : i + 1;
+/** The index just past the `}` matching the `{` at `open`, skipping comments, strings and
+ *  char literals; the end of the text if it never closes. */
+function closeOf(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i], d = text[i + 1];
+    if (c === "/" && d === "/") { while (i < text.length && text[i] !== "\n") i++; }
+    else if (c === "/" && d === "*") { const e = text.indexOf("*/", i + 2); if (e < 0) return text.length; i = e + 1; }
+    else if (c === "r" && /^r#*"/.test(text.slice(i, i + 12)) && !/[A-Za-z0-9_]/.test(text[i - 1] || "")) {
+      const hashes = /^r(#*)"/.exec(text.slice(i, i + 12))[1];
+      const e = text.indexOf('"' + hashes, i + 2 + hashes.length);
+      if (e < 0) return text.length;
+      i = e + hashes.length;
+    }
+    else if (c === '"') { for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++; }
+    else if (c === "'") {
+      const lit = /^'(\\(u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^\\'])'/.exec(text.slice(i, i + 12));
+      if (lit) i += lit[0].length - 1;
+    }
+    else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return i + 1;
+  }
+  return text.length;
+}
+/** `[first, last]` line ranges (1-based) of the `#[cfg(test)] mod name { ... }` blocks of `f`. */
+const testRanges = (f) => {
+  const text = readFileSync(resolve(root, f), "utf8");
+  const ranges = [];
+  const attr = /^[ \t]*#\[cfg\(test\)\][ \t]*$/gm;
+  for (let m; (m = attr.exec(text)); ) {
+    const rest = /^\s*(\s*#\[[^\n]*\]\s*)*((pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{)/.exec(text.slice(attr.lastIndex));
+    if (!rest) continue;
+    const open = attr.lastIndex + rest[0].length - 1;
+    const end = closeOf(text, open);
+    const line = (at) => text.slice(0, at).split("\n").length;
+    ranges.push([line(m.index), line(end - 1)]);
+    attr.lastIndex = end;
+  }
+  return ranges;
 };
 
 // Hit counts per file and line, from lcov.
@@ -77,10 +114,10 @@ for (const [f, lines] of changed) {
   // A file of declarations only (`lib.rs`: `mod`, `pub use`) has nothing to
   // measure, so lcov leaves it out: that is no gap. Any other line is.
   if (!hits.has(f)) { if (!declarationsOnly(f, lines)) unmeasured.push(f); continue; }
-  const stop = testStart(f);
+  const tests = testRanges(f);
   const h = hits.get(f);
   for (const n of [...lines].sort((a, b) => a - b)) {
-    if (n >= stop || !h.has(n)) continue;
+    if (tests.some(([a, b]) => n >= a && n <= b) || !h.has(n)) continue;
     total++;
     if (h.get(n) > 0) covered++; else missed.push(`${f}:${n}`);
   }

@@ -184,10 +184,10 @@ impl EvalSpec {
         }
         if let Some(f) = &e.findings {
             patterns.extend(f.includes.iter().chain(&f.excludes).map(|x| ("findings", x)));
-            if let (Some(min), Some(max)) = (f.min, f.max) {
-                if min > max {
-                    p.push(format!("findings: `min` ({min}) is above `max` ({max})"));
-                }
+            if let (Some(min), Some(max)) = (f.min, f.max)
+                && min > max
+            {
+                p.push(format!("findings: `min` ({min}) is above `max` ({max})"));
             }
         }
         if let Some(i) = &e.items {
@@ -199,10 +199,10 @@ impl EvalSpec {
             }
             patterns.extend(d.body_includes.iter().chain(&d.body_excludes).chain(&d.subject_includes).map(|x| ("drafts", x)));
         }
-        if let (Some(list), Some(max)) = (&e.drafts, e.max_drafts) {
-            if list.len() > max {
-                p.push(format!("`max_drafts` ({max}) is below the {} drafts listed", list.len()));
-            }
+        if let (Some(list), Some(max)) = (&e.drafts, e.max_drafts)
+            && list.len() > max
+        {
+            p.push(format!("`max_drafts` ({max}) is below the {} drafts listed", list.len()));
         }
         for (field, pat) in patterns {
             if pat.trim().is_empty() {

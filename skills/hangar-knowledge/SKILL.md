@@ -22,8 +22,9 @@ Format facts come from the binary: `hangar docs knowledge`.
 - `git`: a clone. `pull: true` lets Hangar fast-forward it on refresh; use
   `pull: false` for a working clone you change by hand.
 - `dir`: a folder of notes; a relative path is inside the pack's folder.
-- `url`: a site the agent may read (the automation also needs network access
-  to that host to fetch it).
+- `url`: an https page Hangar fetches and indexes itself when the owner clicks
+  Reindex; runs reach its text through `lookup` (`access: lookup` or `both`),
+  so the automation needs no `network` grant for it.
 - Prefer one pack per body of knowledge, shared by every automation that needs
   it, over copies per automation.
 

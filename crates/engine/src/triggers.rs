@@ -157,6 +157,15 @@ pub fn due_runs_in<Z: TimeZone>(
     }
 }
 
+/// Where the next tick counts from when `started` of the fires owed since `last` were started and the rest could not
+/// be: the instant of the last one started (nothing started: `last`), so no slot runs twice and the rest still run.
+fn unspent_from<Z: TimeZone>(tz: &Z, schedule: &cron::Schedule, last: DateTime<Utc>, now: DateTime<Utc>, started: usize) -> DateTime<Utc> {
+    match started {
+        0 => last,
+        k => ticks_after(tz, schedule, last).nth(k - 1).map_or(now, |t| t.min(now)),
+    }
+}
+
 /// Whether `event` satisfies every `field → regex` rule. Missing fields fail.
 pub fn matches(event: &Value, rules: &std::collections::BTreeMap<String, String>) -> bool {
     rules.iter().all(|(field, pattern)| {
@@ -198,6 +207,11 @@ fn field(event: &Value, key: &str) -> Option<String> {
     }
 }
 
+/// An event's title as it may be stored and shown: it comes from outside, so it is cleaned (#88 T05-F003).
+fn event_title(event: &Value) -> Option<String> {
+    field(event, "title").map(|t| hangar_core::analyse::clean_title(&t)).filter(|t| !t.is_empty())
+}
+
 impl Engine {
     /// Run the scheduler until the process exits.
     pub fn spawn_scheduler(&self) -> tokio::task::JoinHandle<()> {
@@ -232,6 +246,8 @@ impl Engine {
         }
         // Countdowns of "send unless you stop it" (#75): started, paused, ended or sent on the clock.
         self.countdown_tick().await;
+        // Undo windows whose timer died with the process that started them (a foreground `hangar run` that ended).
+        self.sweep_lapsed_windows().await;
         // A tool that updated is checked by Hangar (#42); only `--version`, until one changed.
         self.notice_versions_in_background();
         let stale_due = self.inner.stale_checked.lock().map(|mut t| {
@@ -267,11 +283,11 @@ impl Engine {
                 continue;
             }
             // Over a monthly cap (#5): nothing fires, so events wait at their source.
-            if !matches!(a.spec.trigger, TriggerSpec::Manual) {
-                if let Some(r) = self.over_budget(Some(&a.id)).await {
-                    self.budget_reached(&r).await;
-                    continue;
-                }
+            if !matches!(a.spec.trigger, TriggerSpec::Manual)
+                && let Some(r) = self.over_budget(Some(&a.id)).await
+            {
+                self.budget_reached(&r).await;
+                continue;
             }
             // One automation's failure must not skip the ones after it, nor
             // the knowledge refreshes below (#40 Z2-F01).
@@ -299,8 +315,11 @@ impl Engine {
             let state = self.inner.store.knowledge_state(&k.id).await.unwrap_or_default();
             let Some(last) = state.last_attempt_at else {
                 // Start counting from now; the first refresh happens at the next tick of the cron.
-                let _ =
-                    self.inner.store.set_knowledge_state(&k.id, hangar_store::KnowledgeState { last_attempt_at: Some(now), ..state }).await;
+                self.update_knowledge_state(&k.id, |s| {
+                    s.last_attempt_at = Some(now);
+                    true
+                })
+                .await;
                 continue;
             };
             if due_runs(&schedule, last, now, CatchUp::Latest, self.registry().settings.tick_secs) > 0 {
@@ -326,13 +345,33 @@ impl Engine {
         };
         let n = due_runs(&schedule, last, now, catch_up, self.registry().settings.tick_secs);
         let _ = self.inner.store.set_last_fired(id, now).await;
-        for _ in 0..n {
+        for started in 0..n {
             let req = StartRun { trigger: TriggerKind::Schedule, actor: "hangar".into(), ..StartRun::manual(Map::new()) };
             if let Err(e) = self.start_run(id, req).await {
+                // The definition vanished from the registry after this tick read it (a file being saved): the fires not
+                // yet started are not spent, the next tick counts from the last one that did start (or from the last
+                // real one when none did), so no slot runs twice.
+                if matches!(e, EngineError::NotFound(_)) && !self.registry().automations.contains_key(id) {
+                    let _ = self.inner.store.set_last_fired(id, unspent_from(&Local, &schedule, last, now, started)).await;
+                    return;
+                }
                 self.scheduled_start_failed(id, &e).await;
             }
         }
     }
+}
+
+/// Polls in a row a storage or file error may keep an event's run from starting before the owner is told.
+const START_FAILURES_TOLD: u32 = 3;
+
+/// How a poll ended, as far as starting the runs of its events goes.
+enum PollEnd {
+    /// An event's run could not start for a storage or file error (its text).
+    Failed(String),
+    /// A run started and none failed this way.
+    Started,
+    /// Nothing says whether runs can start.
+    Neither,
 }
 
 impl<S: crate::Scope> Engine<S> {
@@ -347,13 +386,85 @@ impl<S: crate::Scope> Engine<S> {
             return;
         }
         let title = format!("The scheduled run of {id} could not start");
-        // One open item says it: a schedule that keeps failing (every minute,
+        let detail = format!("The run due on {id}'s schedule was not created: {e}");
+        let how = "Fix what the message says, then start the run by hand: this fire will not be retried.";
+        self.raise_start_failure(id, title, detail, how).await;
+    }
+
+    /// An event whose run could not be created (#88 R01-F004). A `Conflict` is a deliberate refusal (held, over budget,
+    /// stopping) that every later event meets too: the claim is undone and the poll stops with it. A storage or file
+    /// error may pass: the claim is undone so the next poll tries again, and the events behind it still go. Anything
+    /// else stays (a definition the run cannot start from): the event is recorded as skipped, its content kept so
+    /// "Run on this" works once fixed, and the owner is told once, in an item and an alert.
+    async fn event_start_failed(&self, id: &str, event_id: &str, event: &Value, e: EngineError) -> Result<Option<String>> {
+        tracing::warn!("a run of {id} for event {event_id} failed to start: {e}");
+        // The registry is read again after the slow source command: a definition saved meanwhile (a half-written file
+        // does not load, so the automation is gone for a moment) is no reason to skip what the poll found. While the
+        // automation has no event trigger in the registry now, nothing can be routed: the claim is undone and the poll
+        // stops, as for a refusal.
+        let routable = self.registry().automations.get(id).is_some_and(|a| matches!(a.spec.trigger, TriggerSpec::Event { .. }));
+        match e {
+            EngineError::Conflict(_) => {
+                let _ = self.inner.store.unmark_event_seen(id, event_id).await;
+                Err(e)
+            }
+            _ if !routable => {
+                let _ = self.inner.store.unmark_event_seen(id, event_id).await;
+                Err(e)
+            }
+            EngineError::Io(_) | EngineError::Store(_) => {
+                let _ = self.inner.store.unmark_event_seen(id, event_id).await;
+                // Counted once for the poll, by the caller, when the poll ends.
+                Ok(Some(e.to_string()))
+            }
+            _ => {
+                self.record_event(id, event, EventOutcome::Skipped, None, None).await;
+                let title = format!("A run of {id} for an event could not start");
+                let detail = format!("The run for event {} of {id} was not created: {e}", hangar_core::analyse::clean_title(event_id));
+                let how =
+                    "Fix what the message says, then open the event in the automation and use Run on this: skipped events are not retried.";
+                self.raise_start_failure(id, title, detail, how).await;
+                Ok(None)
+            }
+        }
+    }
+
+    /// A poll's end: a storage or file error that kept an event's run from starting is counted once for the poll, and
+    /// after a few polls in a row the owner is told, once. A poll that started a run and had no such failure ends the
+    /// streak; what a poll did otherwise (no events, events that matched nothing, a case closed) neither counts nor ends
+    /// it, since it shows nothing about whether runs can start.
+    async fn poll_start_failures(&self, id: &str, end: PollEnd) {
+        let e = match end {
+            PollEnd::Failed(e) => e,
+            PollEnd::Started => {
+                if let Ok(mut m) = self.inner.start_failures.lock() {
+                    m.remove(id);
+                }
+                return;
+            }
+            PollEnd::Neither => return,
+        };
+        let failures = self.inner.start_failures.lock().map_or(0, |mut m| {
+            let n = m.entry(id.to_string()).or_default();
+            *n += 1;
+            *n
+        });
+        if failures >= START_FAILURES_TOLD {
+            let title = format!("A run of {id} for an event could not start");
+            let detail = format!("Runs of {id} for its events have failed to start for {failures} polls in a row: {e}");
+            let how = "Fix what the message says (a folder that cannot be written, a full disk); the events are kept and tried again at each poll.";
+            self.raise_start_failure(id, title, detail, how).await;
+        }
+    }
+
+    /// One open required item and an alert for a run that could not start.
+    async fn raise_start_failure(&self, id: &str, title: String, detail: String, how: &str) {
+        // One open item says it: a trigger that keeps failing (every minute,
         // or many fires caught up in one tick) adds no more until it is closed.
         let open = hangar_store::ItemFilter { automation_id: Some(id.to_string()), ..hangar_store::ItemFilter::unresolved() };
         if self.inner.store.list_items(open).await.is_ok_and(|items| items.iter().any(|i| i.title == title)) {
             return;
         }
-        let detail = format!("The run due on {id}'s schedule was not created: {e}");
         let now = self.now();
         let item = hangar_core::model::ActionItem {
             id: new_id(),
@@ -368,7 +479,7 @@ impl<S: crate::Scope> Engine<S> {
             tags: vec![crate::runner::ENGINE_TAG.into()],
             due: None,
             source_url: None,
-            how: Some("Fix what the message says, then start the run by hand: this fire will not be retried.".into()),
+            how: Some(how.into()),
             prompt: None,
             blocked_on: None,
             drop_reason: None,
@@ -442,11 +553,12 @@ impl Engine {
         let first = !self.inner.store.is_seeded(id).await? && !self.inner.store.has_seen_events(id).await?;
         let seeding = *first_poll == FirstPoll::Seed && first;
         let mut started_runs = Vec::new();
+        let mut lasting_failure = None;
         for event in events {
             let event_id = field(&event, "id").unwrap_or_default();
             if !self.inner.store.mark_event_seen(id, &event_id).await? {
                 // Seen before contents were kept: keep it now, so it can be run.
-                let _ = self.inner.store.backfill_event(id, &event_id, field(&event, "title"), &event).await;
+                let _ = self.inner.store.backfill_event(id, &event_id, event_title(&event), &event).await;
                 continue;
             }
             if seeding {
@@ -456,15 +568,17 @@ impl Engine {
             // The claim stops a second poll from handling it too; if its run
             // cannot start, the claim is undone so the next poll tries again,
             // never leaving it seen but unrun (#40 RUN-F02).
-            match self.handle_event(id, event).await {
-                Ok(Some(run)) => started_runs.push(run),
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = self.inner.store.unmark_event_seen(id, &event_id).await;
-                    return Err(e);
-                }
+            match self.handle_event(id, event.clone()).await {
+                Ok(started) => started_runs.extend(started),
+                Err(e) => lasting_failure = self.event_start_failed(id, &event_id, &event, e).await?.or(lasting_failure),
             }
         }
+        let end = match lasting_failure {
+            Some(e) => PollEnd::Failed(e),
+            None if !started_runs.is_empty() => PollEnd::Started,
+            None => PollEnd::Neither,
+        };
+        self.poll_start_failures(id, end).await;
         self.inner.store.mark_seeded(id).await?;
         if seeding {
             self.audit("hangar", "trigger.seeded", format!("automation:{id}"), json!({})).await;
@@ -503,7 +617,7 @@ impl<S: crate::Scope> Engine<S> {
             event_id: field(event, "id").unwrap_or_default(),
             seen_at: self.now(),
             outcome,
-            title: field(event, "title"),
+            title: event_title(event),
             case_id,
             run_id,
             event: Some(event.clone()),
@@ -530,7 +644,7 @@ impl Engine {
         if !force && !close.is_empty() && matches(&event, close) {
             let case_id = existing.as_ref().map(|c| c.id.clone());
             if let Some(c) = existing.filter(|c| c.status == CaseStatus::Active) {
-                let reason = field(&event, "title").or_else(|| field(&event, "id")).unwrap_or_default();
+                let reason = event_title(&event).or_else(|| field(&event, "id")).unwrap_or_default();
                 self.close_case(&c.id, CaseCloser::Event, &reason, None).await?;
                 return Ok((EventOutcome::Closed, case_id, None));
             }
@@ -562,7 +676,7 @@ impl Engine {
                     id: new_id(),
                     automation_id: id.to_string(),
                     key,
-                    title: field(&event, "title").unwrap_or_else(|| a.spec.name.clone()),
+                    title: event_title(&event).unwrap_or_else(|| a.spec.name.clone()),
                     url: field(&event, "url").as_deref().and_then(hangar_core::outside::WebUrl::parse),
                     status: CaseStatus::Active,
                     created_at: now,
@@ -578,7 +692,7 @@ impl Engine {
         };
         self.inner.bus.publish("case", Some(&case.id));
         let title = match trigger {
-            TriggerKind::FollowUp => format!("Follow-up: {}", field(&event, "title").unwrap_or_else(|| case.title.clone())),
+            TriggerKind::FollowUp => format!("Follow-up: {}", event_title(&event).unwrap_or_else(|| case.title.clone())),
             _ => case.title.clone(),
         };
         let outcome = if trigger == TriggerKind::FollowUp { EventOutcome::FollowUp } else { EventOutcome::Ran };
@@ -659,8 +773,6 @@ impl<S: crate::Scope> Engine<S> {
         let _busy = crate::kindex::Busy::claim(&self.inner.refreshing, id)
             .map_err(|_| EngineError::Conflict(format!("{id} is already being refreshed")))?;
         let now = self.now();
-        let mut state = self.inner.store.knowledge_state(id).await?;
-        state.last_attempt_at = Some(now);
         let pulled = knowledge::refresh(k, &self.writable_paths()).await;
         // The index follows (#15): only files that changed are read again, and the
         // remote sources are fetched. Its outcome counts: a fetch that failed or
@@ -682,29 +794,42 @@ impl<S: crate::Scope> Engine<S> {
                 Ok(format!("{r}; waiting for approval, click Reindex: {w}"))
             }
             (Some(Refreshed::Fresh), Ok(r)) => Ok(r),
-            (None, Ok(r)) => Ok(format!("{r}; an index of the pack was still running, the next refresh indexes it")),
+            (None, Ok(r)) => {
+                // What was pulled is indexed the moment the running job ends, not left for a later refresh (#88 R04-F001).
+                self.request_reindex(id);
+                Ok(format!("{r}; an index of the pack was still running, it is indexed again when that ends"))
+            }
         };
-        match (&res, &outcome) {
-            (Ok(_), Some(Refreshed::Fresh)) => {
-                state.refreshed_at = Some(now);
-                state.error = None;
-                state.waiting = None;
-                if let Some(v) = knowledge::version(k).await {
-                    state.observe(&v, now);
+        // The row is read now, not before the slow pull, and written under the gate: a reindex or a run's version note
+        // that settled meanwhile is kept, never written over by an older view of the row (#88 review, triggers-defs-6).
+        let version = if matches!((&res, &outcome), (Ok(_), Some(Refreshed::Fresh))) { knowledge::version(k).await } else { None };
+        let state_waiting = {
+            let _gate = self.inner.knowledge_state_gate.lock().await;
+            let mut state = self.inner.store.knowledge_state(id).await?;
+            state.last_attempt_at = Some(now);
+            match (&res, &outcome) {
+                (Ok(_), Some(Refreshed::Fresh)) => {
+                    state.refreshed_at = Some(now);
+                    state.error = None;
+                    state.waiting = None;
+                    if let Some(v) = version {
+                        state.observe(&v, now);
+                    }
+                }
+                (Ok(_), Some(_)) => {
+                    state.error = None;
+                    state.waiting = waiting;
+                }
+                (Ok(_), None) => {}
+                (Err(e), _) => {
+                    state.error = Some(e.clone());
+                    state.waiting = None;
                 }
             }
-            (Ok(_), Some(_)) => {
-                state.error = None;
-                state.waiting = waiting;
-            }
-            (Ok(_), None) => {}
-            (Err(e), _) => {
-                state.error = Some(e.clone());
-                state.waiting = None;
-            }
-        }
-        let state_waiting = state.waiting.is_some();
-        self.inner.store.set_knowledge_state(id, state).await?;
+            let state_waiting = state.waiting.is_some();
+            self.inner.store.set_knowledge_state(id, state).await?;
+            state_waiting
+        };
         self.audit(
             "hangar",
             "knowledge.refreshed",
@@ -729,6 +854,73 @@ impl<S: crate::Scope> Engine<S> {
             (res, _) => res,
         };
         res.map_err(EngineError::Io)
+    }
+
+    /// Change a pack's state on the row as it is now, under the gate that every writer of it takes. `change` says
+    /// whether it changed anything; only then is the row written. Whether it was written.
+    pub(crate) async fn update_knowledge_state(&self, id: &str, change: impl FnOnce(&mut hangar_store::KnowledgeState) -> bool) -> bool {
+        let _gate = self.inner.knowledge_state_gate.lock().await;
+        let Ok(mut state) = self.inner.store.knowledge_state(id).await else { return false };
+        change(&mut state) && self.inner.store.set_knowledge_state(id, state).await.is_ok()
+    }
+
+    /// Ask for the pack to be indexed again once the index job running now ends. If it ended meanwhile, now.
+    pub(crate) fn request_reindex(&self, id: &str) -> Option<tokio::task::JoinHandle<()>> {
+        if let Ok(mut asked) = self.inner.reindex_after.lock() {
+            asked.insert(id.to_string());
+        }
+        // The job may have ended between the last look and the request: then nothing else would run it.
+        if !self.inner.indexing.lock().map_or(true, |busy| busy.contains(id)) {
+            return self.run_requested_reindex(id);
+        }
+        None
+    }
+
+    /// Start the index that was asked for while a job ran, if one was.
+    /// The task it spawned, for a test to wait on instead of on time.
+    pub(crate) fn run_requested_reindex(&self, id: &str) -> Option<tokio::task::JoinHandle<()>> {
+        let asked = self.inner.reindex_after.lock().is_ok_and(|mut a| a.remove(id));
+        asked.then(|| {
+            let (engine, id) = (self.clone(), id.to_string());
+            tokio::spawn(async move { engine.reindex_requested(&id).await })
+        })
+    }
+
+    /// The index asked for by [`Self::request_reindex`]: what a refresh pulled while a job ran, indexed, the pack's state
+    /// made fresh when nothing waits, and its derived values made as after any refresh.
+    pub(crate) async fn reindex_requested(&self, id: &str) {
+        let indexed = match self.index_pack(id).await {
+            // Another job started in between: it asks again when it ends.
+            Err(EngineError::Conflict(_)) => return drop(self.request_reindex(id)),
+            Err(e) => return tracing::warn!("the index asked for after a refresh of {id} failed: {e}"),
+            Ok(r) => r,
+        };
+        let fresh = refresh_outcome(&indexed, self.inner.kindex.pack(id).ok().flatten().as_ref()) == Refreshed::Fresh;
+        let reg = self.registry();
+        let Some(k) = reg.knowledge.get(id) else { return };
+        if fresh {
+            let now = self.now();
+            let version = knowledge::version(k).await;
+            let made_fresh = self
+                .update_knowledge_state(id, |state| {
+                    if state.error.is_some() {
+                        return false;
+                    }
+                    state.refreshed_at = Some(now);
+                    state.waiting = None;
+                    if let Some(v) = &version {
+                        state.observe(v, now);
+                    }
+                    true
+                })
+                .await;
+            if made_fresh {
+                self.inner.bus.publish("knowledge", Some(id));
+            }
+            if k.spec.derive.is_some() {
+                let _ = self.derive_pack(id, false).await;
+            }
+        }
     }
 
     /// Index a pack, waiting a little for an index that is already running (the owner's Reindex, a start-up
@@ -1024,5 +1216,300 @@ pub(crate) mod tests {
         assert!(said.contains("index: 1 section(s) changed"), "{said}");
         let st = e.inner.store.knowledge_state("notes").await.expect("state");
         assert!(st.error.is_none() && st.refreshed_at.is_some(), "{st:?}");
+    }
+
+    /// An event automation (two events, the first run on first poll) whose start the loader would not allow to fail:
+    /// a required input with no default is put in after loading, as only the runtime sees it.
+    fn event_engine(r: &std::path::Path) -> Engine {
+        let w = |rel: &str, text: &str| {
+            let p = r.join(rel);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, text).expect("write");
+        };
+        w("hangar.yaml", "notifications: false\nclaude_binary: sh\n");
+        w(
+            "automations/mail/poll.sh",
+            "#!/bin/sh\nprintf '{\"id\":\"m1\",\"title\":\"first\"}\\n{\"id\":\"m2\",\"title\":\"second\"}\\n'\n",
+        );
+        w(
+            "automations/mail/automation.yaml",
+            "name: Mail\ntrigger:\n  type: event\n  source: { type: command, command: [sh, ./poll.sh] }\n  first_poll: run\n",
+        );
+        let e = Engine::builder(r).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        e.edit_registry_for_test(|reg| {
+            let a = reg.automations.get_mut("mail").expect("automation");
+            a.spec.inputs.push(hangar_core::spec::automation::InputSpec {
+                name: "rc".into(),
+                description: String::new(),
+                required: true,
+                default: None,
+            });
+        });
+        e
+    }
+
+    /// #88 R01-F004: an event whose run cannot start for a reason that stays is told to the owner (one required item,
+    /// however many events and polls), recorded as skipped with its reason in the item, and the events behind it are
+    /// still handled instead of the poll stopping at the first.
+    #[tokio::test]
+    async fn an_event_whose_run_cannot_start_is_told_and_does_not_block_the_next() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let e = event_engine(home.path());
+        assert!(e.poll("mail").await.expect("the poll itself succeeds").is_empty());
+        let items = e.inner.store.list_items(hangar_store::ItemFilter::unresolved()).await.expect("items");
+        let told: Vec<_> = items.iter().filter(|i| i.title.contains("could not start")).collect();
+        assert_eq!(told.len(), 1, "one item for the automation, not one per event: {items:?}");
+        assert_eq!(told[0].priority, hangar_core::enums::Priority::Required);
+        assert!(told[0].detail.contains("input `rc` is required"), "{}", told[0].detail);
+        for event in ["m1", "m2"] {
+            let rec = e.inner.store.get_event("mail", event).await.expect("both events were handled and recorded");
+            assert_eq!(rec.outcome, EventOutcome::Skipped, "{event}");
+            assert!(rec.event.is_some(), "the content is kept, so Run on this works once it is fixed");
+        }
+        assert!(e.poll("mail").await.expect("polls again").is_empty(), "nothing is retried for ever");
+        let again = e.inner.store.list_items(hangar_store::ItemFilter::unresolved()).await.expect("items");
+        assert_eq!(again.iter().filter(|i| i.title.contains("could not start")).count(), 1, "still one item");
+    }
+
+    /// #88 R01-F004: a failure that may pass (storage, a file) leaves the event unclaimed for the next poll, a refusal
+    /// that is deliberate (held, over budget) stops the poll with the error as before, and neither raises an item.
+    #[tokio::test]
+    async fn an_event_start_failure_that_may_pass_is_tried_again() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let e = event_engine(home.path());
+        assert!(e.inner.store.mark_event_seen("mail", "m1").await.expect("claimed"));
+        e.event_start_failed("mail", "m1", &json!({ "id": "m1" }), EngineError::Io("disk".into())).await.expect("goes on");
+        assert!(e.inner.store.mark_event_seen("mail", "m1").await.expect("claimed again"), "the claim was undone");
+        assert!(matches!(
+            e.event_start_failed("mail", "m1", &json!({ "id": "m1" }), EngineError::Conflict("held".into())).await,
+            Err(EngineError::Conflict(_))
+        ));
+        assert!(e.inner.store.mark_event_seen("mail", "m1").await.expect("claimed a third time"), "undone for the retry too");
+        let items = e.inner.store.list_items(hangar_store::ItemFilter::unresolved()).await.expect("items");
+        assert!(items.is_empty(), "{items:?}");
+    }
+
+    /// #88 review (triggers-defs-5): an automation that left the registry while its source ran (a definition being
+    /// saved) leaves its events unclaimed for the next poll instead of skipped; an error in storage or files that
+    /// lasts is told to the owner after a few polls, once; a fire whose automation vanished is not spent.
+    #[tokio::test]
+    async fn events_are_not_skipped_for_a_registry_swap_and_a_lasting_file_error_is_told() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let e = event_engine(home.path());
+        let items = |e: &Engine| {
+            let e = e.clone();
+            async move { e.inner.store.list_items(hangar_store::ItemFilter::unresolved()).await.expect("items") }
+        };
+        // A lasting Io error: quiet for two polls, then one item, never more.
+        for n in 1..=5 {
+            assert!(e.inner.store.mark_event_seen("mail", "m1").await.expect("claimed"));
+            let lasting =
+                e.event_start_failed("mail", "m1", &json!({ "id": "m1" }), EngineError::Io("disk".into())).await.expect("goes on");
+            assert!(lasting.is_some_and(|m| m.contains("disk")));
+            e.poll_start_failures("mail", PollEnd::Failed("disk".into())).await;
+            assert_eq!(items(&e).await.len(), usize::from(n >= START_FAILURES_TOLD), "after {n} polls");
+        }
+        // The automation is gone from the registry now: the claim is undone and the poll stops with the error.
+        e.edit_registry_for_test(|reg| {
+            reg.automations.remove("mail");
+        });
+        assert!(e.inner.store.mark_event_seen("mail", "m2").await.expect("claimed"));
+        let err = e.event_start_failed("mail", "m2", &json!({ "id": "m2" }), EngineError::NotFound("automation mail".into())).await;
+        assert!(matches!(err, Err(EngineError::NotFound(_))), "{err:?}");
+        assert!(e.inner.store.mark_event_seen("mail", "m2").await.expect("claimed again"), "not skipped for good");
+        let rec = e.inner.store.get_event("mail", "m2").await.expect("claim row");
+        assert_ne!(rec.outcome, EventOutcome::Skipped, "not recorded as skipped");
+        // A scheduled fire for an automation that vanished is not spent.
+        let now = chrono::Utc::now();
+        let last = now - chrono::Duration::minutes(3);
+        let state = hangar_store::TriggerState { last_fired_at: Some(last), ..Default::default() };
+        e.tick_schedule("mail", "* * * * *", CatchUp::Latest, state, now).await;
+        let after = e.inner.store.trigger_state("mail").await.expect("state");
+        assert_eq!(after.last_fired_at, Some(last));
+        assert_eq!(items(&e).await.len(), 1, "no item for the vanished automation's fire");
+    }
+
+    /// Audit #88 (triggers2-2): the count is of polls, not events: three failing events in one poll are one poll,
+    /// and a poll with no such failure ends the streak.
+    #[tokio::test]
+    async fn start_failures_are_counted_per_poll() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let e = event_engine(home.path());
+        let items = || e.inner.store.list_items(hangar_store::ItemFilter::unresolved());
+        for _ in 0..3 {
+            // Three events of one poll fail: one failure for the poll (the loop in `poll` passes the last one's text).
+            e.poll_start_failures("mail", PollEnd::Failed("disk".into())).await;
+            assert!(items().await.expect("items").len() <= 1);
+        }
+        assert_eq!(items().await.expect("items").len(), 1, "three polls in a row");
+        // Close it, then: two failing polls, a clean poll, two failing polls: never three in a row.
+        for i in items().await.expect("items") {
+            e.inner.store.delete_item(&i.id).await.expect("closed");
+        }
+        let failed = || PollEnd::Failed("x".into());
+        for poll in [PollEnd::Started, failed(), failed(), PollEnd::Started, failed(), failed()] {
+            e.poll_start_failures("mail", poll).await;
+        }
+        assert!(items().await.expect("items").is_empty(), "a poll that started a run ended the streak");
+        // A poll that did nothing about starts (no events, or events that matched nothing) leaves the streak as it was.
+        e.poll_start_failures("mail", PollEnd::Neither).await;
+        e.poll_start_failures("mail", failed()).await;
+        assert_eq!(items().await.expect("items").len(), 1, "two failing polls, a quiet one, a third failing: three in a row");
+    }
+
+    /// #88 review (triggers3-1): driven through `poll`, a source that returns nothing between failing polls does not end
+    /// the streak: the owner is told after the third failing poll, and a poll that starts a run ends it.
+    #[tokio::test]
+    async fn a_poll_with_no_events_does_not_end_a_streak_of_failing_starts() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let e = event_engine(home.path());
+        e.edit_registry_for_test(|reg| {
+            reg.automations.get_mut("mail").expect("automation").spec.inputs.clear();
+        });
+        let script = home.path().join("automations/mail/poll.sh");
+        let events = std::fs::read_to_string(&script).expect("script");
+        // Run as `sh ./poll.sh`, so it needs no interpreter line.
+        let quiet = "exit 0\n";
+        let told = || async { e.inner.store.list_items(hangar_store::ItemFilter::unresolved()).await.expect("items").len() };
+        e.inner.store.fail_writes(&["runs"], true).await.expect("full disk");
+        for (n, script_text) in [&events, &events, quiet, &events].into_iter().enumerate() {
+            std::fs::write(&script, script_text).expect("write");
+            e.poll("mail").await.expect("the poll itself goes on");
+            assert_eq!(told().await, usize::from(n == 3), "after poll {}", n + 1);
+        }
+        e.inner.store.fail_writes(&["runs"], false).await.expect("space again");
+        std::fs::write(&script, &events).expect("write");
+        assert!(!e.poll("mail").await.expect("polls").is_empty(), "the events start now");
+        let streak = e.inner.start_failures.lock().expect("lock").get("mail").copied();
+        assert_eq!(streak, None, "a poll that started a run ended the streak");
+    }
+
+    /// Audit #88 (triggers2-3): a fire list cut short counts again from the last slot that started.
+    #[test]
+    fn a_catch_up_cut_short_resumes_after_the_slots_that_started() {
+        let schedule = parse_cron("* * * * *").expect("cron");
+        let last = chrono::DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z").expect("t").with_timezone(&Utc);
+        let now = last + chrono::Duration::minutes(3);
+        assert_eq!(unspent_from(&Utc, &schedule, last, now, 0), last);
+        assert_eq!(unspent_from(&Utc, &schedule, last, now, 1), last + chrono::Duration::minutes(1));
+        assert_eq!(unspent_from(&Utc, &schedule, last, now, 2), last + chrono::Duration::minutes(2));
+        assert_eq!(unspent_from(&Utc, &schedule, last, now, 50), now, "past the end of the owed slots: spent");
+        // The resumed count owes exactly the slots not started.
+        let from = unspent_from(&Utc, &schedule, last, now, 1);
+        assert_eq!(due_runs_in(&Utc, &schedule, from, now, CatchUp::All, 60), 2);
+    }
+
+    /// #88 review (triggers-defs-6): changes to one pack's state made at once all stand.
+    #[tokio::test]
+    async fn changes_to_a_packs_state_made_at_once_are_all_kept() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let e = pack_engine(home.path(), &crate::clock::Clock::manual());
+        let all = (0..24).map(|_| {
+            e.update_knowledge_state("notes", |s| {
+                s.error.get_or_insert_with(String::new).push('x');
+                true
+            })
+        });
+        assert!(futures::future::join_all(all).await.into_iter().all(|ok| ok));
+        assert_eq!(e.inner.store.knowledge_state("notes").await.expect("state").error.expect("error").len(), 24);
+        assert!(!e.update_knowledge_state("notes", |_| false).await, "nothing changed, nothing written");
+    }
+
+    /// Whether the pack's document `key` is in the index.
+    fn indexed_doc(e: &Engine, key: &str) -> bool {
+        e.inner.kindex.document_nodes("notes", key).is_ok_and(|n| !n.is_empty())
+    }
+
+    /// #88 R04-F001: a refresh that gave up waiting for a running index asks for another pass, which runs when that job
+    /// ends (or now, when it ended meanwhile), indexes what the refresh pulled, and makes the pack fresh, instead of leaving
+    /// the index behind the files until a later refresh.
+    #[tokio::test]
+    async fn a_refresh_that_gave_up_on_a_running_index_has_the_pack_indexed_when_it_ends() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let clock = crate::clock::Clock::manual();
+        let e = pack_engine(home.path(), &clock);
+        let claim = crate::kindex::Busy::claim(&e.inner.indexing, "notes").expect("claimed");
+        let said = driven(&clock, e.refresh_knowledge("notes"), |_| {}).await.expect("not an error");
+        assert!(said.contains("indexed again when that ends"), "{said}");
+        assert!(e.inner.reindex_after.lock().expect("lock").contains("notes"), "the pass is asked for");
+        // The job ends (its own end starts the asked pass); a file pulled meanwhile is in the index afterwards.
+        std::fs::write(home.path().join("knowledge/notes/pulled.md"), "# Pulled\nnew text\n").expect("write");
+        drop(claim);
+        // The pack derives values too: with nothing approved yet, that step makes none and fails nothing.
+        std::fs::write(
+            home.path().join("knowledge/notes/knowledge.yaml"),
+            "name: Notes\nsources: [{ type: dir, path: \".\" }]\nderive:\n  max_usd_per_month: 1\n  each: [{ name: summary, prompt: Five lines. }]\n",
+        )
+        .expect("pack");
+        e.reload();
+        e.reindex_requested("notes").await;
+        e.reindex_requested("gone").await;
+        assert!(indexed_doc(&e, "0/pulled.md"), "what was pulled is indexed");
+        let st = e.inner.store.knowledge_state("notes").await.expect("state");
+        assert!(st.error.is_none() && st.refreshed_at.is_some(), "the pack is fresh once indexed: {st:?}");
+    }
+
+    /// #88 R04-F001: the end of an index job takes the asked pass, and a request that finds nothing running runs at once.
+    #[tokio::test]
+    async fn an_asked_reindex_runs_when_a_job_ends_or_at_once_when_none_runs() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let e = pack_engine(home.path(), &crate::clock::Clock::manual());
+        // The asked pass is a spawned task: wait for that task itself to end, not for time.
+        e.request_reindex("notes").expect("nothing ran, so a pass was started").await.expect("the pass ended");
+        assert!(indexed_doc(&e, "0/knowledge.yaml"), "nothing was running, so the asked pass ran");
+        assert!(e.inner.reindex_after.lock().expect("lock").is_empty());
+        // Asked while a job runs: left for the job's end.
+        let claim = crate::kindex::Busy::claim(&e.inner.indexing, "notes").expect("claimed");
+        assert!(e.request_reindex("notes").is_none(), "no pass starts while a job runs");
+        assert!(e.inner.reindex_after.lock().expect("lock").contains("notes"), "waits for the job");
+        drop(claim);
+        e.index_pack("notes").await.expect("a job that ends");
+        assert!(e.inner.reindex_after.lock().expect("lock").is_empty(), "the end of the job took the request");
+        // A request whose pass meets another job asks again instead of being lost.
+        let claim = crate::kindex::Busy::claim(&e.inner.indexing, "notes").expect("claimed");
+        e.reindex_requested("notes").await;
+        assert!(e.inner.reindex_after.lock().expect("lock").contains("notes"));
+        drop(claim);
+    }
+
+    /// #40 RUN-F08: a due scheduled run that cannot be created leaves one required item and an alert, however many fires were
+    /// due. (A required input with no default is refused when the file loads now, #88 R01-F004, so it is put in after loading.)
+    #[tokio::test]
+    async fn a_scheduled_run_that_cannot_start_leaves_a_required_item() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let r = home.path();
+        std::fs::create_dir_all(r.join("automations/needy")).expect("mkdir");
+        std::fs::write(r.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::write(r.join("automations/needy/automation.yaml"), "name: Needy\ntrigger: { type: schedule, cron: '* * * * *' }\n")
+            .expect("file");
+        let e = Engine::builder(r).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        e.edit_registry_for_test(|reg| {
+            let a = reg.automations.get_mut("needy").expect("automation");
+            a.spec.inputs.push(hangar_core::spec::automation::InputSpec {
+                name: "topic".into(),
+                description: String::new(),
+                required: true,
+                default: None,
+            });
+        });
+        let items = |e: &Engine| {
+            let e = e.clone();
+            async move {
+                let filter = hangar_store::ItemFilter { automation_id: Some("needy".into()), ..hangar_store::ItemFilter::unresolved() };
+                e.inner.store.list_items(filter).await.expect("items")
+            }
+        };
+        e.inner.store.set_last_fired("needy", chrono::Utc::now() - chrono::Duration::minutes(3)).await.expect("seeded");
+        e.tick().await;
+        assert!(e.inner.store.list_runs(Default::default()).await.expect("runs").is_empty(), "no run could be made");
+        let all = items(&e).await;
+        let lost = all.iter().filter(|i| i.title == "The scheduled run of needy could not start").collect::<Vec<_>>();
+        assert_eq!(lost.len(), 1, "one item, however many fires were due: {all:?}");
+        assert!(lost[0].priority == hangar_core::enums::Priority::Required && lost[0].detail.contains("was not created"), "{lost:?}");
+        // The next failing fire adds nothing while that item is open.
+        e.inner.store.set_last_fired("needy", chrono::Utc::now() - chrono::Duration::minutes(2)).await.expect("seeded");
+        e.tick().await;
+        let all = items(&e).await;
+        assert_eq!(all.iter().filter(|i| i.title == "The scheduled run of needy could not start").count(), 1, "{all:?}");
     }
 }

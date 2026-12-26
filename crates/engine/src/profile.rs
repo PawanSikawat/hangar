@@ -200,9 +200,8 @@ impl Engine {
         crate::definitions::write_atomic(&path, &edited, &original).map_err(io)?;
         let after = self.reload();
         if let Some(p) = after.problems.iter().find(|p| !old.contains(&key(p))) {
-            crate::definitions::write_atomic(&path, &original, &edited).map_err(io)?;
-            self.reload();
-            return Err(EngineError::Invalid(format!("{}: {}; so nothing was changed", p.file, p.message)));
+            let said = format!("{}: {}", p.file, p.message);
+            return Err(self.put_back_file(&path, &original, &edited, format!("{said}; so nothing was changed"), &said));
         }
         Ok(())
     }
@@ -210,6 +209,42 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+    /// R04-F003: a profile edit that breaks a definition and cannot be put back says the file is left as edited.
+    #[tokio::test]
+    async fn a_profile_edit_that_cannot_be_put_back_says_the_file_is_left_as_edited() {
+        use crate::definitions::{ON_STEP, Step};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::write(root.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::write(root.join("profile.yaml"), "dev_list: { value: dev@example.org, type: email }\n").expect("profile");
+        std::fs::write(root.join("actions.yaml"), "reply:\n  name: Reply\n  type: manual\n  contract: { to: ['{{profile.dev_list}}'] }\n")
+            .expect("actions");
+        let e = crate::Engine::builder(root).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        assert!(e.registry().problems.is_empty(), "{:#?}", e.registry().problems);
+        let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = writes.clone();
+        let save = root.join("profile.yaml");
+        ON_STEP.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |step| {
+                if step == Step::Written {
+                    counted.set(counted.get() + 1);
+                    if counted.get() == 2 {
+                        std::fs::write(&save, "dev_list: { value: saved by the owner, type: text }\n").expect("save");
+                    }
+                }
+            }));
+        });
+        let err = e
+            .set_profile_value("dev_list", "the dev list", Some(hangar_core::profile::ValueType::Text), None, false)
+            .await
+            .expect_err("contract.to needs an email");
+        ON_STEP.with(|h| *h.borrow_mut() = None);
+        let msg = err.to_string();
+        assert!(msg.contains("contract.to") && msg.contains("left as edited") && msg.contains("changed on disk meanwhile"), "{msg}");
+        assert!(!msg.contains("so nothing was changed"), "{msg}");
+        assert!(e.registry().problems.iter().any(|p| p.file == "actions.yaml"), "the registry shows what is on disk");
+    }
+
     #[test]
     fn an_address_gets_a_plain_key() {
         assert_eq!(super::key_for("dev@lumen.example.org"), "dev_lumen");

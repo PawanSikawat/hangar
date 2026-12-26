@@ -80,6 +80,8 @@ fn a_signal_stops_hangar_eval_and_its_tool() {
         .to_string();
     let alive = |pid: &str| Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     assert!(alive(&pid));
+    // T10-F012: the tool is recorded, so a restart stops it if this process is killed instead of signalled.
+    assert!(home.join("state/children").join(&pid).exists(), "the eval records the tool it started");
     let _ = Command::new("kill").args(["-INT", &eval.id().to_string()]).status();
     let out = eval.wait_with_output().expect("exits");
     let stdout = String::from_utf8_lossy(&out.stdout);

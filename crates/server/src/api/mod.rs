@@ -223,6 +223,7 @@ pub fn routes() -> Router<Engine> {
         .route("/drafts", get(drafts::list))
         .route("/drafts/groups", get(drafts::groups))
         .route("/drafts/batch", post(drafts::batch))
+        .route("/drafts/{id}", get(drafts::get))
         .route("/drafts/{id}/approve", post(drafts::approve))
         .route("/drafts/{id}/reject", post(drafts::reject))
         .route("/drafts/{id}/undo", post(drafts::undo))

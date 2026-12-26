@@ -909,12 +909,84 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE knowledge_state ADD COLUMN waiting TEXT;
     "#,
+    // 56: One owner's Retry per failed run (#88 R04-F006). The primary key is the "once": the request whose insert took the
+    // row starts the run; a second click, tab or API call finds it taken. `new_run_id` is the run it became.
+    r#"
+    CREATE TABLE manual_retries (
+        run_id     TEXT PRIMARY KEY,
+        new_run_id TEXT,
+        claimed_at TEXT NOT NULL
+    );
+    "#,
+    // 57: A notice that goes out once is claimed by a unique key, not found by reading the audit log first (two processes
+    // or two racing starts both read "not yet"). What the audit log already recorded is carried over, so the upgrade
+    // repeats no notice.
+    r#"
+    CREATE TABLE once (
+        key TEXT PRIMARY KEY,
+        at  TEXT NOT NULL
+    );
+    INSERT OR IGNORE INTO once (key, at)
+        SELECT action || '|' || subject, min(at) FROM audit
+         WHERE action IN ('budget.reached', 'budget.warned', 'knowledge.derive_waiting', 'model.worse')
+         GROUP BY action, subject;
+    "#,
+    // 58: An item that is raised once for the whole machine (the sweep that could not look for processes, #88 mcr-7) takes
+    // a key: the unique index is the "once" and `Store::save_item_once` an insert that does nothing when the key is
+    // taken (AGENTS.md, rule 8). A resolved item gives its key up (`write_item`), so the next occurrence raises a new
+    // one. An unresolved duplicate a home already holds is dropped, keeping the earliest.
+    r#"
+    ALTER TABLE action_items ADD COLUMN once_key TEXT;
+    UPDATE action_items SET status = 'dropped', drop_reason = 'A duplicate of an item that is still open',
+           resolved_at = strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')
+     WHERE title = 'Could not check for processes runs left running' AND status IN ('open', 'in_progress', 'blocked')
+       AND rowid NOT IN (SELECT min(rowid) FROM action_items
+                          WHERE title = 'Could not check for processes runs left running' AND status IN ('open', 'in_progress', 'blocked'));
+    UPDATE action_items SET once_key = 'blind-sweep'
+     WHERE title = 'Could not check for processes runs left running' AND status IN ('open', 'in_progress', 'blocked');
+    CREATE UNIQUE INDEX action_items_once ON action_items (once_key) WHERE once_key IS NOT NULL;
+    "#,
+    // 59: A manual Retry's claim carries a token, and the run it queued is linked to the claim in the transaction that saves
+    // the run (`Store::save_run_for_manual_retry`), so "a run was started" is the database's, not an audit row's, and a
+    // claimant that was taken over cannot settle the taker's claim (#88 review runner2-1, runner2-2).
+    r#"
+    ALTER TABLE manual_retries ADD COLUMN token TEXT;
+    -- A claim of the earlier version whose run was queued but whose link was never written is linked now, so it stays
+    -- "started" and is never taken over (#88 review runner3-1). Only the run that claim queued: the owner's own Retry
+    -- (actor me, trigger retry) audited within the claim's window, not a focused re-run of the same run (its context
+    -- names it), not an automatic retry (actor hangar), and not a run another claim already holds (#88 review rest4-1).
+    UPDATE manual_retries SET new_run_id = (
+        SELECT r.id FROM audit a JOIN runs r ON a.subject = 'run:' || r.id
+         WHERE a.action = 'run.queued' AND a.actor = 'me' AND json_valid(a.detail)
+           AND json_extract(a.detail, '$.retry_of') = manual_retries.run_id
+           AND json_extract(a.detail, '$.trigger') = 'retry'
+           AND julianday(a.at) >= julianday(manual_retries.claimed_at)
+           AND julianday(a.at) <= julianday(manual_retries.claimed_at) + 5.0 / 1440
+           AND NOT COALESCE(json_valid(r.context) AND json_extract(r.context, '$.rerun_of') = manual_retries.run_id, 0)
+           AND NOT EXISTS (SELECT 1 FROM manual_retries o WHERE o.new_run_id = r.id)
+         ORDER BY a.at LIMIT 1)
+     WHERE new_run_id IS NULL;
+    "#,
 ];
 
-pub(crate) fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
-    let current: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?.try_into().unwrap_or(0);
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
-        let tx = conn.transaction()?;
+/// Bring the schema up to date. Two processes opening one old home at once: each migration runs in an
+/// immediate transaction that reads the version again, so one applies it and the other waits (the busy
+/// timeout) and then sees it done. A database newer than this binary is refused, not run against.
+pub(crate) fn migrate(conn: &mut Connection) -> crate::Result<()> {
+    let known = MIGRATIONS.len() as i64;
+    let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if found == known {
+        return Ok(());
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate() {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let found: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if found > known {
+            return Err(crate::StoreError::Newer { what: "the state database", found, known });
+        }
+        if found > i as i64 {
+            continue;
+        }
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
@@ -967,6 +1039,132 @@ mod tests {
                 .expect("collect");
             assert!(plan.iter().any(|p| p.contains(index)), "{sql}: {plan:?}");
         }
+    }
+
+    /// #88 mcr-7: a home that already holds the same machine-wide item twice keeps the earliest open one and migrates.
+    #[test]
+    fn homes_with_duplicate_blind_sweep_items_keep_the_earliest_and_migrate() {
+        let mut c = Connection::open_in_memory().expect("open");
+        for sql in &MIGRATIONS[..55] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", 55).expect("version");
+        let item = |id: &str, title: &str, status: &str| {
+            c.execute(
+                "INSERT INTO action_items (id, title, detail, priority, owner, status, tags, triage, created_at, updated_at)
+                 VALUES (?1, ?2, '', 'required', 'me', ?3, '[]', '{}', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z')",
+                rusqlite::params![id, title, status],
+            )
+            .expect("item");
+        };
+        let t = "Could not check for processes runs left running";
+        item("first", t, "open");
+        item("second", t, "open");
+        item("done", t, "done");
+        item("other", "Something else", "open");
+        migrate(&mut c).expect("migrates");
+        let state = |id: &str| -> (String, Option<String>) {
+            c.query_row("SELECT status, once_key FROM action_items WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).expect("row")
+        };
+        assert_eq!(state("first"), ("open".into(), Some("blind-sweep".into())));
+        assert_eq!(state("second"), ("dropped".into(), None), "a later duplicate is closed");
+        assert_eq!(state("done"), ("done".into(), None));
+        assert_eq!(state("other"), ("open".into(), None));
+    }
+
+    /// #88 review (runner3-1): a home migrated from 58 keeps the protection of a claim whose run was queued but never
+    /// linked (the earlier version's best-effort link failed): it is not taken over, while a claim with no run still is.
+    #[tokio::test]
+    async fn a_home_from_58_keeps_the_one_retry_of_a_claim_whose_link_was_lost() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let c = Connection::open(&path).expect("open");
+            for sql in &MIGRATIONS[..58] {
+                c.execute_batch(sql).expect("older schema");
+            }
+            c.pragma_update(None, "user_version", 58).expect("version");
+            for run in ["lost-link", "no-run", "linked", "with-auto", "with-rerun"] {
+                c.execute("INSERT INTO manual_retries (run_id, claimed_at) VALUES (?1, '2026-12-01T10:00:00Z')", [run]).expect("claim");
+            }
+            c.execute("UPDATE manual_retries SET new_run_id = 'r-linked' WHERE run_id = 'linked'", []).expect("link");
+            for id in ["r-lost", "r-auto", "r-rerun", "r-mine-a", "r-mine-b"] {
+                c.execute(
+                    "INSERT INTO runs (id, automation_id, trigger, title, status, closure, inputs, findings, created_at, context)
+                     VALUES (?1, 'a', 'retry', 't', 'done', 'none', '{}', '[]', '2026-12-01T10:00:00Z', ?2)",
+                    rusqlite::params![id, if id == "r-rerun" { r#"{"rerun_of":"with-rerun"}"# } else { "{}" }],
+                )
+                .expect("run");
+            }
+            let retry = |of: &str| format!(r#"{{"retry_of":"{of}","trigger":"retry"}}"#);
+            for (id, at, actor, subject, detail) in [
+                ("a1", "2026-12-01T10:00:01Z", "me", "run:r-lost", retry("lost-link")),
+                ("a2", "2026-12-01T10:00:01Z", "me", "run:r-other", r#"{"retry_of":null}"#.to_string()),
+                ("a3", "2026-12-01T10:00:01Z", "me", "run:r-bad", "not json".to_string()),
+                // An automatic retry and a focused re-run of the same runs, queued first: not the claims' runs.
+                ("a4", "2026-12-01T09:59:00Z", "hangar", "run:r-auto", retry("with-auto")),
+                ("a5", "2026-12-01T10:00:00Z", "me", "run:r-rerun", retry("with-rerun")),
+                ("a6", "2026-12-01T10:00:02Z", "me", "run:r-mine-a", retry("with-auto")),
+                ("a7", "2026-12-01T10:00:03Z", "me", "run:r-mine-b", retry("with-rerun")),
+            ] {
+                c.execute(
+                    "INSERT INTO audit (id, at, actor, action, subject, detail) VALUES (?1, ?2, ?3, 'run.queued', ?4, ?5)",
+                    rusqlite::params![id, at, actor, subject, detail],
+                )
+                .expect("audit");
+            }
+        }
+        let s = crate::Store::open(&path).expect("migrates");
+        let later = chrono::DateTime::parse_from_rfc3339("2026-12-26T10:00:00Z").expect("time").with_timezone(&chrono::Utc);
+        assert!(!s.claim_manual_retry("lost-link", "t", later).await.expect("claim"), "its run was queued: never taken over");
+        assert!(!s.claim_manual_retry("linked", "t", later).await.expect("claim"), "a linked claim stays so");
+        assert!(s.claim_manual_retry("no-run", "t", later).await.expect("claim"), "a claim with no run is still taken over");
+        // Linked to the owner's own Retry, not to the automatic retry or the focused re-run of the same run.
+        assert!(!s.claim_manual_retry("with-auto", "t", later).await.expect("claim"));
+        assert!(!s.claim_manual_retry("with-rerun", "t", later).await.expect("claim"));
+        let linked = |run: &str| -> Option<String> {
+            Connection::open(&path)
+                .expect("open")
+                .query_row("SELECT new_run_id FROM manual_retries WHERE run_id = ?1", [run], |r| r.get(0))
+                .expect("row")
+        };
+        assert_eq!(linked("lost-link").as_deref(), Some("r-lost"));
+        assert_eq!(linked("with-auto").as_deref(), Some("r-mine-a"));
+        assert_eq!(linked("with-rerun").as_deref(), Some("r-mine-b"));
+    }
+
+    /// #88 review (rest4-1): a claim with no run of its own, whose run had an automatic retry and a re-run, stays open to
+    /// a take-over.
+    #[tokio::test]
+    async fn a_home_from_58_does_not_link_a_lost_claim_to_an_automatic_retry_or_a_rerun() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.db");
+        {
+            let c = Connection::open(&path).expect("open");
+            for sql in &MIGRATIONS[..58] {
+                c.execute_batch(sql).expect("older schema");
+            }
+            c.pragma_update(None, "user_version", 58).expect("version");
+            c.execute("INSERT INTO manual_retries (run_id, claimed_at) VALUES ('x', '2026-12-01T10:00:00Z')", []).expect("claim");
+            for (id, ctx) in [("auto", "{}"), ("rerun", r#"{"rerun_of":"x"}"#)] {
+                c.execute(
+                    "INSERT INTO runs (id, automation_id, trigger, title, status, closure, inputs, findings, created_at, context)
+                     VALUES (?1, 'a', 'retry', 't', 'done', 'none', '{}', '[]', '2026-12-01T10:00:00Z', ?2)",
+                    rusqlite::params![id, ctx],
+                )
+                .expect("run");
+            }
+            for (id, at, actor, run) in [("a1", "2026-12-01T09:59:00Z", "hangar", "auto"), ("a2", "2026-12-01T10:00:01Z", "me", "rerun")] {
+                c.execute(
+                    "INSERT INTO audit (id, at, actor, action, subject, detail) VALUES (?1, ?2, ?3, 'run.queued', ?4, '{\"retry_of\":\"x\",\"trigger\":\"retry\"}')",
+                    rusqlite::params![id, at, actor, format!("run:{run}")],
+                )
+                .expect("audit");
+            }
+        }
+        let s = crate::Store::open(&path).expect("migrates");
+        let later = chrono::DateTime::parse_from_rfc3339("2026-12-26T10:00:00Z").expect("time").with_timezone(&chrono::Utc);
+        assert!(s.claim_manual_retry("x", "t", later).await.expect("claim"), "no run of the claim: taken over");
     }
 
     #[test]
@@ -1341,5 +1539,56 @@ mod tests {
         assert!(c
             .execute("INSERT INTO alert_deliveries (id, alert_id, channel, kind, state, at, slot) VALUES ('z', 'a6', 'telegram', 'approval', 'pending', 'x', 'a6|telegram')", [])
             .is_err());
+    }
+
+    /// A database one migration behind, in a file.
+    fn one_behind(path: &std::path::Path) -> usize {
+        let last = MIGRATIONS.len() - 1;
+        let c = Connection::open(path).expect("open");
+        for sql in &MIGRATIONS[..last] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", last as i64).expect("version");
+        last
+    }
+
+    #[test]
+    fn two_processes_opening_an_old_database_at_once_both_get_it_migrated() {
+        let dir = tempfile::tempdir().expect("dir");
+        for round in 0..20 {
+            let path = dir.path().join(format!("h{round}.db"));
+            one_behind(&path);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let opens: Vec<_> = (0..2)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        let mut c = Connection::open(path).expect("open");
+                        c.pragma_update(None, "busy_timeout", 5000).expect("timeout");
+                        barrier.wait();
+                        migrate(&mut c).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for o in opens {
+                assert_eq!(o.join().expect("thread"), Ok(()), "round {round}: the second opener finds the migration done");
+            }
+            let c = Connection::open(&path).expect("open");
+            let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
+            assert_eq!(v, MIGRATIONS.len() as i64);
+        }
+    }
+
+    #[test]
+    fn a_database_from_a_newer_hangar_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("hangar.db");
+        crate::Store::open(&path).expect("current");
+        let newer = MIGRATIONS.len() as i64 + 1;
+        Connection::open(&path).expect("open").pragma_update(None, "user_version", newer).expect("version");
+        let err = crate::Store::open(&path).expect_err("refused").to_string();
+        assert!(err.contains("newer Hangar") && err.contains(&format!("schema {newer}")), "{err}");
+        let v: i64 = Connection::open(&path).expect("open").query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
+        assert_eq!(v, newer, "its version is not touched");
     }
 }

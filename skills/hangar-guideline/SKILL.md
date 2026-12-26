@@ -57,6 +57,8 @@ Never write the owner's address, name or handles out: use `{{profile.<key>}}`
 ## Step 3: check it
 
 1. `hangar check`: no problem for the file.
-2. Run an automation that links it and read the drafts and summary against
+2. Try an automation that links it with `hangar eval <id>`, or run it for
+   real only when the owner agrees (a real run carries out `auto` drafts and
+   lets a connector above `read` act). Read the drafts and summary against
    each rule. A rule the output keeps breaking is too vague: rewrite it as
    something observable, or move it to a permission if it must not happen.

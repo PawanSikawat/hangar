@@ -60,6 +60,7 @@ pub async fn verified_claude(e: &hangar_engine::Engine, bus: Option<hangar_core:
         agent: hangar_core::enums::Agent::Claude,
         version: "9.8.7".into(),
         probe: hangar_engine::agents::PROBE,
+        env: String::new(),
         at: chrono::Utc::now(),
         passed: !checks.iter().any(|c| c.status == hangar_core::enums::CheckStatus::Fail),
         checks,

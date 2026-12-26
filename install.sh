@@ -19,6 +19,8 @@ set -eu
 REPO="${HANGAR_REPO:-PawanSikawat/hangar}"
 VERSION="${HANGAR_VERSION:-latest}"
 DEST="${HANGAR_INSTALL_DIR:-$HOME/.local/bin}"
+# The install happens from a temporary folder, so a relative folder means where the owner stands now.
+case "$DEST" in /*) ;; *) DEST="$PWD/${DEST#./}" ;; esac
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 [ -n "${HANGAR_REPO:-}" ] && echo "install.sh: installing from $REPO (HANGAR_REPO), not the official repository" >&2
@@ -133,6 +135,7 @@ bin="hangar-$target/hangar"
 [ -f "$bin" ] && [ ! -L "$bin" ] || fail "the archive's hangar is not a regular file; nothing was installed"
 mkdir -p "$DEST"
 install -m 755 "$bin" "$DEST/hangar"
+[ -x "$DEST/hangar" ] || fail "hangar is not at $DEST/hangar after the install"
 
 echo "Installed $("$DEST/hangar" --version) to $DEST/hangar"
 case ":$PATH:" in

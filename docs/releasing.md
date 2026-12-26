@@ -39,6 +39,8 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
 
    `install.sh` pins no checksum of its own: it downloads the archive's `.sha256` and attestation from the same release, so a new target's checksum exists as soon as a release builds it (v0.1.0's three archives are the only pinned ones). On a release made before a target existed, `install.sh` says that release has no build for the machine and installs nothing; 32-bit ARM is refused with a pointer to building from source.
 
+   Before announcing a release, check that every target `docs/getting-started.md` promises has an asset on it (`gh release view <tag> --json assets`): the Linux ARM64 build exists only in releases cut after v0.1.1.
+
    Asset names carry no version, so `releases/latest/download/<asset>` always points at the newest release.
 
 4. A private repository cannot release: GitHub attests builds only for public repositories, and the `version` job stops with that reason rather than publish an unattested release.
@@ -49,7 +51,7 @@ Actions > Release > Run workflow (`workflow_dispatch`, any branch) builds and sm
 
 ## Provenance (#12)
 
-Each archive is attested (`actions/attest-build-provenance`) after CI passed on `main` for the tagged commit, in a job of its own that only downloads the bytes the build job uploaded: the build job compiles every dependency's build scripts and holds no token that could sign anything. `install.sh` is attested in another such job, and the publish job holds `contents: write` only. Every action in the workflows is pinned to a full commit SHA with its version in a comment (`scripts/workflow-check.sh` checks it, and that no job that builds holds `id-token`); Dependabot proposes updates. In the repository settings, also require SHA pinning and allow only `actions/*`. The attestation says which repository, workflow, tag and kind of runner made those exact bytes; it is signed through GitHub's OIDC identity for that workflow run, so a file swapped on the release page later has none that fits.
+Each archive is attested (`actions/attest-build-provenance`) after CI passed on `main` for the tagged commit, in a job of its own that only downloads the bytes the build job uploaded: the build job compiles every dependency's build scripts and holds no token that could sign anything. `install.sh` is attested in another such job, and the publish job holds `contents: write` only. Every action in the workflows is pinned to a full commit SHA with its version in a comment (`scripts/workflow-check.sh` checks it, and that no job that builds holds `id-token`, `attestations` or `write-all`, in block or flow style, and that a signing job runs nothing but the bundle copy and uses only the signing actions); Dependabot proposes updates. In the repository settings, also require SHA pinning and allow only `actions/*`. The attestation says which repository, workflow, tag and kind of runner made those exact bytes; it is signed through GitHub's OIDC identity for that workflow run, so a file swapped on the release page later has none that fits.
 
 `install.sh` resolves the release's tag first, downloads that tag's archive, checksum and bundle, and runs
 

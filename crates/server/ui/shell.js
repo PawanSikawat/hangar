@@ -9,6 +9,7 @@ import { openPalette, configurePalette } from "./palette.js";
 import { dialog, toast, globalKeys } from "./page.js";
 import { navigate } from "./router.js";
 import { onConnection } from "./live.js";
+import { setPausedAll } from "./pause.js";
 import { copyText, pref } from "./utils.js";
 import { awayBanner, whenText } from "./away.js";
 import { wireAway } from "./away-actions.js";
@@ -180,7 +181,7 @@ export async function refreshBadges() {
   const away = o.away ? awayBanner({ until_when: whenText(o.away.until), critical_through: o.away.critical_through, episode: o.away.episode }) : "";
   const paused = o.paused_all ? html`<div class="alert warn paused-banner">${ic("pause")}<div><b>Everything is paused.</b> Schedules and event sources will not fire; manual runs still work.</div><button type="button" class="btn sm" id="resume-all">${ic("play")}Resume</button></div>` : "";
   banner.innerHTML = v(html`${paused}${away}`);
-  if (o.paused_all) banner.querySelector("#resume-all").onclick = async () => { await post("/pause", { paused: false }); refreshBadges(); toast("Resumed"); };
+  if (o.paused_all) banner.querySelector("#resume-all").onclick = () => setPausedAll(false, { post, toast, refreshBadges });
   if (!banner.dataset.wired) {
     banner.dataset.wired = "1";
     wireAway(banner, refreshBadges);
@@ -239,8 +240,8 @@ export async function installShell() {
     ],
     actions: [
       { group: "Actions", icon: "plus", title: "Capture an action item", meta: "c", run: () => capture() },
-      { group: "Actions", icon: "pause", title: "Pause every trigger", run: async () => { await post("/pause", { paused: true }); refreshBadges(); toast("Paused", "warn"); } },
-      { group: "Actions", icon: "play", title: "Resume every trigger", run: async () => { await post("/pause", { paused: false }); refreshBadges(); toast("Resumed"); } },
+      { group: "Actions", icon: "pause", title: "Pause every trigger", run: () => setPausedAll(true, { post, toast, refreshBadges }) },
+      { group: "Actions", icon: "play", title: "Resume every trigger", run: () => setPausedAll(false, { post, toast, refreshBadges }) },
       { group: "Actions", icon: "refresh", title: "Reload definitions from disk", run: async () => { const r = await post("/reload"); toast(`Reloaded: ${r.automations} automation(s), ${r.problems.length} problem(s)`, r.problems.length ? "warn" : "ok"); } },
       { group: "Actions", icon: "pulse", title: "Re-run every health check", run: () => navigate("#/health?recheck=1") },
     ],

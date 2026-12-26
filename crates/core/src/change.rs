@@ -429,6 +429,11 @@ pub fn build(answer: &Answer, files: &Files, evidence: &[Evidence], sentence: &s
             refuse(&mut p, format!("an edit to {} is too large or holds a hidden character", e.file));
             continue;
         }
+        // What the owner reads in the diff is all of what is written: no run of blank space moves text out of view.
+        if let Some(e) = c.edits.iter().find(|e| crate::deffix::padded(&e.new, &e.old)) {
+            refuse(&mut p, format!("an edit to {} holds a long run of blank space or blank lines", e.file));
+            continue;
+        }
         let Some(depends_on) =
             c.depends_on.iter().map(|d| renumber.get(d.as_str()).filter(|n| **n != id).cloned()).collect::<Option<Vec<_>>>()
         else {

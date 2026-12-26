@@ -932,6 +932,7 @@ await step("inbox-command", async () => { await go(`#/inbox/${await draftId(/^Co
 await step("inbox-approve-fails", async () => { await b.key("a"); await b.until("document.querySelector('.toast.bad')", 10000); await shoot("inbox-approve-fails"); });
 await step("inbox-sending", async () => {
   await go(`#/inbox/${await draftId(/^Re: \[PR #405\]/)}`);
+  await sleep(3200); // the decision keys are quiet after the item before it was drawn again (key-guard.js)
   await b.key("a");
   await b.until("document.body.textContent.includes('Sending in')", 8000);
   await expect(() => b.eval("!!document.querySelector('[data-sendnow]') && !!document.querySelector('[data-undo]')"), "Undo and Send now while it waits");
@@ -939,6 +940,27 @@ await step("inbox-sending", async () => {
   await b.key("u");
   await b.until("document.querySelector('[data-approve]')", 8000);
 });
+// A double tap of a decision key decides one draft, never the next one unseen (key-guard.js SETTLE_MS, wired in inbox.js next()).
+await step("inbox-double-tap", async () => {
+  const first = await draftId(/^Re: \[PR #405\]/);
+  await go(`#/inbox/${first}`);
+  await b.until("document.querySelector('[data-approve]')", 8000);
+  await sleep(3200); // past the quiet moment after the page was drawn: the guard under test is the one the first decision arms
+  const pending = async () => (await api("GET", "/drafts?limit=100")).filter((d) => d.status === "pending").length;
+  const before = await pending();
+  if (before < 2) throw new Error("two pending drafts are needed");
+  await b.eval("(() => { for (let i = 0; i < 2; i++) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true })); return true; })()");
+  await expect(async () => (await api("GET", `/drafts/${first}`)).status === "sending", "the first press approves the open draft");
+  await sleep(800);
+  const after = await pending();
+  try {
+    if (after !== before - 1) throw new Error(`a double tap decided ${before - after} drafts, not one`);
+  } finally {
+    await api("POST", `/drafts/${first}/undo`);
+  }
+  await go(`#/inbox/${first}`);
+  await b.until("document.querySelector('[data-approve]')", 8000);
+}, { expected: /status of 409 .*\/drafts\/[0-9a-f]+\/approve$/ });
 await step("inbox-drafted", async () => {
   await b.key("d");
   await b.until("document.querySelector('.toast')", 15000);
@@ -953,6 +975,7 @@ await step("inbox-send-failed", async () => {
   await b.until("document.querySelector('input[name=\"subject\"]')", 8000);
   const original = await b.eval("document.querySelector('input[name=\"subject\"]').value");
   await subject(`${original} (refused)`);
+  await sleep(3200); // the decision keys are quiet after another item was opened (key-guard.js)
   await b.key("a");
   await b.until("document.querySelector('[data-sendnow]')", 8000);
   await b.key("n");
@@ -1159,6 +1182,23 @@ await step("runs-question-refused", async () => {
     rmSync(dirname(file), { recursive: true, force: true });
     await api("POST", "/reload");
   }
+});
+// One press is one action: a held `r` on the automations page starts one run (page.js heldKey).
+await step("automations-held-run-key", async () => {
+  let pick = null;
+  for (const a of await api("GET", "/automations")) {
+    const d = await api("GET", `/automations/${a.id}`);
+    if (!(d.spec?.inputs || []).length && !d.paused && d.agent) { pick = a.id; break; }
+  }
+  if (!pick) throw new Error("an automation with no inputs is needed");
+  const count = async () => (await api("GET", `/runs?automation=${pick}&limit=200`)).length;
+  const before = await count();
+  await go(`#/automations/${pick}`);
+  await b.eval("document.activeElement?.blur()");
+  await b.hold("r", 6);
+  await sleep(800);
+  const made = (await count()) - before;
+  if (made !== 1) throw new Error(`a held r started ${made} runs, not one`);
 });
 await step("runs-attention", async () => { await go("#/runs?show=open"); await shoot("runs-attention"); });
 
@@ -3599,7 +3639,8 @@ await step("alerts-chat-on", async () => {
 await step("inbox-via-telegram", async () => {
   const runIdNew = await freshReply();
   const offer = await waitFor(() => chatCalls().find((c) => c.method === "sendMessage" && /proposes: Reply on the dev list/.test(c.body.text)), "the draft is offered in Telegram, once Hangar has checked where it goes", 40);
-  const d = (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === runIdNew);
+  // The run also drafts a comment on a pull request: the reply is the draft the offer is about.
+  const d = (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === runIdNew && /^Re: \[DISCUSS\] Deprecate/.test(x.subject || ""));
   // Chat text is defanged (#88 T11-F001): no link or address the agent wrote can be made clickable. Undo the marks to
   // compare with the draft, and see that a link in the draft did not survive as one.
   const undefanged = offer.body.text.replaceAll("[://]", "://").replaceAll("[at]", "@").replaceAll("[.]", ".");
@@ -3644,7 +3685,7 @@ await step("inbox-replies-telegram", async () => {
   const run1 = await freshReply();
   const offer = await waitFor(() => proposals()[seen], "a fresh offer", 40);
   await expect(async () => offer.body.text.endsWith("Reply: snooze 1h · why · reject: reason"), "the offer teaches the replies");
-  const d = await waitFor(async () => (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === run1), "its draft");
+  const d = await waitFor(async () => (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === run1 && /^Re: \[DISCUSS\] Deprecate/.test(x.subject || "")), "its draft");
   chatSay("reject: not yours", offer.id, "999");
   await sleep(800);
   chatSay("approve", offer.id);
@@ -3660,7 +3701,7 @@ await step("inbox-replies-telegram", async () => {
   seen = proposals().length;
   const run2 = await freshReply();
   const offer2 = await waitFor(() => proposals()[seen], "a second offer", 40);
-  const d2 = await waitFor(async () => (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === run2), "its draft");
+  const d2 = await waitFor(async () => (await api("GET", "/drafts?limit=1000")).find((x) => x.run_id === run2 && /^Re: \[DISCUSS\] Deprecate/.test(x.subject || "")), "its draft");
   chatSay("snooze until monday", offer2.id);
   await waitFor(async () => (await api("GET", "/snoozes")).find((x) => x.key === `draft:${d2.id}`)?.via === "telegram", "the reply snoozes it, from Telegram");
   await go("#/inbox");
@@ -4009,6 +4050,20 @@ await step("start-foreign-cpu", () => withForeignAgy(async () => {
   await expect(() => b.eval("[...document.querySelectorAll('.setup-row')].some((r) => r.textContent.includes('Antigravity') && r.textContent.includes('cannot run on this machine'))"), "the first-run page says why too");
   await shoot("start-foreign-cpu");
 }));
+await step("start-tool-failed", async () => {
+  // Before setup is confirmed (afterwards the page shows its progress, not what was found). Codex is the proposed tool (Claude Code was passed over): the note names the limit that holds there. The server's own
+  // answer is changed in this browser only, in one field, because the demo's Codex cannot be made the usable one.
+  await b.eval("(() => { window.__fetch2 ||= window.fetch; window.fetch = async (u, o) => { const r = await window.__fetch2(u, o); if (!/\\/api\\/setup\\/detect$/.test(String(u))) return r; const d = await r.json(); d.proposed = 'codex'; return new Response(JSON.stringify(d), { status: r.status, headers: { 'content-type': 'application/json' } }); }; location.hash = '#/overview'; return true; })()");
+  await sleep(400);
+  await b.eval("location.hash = '#/start'");
+  try {
+    await b.until("document.body.textContent.includes('Found on this machine') && !!document.querySelector('[data-go=\"codex\"]')", 90000);
+    await expect(() => b.eval("document.body.textContent.includes('Read-only, paused, stopped after 15 minutes a run (Codex does not report what a run spends, so no monthly cap applies), and each drafts only a note to yourself.') && !document.body.textContent.includes('capped at $5 a month')"), "the note names the 15-minute run limit, not a dollar cap");
+    await shoot("start-tool-failed");
+  } finally {
+    await b.eval("(() => { if (window.__fetch2) window.fetch = window.__fetch2; return true; })()");
+  }
+});
 await step("start-found", async () => {
   await go("#/start");
   // Finding starts each tool's own status command: on a slow machine that takes a while.
@@ -4428,6 +4483,136 @@ await fixallStep("fixall-nothing", async () => {
   await fx(() => b.eval("!document.querySelector('[data-fixall]') || document.querySelector('[data-fixall]').disabled"), "no Fix all safe to press");
   await fx(() => b.eval("!document.querySelector('[data-fixall-undo]')"), "no batch is left open");
   await shoot("fixall-nothing");
+});
+
+// #88 ui-1: the states the medium tier drew on the designs branch, each named like its mockup state. Their data is made through
+// the API or, where the app has no way to make 1000 of something, seeded into (and removed from) the demo's database.
+// An answer the real server cannot be made to give (a state file that is not writable) is put in its place in the browser only.
+const answerWith = (pattern, status, body, method = "") => b.eval(`(() => { window.__fetch1 ||= window.fetch; window.fetch = (u, o) => (new RegExp(${JSON.stringify(pattern)}).test(String(u)) && (!${JSON.stringify(method)} || o?.method === ${JSON.stringify(method)}) ? Promise.resolve(new Response(${JSON.stringify(JSON.stringify(body))}, { status: ${status}, headers: { "content-type": "application/json" } })) : window.__fetch1(u, o)); return true; })()`);
+const answerOff = () => b.eval("(() => { if (window.__fetch1) window.fetch = window.__fetch1; return true; })()");
+await step("diff-long-line", async () => {
+  await openChange("[long-line] Post a summary to the team channel.");
+  await propose(dialogHas("Post a summary to the team channel"));
+  // The long link is on one added line; it wraps inside the card, so nothing in the dialog scrolls sideways.
+  await expect(() => b.eval("document.querySelector('.dialog .diff').textContent.includes('page=1 and nothing else.')"), "the very long added line is in the diff");
+  await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); const f = d.querySelector('.diff'); return f.scrollWidth <= f.clientWidth + 1 && d.scrollWidth <= d.clientWidth + 1 && getComputedStyle(f).whiteSpace === 'pre-wrap'; })()"), "the diff line wraps and nothing overflows the card");
+  await shoot("change-diff-long-line");
+  await b.click('.dialog [data-act="no"]');
+});
+await step("settings-pause-failed", async () => {
+  await go("#/settings");
+  await b.until("document.querySelector('input[name=\"pause\"]')");
+  await answerWith("/api/pause$", 500, { error: "the state file is not writable (permission denied)" }, "POST");
+  try {
+    await b.eval("(() => { document.querySelector('input[name=\"pause\"]').click(); return true; })()");
+    await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Couldn’t pause everything: the state file is not writable (permission denied). Nothing was changed.'))"), "the toast says nothing was changed");
+    await expect(() => b.eval("document.querySelector('input[name=\"pause\"]') && !document.querySelector('input[name=\"pause\"]').checked"), "the switch shows the real state: not paused");
+    await shoot("settings-pause-failed");
+  } finally {
+    await answerOff();
+  }
+  if ((await api("GET", "/overview")).paused_all) throw new Error("a refused pause paused everything");
+});
+await step("automations-tags-conflict", async () => {
+  await go("#/automations/pr-review");
+  await b.eval("document.activeElement?.blur()");
+  const drawn = (await api("GET", "/automations/pr-review")).tags;
+  await b.key("#");
+  await b.until("document.querySelector('.tag-edit input')");
+  // Another tab changes the tags after this page was drawn; the save from this page is refused whole.
+  await api("PUT", "/automations/pr-review/tags", { tags: [...drawn, "elsewhere"], expected: drawn });
+  try {
+    await b.type("triage", ".tag-edit input");
+    await b.key("Enter");
+    await expect(() => b.eval("[...document.querySelectorAll('.toast.bad')].some((t) => t.textContent.startsWith('Couldn’t save the tags: its tags changed since this page was drawn: nothing was saved.'))"), "the toast names the conflict and says nothing was saved");
+    await expect(async () => (await b.eval("document.querySelector('.tag-edit input')?.value")) === "triage", "the typed tag stays to retry");
+    if ((await api("GET", "/automations/pr-review")).tags.includes("triage")) throw new Error("a conflicting save was written");
+    await expect(() => b.eval("[...document.querySelectorAll('.tagline .tagc a')].some((a) => a.textContent === '#elsewhere')"), "the tags shown are refreshed to what is stored");
+    await shoot("automations-tags-conflict");
+    // The retry succeeds against what is stored now, and keeps the other tab's tag.
+    await b.key("Enter");
+    await expect(async () => { const t = (await api("GET", "/automations/pr-review")).tags; return t.includes("triage") && t.includes("elsewhere"); }, "the retry saves and keeps the other tab's tag");
+  } finally {
+    await api("PUT", "/automations/pr-review/tags", { tags: drawn });
+  }
+  await b.key("Escape");
+}, { expected: /status of 409 .*\/automations\/pr-review\/tags$/ });
+await step("automations-tags-conflict-remove", async () => {
+  await go("#/automations/pr-review");
+  await b.eval("document.activeElement?.blur()");
+  const drawn = (await api("GET", "/automations/pr-review")).tags;
+  await api("PUT", "/automations/pr-review/tags", { tags: [...drawn, "added-elsewhere"], expected: drawn });
+  try {
+    // A removal from the stale page is refused whole; the hint is about removing, not about adding.
+    await b.eval("document.querySelector('.tagline .rm')?.click()");
+    await expect(() => b.eval("[...document.querySelectorAll('.toast.bad')].some((t) => t.textContent.includes('remove it again') && !t.textContent.includes('press Enter'))"), "the toast says to remove it again");
+    if (!(await api("GET", "/automations/pr-review")).tags.includes(drawn[0])) throw new Error("a conflicting removal was written");
+  } finally {
+    await api("PUT", "/automations/pr-review/tags", { tags: drawn });
+  }
+}, { expected: /status of 409 .*\/automations\/pr-review\/tags$/ });
+await step("alerts-slack-dm-only", async () => {
+  await api("PUT", "/alerts/channels/slack", { secret: { type: "slack", url: "https://hooks.slack.com/services/T0/B0/dmonly" }, kinds: ["run_failed"] });
+  try {
+    await go("#/alerts");
+    await b.until("document.getElementById('channel-slack') && document.querySelector('[data-chat=\"slack\"]')", 10000);
+    await b.click('[data-chat="slack"]');
+    await b.until("document.querySelector('.dialog input[name=channel]')");
+    await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('It must be a direct message with the Hangar app: an id starting with D.') && !document.querySelector('.dialog').textContent.includes('is best')"), "the help says must, not best");
+    await b.type("U02ABCD8Q", ".dialog input[name=owner]");
+    await b.type(["xoxb", "1234567890-abcdefghijkl"].join("-"), ".dialog input[name=bot_token]");
+    await b.type(["xapp", "1-A0123-4567890-abcdef"].join("-"), ".dialog input[name=app_token]");
+    await b.type("C02ABCD8Q", ".dialog input[name=channel]");
+    await b.click('.dialog [data-act="yes"]');
+    await expect(() => b.eval("(() => { const d = document.querySelector('.dialog'); return !!d && d.textContent.includes('That is not a direct message.') && d.textContent.includes('Decisions from Slack work only in a direct message with the app (an id starting with D).') && d.querySelector('input[name=channel]').value === 'C02ABCD8Q' && d.querySelector('input[name=owner]').value === 'U02ABCD8Q'; })()"), "the dialog stays open, says why and keeps what was typed");
+    if ((await api("GET", "/alerts/settings")).channels.find((c) => c.channel === "slack").interactive) throw new Error("a channel that is not a direct message was saved");
+    await shoot("alerts-slack-dm-only");
+    await b.click('.dialog [data-act="no"]');
+  } finally {
+    await api("DELETE", "/alerts/channels/slack").catch(() => {});
+  }
+}, { expected: /status of 422 .*\/alerts\/channels\/slack\/interactive$/ });
+await step("audit-newest-500", async () => {
+  // The log is cut at the newest 500 rows: made past that through the app itself (each resume is one audited row).
+  let have = (await api("GET", "/audit?limit=5000")).length;
+  for (; have < 505; have++) await api("POST", "/pause", { paused: false });
+  await go("#/audit");
+  await b.until("document.querySelector('[data-cutnote]')", 20000);
+  await expect(() => b.eval("document.querySelector('[data-cutnote]').textContent === 'Showing the newest 500 rows. Older rows are kept; Load older adds them below.' && document.querySelectorAll('#view tbody tr').length === 500 && !!document.querySelector('[data-older]')"), "the note says the log is cut at 500 and Load older is there");
+  await shoot("audit-newest-500");
+});
+await step("audit-loaded-older", async () => {
+  await b.click("[data-older]");
+  await expect(() => b.eval("/^Showing the newest \\d+ rows\\. Nothing older is left\\.$/.test(document.querySelector('[data-cutnote]')?.textContent || '') && document.querySelectorAll('#view tbody tr').length > 500 && !document.querySelector('[data-older]')"), "older rows are appended below and no button is left once nothing is older");
+  const total = await b.eval("document.querySelectorAll('#view tbody tr').length");
+  const have = (await api("GET", "/audit?limit=5000")).length;
+  if (total > have || have - total > 20) throw new Error(`${total} rows shown of ${have}`);
+  await shoot("audit-loaded-older");
+});
+await step("inbox-decided-newest-1000", async () => {
+  // 1001 decided drafts, the oldest of the demo's: the tab is cut at the newest 1000 and Load older adds the rest.
+  const db = new DatabaseSync(join(home, "state/hangar.db"));
+  db.exec("PRAGMA busy_timeout = 5000");
+  try {
+    const run = db.prepare("SELECT id FROM runs LIMIT 1").get().id;
+    const ins = db.prepare("INSERT INTO drafts (id, run_id, automation_id, action, subject, body, policy, status, created_at, decided_at) VALUES (?, ?, 'team-note', 'team-note', ?, 'Older decision', 'approve', 'rejected', ?, ?)");
+    db.exec("BEGIN");
+    for (let i = 0; i < 1001; i++) {
+      const at = new Date(Date.UTC(2025, 0, 1) + i * 60000).toISOString().replace(".000Z", ".000000Z");
+      ins.run(`walk-cap-${String(i).padStart(4, "0")}`, run, `Walk decision ${i}`, at, at);
+    }
+    db.exec("COMMIT");
+    const decided = (await api("GET", "/drafts?status=approved,sent,drafted,rejected,failed,superseded&limit=5000")).length;
+    await go("#/inbox?show=decided");
+    await b.until("document.querySelector('.list .more [data-older]')", 60000);
+    await expect(() => b.eval("document.querySelector('.list .more').textContent.includes('Showing the newest 1000 decisions. Older ones are kept.') && document.querySelectorAll('.list .rows .row').length === 1000"), "the tab says it is cut at the newest 1000 decisions", 60000);
+    await shoot("inbox-decided-newest-1000");
+    await b.click(".list .more [data-older]");
+    await expect(() => b.eval(`document.querySelector('.list .more').textContent.includes('Nothing older is left.') && document.querySelectorAll('.list .rows .row').length === ${decided}`), "Load older appends what is older and nothing is left to load", 60000);
+  } finally {
+    db.exec("DELETE FROM drafts WHERE id LIKE 'walk-cap-%'");
+    db.close();
+  }
 });
 
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,

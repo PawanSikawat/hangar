@@ -267,14 +267,14 @@ impl<S: crate::Scope> Engine<S> {
     /// passed, the automation changed), when the card reads it: no tick needed.
     pub(crate) async fn settle_trial(&self, automation_id: &str) {
         let Some(t) = self.running_trial(automation_id).await else { return };
-        if let Some(why) = self.trial_stale(&t).await {
-            if self.end_trial(&t, TrialStatus::Stopped, Some(why.clone()), None, "hangar").await {
-                self.alert(
-                    Alert::new(AlertKind::Learning, Rules::low()).of(automation_id).at(format!("automations/{automation_id}")),
-                    &format!("Trial of sonnet stopped: {}", self.automation_name(automation_id)),
-                    &format!("{why}. Nothing was suggested."),
-                );
-            }
+        if let Some(why) = self.trial_stale(&t).await
+            && self.end_trial(&t, TrialStatus::Stopped, Some(why.clone()), None, "hangar").await
+        {
+            self.alert(
+                Alert::new(AlertKind::Learning, Rules::low()).of(automation_id).at(format!("automations/{automation_id}")),
+                &format!("Trial of sonnet stopped: {}", self.automation_name(automation_id)),
+                &format!("{why}. Nothing was suggested."),
+            );
         }
     }
 
@@ -329,10 +329,10 @@ impl<S: crate::Scope> Engine<S> {
         if self.tripped(&run.id).await {
             return Some("it tripped");
         }
-        if let Some(case) = &run.case_id {
-            if self.inner.store.get_case(case).await.map_or(true, |c| c.flag.is_some()) {
-                return Some("its case is flagged");
-            }
+        if let Some(case) = &run.case_id
+            && self.inner.store.get_case(case).await.map_or(true, |c| c.flag.is_some())
+        {
+            return Some("its case is flagged");
         }
         if self.inner.store.trigger_state(&run.automation_id).await.map_or(true, |s| s.tripped_by.is_some()) {
             return Some("the automation is held");
@@ -371,18 +371,18 @@ impl<S: crate::Scope> Engine<S> {
             self.inner.store.trial_pairs(&t.id).await.map(|p| p.iter().filter(|p| p.state != PairState::Discarded).count()).unwrap_or(0);
         let (cap, _) = self.eval_cap(&self.registry(), &run.automation_id);
         let need = cap * TRIAL_MAX_TWINS.saturating_sub(counted) as f64;
-        if let Ok(Some(left)) = self.month_left(Some(&run.automation_id)).await {
-            if left < need {
-                let why = format!("this month's budget left (${left:.2}) no longer covers the twins still to run (${need:.2})");
-                if self.end_trial(&t, TrialStatus::Stopped, Some(why.clone()), None, "hangar").await {
-                    self.alert(
-                        Alert::new(AlertKind::Learning, Rules::low()).of(&t.automation_id).at(format!("automations/{}", t.automation_id)),
-                        &format!("Trial of sonnet stopped: {}", self.automation_name(&t.automation_id)),
-                        &format!("{why}."),
-                    );
-                }
-                return;
+        if let Ok(Some(left)) = self.month_left(Some(&run.automation_id)).await
+            && left < need
+        {
+            let why = format!("this month's budget left (${left:.2}) no longer covers the twins still to run (${need:.2})");
+            if self.end_trial(&t, TrialStatus::Stopped, Some(why.clone()), None, "hangar").await {
+                self.alert(
+                    Alert::new(AlertKind::Learning, Rules::low()).of(&t.automation_id).at(format!("automations/{}", t.automation_id)),
+                    &format!("Trial of sonnet stopped: {}", self.automation_name(&t.automation_id)),
+                    &format!("{why}."),
+                );
             }
+            return;
         }
         if !self.inner.store.claim_pair(&t.id, &run.id, self.now()).await.unwrap_or(false) {
             return;
@@ -407,11 +407,17 @@ impl Engine {
             case_id: real.case_id.clone(),
             title: Some(real.title.clone()),
             retry_of: None,
+            manual_retry_claim: None,
             actor: "hangar".into(),
             via: None,
             agent: None,
             model: Some(TO.into()),
-            context: RunContext { history_before: Some(real.created_at), ..RunContext::default() },
+            // The cap the offer showed: a twin is held to it, as an eval is.
+            context: RunContext {
+                history_before: Some(real.created_at),
+                max_budget_usd: Some(self.eval_cap(&self.registry(), &real.automation_id).0),
+                ..RunContext::default()
+            },
         };
         let twin = match self
             .start_run_as(&real.automation_id, req, crate::runner::NewRun::Trial { set: format!("{TRIAL_PREFIX}{}", t.id) })

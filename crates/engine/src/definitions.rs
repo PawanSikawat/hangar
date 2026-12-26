@@ -127,16 +127,36 @@ pub(crate) fn file_error(rel: &str, e: std::io::Error) -> EngineError {
 }
 
 pub(crate) fn write_atomic(path: &Path, text: &str, expected: &str) -> std::io::Result<()> {
+    write_atomic_via(path, text, expected, |step| {
+        #[cfg(test)]
+        ON_STEP.with(|h| h.borrow_mut().as_mut().map(|f| f(step)));
+        #[cfg(not(test))]
+        let _ = step;
+    })
+}
+
+// A test's hand on every `write_atomic` of its own thread, to save a file at a given moment of the Nth write.
+#[cfg(test)]
+pub(crate) type OnStep = std::cell::RefCell<Option<Box<dyn FnMut(Step)>>>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ON_STEP: OnStep = const { std::cell::RefCell::new(None) };
+}
+
+/// Where [`write_atomic_via`] is, for a test to save a file at exactly that moment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Step {
+    /// The new text is written and synced; the file on disk is about to be checked.
+    Written,
+    /// The file on disk was checked; the swap is next.
+    Checked,
+    /// The two names were exchanged; what was displaced, now under the temporary name, is about to be read.
+    Displaced,
+}
+
+fn write_atomic_via(path: &Path, text: &str, expected: &str, mut at: impl FnMut(Step)) -> std::io::Result<()> {
     use std::io::Write as _;
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let current = match std::fs::read_to_string(&target) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
-    if current != expected {
-        return Err(std::io::Error::new(std::io::ErrorKind::ResourceBusy, "the file changed on disk meanwhile; nothing was written"));
-    }
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("definition");
     let tmp = target.with_file_name(format!(".{name}.{}{}", hangar_core::model::new_id(), hangar_core::registry::ATOMIC_TMP_SUFFIX));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -144,13 +164,100 @@ pub(crate) fn write_atomic(path: &Path, text: &str, expected: &str) -> std::io::
     if let Ok(meta) = std::fs::metadata(&target) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }
-    match written.and_then(|()| std::fs::rename(&tmp, &target)) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+    let written_failed = written.is_err();
+    let result = match written {
+        Err(e) => Err(e),
+        Ok(()) => swap_in(&target, &tmp, text, expected, true, &mut at),
+    };
+    // The temporary goes only when it holds what Hangar wrote (or nothing): when a failed swap left something else
+    // under it, that is the owner's save and it stays.
+    if result.is_ok() || written_failed || std::fs::read_to_string(&tmp).map_or(true, |left| left == text) {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn changed_meanwhile() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ResourceBusy, "the file changed on disk meanwhile; nothing was written")
+}
+
+/// Replace `target` by `tmp` only if `target` holds `expected`, checked at the swap and not before the slow write.
+/// The file is read and compared, then `tmp` and `target` are exchanged in one step (`exchange`: `renameat2`
+/// `RENAME_EXCHANGE` on Linux, `RENAME_SWAP` on macOS), and what was displaced, now under `tmp`, is read again: a save
+/// that landed in between (in place, or by an editor's rename, or by another Hangar process) is put back and the
+/// write refused. Where the filesystem cannot exchange (or `exchange` is false) the swap is a compare then a plain
+/// rename, so a save in that window of microseconds is lost; no hard link is needed either way. A file that does not
+/// exist yet is made only if still absent.
+fn swap_in(target: &Path, tmp: &Path, text: &str, expected: &str, exchange: bool, at: &mut impl FnMut(Step)) -> std::io::Result<()> {
+    at(Step::Written);
+    match std::fs::read_to_string(target) {
+        Ok(now) if now == expected => {}
+        Ok(_) => return Err(changed_meanwhile()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !expected.is_empty() {
+                return Err(changed_meanwhile());
+            }
+            return std::fs::hard_link(tmp, target)
+                .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { changed_meanwhile() } else { e });
+        }
+        Err(e) => return Err(e),
+    }
+    at(Step::Checked);
+    if exchange {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        match renameat_with(CWD, tmp, CWD, target, RenameFlags::EXCHANGE) {
+            Ok(()) => {
+                at(Step::Displaced);
+                if std::fs::read_to_string(tmp).is_ok_and(|displaced| displaced == expected) {
+                    return Ok(());
+                }
+                return Err(put_back(target, tmp, text, exchange_names));
+            }
+            Err(e) if e == rustix::io::Errno::NOENT => return Err(changed_meanwhile()),
             Err(e)
+                if [rustix::io::Errno::NOSYS, rustix::io::Errno::INVAL, rustix::io::Errno::NOTSUP, rustix::io::Errno::OPNOTSUPP]
+                    .contains(&e) => {}
+            Err(e) => return Err(e.into()),
         }
     }
+    std::fs::rename(tmp, target)
+}
+
+fn exchange_names(a: &Path, b: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?)
+}
+
+/// What was displaced is not what was checked (a save landed between the check and the exchange): put it back, and
+/// never lose a save of the owner's. The put-back is itself an exchange, so what sits under `tmp` afterwards is whatever
+/// was at `target` just before it: Hangar's `text` as a rule, but a newer save if the owner saved meanwhile. In that case
+/// the newer save is exchanged back to `target` and the older one is kept beside it, named in the error. If the put-back
+/// fails, the displaced save is kept under a visible name and the error says so (the owner's save is never deleted; the
+/// target then holds Hangar's text and the owner's work is in the kept file).
+fn put_back(target: &Path, tmp: &Path, text: &str, exchange: impl Fn(&Path, &Path) -> std::io::Result<()>) -> std::io::Error {
+    if let Err(e) = exchange(tmp, target) {
+        return kept_error(target, tmp, &format!("it could not be put back ({e})"));
+    }
+    if std::fs::read_to_string(tmp).is_ok_and(|left| left == text) {
+        return changed_meanwhile();
+    }
+    // A newer save was at the target and now sits under `tmp`: it must be the one at the target.
+    match exchange(tmp, target) {
+        Ok(()) => kept_error(target, tmp, "a second save landed while it was put back"),
+        Err(e) => kept_error(target, tmp, &format!("a newer save is held there, it could not be put back ({e})")),
+    }
+}
+
+/// Move what is under `tmp` to a visible name beside `target` and say where it is. If it cannot be moved, it stays where it is.
+fn kept_error(target: &Path, tmp: &Path, why: &str) -> std::io::Error {
+    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("definition");
+    let kept = target.with_file_name(format!("{name}.hangar-kept-{}", hangar_core::model::new_id()));
+    let at = if std::fs::rename(tmp, &kept).is_ok() { kept } else { tmp.to_path_buf() };
+    let shown = at.file_name().and_then(|n| n.to_str()).unwrap_or("a file beside it").to_string();
+    std::io::Error::new(
+        std::io::ErrorKind::ResourceBusy,
+        format!("the file changed on disk meanwhile; nothing was written, and your save is kept as {shown} ({why})"),
+    )
 }
 
 /// Write a file that must not exist yet, atomically: the text goes to a
@@ -322,20 +429,26 @@ impl Engine {
         Ok(rel)
     }
 
-    /// Undo an edit that would not load. When the original cannot be written
-    /// back (a full disk, a file changed meanwhile), reload anyway and say the
-    /// file is left as edited, so the owner is not told it was left alone
-    /// (#40 X1-F07).
+    /// Undo an edit that would not load.
     fn put_back(&self, path: &Path, original: &str, edited: &str, rel: &str, what: &str, why: &str) -> EngineError {
+        let head = format!("{rel} would not load with {what}{why}");
+        self.put_back_file(path, original, edited, format!("{head}, so nothing was changed"), &head)
+    }
+
+    /// Write `original` back over `edited` after a reload found `edited` unfit. Done: reload and say `done`. When the
+    /// original cannot be written back (a full disk, a file changed meanwhile), reload anyway and say, after `head`,
+    /// that the file is left as edited, so the owner is not told it was left alone (#40 X1-F07). The one way Fix…, a
+    /// profile edit and every other definition edit undo a write.
+    pub(crate) fn put_back_file(&self, path: &Path, original: &str, edited: &str, done: String, head: &str) -> EngineError {
         match write_atomic(path, original, edited) {
             Ok(()) => {
                 self.reload();
-                EngineError::Invalid(format!("{rel} would not load with {what}{why}, so nothing was changed"))
+                EngineError::Invalid(done)
             }
             Err(e) => {
                 self.reload();
                 EngineError::Invalid(format!(
-                    "{rel} would not load with {what}{why}, and the old text could not be put back ({e}); the file is left as edited, so fix or restore it by hand"
+                    "{head}, and the old text could not be put back ({e}); the file is left as edited, so fix or restore it by hand"
                 ))
             }
         }
@@ -356,10 +469,10 @@ impl Engine {
         if current.agent().is_none() {
             return Err(EngineError::Invalid("this automation runs a command, not an AI tool".into()));
         }
-        if let Some(r) = reg.resolve(id) {
-            if let Some(why) = hangar_core::compat::incompatibilities(&r, agent).first() {
-                return Err(EngineError::Invalid(format!("{} cannot run this automation: it {why}", agent.name())));
-            }
+        if let Some(r) = reg.resolve(id)
+            && let Some(why) = hangar_core::compat::incompatibilities(&r, agent).first()
+        {
+            return Err(EngineError::Invalid(format!("{} cannot run this automation: it {why}", agent.name())));
         }
         // The cap is Claude-only; the switch would delete the owner's hand-written limit
         // from the file and going back would not restore it, so it is refused (#40 EDIT-F05).
@@ -601,12 +714,31 @@ impl Engine {
 
     /// Replace a definition's tags. Returns the tags as saved (cleaned).
     pub async fn set_tags(&self, target: &TagTarget, tags: Vec<String>) -> Result<Vec<String>> {
+        self.set_tags_if(target, tags, None).await
+    }
+
+    /// Like `set_tags`, but with `expected` (the tags the caller drew) the file must still hold exactly those
+    /// (in any order), else nothing is written and the answer is a conflict: a second click or tab built from
+    /// a stale list never undoes a change made since (R04-F002). The check reads the file under the edit lock.
+    pub async fn set_tags_if(&self, target: &TagTarget, tags: Vec<String>, expected: Option<Vec<String>>) -> Result<Vec<String>> {
         let tags = clean_tags(tags).map_err(EngineError::Invalid)?;
+        let expected = expected.map(clean_tags).transpose().map_err(EngineError::Invalid)?;
         let (path, front_matter) = target.file(&self.registry())?;
         let rel = self
             .edit_definition(
                 &path,
                 |t| {
+                    if let Some(expected) = &expected {
+                        let held = hangar_core::tag_edit::current_tags(t, front_matter);
+                        let sorted = |v: &[String]| {
+                            let mut v = v.to_vec();
+                            v.sort();
+                            v
+                        };
+                        if held.as_deref().map(sorted) != Some(sorted(expected)) {
+                            return Err(EngineError::Conflict("its tags changed since this page was drawn: nothing was saved".into()));
+                        }
+                    }
                     if front_matter { set_front_matter_tags(t, &tags).map_err(EngineError::Invalid) } else { Ok(set_yaml_tags(t, &tags)) }
                 },
                 "these tags",
@@ -691,6 +823,143 @@ mod tests {
         let err = engine.put_back(&path, good, "name: Edited\n", "automations/vote/automation.yaml", "this edit", ": bad");
         assert!(matches!(&err, EngineError::Invalid(m) if m.ends_with("so nothing was changed")), "{err:?}");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), good);
+    }
+
+    /// T04-F001: a save that lands after the text is written and before the swap (in place, or by an editor's
+    /// rename) is refused, never replaced, and nothing is left behind.
+    #[test]
+    fn a_hand_edit_saved_while_hangar_writes_is_kept_and_the_write_is_refused() {
+        let kept = |at: Step, save: fn(&Path)| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("automation.yaml");
+            std::fs::write(&path, "name: Read\n").expect("write");
+            let err = write_atomic_via(&path, "name: Hangar's\n", "name: Read\n", |s| {
+                if s == at {
+                    save(&path);
+                }
+            })
+            .expect_err("refused");
+            assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{at:?}");
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), "name: Hand edit\n", "{at:?}");
+            assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1, "{at:?}: no temporary is left");
+        };
+        let in_place: fn(&Path) = |p| std::fs::write(p, "name: Hand edit\n").expect("save");
+        let by_rename: fn(&Path) = |p| {
+            let other = p.with_file_name(".editor-swap");
+            std::fs::write(&other, "name: Hand edit\n").expect("save");
+            std::fs::rename(&other, p).expect("rename");
+        };
+        kept(Step::Written, in_place);
+        kept(Step::Written, by_rename);
+        kept(Step::Checked, in_place);
+        kept(Step::Checked, by_rename);
+    }
+
+    /// Audit #88 (triggers2-1): a second save landing between the exchange and the put-back is never deleted or put
+    /// under the older one; the newest save stays at the target and the older one is kept, named in the error.
+    #[test]
+    fn a_save_landing_during_the_put_back_is_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("automation.yaml");
+        std::fs::write(&path, "name: Read\n").expect("write");
+        let err = write_atomic_via(&path, "name: Hangar's\n", "name: Read\n", |s| match s {
+            Step::Checked => std::fs::write(&path, "name: First\n").expect("save"),
+            Step::Displaced => {
+                let other = path.with_file_name(".editor-swap");
+                std::fs::write(&other, "name: Second\n").expect("save");
+                std::fs::rename(&other, &path).expect("rename");
+            }
+            Step::Written => {}
+        })
+        .expect_err("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
+        assert!(err.to_string().contains("hangar-kept"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "name: Second\n", "the newest save is at the target");
+        let kept: Vec<_> = std::fs::read_dir(dir.path()).expect("dir").map(|e| e.expect("e").path()).filter(|p| p != &path).collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read_to_string(&kept[0]).expect("read"), "name: First\n");
+    }
+
+    /// Audit #88 (triggers2-1): when the put-back itself fails, the displaced save is kept under a visible name and
+    /// the temporary is not deleted with it.
+    #[test]
+    fn a_failed_put_back_keeps_the_displaced_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("automation.yaml");
+        let tmp = dir.path().join(".tmp");
+        std::fs::write(&target, "name: Hangar's\n").expect("target");
+        std::fs::write(&tmp, "name: Theirs\n").expect("tmp");
+        let err = put_back(&target, &tmp, "name: Hangar's\n", |_, _| Err(std::io::Error::other("disk")));
+        assert!(err.to_string().contains("hangar-kept") && err.to_string().contains("could not be put back"), "{err}");
+        assert!(!tmp.exists());
+        // If even the move to a visible name fails, the file stays where it is.
+        std::fs::write(&tmp, "name: Theirs\n").expect("tmp");
+        let missing = dir.path().join("no-such-dir").join("automation.yaml");
+        let err = kept_error(&missing, &tmp, "why");
+        assert!(err.to_string().contains(".tmp"), "{err}");
+        assert!(tmp.exists());
+        // A newer save that cannot be put back is named too.
+        let err = put_back(&target, &tmp, "other", |a, b| {
+            if a == tmp.as_path() && b == target.as_path() && std::fs::read_to_string(a).is_ok_and(|t| t == "name: Theirs\n") {
+                std::fs::write(a, "name: Newer\n")?;
+                return Ok(());
+            }
+            Err(std::io::Error::other("disk"))
+        });
+        assert!(err.to_string().contains("newer save"), "{err}");
+    }
+
+    /// T04-F001 (review): where the filesystem cannot exchange two names, or a hard link is refused, a write still works:
+    /// compare, then rename.
+    #[test]
+    fn a_write_without_an_exchange_compares_and_renames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("automation.yaml");
+        std::fs::write(&path, "name: Read\n").expect("write");
+        let tmp = dir.path().join("tmp");
+        std::fs::write(&tmp, "name: Mine\n").expect("tmp");
+        swap_in(&path, &tmp, "name: Mine\n", "name: Read\n", false, &mut |_| {}).expect("swapped");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "name: Mine\n");
+        std::fs::write(&tmp, "name: Again\n").expect("tmp");
+        let err = swap_in(&path, &tmp, "name: Again\n", "name: Other\n", false, &mut |_| {}).expect_err("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
+        // A file that cannot be read as text is an error, not a conflict.
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).expect("mkdir");
+        assert!(swap_in(&folder, &tmp, "", "", true, &mut |_| {}).is_err());
+        // Gone at the exchange: refused as changed.
+        let err = swap_in(&path, &tmp, "name: Mine\n", "name: Mine\n", true, &mut |s| {
+            if s == Step::Checked {
+                std::fs::remove_file(&path).expect("remove");
+            }
+        })
+        .expect_err("gone");
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
+    }
+
+    #[test]
+    fn a_write_replaces_what_was_read_makes_a_missing_file_once_and_reports_what_it_cannot_do() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("automation.yaml");
+        write_atomic(&path, "name: New\n", "").expect("made");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "name: New\n");
+        write_atomic(&path, "name: Newer\n", "name: New\n").expect("replaced");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "name: Newer\n");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1, "no temporary is left");
+        // A file Hangar read that is gone now, or one that appears while it is made.
+        let gone = dir.path().join("gone.yaml");
+        assert_eq!(write_atomic(&gone, "x", "was here\n").expect_err("gone").kind(), std::io::ErrorKind::ResourceBusy);
+        assert!(!gone.exists());
+        let appears = dir.path().join("appears.yaml");
+        let err = write_atomic_via(&appears, "x", "", |_| std::fs::write(&appears, "theirs\n").expect("save")).expect_err("taken");
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
+        assert_eq!(std::fs::read_to_string(&appears).expect("read"), "theirs\n");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 2);
+        // Something that is not a file cannot be swapped.
+        let folder = dir.path().join("folder.yaml");
+        std::fs::create_dir(&folder).expect("mkdir");
+        assert!(write_atomic(&folder, "x", "").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 3, "no temporary is left");
     }
 
     #[test]

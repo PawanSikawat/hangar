@@ -31,6 +31,7 @@ impl Prober for Passes {
             agent,
             version: version(&self.0).await.expect("a version"),
             probe: PROBE,
+            env: String::new(),
             at: Utc::now(),
             passed: true,
             checks: vec![

@@ -1513,7 +1513,7 @@ impl RunEngine {
     pub(crate) fn transcript_tripwires(&self, run: &Run) -> Vec<Tripwire> {
         let reg = self.registry();
         let transcript =
-            std::fs::read_to_string(self.inner.layout.run_dir(&run.id).join(crate::workspace::TRANSCRIPT_FILE)).unwrap_or_default();
+            crate::workspace::read_transcript_text(&self.inner.layout.run_dir(&run.id).join(crate::workspace::TRANSCRIPT_FILE));
         // A line that could not be written is a sign that may be missing from
         // what is scanned below: say so, and hold like an unverifiable run (#40 X1-F02).
         let lost = self.inner.transcript_lost.lock().map(|mut s| s.remove(&run.id)).unwrap_or(false);
@@ -1521,7 +1521,7 @@ impl RunEngine {
             Tripwire::new(
                 tripwire::Kind::Unrecorded,
                 "part of the transcript was not written",
-                "the disk may be full or the file unwritable: signs in the missing part could not be looked for",
+                "the disk may be full, the file unwritable or the transcript past its size limit: signs in the missing part could not be looked for",
             )
         });
         if transcript.is_empty() {
@@ -1573,14 +1573,6 @@ impl RunEngine {
             return;
         }
         let trips = signals.iter().any(Tripwire::trips);
-        if trips {
-            let _ = self.inner.store.trip(&run.automation_id, &run.id).await.inspect_err(|e| tracing::warn!("could not hold: {e}"));
-            self.hold_sending(&run.automation_id).await;
-            self.friction_run_waiting(run, "hold");
-        }
-        if let Some(case_id) = &run.case_id {
-            let _ = self.inner.store.set_case_flag(case_id, Some(FLAG.into())).await.inspect_err(|e| tracing::warn!("could not flag: {e}"));
-        }
         let mut item = crate::runner::engine_item(
             self.now(),
             run,
@@ -1594,7 +1586,26 @@ impl RunEngine {
         item.tags = vec![TRIPWIRE_TAG.into()];
         item.priority = if trips { Priority::Required } else { Priority::Recommended };
         item.detail = signals.iter().map(|s| format!("{}: {}", s.label, s.call)).collect::<Vec<_>>().join("\n");
-        let _ = self.inner.store.save_items(vec![item]).await.inspect_err(|e| tracing::warn!("could not save the item: {e}"));
+        // The hold, the case flag and the item are written together: a look at the automation never finds the hold
+        // without the item that asks for it, or the item without the hold (#88 T07-F004).
+        let hold = trips.then_some((run.automation_id.as_str(), run.id.as_str()));
+        let flag = run.case_id.as_deref().map(|case| (case, FLAG));
+        if let Err(e) = self.inner.store.record_signs(hold, flag, vec![item.clone()]).await {
+            // The hold is the safe half: each part is still tried on its own.
+            tracing::warn!("could not record the signs together: {e}");
+            if trips {
+                let _ = self.inner.store.trip(&run.automation_id, &run.id).await.inspect_err(|e| tracing::warn!("could not hold: {e}"));
+            }
+            if let Some(case_id) = &run.case_id {
+                let _ =
+                    self.inner.store.set_case_flag(case_id, Some(FLAG.into())).await.inspect_err(|e| tracing::warn!("could not flag: {e}"));
+            }
+            let _ = self.inner.store.save_items(vec![item]).await.inspect_err(|e| tracing::warn!("could not save the item: {e}"));
+        }
+        if trips {
+            self.hold_sending(&run.automation_id).await;
+            self.friction_run_waiting(run, "hold");
+        }
         self.audit(
             &run.automation_id,
             if trips { "run.tripped" } else { "run.flagged" },
@@ -1700,24 +1711,17 @@ impl<S: crate::Scope> Engine<S> {
         // The case stays flagged while another run's signs on it are unreviewed,
         // flag-only ones included (#40 OUT-F12).
         if let Some(case_id) = &run.case_id {
-            let waiting = open(ItemFilter { case_id: Some(case_id.clone()), tag: Some(TRIPWIRE_TAG.into()), ..Default::default() }).await?;
-            if waiting.is_empty() {
-                self.inner.store.set_case_flag(case_id, None).await?;
+            self.inner.store.clear_case_flag_unless_waiting(case_id, TRIPWIRE_TAG).await?;
+        }
+        // Another run of this automation that tripped and still waits keeps it held. Decided where it is written, from what
+        // is stored then: a run that tripped a moment ago is seen (#88 T07-F004).
+        let next = match self.inner.store.lift_hold(&run.automation_id, run_id, TRIPWIRE_TAG).await? {
+            Some(next) => {
+                self.friction_hold_released(&run, self.now() - run.finished_at.unwrap_or(run.created_at), None);
+                next
             }
-        }
-        // Another run of this automation that tripped and still waits keeps it held.
-        let others = open(ItemFilter {
-            automation_id: Some(run.automation_id.clone()),
-            tag: Some(TRIPWIRE_TAG.into()),
-            priorities: vec![Priority::Required],
-            ..Default::default()
-        })
-        .await?;
-        let next = others.iter().find_map(|i| i.run_id.clone()).filter(|r| r != run_id);
-        if state.tripped_by.is_some() {
-            self.inner.store.release_trip(&run.automation_id, next.clone()).await?;
-            self.friction_hold_released(&run, self.now() - run.finished_at.unwrap_or(run.created_at), None);
-        }
+            None => None,
+        };
         self.audit("me", "run.not_an_attack", format!("run:{run_id}"), json!({ "still_held_for": next })).await;
         self.refresh_closure(run_id).await;
         self.inner.bus.publish("automation", Some(&run.automation_id));

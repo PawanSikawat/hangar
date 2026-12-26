@@ -3,7 +3,7 @@
 // paragraphs, lists, block quotes, fenced code, inline code, bold, italics and
 // links (http/https/relative only).
 
-import { esc, raw } from "./components.js";
+import { esc, raw, safeHref } from "./components.js";
 
 function inline(text) {
   let s = esc(text);
@@ -12,8 +12,10 @@ function inline(text) {
   s = s.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>").replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>");
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, href) => {
     const h = href.replace(/&amp;/g, "&");
-    if (!/^(https?:\/\/|#|\/|\.)/.test(h)) return m;
-    return `<a href="${esc(h)}" target="_blank" rel="noopener">${label}</a>`;
+    // The same check as every other link (an off-site `//host` or `/\host` is text, not a link); no mailto here.
+    const safe = safeHref(h);
+    if (safe === "#" ? h !== "#" : /^mailto:/i.test(safe)) return m;
+    return `<a href="${esc(safe)}" target="_blank" rel="noopener">${label}</a>`;
   });
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[Number(i)]}</code>`);
 }

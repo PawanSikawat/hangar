@@ -35,6 +35,11 @@ fn harness(access: &str) -> H {
 
 /// The harness on `clock`, for a test that moves time.
 fn harness_on(access: &str, clock: hangar_engine::Clock) -> H {
+    harness_exec(access, clock, ScriptedExecutor::new())
+}
+
+/// The harness with its own scripted executor (one that holds its calls, say).
+fn harness_exec(access: &str, clock: hangar_engine::Clock, exec: ScriptedExecutor) -> H {
     let home = tempfile::tempdir().expect("tempdir");
     let notes = tempfile::tempdir().expect("notes");
     let (r, n) = (home.path(), notes.path());
@@ -61,7 +66,6 @@ fn harness_on(access: &str, clock: hangar_engine::Clock) -> H {
         &format!("name: Other\nsources: [{{ type: dir, path: {} }}]\naccess: lookup\n", n.display()),
     );
     write(r, "automations/a/automation.yaml", "name: A\nknowledge: [notes]\n");
-    let exec = ScriptedExecutor::new();
     let ix = hangar_store::KnowledgeIndex::in_memory().expect("index");
     let e = Engine::builder(r)
         .store(Store::in_memory().expect("store"))
@@ -374,6 +378,31 @@ async fn antigravity_cannot_use_lookup_and_both_gives_paths_too() {
         req.system_prompt.contains(&hangar_core::paths::real(h.notes.path()).display().to_string())
             || req.system_prompt.contains(&h.notes.path().display().to_string())
     );
+}
+
+/// #88 R07-F002: a clone with a login in its remote address is neither indexed nor given to a run as a folder.
+#[tokio::test]
+async fn a_clone_with_a_login_in_its_remote_is_not_indexed_or_given_to_runs() {
+    let h = harness("paths");
+    let n = h.notes.path();
+    write(n, "doc.md", "plain text\n");
+    write(n, ".git/config", "[remote \"origin\"]\n\turl = https://ghp_SECRETTOKEN@github.com/o/r\n");
+    h.e.reload();
+    let r = h.e.index_pack("notes").await.expect("refused");
+    let why = r.refused.expect("refused");
+    assert!(why.contains("url") && why.contains("credential helper") && !why.contains("SECRETTOKEN"), "{why}");
+    // And the run is not given the folder: the file would be read as it is.
+    h.exec.push_json(json!({ "summary": "s" }));
+    let run = settle(&h.e, &h.e.start_run("a", StartRun::manual(Map::new())).await.expect("starts").id).await;
+    assert_eq!(run.status, RunStatus::Succeeded);
+    let real = hangar_core::paths::real(n);
+    assert!(!h.exec.requests()[0].grants.dirs.iter().any(|(p, _)| *p == real), "{:?}", h.exec.requests()[0].grants.dirs);
+    // Under `reads: open` a folder left out of the grants is still readable, so its git folder is refused too (mcr-2).
+    let denied = &h.exec.requests()[0].grants.deny_read;
+    assert!(denied.contains(&hangar_confine::confinement::DenyRead::Path(real.join(".git"))), "{denied:?}");
+    write(n, ".git/config", "[remote \"origin\"]\n\turl = https://github.com/o/r\n");
+    h.e.reload();
+    assert!(h.e.index_pack("notes").await.expect("indexed").refused.is_none());
 }
 
 #[tokio::test]
@@ -742,4 +771,37 @@ async fn bench_index_a_real_checkout() {
     let t = std::time::Instant::now();
     ix.snapshot(&r.join("snap.db"), &["repo".to_string()]).expect("snapshot");
     println!("a run's snapshot: {:?}", t.elapsed());
+}
+
+/// #88 A04-F001: a Derive whose request is dropped mid-way (the browser tab closed) does not leave the pack marked as deriving:
+/// the next Derive runs, and the card does not show it deriving.
+#[tokio::test]
+async fn a_cancelled_derive_does_not_leave_the_pack_deriving() {
+    let h = harness_exec("lookup", hangar_engine::Clock::manual(), ScriptedExecutor::holding());
+    let (r, n) = (h.home.path(), h.notes.path());
+    write(r, "knowledge/notes/knowledge.yaml", &derive_yaml(n, "Five lines.", 1.0));
+    let e = &h.e;
+    e.reload();
+    e.index_pack("notes").await.expect("indexed");
+    // The tool holds its call, so the derive is awaiting it when the caller goes away (its task aborted, as a dropped request is).
+    let job = tokio::spawn({
+        let e = e.clone();
+        async move { e.derive_pack("notes", true).await }
+    });
+    for _ in 0..20_000 {
+        if !h.exec.requests().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(h.exec.requests().len(), 1, "the derive reached the tool");
+    assert!(e.derived("notes").expect("view").deriving);
+    job.abort();
+    assert!(job.await.expect_err("aborted").is_cancelled());
+    assert!(!e.derived("notes").expect("view").deriving, "the dropped derive no longer counts as running");
+    h.exec.release();
+    h.exec.release();
+    h.exec.push(answer("one", 0.01)).push(answer("two", 0.01));
+    let made = e.derive_pack("notes", true).await.expect("not refused as already being derived");
+    assert_eq!(made.made, 2, "{made:?}");
 }

@@ -9,6 +9,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::proctable::{Proc, Procs};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -145,7 +146,7 @@ impl Group {
     /// A group just started, recorded when this process records its children.
     async fn started(pid: Option<u32>) -> Group {
         let record = match (pid, CHILDREN.get()) {
-            (Some(pid), Some(c)) => tokio::task::spawn_blocking(move || record_child(c, "ps", pid)).await.ok().flatten(),
+            (Some(pid), Some(c)) => tokio::task::spawn_blocking(move || record_child(c, &Procs::SYSTEM, pid)).await.ok().flatten(),
             _ => None,
         };
         Group(pid, record)
@@ -163,18 +164,26 @@ impl Group {
     }
 }
 
-fn kill_group(pid: u32) {
-    group_kill_args(pid).into_iter().for_each(|args| {
-        let _ = std::process::Command::new("kill").args(args).stderr(Stdio::null()).stdout(Stdio::null()).status();
-    });
+/// Kill the process group `pid` leads, by the system call itself: no `kill` program is needed, so a host without one
+/// (a minimal Linux image) still stops what a run started (#88 R08-F001). Nothing for a group that is gone.
+pub(crate) fn kill_group(pid: u32) {
+    if let Some(pid) = group_pid(pid) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
 }
 
-/// `kill`'s arguments for the process group `pid` leads. The `--` is needed: Ubuntu 22.04's
-/// procps `kill` reads `kill -KILL -<pgid>` as `kill(0, SIGKILL)`, which kills the caller's own
-/// group (Hangar, its shell, a CI runner), found 2026-12-21 when the release's smoke test took
-/// its runner down. No group for 0 or 1, which would mean this group or every process.
-fn group_kill_args(pid: u32) -> Option<[String; 3]> {
-    (pid > 1).then(|| ["-KILL".to_string(), "--".to_string(), format!("-{pid}")])
+/// Kill one process, by the system call. Nothing for a process that is gone, or for pid 0 or 1.
+pub(crate) fn kill_pid(pid: u32) {
+    if let Some(pid) = group_pid(pid) {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    }
+}
+
+/// The pid to signal: none for 0 or 1 (which would mean this group, or every process: Ubuntu 22.04's `kill -KILL
+/// -<pgid>` was read as `kill(0, SIGKILL)` and took the caller's own group, found 2026-12-21 when the release's
+/// smoke test took its runner down) or for a number that is no pid.
+fn group_pid(pid: u32) -> Option<rustix::process::Pid> {
+    if pid <= 1 { None } else { i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) }
 }
 
 /// Where this process records the programs it starts (#21), and who it is.
@@ -193,59 +202,32 @@ static CHILDREN: std::sync::OnceLock<Children> = std::sync::OnceLock::new();
 /// that if it dies without stopping them the next start can
 /// ([`reap_orphans`]). The first call wins.
 pub fn record_children_in(dir: &Path) -> std::io::Result<()> {
-    let c = children(dir, "ps")?;
+    let c = children(dir, &Procs::SYSTEM)?;
     let _ = CHILDREN.set(c);
     Ok(())
 }
 
-fn children(dir: &Path, ps: &str) -> std::io::Result<Children> {
+fn children(dir: &Path, procs: &Procs<'_>) -> std::io::Result<Children> {
     crate::private_dir(dir)?;
     let me = std::process::id();
     // Without its own start, a record could make this Hangar look dead to
     // the next one while it lives: then nothing is recorded.
-    let Ok(Some(p)) = process(ps, me) else {
-        return Err(std::io::Error::other("`ps` could not tell when Hangar started"));
+    let Ok(Some(p)) = procs.one(me) else {
+        return Err(std::io::Error::other("Hangar could not read when it started (neither `/proc` nor `ps` answered)"));
     };
     Ok(Children { dir: dir.to_path_buf(), me, me_started: p.started })
 }
 
 /// Write a child's record (0600), four lines: its pid, when it started, its
 /// Hangar's pid, when that started. `None` when it cannot be told or written.
-fn record_child(c: &Children, ps: &str, pid: u32) -> Option<PathBuf> {
+fn record_child(c: &Children, procs: &Procs<'_>, pid: u32) -> Option<PathBuf> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let p = process(ps, pid).ok().flatten()?;
+    let p = procs.one(pid).ok().flatten()?;
     let path = c.dir.join(pid.to_string());
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path).ok()?;
     f.write_all(format!("{pid}\n{}\n{}\n{}\n", p.started, c.me, c.me_started).as_bytes()).ok()?;
     Some(path)
-}
-
-/// A process as `ps` sees it: its group and when the kernel says it started.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Proc {
-    pub(crate) pid: u32,
-    pub(crate) pgid: u32,
-    pub(crate) started: String,
-}
-
-/// `ps` lines of `pid pgid lstart`, in the C locale.
-pub(crate) fn ps_lines(ps: &str, args: &[&str]) -> Result<Vec<Proc>, ()> {
-    let out = std::process::Command::new(ps).env("LC_ALL", "C").args(args).stderr(Stdio::null()).output().map_err(|_| ())?;
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            let (pid, pgid) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
-            let started = f.collect::<Vec<_>>().join(" ");
-            (!started.is_empty()).then_some(Proc { pid, pgid, started })
-        })
-        .collect())
-}
-
-/// One process; `Ok(None)` when there is none, `Err` when `ps` could not be asked.
-fn process(ps: &str, pid: u32) -> Result<Option<Proc>, ()> {
-    Ok(ps_lines(ps, &["-o", "pid=,pgid=,lstart=", "-p", &pid.to_string()])?.into_iter().find(|p| p.pid == pid))
 }
 
 /// `lstart` as a time, to order two starts.
@@ -253,12 +235,23 @@ pub(crate) fn start_time(lstart: &str) -> Option<chrono::NaiveDateTime> {
     chrono::NaiveDateTime::parse_from_str(lstart, "%a %b %e %H:%M:%S %Y").ok()
 }
 
+/// How far apart two spellings of one process's start may be and still be the same process. A record written by an
+/// earlier Hangar holds `ps`'s start; this one computes it from `/proc` (boot time plus ticks), which can differ by a
+/// second or two for the same process; a pid reused by another program within that time is not a thing that happens
+/// (#88 mcr-10).
+const SAME_START: chrono::Duration = chrono::Duration::seconds(2);
+
+/// Whether two starts (as `ps` prints them) are the one process's: equal, or within [`SAME_START`].
+pub(crate) fn same_start(a: &str, b: &str) -> bool {
+    a == b || start_time(a).zip(start_time(b)).is_some_and(|(x, y)| (x - y).abs() <= SAME_START)
+}
+
 /// What [`reap_orphans`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Reaped {
     /// Groups stopped: their Hangar had died without stopping them.
     pub stopped: usize,
-    /// Records kept: `ps` could not be asked.
+    /// Records kept: neither `/proc` nor `ps` could be asked.
     pub unknown: usize,
 }
 
@@ -267,20 +260,20 @@ pub struct Reaped {
 /// the group is killed when its leader still runs with the recorded start,
 /// or when the leader ended but members it left in its group, all started
 /// since, still run. A pid that now names another program is left alone,
-/// and nothing is killed when `ps` cannot be asked. Call it before
+/// and nothing is killed when the processes cannot be listed (`/proc`, or `ps`). Call it before
 /// recording children.
 pub fn reap_orphans(dir: &Path) -> Reaped {
-    reap_with(dir, "ps")
+    reap_with(dir, &Procs::SYSTEM)
 }
 
-fn reap_with(dir: &Path, ps: &str) -> Reaped {
+fn reap_with(dir: &Path, procs: &Procs<'_>) -> Reaped {
     let mut out = Reaped::default();
     let Ok(entries) = std::fs::read_dir(dir) else { return out };
     let records: Vec<_> = entries.flatten().map(|e| e.path()).collect();
     if records.is_empty() {
         return out;
     }
-    let Ok(all) = ps_lines(ps, &["-A", "-o", "pid=,pgid=,lstart="]).and_then(|a| if a.is_empty() { Err(()) } else { Ok(a) }) else {
+    let Ok(all) = procs.all() else {
         out.unknown = records.len();
         return out;
     };
@@ -299,11 +292,11 @@ fn reap_with(dir: &Path, ps: &str) -> Reaped {
             continue;
         };
         // Its Hangar runs (this one, or another on this home): its own.
-        if all.iter().any(|p| p.pid == parent && p.started == parent_started) {
+        if all.iter().any(|p| p.pid == parent && same_start(&p.started, parent_started)) {
             continue;
         }
         let orphaned = match all.iter().find(|p| p.pid == pid) {
-            Some(leader) => leader.started == started && leader.pgid == pid,
+            Some(leader) => same_start(&leader.started, started) && leader.pgid == pid,
             // The leader ended; what it left in its group keeps the group.
             None => {
                 let since = start_time(started);
@@ -549,12 +542,76 @@ pub async fn run_capped(spec: Spec, max: usize) -> std::io::Result<Captured> {
 mod tests {
     use super::*;
 
-    /// The group is passed after `--`, never as an option `kill` could misread (2026-12-21).
+    /// The group and the process are signalled by the system call, and never pid 0 or 1 (which would mean this group
+    /// or every process; found 2026-12-21 through `kill -KILL -<pgid>`).
     #[test]
-    fn a_group_is_killed_after_a_double_dash_and_never_group_0_or_1() {
-        assert_eq!(group_kill_args(4242), Some(["-KILL".to_string(), "--".to_string(), "-4242".to_string()]));
-        assert_eq!(group_kill_args(0), None);
-        assert_eq!(group_kill_args(1), None);
+    fn a_group_is_signalled_by_pid_and_never_group_0_or_1() {
+        assert_eq!(group_pid(4242).map(|p| p.as_raw_nonzero().get()), Some(4242));
+        assert_eq!((group_pid(0), group_pid(1), group_pid(u32::MAX)), (None, None, None));
+        kill_group(0);
+        kill_group(1);
+        kill_pid(1);
+    }
+
+    /// #88 R08-F001: a stop reaches the group, and what a program started in the background, on a host with no
+    /// `kill` program: this test runs itself again with an empty `PATH` (no program can be found by name).
+    #[test]
+    fn a_stop_reaches_the_group_with_no_kill_program() {
+        if std::env::var_os("HANGAR_NO_KILL_CHILD").is_some() {
+            return no_kill_child();
+        }
+        let exe = std::env::current_exe().expect("exe");
+        let out = std::process::Command::new(exe)
+            .args(["process::tests::a_stop_reaches_the_group_with_no_kill_program", "--exact", "--nocapture", "--test-threads=1"])
+            .env("PATH", "")
+            .env("HANGAR_NO_KILL_CHILD", "1")
+            .output()
+            .expect("the test binary runs again");
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("GROUP-STOPPED"), "{text}");
+    }
+
+    /// The re-run: with no `PATH`, start a leader in its own group that starts a background job, stop the group.
+    fn no_kill_child() {
+        use std::os::unix::process::CommandExt as _;
+        let mut leader = std::process::Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 30 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn");
+        let mut first = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(leader.stdout.take().expect("piped")), &mut first).expect("job pid");
+        let job: u32 = first.trim().parse().expect("a pid");
+        assert!(std::process::Command::new("kill").arg("-0").arg("1").status().is_err(), "no kill program can be found here");
+        Group(Some(leader.id()), None).kill();
+        // Stopped now, not when its 30 seconds are over.
+        let mut ended = false;
+        for _ in 0..250 {
+            if leader.try_wait().expect("wait").is_some() {
+                ended = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !ended {
+            let _ = leader.kill();
+            let _ = rustix::process::Pid::from_raw(i32::try_from(job).expect("pid"))
+                .map(|p| rustix::process::kill_process(p, rustix::process::Signal::KILL));
+        }
+        assert!(ended, "the group was stopped by the stop, not by running out");
+        let mut gone = false;
+        for _ in 0..100 {
+            // Signal 0: whether the process is still there (a zombie of a reaped parent is not).
+            gone = rustix::process::Pid::from_raw(i32::try_from(job).expect("pid"))
+                .is_some_and(|p| rustix::process::test_kill_process(p).is_err());
+            if gone {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone, "the background job went with its group");
+        println!("GROUP-STOPPED");
     }
 
     #[test]
@@ -589,8 +646,11 @@ mod tests {
         false
     }
 
+    /// Neither `/proc` nor any program to ask: nothing about processes can be read.
+    const NOWHERE: Procs<'static> = Procs { ps: "/nowhere/ps", lsof: "/nowhere/lsof", proc_root: None };
+
     fn lstart(pid: u32) -> String {
-        process("ps", pid).expect("ps").expect("running").started
+        Procs::SYSTEM.one(pid).expect("asked").expect("running").started
     }
 
     fn write(dir: &Path, pid: u32, started: &str, parent: u32, parent_started: &str) {
@@ -617,7 +677,7 @@ mod tests {
         let gone = dead_pid();
         write(d, gone, "Thu Jan 1 00:00:00 2026", gone_hangar, "Thu Jan 1 00:00:00 2026");
 
-        assert_eq!(reap_with(d, "/nowhere/ps"), Reaped { stopped: 0, unknown: 5 }, "nothing killed when ps cannot be asked");
+        assert_eq!(reap_with(d, &NOWHERE), Reaped { stopped: 0, unknown: 5 }, "nothing killed when ps cannot be asked");
         assert!(orphan.try_wait().expect("wait").is_none());
         assert_eq!(reap_orphans(d), Reaped { stopped: 1, unknown: 0 });
         assert!(ended(&mut orphan), "the orphan was stopped");
@@ -629,6 +689,43 @@ mod tests {
             c.wait().expect("wait");
         }
         assert_eq!(reap_orphans(&d.join("missing")), Reaped::default());
+    }
+
+    /// #88 mcr-10: a record in `ps`'s format, a second off from what `/proc` says for the same process, still names it;
+    /// one far off does not.
+    #[test]
+    fn a_record_a_second_off_still_names_its_process_and_one_far_off_does_not() {
+        let at = "Fri Dec 18 08:42:43 2026";
+        for same in ["Fri Dec 18 08:42:43 2026", "Fri Dec 18 08:42:44 2026", "Fri Dec 18 08:42:41 2026"] {
+            assert!(same_start(at, same), "{same}");
+        }
+        for other in ["Fri Dec 18 08:42:46 2026", "Thu Jan 1 00:00:00 2026", "garbage"] {
+            assert!(!same_start(at, other), "{other}");
+        }
+        assert!(!same_start("garbage", "other garbage") && same_start("garbage", "garbage"), "text that is no time is equal or not");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let d = dir.path();
+        let gone_hangar = dead_pid();
+        let shifted = |pid: u32, secs: i64| {
+            let t = start_time(&lstart(pid)).expect("a start") + chrono::Duration::seconds(secs);
+            t.format("%a %b %e %H:%M:%S %Y").to_string()
+        };
+        // Written by the old Hangar a second away from what is read now: its orphan is found and stopped.
+        let mut orphan = victim();
+        write(d, orphan.id(), &shifted(orphan.id(), 1), gone_hangar, "Thu Jan 1 00:00:00 2026");
+        // A live Hangar whose own start reads a second off still owns its child.
+        let (me, mut mine) = (std::process::id(), victim());
+        write(d, mine.id(), &lstart(mine.id()), me, &shifted(me, -1));
+        // Far off is another program: left alone.
+        let mut reused = victim();
+        write(d, reused.id(), &shifted(reused.id(), 60), gone_hangar, "Thu Jan 1 00:00:00 2026");
+        assert_eq!(reap_orphans(d), Reaped { stopped: 1, unknown: 0 });
+        assert!(ended(&mut orphan), "the orphan of the old format was stopped");
+        assert!(mine.try_wait().expect("wait").is_none() && reused.try_wait().expect("wait").is_none());
+        for mut c in [mine, reused] {
+            c.kill().expect("kill");
+            c.wait().expect("wait");
+        }
     }
 
     #[test]
@@ -650,7 +747,7 @@ mod tests {
         assert_eq!(reap_orphans(dir.path()), Reaped { stopped: 1, unknown: 0 });
         let mut alive = true;
         for _ in 0..100 {
-            alive = process("ps", job).expect("ps").is_some();
+            alive = Procs::SYSTEM.one(job).expect("asked").is_some();
             if !alive {
                 break;
             }
@@ -698,17 +795,17 @@ mod tests {
     #[tokio::test]
     async fn a_program_is_recorded_while_it_runs_and_not_after() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let c = children(dir.path(), "ps").expect("recording");
+        let c = children(dir.path(), &Procs::SYSTEM).expect("recording");
         assert_eq!((c.me, c.me_started.clone()), (std::process::id(), lstart(std::process::id())));
         use std::os::unix::fs::PermissionsExt as _;
         assert_eq!(std::fs::metadata(dir.path()).expect("dir").permissions().mode() & 0o777, 0o700);
-        assert!(children(dir.path(), "/nowhere/ps").is_err(), "no start, no records");
+        assert!(children(dir.path(), &NOWHERE).is_err(), "no start, no records");
         let mut v = victim();
-        let record = record_child(&c, "ps", v.id()).expect("recorded");
+        let record = record_child(&c, &Procs::SYSTEM, v.id()).expect("recorded");
         assert_eq!(std::fs::metadata(&record).expect("record").permissions().mode() & 0o777, 0o600);
         let text = std::fs::read_to_string(&record).expect("read");
         assert_eq!(text, format!("{}\n{}\n{}\n{}\n", v.id(), lstart(v.id()), c.me, c.me_started));
-        assert_eq!(record_child(&c, "/nowhere/ps", v.id()), None);
+        assert_eq!(record_child(&c, &NOWHERE, v.id()), None);
         // Stopping the group drops the record.
         let mut g = Group(Some(v.id()), Some(record.clone()));
         g.kill();

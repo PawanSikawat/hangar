@@ -7,7 +7,7 @@ export const GET: APIRoute = ({ site }) => {
   const u = (p: string) => new URL(`${base}${p}`, site).href;
   const body = `# Hangar
 
-> A local-first control plane for agentic automations. It runs the AI tools you already use (Claude Code, Codex, Antigravity) on recurring work, confines each run to what its definition declares (what each tool can enforce differs: programs and connector levels can be limited only on Claude Code), keeps outward actions waiting for your approval unless you have set an action to auto (every auto action runs inside its contract, with an undo window), and learns from how you decide.
+> A local-first control plane for agentic automations. It runs the AI tools you already use (Claude Code, Codex, Antigravity) on recurring work, confines each run to what its definition declares (what each tool can enforce differs: programs and connector levels can be limited only on Claude Code), keeps outward actions waiting for your approval unless you have set an action to auto (an auto action goes at once, inside its contract if it has one; an undo window comes with an earned autopilot or a send-after countdown), and learns from how you decide.
 
 Hangar runs on your Mac; release builds also exist for Linux x86_64 (glibc 2.35+). Definitions are plain files in a folder you own; runs, costs and decisions stay on your machine in a hash-chained audit log. Licensed MIT OR Apache-2.0.
 

@@ -205,7 +205,7 @@ impl<S: crate::Scope> Engine<S> {
             .metered(crate::budget::Meter(crate::budget::Kind::Knowledge, None, None), &executor, req, CancellationToken::new(), sink)
             .await;
         // The transcript holds the owner's document text: read, then gone.
-        let transcript = std::fs::read_to_string(&path).unwrap_or_default();
+        let transcript = crate::workspace::read_transcript_text(&path);
         let _ = std::fs::remove_dir_all(&dir);
         let (answers, unplanned) = planned_answers(&transcript, &plan);
         let (cost, error) = match out {

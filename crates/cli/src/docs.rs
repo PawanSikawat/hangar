@@ -112,6 +112,25 @@ pub fn install_skills(dir: &Path, force: bool) -> Result<Vec<(&'static str, bool
 mod tests {
     use super::*;
 
+    /// A skill that tells an agent to try what it wrote never says to run it for real unasked, and
+    /// the knowledge skill never sends a `url` source through a network grant (R13-F002, R13-F005).
+    #[test]
+    fn skills_never_start_a_real_trial_unasked_or_grant_a_host_for_a_url_source() {
+        let skill = |name: &str| SKILLS.iter().find(|(n, _)| *n == name).expect("skill").1.replace('\n', " ").replace("  ", " ");
+        for name in ["hangar-automation", "hangar-skill", "hangar-guideline", "hangar-design"] {
+            let text = skill(name);
+            assert!(text.contains("hangar eval"), "{name} points at the eval for a trial");
+            assert!(
+                text.contains("owner") && (text.contains("agrees") || text.contains("go-ahead") || text.contains("has said")),
+                "{name} asks first"
+            );
+        }
+        assert!(!skill("hangar-automation").contains("gets `shadow: 5`"));
+        let knowledge = skill("hangar-knowledge");
+        assert!(knowledge.contains("needs no `network` grant"), "{knowledge}");
+        assert!(!knowledge.contains("a site the agent may read"));
+    }
+
     #[test]
     fn every_topic_has_its_section() {
         for (topic, heading, _) in TOPICS {

@@ -83,6 +83,12 @@ pub(crate) enum Held {
     },
 }
 
+/// What an automatic check is remembered under: the version and the machine state it ran for, so a
+/// changed machine is checked again though the version is the same.
+fn attempt(version: &str) -> String {
+    format!("{version}@{}", crate::agents::environment())
+}
+
 pub(crate) fn verified_for(v: &Verification, current: &str) -> bool {
     v.version == current && v.trusted()
 }
@@ -119,7 +125,7 @@ impl<S: crate::Scope> Engine<S> {
     /// VSURF-F01, VERIFY-F01).
     pub(crate) fn clear_auto_error(&self, agent: Agent, version: &str) {
         self.auto_state(|s| {
-            if s.errors.get(&agent).is_some_and(|(v, _)| v == version) {
+            if s.errors.get(&agent).is_some_and(|(v, _)| *v == attempt(version)) {
                 s.errors.remove(&agent);
             }
         });
@@ -135,7 +141,7 @@ impl<S: crate::Scope> Engine<S> {
 
     /// A check that could not run for `agent`'s version `current`, and why.
     pub(crate) fn auto_error(&self, agent: Agent, current: &str) -> Option<String> {
-        self.auto_state(|s| s.errors.get(&agent).filter(|(v, _)| v == current).map(|(_, why)| why.clone())).flatten()
+        self.auto_state(|s| s.errors.get(&agent).filter(|(v, _)| *v == attempt(current)).map(|(_, why)| why.clone())).flatten()
     }
 
     /// Whether a run of `agent` may start, wait or must stop (see the module docs).
@@ -166,8 +172,8 @@ impl<S: crate::Scope> Engine<S> {
             .auto_state(|s| {
                 if s.working.contains(&agent) {
                     Next::Wait
-                } else if s.tried.get(&agent) == Some(&current) {
-                    let why = s.errors.get(&agent).filter(|(v, _)| *v == current).map(|(_, why)| why.clone());
+                } else if s.tried.get(&agent) == Some(&attempt(&current)) {
+                    let why = s.errors.get(&agent).filter(|(v, _)| *v == attempt(&current)).map(|(_, why)| why.clone());
                     Next::Stop(why.unwrap_or_else(|| "the check ended without a result".into()))
                 } else {
                     Next::Start
@@ -208,7 +214,7 @@ impl Engine {
             if self.checked_for(agent, &current).await {
                 return;
             }
-            if self.auto_state(|s| s.tried.get(&agent) == Some(&current)).unwrap_or(true) {
+            if self.auto_state(|s| s.tried.get(&agent) == Some(&attempt(&current))).unwrap_or(true) {
                 return;
             }
             // One check per tool at a time, the owner's button and setup's included.
@@ -226,7 +232,7 @@ impl Engine {
                 continue;
             };
             self.auto_state(|s| {
-                s.tried.insert(agent, current.clone());
+                s.tried.insert(agent, attempt(&current));
                 s.errors.remove(&agent);
             });
             self.inner.bus.publish("agents", Some(agent.as_str()));
@@ -240,7 +246,7 @@ impl Engine {
                 Err(e) => {
                     tracing::warn!("verifying {agent} by itself failed: {e}");
                     let why = e.to_string();
-                    self.auto_state(|s| s.errors.insert(agent, (current.clone(), why.clone())));
+                    self.auto_state(|s| s.errors.insert(agent, (attempt(&current), why.clone())));
                     self.tell_failure(agent, &current, &why);
                 }
             }

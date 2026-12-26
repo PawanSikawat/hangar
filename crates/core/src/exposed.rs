@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use crate::registry::Registry;
 use crate::spec::automation::{EventSourceSpec, ExecutorSpec, TriggerSpec};
 
-/// Programs Hangar starts by name through `PATH` for its own work.
-const HELPERS: &[&str] = if cfg!(target_os = "macos") { &["ps", "kill", "lsof", "osascript"] } else { &["ps", "kill", "lsof"] };
+/// Programs Hangar starts by name through `PATH` for its own work (it stops processes by system call, so no `kill`; #88 R08-F001).
+const HELPERS: &[&str] = if cfg!(target_os = "macos") { &["ps", "lsof", "osascript"] } else { &["ps", "lsof"] };
 
 /// The folder a program is run from that `grant` (a folder a run may write)
 /// covers, if any: the program's own path when it has a `/`, else the

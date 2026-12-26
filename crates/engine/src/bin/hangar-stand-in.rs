@@ -38,10 +38,10 @@ fn main() {
     if let Some(ms) = says.get("sleep_ms").and_then(serde_json::Value::as_u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
-    if let Some(path) = text("count_file") {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "ran");
-        }
+    if let Some(path) = text("count_file")
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(f, "ran");
     }
     if let Some(path) = text("args_file") {
         let _ = std::fs::write(path, format!("{joined}\n"));
@@ -53,10 +53,10 @@ fn main() {
         let _ = std::fs::write(out, body);
     }
     let code = says.get("exit").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
-    if let (Some(ready), Some(say)) = (text("ready_file"), text("say_ready")) {
-        if std::path::Path::new(&ready).exists() {
-            finish(&say, code);
-        }
+    if let (Some(ready), Some(say)) = (text("ready_file"), text("say_ready"))
+        && std::path::Path::new(&ready).exists()
+    {
+        finish(&say, code);
     }
     let rule = says.get("rules").and_then(|r| r.as_array()).and_then(|rules| {
         rules.iter().find(|r| {

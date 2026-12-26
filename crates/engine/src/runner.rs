@@ -49,9 +49,6 @@ pub(crate) fn reserved_tag(t: &str) -> bool {
     t == ENGINE_TAG || t == TRIPWIRE_TAG
 }
 
-/// The largest event also given inline as `HANGAR_EVENT` (all of them are in
-/// `HANGAR_EVENT_FILE`).
-const MAX_INLINE_EVENT: usize = 32 * 1024;
 /// Recording a finished run that could not be saved (#18): the first wait,
 /// the longest, and how long Hangar keeps trying before a restart settles it.
 const SAVE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
@@ -62,6 +59,10 @@ const OVER_OUTCOME: &str = "Held for you: its policy is auto, but this run went 
 const RECORDS_ALARM_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// The start of a failed run's required item's title.
 const FAILURE_ITEM: &str = "Investigate failed run: ";
+/// The title of the one item for a sweep that could not look (#88 T13-F008).
+const BLIND_SWEEP_ITEM: &str = "Could not check for processes runs left running";
+/// Its key in the store: one unresolved item for the machine, whichever run raised it first (`Store::save_item_once`).
+const BLIND_SWEEP_KEY: &str = "blind-sweep";
 const SAVE_RETRY_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// How a run is being started.
@@ -74,6 +75,9 @@ pub struct StartRun {
     pub title: Option<String>,
     /// The run this one retries; its engine-created items close when this succeeds.
     pub retry_of: Option<String>,
+    /// The token of the owner's Retry claim on `retry_of` (`Store::claim_manual_retry`): the run is saved, and linked to
+    /// the claim, in one transaction, and is refused when the claim is no longer this caller's.
+    pub manual_retry_claim: Option<String>,
     /// Who started it, for the audit log.
     pub actor: String,
     /// Where an owner's start came from, for the audit log (#77): `ui` for the app's Run button, `cli` for `hangar run`.
@@ -122,6 +126,7 @@ impl StartRun {
             case_id: None,
             title: None,
             retry_of: None,
+            manual_retry_claim: None,
             actor: "me".into(),
             via: None,
             agent: None,
@@ -155,7 +160,7 @@ impl Engine {
             self.refuse_beside_a_retry_elsewhere(automation_id).await?;
         }
         // Over a monthly cap (#5): refused before any run exists, told once a month.
-        if let Some(r) = self.over_budget_in(&reg, Some(automation_id)).await.ok().flatten() {
+        if let Some(r) = self.over_budget_closed(&reg, Some(automation_id)).await {
             // A trial's twin only stops its trial: no Inbox item for it (#14 slice 15).
             if kind != RunKind::Trial {
                 self.budget_reached(&r).await;
@@ -164,10 +169,10 @@ impl Engine {
         }
         // A nearly full disk (#19): refused before any run exists. The
         // scheduler checked it already this tick (its own starts).
-        if req.actor != "hangar" {
-            if let Some(why) = self.disk_refusal().await {
-                return Err(EngineError::Conflict(why));
-            }
+        if req.actor != "hangar"
+            && let Some(why) = self.disk_refusal().await
+        {
+            return Err(EngineError::Conflict(why));
         }
         let inputs = resolve_inputs(&a.spec.inputs, req.inputs)?;
         // A shadow run's row keeps what the inputs were (their size and hash), never the text.
@@ -192,16 +197,16 @@ impl Engine {
             }
             None => (inputs, None),
         };
-        let title = req.title.unwrap_or_else(|| default_title(&a.spec.name, &inputs));
+        let title = hangar_core::analyse::clean_title(&req.title.unwrap_or_else(|| default_title(&a.spec.name, &inputs)));
         let declared = reg.executor_of(&a.spec);
         if req.agent.is_some() || req.model.is_some() {
             if declared.agent().is_none() {
                 return Err(EngineError::Invalid("this automation runs a command, not an AI tool".into()));
             }
-            if let (Some(agent), Some(r)) = (req.agent, reg.resolve(automation_id)) {
-                if let Some(why) = hangar_core::compat::incompatibilities(&r, agent).first() {
-                    return Err(EngineError::Invalid(format!("{} cannot run this automation: it {why}", agent.name())));
-                }
+            if let (Some(agent), Some(r)) = (req.agent, reg.resolve(automation_id))
+                && let Some(why) = hangar_core::compat::incompatibilities(&r, agent).first()
+            {
+                return Err(EngineError::Invalid(format!("{} cannot run this automation: it {why}", agent.name())));
             }
         }
         let spec = reg.settings.complete(&run_with(&declared, req.agent, req.model.clone()));
@@ -232,14 +237,25 @@ impl Engine {
             started_at: None,
             finished_at: None,
         };
-        if let Some(s) = shadow {
-            if let Ok(mut m) = self.inner.shadow.lock() {
-                m.insert(run.id.clone(), s);
-            }
+        if let Some(s) = shadow
+            && let Ok(mut m) = self.inner.shadow.lock()
+        {
+            m.insert(run.id.clone(), s);
         }
         // Counted from before the row exists until the run is in `active`: not an orphan in between.
         let starting = crate::engine::Starting::new(&self.inner);
-        if let Err(e) = self.inner.store.save_run(run.clone()).await {
+        let saved = match (&req.manual_retry_claim, &req.retry_of) {
+            (Some(token), Some(old)) => match self.inner.store.save_run_for_manual_retry(run.clone(), old, token).await {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    self.forget_shadow(&run.id);
+                    return Err(EngineError::Conflict("this run was already retried; open its retry".into()));
+                }
+                Err(e) => Err(e),
+            },
+            _ => self.inner.store.save_run(run.clone()).await,
+        };
+        if let Err(e) = saved {
             self.forget_shadow(&run.id);
             return Err(e.into());
         }
@@ -330,11 +346,7 @@ impl RunEngine {
             }
             let version = crate::knowledge::version(k).await;
             if let Some(v) = &version {
-                if let Ok(mut st) = self.inner.store.knowledge_state(&k.id).await {
-                    if st.observe(v, now) {
-                        let _ = self.inner.store.set_knowledge_state(&k.id, st).await;
-                    }
-                }
+                self.update_knowledge_state(&k.id, |st| st.observe(v, now)).await;
             }
             refs.push(hangar_core::model::KnowledgeRef { id: k.id.clone(), version, generation: self.knowledge_generation(&k.id) });
         }
@@ -362,10 +374,10 @@ impl Engine {
             reg.automations.get(&old.automation_id).ok_or_else(|| EngineError::NotFound(format!("automation {}", old.automation_id)))?;
         // A re-run's cap never goes above the automation's own or the home's per-run cap.
         let limit = [reg.executor_of(&a.spec).max_budget_usd(), reg.settings.budget.per_run_usd].into_iter().flatten().reduce(f64::min);
-        if let (Some(cap), Some(limit)) = (max_budget_usd, limit) {
-            if cap > limit {
-                return Err(EngineError::Invalid(format!("the cost cap can be at most ${limit:.2}, this automation's per-run limit")));
-            }
+        if let (Some(cap), Some(limit)) = (max_budget_usd, limit)
+            && cap > limit
+        {
+            return Err(EngineError::Invalid(format!("the cost cap can be at most ${limit:.2}, this automation's per-run limit")));
         }
         let known: Vec<&str> = a.spec.steps.iter().map(|s| s.title.as_str()).collect();
         if let Some(bad) = focus.iter().find(|f| !known.contains(&f.as_str())) {
@@ -378,6 +390,7 @@ impl Engine {
             case_id: old.case_id.clone(),
             title: Some(format!("Re-run: {}", old.title.trim_start_matches("Re-run: "))),
             retry_of: Some(old.id.clone()),
+            manual_retry_claim: None,
             actor: "me".into(),
             via: None,
             agent: old.agent,
@@ -393,13 +406,19 @@ impl Engine {
         self.start_run(&old.automation_id, req).await
     }
 
-    /// Start a new run with the same inputs and event as `run_id`.
+    /// Start a new run with the same inputs and event as `run_id`, on the AI tool and model it ran with and under the
+    /// re-run's focus, note and cost cap, if it had them. One Retry per run: the request whose claim takes it starts the
+    /// run, and a second click, tab or API call is refused (AGENTS.md rule 6).
     pub async fn retry_run(&self, run_id: &str) -> Result<Run> {
         let old = self.inner.store.get_run(run_id).await?;
         if !old.status.is_terminal() {
             return Err(EngineError::Conflict("the run is still in progress".into()));
         }
         refuse_eval(&old)?;
+        let token = new_id();
+        if !self.inner.store.claim_manual_retry(&old.id, &token, self.now()).await? {
+            return Err(EngineError::Conflict("this run was already retried; open its retry".into()));
+        }
         let req = StartRun {
             trigger: TriggerKind::Retry,
             inputs: old.inputs.as_object().cloned().unwrap_or_default(),
@@ -407,13 +426,31 @@ impl Engine {
             case_id: old.case_id.clone(),
             title: Some(old.title.clone()),
             retry_of: Some(old.id.clone()),
+            manual_retry_claim: Some(token.clone()),
             actor: "me".into(),
             via: None,
-            agent: None,
-            model: None,
-            context: RunContext::default(),
+            agent: old.agent,
+            model: old.model.clone(),
+            context: RunContext {
+                rerun_of: old.context.rerun_of.clone(),
+                focus: old.context.focus.clone(),
+                note: old.context.note.clone(),
+                max_budget_usd: old.context.max_budget_usd,
+                ..RunContext::default()
+            },
         };
-        self.start_run(&old.automation_id, req).await
+        match self.start_run(&old.automation_id, req).await {
+            // The run was saved with the claim linked to it, in one transaction (`save_run_for_manual_retry`).
+            Ok(run) => Ok(run),
+            // Refused (a hold, a budget, a full disk): nothing started, so the claim goes back.
+            Err(e) => {
+                if let Err(re) = self.inner.store.release_manual_retry(&old.id, &token).await {
+                    // Not lost: the claim is taken over once it is stale (see `claim_manual_retry`).
+                    tracing::warn!("could not give back the retry claim of {}: {re}", old.id);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Stop a queued or running run.
@@ -952,6 +989,8 @@ impl RunEngine {
                 files.extend(copied);
             }
         }
+        // What AI-tool config the workspace holds before the run touches it: at settle, only what differs is the run's.
+        dir.record_config_before().map_err(|e| ExecError::Spawn(format!("cannot record the run's starting config: {e}")))?;
 
         let mut env = BTreeMap::new();
         env.insert("HANGAR_AUTOMATION".into(), run.automation_id.clone());
@@ -962,24 +1001,20 @@ impl RunEngine {
         // found by this and stopped before its workspace is settled (#40 Z3-F01).
         env.insert(hangar_confine::survivors::RUN_ENV.into(), run.id.clone());
         env.insert("HANGAR_AUTOMATION_DIR".into(), r.automation.dir.display().to_string());
-        // An AI tool's run already has its inputs and event in its prompt,
-        // and a process's environment, like its arguments, can be read by
-        // another run's shell on Codex and Antigravity (checked 2026-12-19,
-        // #40 CONF-F05): only a program the owner wrote gets them inline.
-        let inline = exec_spec.agent().is_none();
-        if inline {
-            env.insert("HANGAR_INPUTS".into(), run.inputs.to_string());
+        // An AI tool's run already has its inputs and event in its prompt. A program the owner wrote gets them as files in
+        // the run's records, never in its environment: a process's environment, like its arguments, can be read by
+        // another run's shell on Codex and Antigravity (checked 2026-12-19, #40 CONF-F05) and by any other process of the
+        // owner's, and a command executor is not sandboxed (#88 T11-F003).
+        if exec_spec.agent().is_none() {
+            let file = dir.root.join("inputs.json");
+            std::fs::write(&file, run.inputs.to_string()).map_err(|e| ExecError::Spawn(format!("cannot write the run's inputs: {e}")))?;
+            env.insert("HANGAR_INPUTS_FILE".into(), file.display().to_string());
         }
         if let Some(e) = &run.event {
-            // Always as a file; also inline when small, since a large
-            // environment makes the program fail to start at all.
             let text = e.to_string();
             let file = dir.root.join("event.json");
             std::fs::write(&file, &text).map_err(|e| ExecError::Spawn(format!("cannot write the run's event: {e}")))?;
             env.insert("HANGAR_EVENT_FILE".into(), file.display().to_string());
-            if inline && text.len() <= MAX_INLINE_EVENT {
-                env.insert("HANGAR_EVENT".into(), text);
-            }
         }
         // Temporary files go inside the run's own workspace (the helper Verify safety uses too).
         env.extend(
@@ -998,14 +1033,14 @@ impl RunEngine {
             prompt: task,
             system_prompt: system,
             grants: {
-                let mut g = crate::confinement::grants(&r, &reg.settings.baseline_tools);
+                let mut g = crate::reads::planned_grants(&r, &reg.settings, denials);
                 if run.is_eval() {
                     // An eval never acts through a connector (#3).
                     crate::confinement::read_only_connectors(&mut g, &r);
                 }
-                g.deny_read = denials;
-                g.reads = crate::reads::plan_for(&reg.settings, &r);
-                g.env.pass = reg.settings.pass_env.clone();
+                for (dir, why) in &g.withheld {
+                    tracing::warn!("run {}: the knowledge folder {} is not given to the run: {why}", run.id, dir.display());
+                }
                 let hangar_tools: Vec<&hangar_core::hangar_tool::HangarTool> =
                     r.automation.spec.capabilities.tools.iter().filter_map(|t| t.hangar()).collect();
                 let parent: Vec<(String, String)> = hangar_core::secrets::env_vars();
@@ -1045,16 +1080,43 @@ impl RunEngine {
         self.recording_sink(run_id, file.inspect_err(|e| tracing::warn!("run {run_id}: cannot record its transcript: {e}")).ok())
     }
 
-    /// [`Self::transcript_sink`] over any writer (`None`: it could not be opened).
-    fn recording_sink<W: std::io::Write + Send + 'static>(&self, run_id: &str, mut out: Option<W>) -> crate::executor::LineSink {
+    /// [`Self::transcript_sink`] over any writer (`None`: it could not be opened). At most
+    /// [`crate::workspace::MAX_TRANSCRIPT_BYTES`] are kept (#88 T10-F001): the line that would pass it is replaced by one
+    /// marker line, the rest are dropped, and the run is held as one whose transcript has a gap.
+    fn recording_sink<W: std::io::Write + Send + 'static>(&self, run_id: &str, out: Option<W>) -> crate::executor::LineSink {
+        self.capped_recording_sink(run_id, out, crate::workspace::MAX_TRANSCRIPT_BYTES)
+    }
+
+    fn capped_recording_sink<W: std::io::Write + Send + 'static>(
+        &self,
+        run_id: &str,
+        mut out: Option<W>,
+        cap: u64,
+    ) -> crate::executor::LineSink {
         let engine = self.clone();
         let bus = self.inner.bus.clone();
         let id = run_id.to_string();
         let mut last_nudge: Option<crate::Mono> = None;
+        let (mut written, mut full) = (0u64, false);
         if out.is_none() {
             engine.note_transcript_lost(&id);
         }
         Box::new(move |line: &str| {
+            if full {
+                return;
+            }
+            let size = line.len() as u64 + 1;
+            if written + size > cap {
+                full = true;
+                tracing::warn!("run {id}: its transcript passed {cap} bytes; the rest is not kept");
+                engine.note_transcript_lost(&id);
+                let marker = json!({ "type": "hangar", "subtype": "transcript_truncated", "message": format!("Hangar stopped keeping this run's transcript here: it passed {cap} bytes.") });
+                if let Some(Err(e)) = out.as_mut().map(|f| writeln!(f, "{marker}")) {
+                    tracing::warn!("run {id}: the transcript's end marker could not be written: {e}");
+                }
+                return;
+            }
+            written += size;
             if let Some(Err(e)) = out.as_mut().map(|f| writeln!(f, "{line}")) {
                 tracing::warn!("run {id}: a transcript line could not be written: {e}");
                 engine.note_transcript_lost(&id);
@@ -1421,16 +1483,23 @@ impl RunEngine {
             if d.status != DraftStatus::Rejected {
                 self.supersede_older(&d).await;
             }
-            self.audit(
-                &run.automation_id,
-                "draft.proposed",
-                format!("draft:{}", d.id),
-                json!({ "action": d.action, "policy": policy, "status": d.status, "contract": broken, "delivery": d.delivery, "shadow": d.shadow }),
-            )
-            .await;
+            let recorded = self
+                .audit_first(
+                    &run.automation_id,
+                    "draft.proposed",
+                    format!("draft:{}", d.id),
+                    json!({ "action": d.action, "policy": policy, "status": d.status, "contract": broken, "delivery": d.delivery, "shadow": d.shadow }),
+                )
+                .await
+                .is_ok();
+            // An automatic send whose row could not be written does not go: the owner decides it.
+            if approved && !recorded {
+                self.wait_for_owner_from(d.clone(), next, &run.automation_id, crate::drafts::UNAUDITED).await;
+            }
             self.inner.bus.publish("draft", Some(&d.id));
             match policy {
                 _ if refused => {}
+                _ if approved && !recorded => {}
                 _ if approved && window.is_some() => self.begin_auto_window(d, window.unwrap_or_default()).await,
                 _ if approved => {
                     // An outbox that can only draft gets a draft, never a failure.
@@ -1465,12 +1534,13 @@ impl RunEngine {
             run.status = RunStatus::Failed;
         }
         // A case the run found done closes only once all of it is recorded.
-        if let (Some(case_id), Some(v)) = (&run.case_id, &verdict) {
-            if v.done && run.status == RunStatus::Succeeded {
-                let reason = if v.reason.trim().is_empty() { "the run found it done" } else { v.reason.as_str() };
-                if let Err(e) = self.close_case(case_id, CaseCloser::Run, reason, Some(run.id.clone())).await {
-                    tracing::warn!("could not close case {case_id}: {e}");
-                }
+        if let (Some(case_id), Some(v)) = (&run.case_id, &verdict)
+            && v.done
+            && run.status == RunStatus::Succeeded
+        {
+            let reason = if v.reason.trim().is_empty() { "the run found it done" } else { v.reason.as_str() };
+            if let Err(e) = self.close_case(case_id, CaseCloser::Run, reason, Some(run.id.clone())).await {
+                tracing::warn!("could not close case {case_id}: {e}");
             }
         }
     }
@@ -1594,25 +1664,40 @@ impl<S: crate::Scope> Engine<S> {
     /// and once per run an audit row and a required item (not for an eval run). A clean sweep says
     /// nothing (#40 Z3-F01).
     pub(crate) async fn report_survivors(&self, run_id: &str, run: Option<&Run>, swept: &hangar_confine::survivors::Survivors) {
+        if !swept.hidden.is_empty() {
+            // Processes of the owner's that keep themselves private (an `ssh-agent`, a browser helper) cannot be tied to
+            // the run or ruled out: recorded for the run, never an item, which every such process would raise
+            // (#88 review confine-3). Settling does not rely on the sweep: it never follows a link.
+            let pids = swept.hidden.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+            tracing::warn!("run {run_id}: processes started during the run keep themselves private ({pids}); one may be the run's");
+            self.audit("hangar", "run.private_processes", format!("run:{run_id}"), json!({ "pids": swept.hidden })).await;
+        }
         let blind = swept.blind.then(|| {
-            "Hangar could not look everywhere for processes the run left running (`ps` or `lsof` failed), so one may still be running; settling went on through open folders that never follow a link.".to_string()
+            let how = if cfg!(target_os = "linux") {
+                "neither the kernel's `/proc` nor `ps` and `lsof` could be read"
+            } else {
+                "`ps` and `lsof` could not be read"
+            };
+            format!(
+                "Hangar could not look everywhere for processes the run left running ({how}), so one may still be running; settling went on through open folders that never follow a link. Check that Hangar can run `ps` and `lsof` (on Linux, that `/proc` can be read)."
+            )
         });
         let Some(detail) = swept.describe().or(blind) else { return };
         tracing::error!("run {run_id}: {detail}");
         if let Some(run) = run {
-            let title = if swept.killed.is_empty() && swept.remaining.is_empty() {
-                format!("Could not check for processes the run left running: {}", first_line(&run.title))
+            // A sweep that only could not look is one cause for every run on this machine: one item for it, not one per run
+            // (#88 T13-F008). What it found is the run's own.
+            let blind_only = swept.killed.is_empty() && swept.remaining.is_empty();
+            let title = if blind_only {
+                BLIND_SWEEP_ITEM.to_string()
             } else {
                 format!("Processes of the run kept running: {}", first_line(&run.title))
             };
-            let listed = self
-                .inner
-                .store
-                .list_items(hangar_store::ItemFilter { run_id: Some(run.id.clone()), tag: Some(ENGINE_TAG.into()), ..Default::default() })
-                .await
-                .unwrap_or_default();
+            let own = hangar_store::ItemFilter { run_id: Some(run.id.clone()), tag: Some(ENGINE_TAG.into()), ..Default::default() };
+            let listed = self.inner.store.list_items(own.clone()).await.unwrap_or_default();
             // A retry of a settle that could not finish says it once: the audit row and the item.
-            if !listed.iter().any(|i| i.title == title) {
+            let own_title = |t: &str| listed.iter().any(|i| i.title == t);
+            if !own_title(&title) {
                 self.audit(
                     "hangar",
                     "run.survivors",
@@ -1621,7 +1706,9 @@ impl<S: crate::Scope> Engine<S> {
                 )
                 .await;
             }
-            if !run.is_eval() && !listed.iter().any(|i| i.title == title) {
+            // One item for the machine is the database's once, not a look before the insert (#88 mcr-7); a run's own item
+            // is once per run by the title look above.
+            if !run.is_eval() && (blind_only || !own_title(&title)) {
                 let item = ActionItem {
                     detail,
                     ..engine_item(
@@ -1631,7 +1718,12 @@ impl<S: crate::Scope> Engine<S> {
                         Some("Check what the run started in the background; it ran outside the run's limits.".into()),
                     )
                 };
-                if let Err(e) = self.inner.store.save_item(item).await {
+                let saved = if blind_only {
+                    self.inner.store.save_item_once(item, BLIND_SWEEP_KEY).await.map(|_| ())
+                } else {
+                    self.inner.store.save_item(item).await
+                };
+                if let Err(e) = saved {
                     tracing::warn!("could not save an item: {e}");
                 }
             }
@@ -1731,7 +1823,7 @@ impl RunEngine {
         let mut parts = Vec::new();
         if !q.moved.is_empty() {
             parts.push(format!(
-                "The run left AI-tool config in its workspace, where a session started later would load it and run its hooks outside any sandbox. Each was renamed `<name>.quarantined`: {}.",
+                "AI-tool config that is new or changed since the run started was found in its workspace (the run, or a repository it fetched, put it there), where a session started later would load it and run its hooks outside any sandbox. Each was renamed `<name>.quarantined`: {}.",
                 list(&q.moved)
             ));
         }
@@ -2133,6 +2225,55 @@ mod tests {
         assert!(audit.iter().any(|a| a.action == "run.settle_refused" && a.detail["names"] == 12), "{audit:?}");
     }
 
+    /// #88 review confine-3: processes that keep themselves private are recorded in the audit log with their pids, and
+    /// raise no item (an `ssh-agent` started meanwhile would raise one for every run).
+    #[tokio::test]
+    async fn private_processes_seen_by_a_sweep_are_recorded_not_raised() {
+        use hangar_confine::survivors::Survivors;
+        let home = tempfile::tempdir().expect("tempdir");
+        let r = home.path();
+        std::fs::create_dir_all(r.join("automations/vote")).expect("mkdir");
+        std::fs::write(r.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::write(r.join("automations/vote/automation.yaml"), "name: Vote\n").expect("automation");
+        let e = Engine::builder(r).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        let run = sample_run("r1");
+        e.inner.store.save_run(run.clone()).await.expect("run saved");
+        let swept = Survivors { hidden: vec![4242, 4243], ..Survivors::default() };
+        e.report_survivors("r1", Some(&run), &swept).await;
+        assert!(e.inner.store.list_items(hangar_store::ItemFilter::default()).await.expect("items").is_empty());
+        let rows = e
+            .inner
+            .store
+            .list_audit(hangar_store::AuditFilter { action_prefix: Some("run.private_processes".into()), ..Default::default() })
+            .await
+            .expect("audit");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].subject, "run:r1");
+        assert_eq!(rows[0].detail["pids"], json!([4242, 4243]));
+    }
+
+    /// #88 mcr-7: a store that fails is an error, not "nothing said before": the item is not made twice when it recovers.
+    #[tokio::test]
+    async fn a_blind_sweep_item_that_could_not_be_saved_is_saved_once_the_store_works() {
+        use hangar_confine::survivors::Survivors;
+        let home = tempfile::tempdir().expect("tempdir");
+        let r = home.path();
+        std::fs::create_dir_all(r.join("automations/vote")).expect("mkdir");
+        std::fs::write(r.join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
+        std::fs::write(r.join("automations/vote/automation.yaml"), "name: Vote\n").expect("automation");
+        let e = Engine::builder(r).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        let run = sample_run("r1");
+        e.inner.store.save_run(run.clone()).await.expect("run saved");
+        let blind = Survivors { blind: true, ..Survivors::default() };
+        e.inner.store.fail_writes(&["action_items"], true).await.expect("fail");
+        e.report_survivors("r1", Some(&run), &blind).await;
+        assert!(e.inner.store.list_items(hangar_store::ItemFilter::default()).await.expect("items").is_empty());
+        e.inner.store.fail_writes(&["action_items"], false).await.expect("recover");
+        e.report_survivors("r1", Some(&run), &blind).await;
+        e.report_survivors("r1", Some(&run), &blind).await;
+        assert_eq!(e.inner.store.list_items(hangar_store::ItemFilter::default()).await.expect("items").len(), 1);
+    }
+
     /// #40 Z3-F01: a sweep that stopped processes, or could not look, is said once per run.
     #[tokio::test]
     async fn a_sweep_that_found_or_could_not_look_is_reported_once() {
@@ -2157,6 +2298,35 @@ mod tests {
             got[0].title.starts_with("Could not check for processes") && got[0].detail.contains("could not look everywhere"),
             "{got:?}"
         );
+        // Another run on the same machine that could not look either: the same cause, one item (#88 T13-F008).
+        let other = sample_run("r2");
+        e.inner.store.save_run(other.clone()).await.expect("run saved");
+        e.report_survivors("r2", Some(&other), &blind).await;
+        let all = e.inner.store.list_items(hangar_store::ItemFilter::default()).await.expect("items");
+        assert_eq!(all.iter().filter(|i| i.title.starts_with("Could not check for processes")).count(), 1, "one cause, one item: {all:?}");
+        assert!(!all[0].detail.contains("Health"), "it does not promise a row that may not exist: {:?}", all[0].detail);
+        // Two runs settling at once raise one (the database's once, #88 mcr-7); a resolved one lets the next be new.
+        let third = sample_run("r3");
+        let fourth = sample_run("r4");
+        let (a, b) = tokio::join!(e.report_survivors("r3", Some(&third), &blind), e.report_survivors("r4", Some(&fourth), &blind));
+        let _ = (a, b);
+        let open = || e.inner.store.list_items(hangar_store::ItemFilter::unresolved());
+        let held =
+            open().await.expect("items").into_iter().filter(|i| i.title.starts_with("Could not check for processes")).collect::<Vec<_>>();
+        assert_eq!(held.len(), 1, "{held:?}");
+        e.inner
+            .store
+            .modify_item(&held[0].id, |i| {
+                i.status = hangar_core::enums::ItemStatus::Done;
+                i.resolved_at = Some(chrono::Utc::now());
+                Ok(())
+            })
+            .await
+            .expect("modify")
+            .expect("done");
+        e.report_survivors("r2", Some(&other), &blind).await;
+        let again = open().await.expect("items").into_iter().filter(|i| i.title.starts_with("Could not check for processes")).count();
+        assert_eq!(again, 1, "a resolved one is raised again");
         let found = Survivors { killed: vec![4242], ..Survivors::default() };
         e.report_survivors("r1", Some(&run), &found).await;
         let got = items().await.expect("items");
@@ -2239,5 +2409,29 @@ mod tests {
         let mut ok = e.scope_of(&run("r1")).recording_sink("r3", Some(Vec::<u8>::new()));
         ok("{}");
         assert!(e.scope_of(&run("r1")).transcript_tripwires(&run("r3")).is_empty());
+        // T10-F001: past its cap a transcript keeps its start and one marker line, drops the rest, and holds the run.
+        #[derive(Clone, Default)]
+        struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Shared::default();
+        let mut capped = e.scope_of(&run("r1")).capped_recording_sink("r4", Some(buf.clone()), 20);
+        capped("{\"line\":1}"); // 11 bytes with its newline
+        capped("{\"line\":2}"); // would pass 20
+        capped("{\"line\":3}"); // dropped
+        let text = String::from_utf8(buf.0.lock().expect("lock").clone()).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(lines[0], "{\"line\":1}");
+        assert!(lines[1].contains("transcript_truncated"), "{}", lines[1]);
+        let signals = e.scope_of(&run("r1")).transcript_tripwires(&run("r4"));
+        assert_eq!(signals.iter().map(|s| (s.kind, s.trips())).collect::<Vec<_>>(), [(crate::tripwire::Kind::Unrecorded, true)]);
     }
 }

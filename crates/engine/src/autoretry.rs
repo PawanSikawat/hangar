@@ -142,11 +142,11 @@ impl RunEngine {
         if attempt > 0 {
             // By its place in the chain, not by the link to this run: a run that failed before the link was written
             // still finds the row that was dropped for it.
-            if let Ok(Some(row)) = self.inner.store.auto_retry_at(&root, attempt).await {
-                if row.state == RETRY_DROPPED {
-                    run.context.auto_retry = Some(AutoRetry { root, attempt, of, cause: passing, not_retried: row.why });
-                    return true;
-                }
+            if let Ok(Some(row)) = self.inner.store.auto_retry_at(&root, attempt).await
+                && row.state == RETRY_DROPPED
+            {
+                run.context.auto_retry = Some(AutoRetry { root, attempt, of, cause: passing, not_retried: row.why });
+                return true;
             }
         }
         let why = match passing {
@@ -327,10 +327,11 @@ impl Engine {
             case_id: old.case_id.clone(),
             title: Some(old.title.clone()),
             retry_of: Some(old.id.clone()),
+            manual_retry_claim: None,
             actor: "hangar".into(),
             via: None,
-            agent: None,
-            model: None,
+            agent: old.agent,
+            model: old.model.clone(),
             context: RunContext {
                 rerun_of: old.context.rerun_of.clone(),
                 focus: old.context.focus.clone(),
@@ -379,24 +380,22 @@ impl Engine {
             }
         };
         let took = self.inner.store.drop_auto_retry(&row.run_id, from, why, self.now()).await.unwrap_or(false);
-        if took {
-            if let Some(mut old) = old {
-                // A run saved before Hangar stopped may lack its place in the chain: the row knows it.
-                let of = u8::try_from(self.registry().settings.auto_retry_waits_secs.len()).unwrap_or(u8::MAX);
-                let mut a = old.context.auto_retry.clone().unwrap_or_else(|| AutoRetry {
-                    root: row.root_id.clone(),
-                    attempt: row.attempt.saturating_sub(1),
-                    of,
-                    cause: None,
-                    not_retried: None,
-                });
-                a.not_retried = Some(why.to_string());
-                old.context.auto_retry = Some(a);
-                let _ = self.inner.store.set_run_context(&old.id, old.context.clone()).await;
-                self.inner.bus.publish("run", Some(&old.id));
-                if announce {
-                    self.announce_failure(&old).await;
-                }
+        if took && let Some(mut old) = old {
+            // A run saved before Hangar stopped may lack its place in the chain: the row knows it.
+            let of = u8::try_from(self.registry().settings.auto_retry_waits_secs.len()).unwrap_or(u8::MAX);
+            let mut a = old.context.auto_retry.clone().unwrap_or_else(|| AutoRetry {
+                root: row.root_id.clone(),
+                attempt: row.attempt.saturating_sub(1),
+                of,
+                cause: None,
+                not_retried: None,
+            });
+            a.not_retried = Some(why.to_string());
+            old.context.auto_retry = Some(a);
+            let _ = self.inner.store.set_run_context(&old.id, old.context.clone()).await;
+            self.inner.bus.publish("run", Some(&old.id));
+            if announce {
+                self.announce_failure(&old).await;
             }
         }
         took
@@ -417,10 +416,10 @@ impl Engine {
             if row.new_run_id.is_some() && running.is_none() {
                 continue;
             }
-            if self.give_up(&row, RETRY_STARTED, WHY, retried != Some(row.run_id.as_str())).await {
-                if let Some(id) = running {
-                    let _ = self.cancel_run(id).await;
-                }
+            if self.give_up(&row, RETRY_STARTED, WHY, retried != Some(row.run_id.as_str())).await
+                && let Some(id) = running
+            {
+                let _ = self.cancel_run(id).await;
             }
         }
     }

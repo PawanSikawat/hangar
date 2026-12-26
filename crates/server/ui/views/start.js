@@ -8,6 +8,7 @@ import { layout, load, toast } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
 import { navigate } from "../router.js";
+import { capNote } from "../cap-note.js";
 
 const TONE = { ready: "ok", unchecked: "ok", blocked: "bad", skipped: "bad", signed_out: "warn", missing: "" };
 const ORDER = { find: 0, check: 1, write: 1, try: 2, done: 3 };
@@ -39,11 +40,11 @@ function foundCard(d) {
   });
 }
 
-function startersCard(list) {
+function startersCard(list, tool) {
   return card({
     icon: "bot", title: "Starters", aside: "each tries itself on your real data before it is switched on",
     body: html`<div class="pad stack">${list.map((s) => html`<div class="setup-pick">${check(html`<b>${s.name}</b>`, true, { a: { "data-starter": s.id } })}<span class="why">${s.summary} <span class="muted">Needs ${s.needs === "gh" ? "gh" : s.needs}.</span></span></div>`)}</div>`,
-    note: "Read-only, paused, capped at $5 a month, and each drafts only a note to yourself. The try is a shadow run: nothing it drafts is saved or sent.",
+    note: capNote(tool),
   });
 }
 
@@ -59,7 +60,7 @@ function findBody(d) {
   const n = d.starters.length;
   const label = n ? `Use ${tool.name} and set up ${n} starter${n === 1 ? "" : "s"}` : `Use ${tool.name} as the default`;
   return html`${lost}${foundCard(d)}
-    ${n ? startersCard(d.starters) : alert("No starter fits yet.", html`Starters read GitHub or Gmail. Sign in to the GitHub CLI (<code>gh auth login</code>) or connect Gmail in your Claude account, then press Check again.`, "info")}
+    ${n ? startersCard(d.starters, tool) : alert("No starter fits yet.", html`Starters read GitHub or Gmail. Sign in to the GitHub CLI (<code>gh auth login</code>) or connect Gmail in your Claude account, then press Check again.`, "info")}
     <div class="setup-go">${btn(label, { kind: "primary", icon: "check", data: { go: tool.id } })}${n ? "" : btn("Check again", { icon: "refresh", data: { again: 1 } })}${btn("Not now", { kind: "quiet", data: { dismiss: 1 } })}<span class="muted">One confirmation. Hangar checks the tool's safety first, then writes the starters paused. Nothing is switched on.</span></div>`;
 }
 

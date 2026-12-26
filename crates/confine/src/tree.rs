@@ -369,10 +369,10 @@ impl Dir {
         }
         drop(inner);
         // A folder with something left in it cannot be removed: its own error would only repeat the cause.
-        if failed.len() == before {
-            if let Err(e) = self.remove_dir(name) {
-                failed.push((e.kind(), format!("{shown}: {e}")));
-            }
+        if failed.len() == before
+            && let Err(e) = self.remove_dir(name)
+        {
+            failed.push((e.kind(), format!("{shown}: {e}")));
         }
     }
 

@@ -12,7 +12,7 @@ use hangar_core::registry::{Automation, Knowledge, Registry};
 use hangar_core::spec::automation::{EventSourceSpec, TriggerSpec};
 use hangar_core::spec::doc::Scope;
 use hangar_core::spec::{ActionKind, AutomationSpec, CheckSpec, Doc};
-use hangar_engine::confinement::{Network, grants};
+use hangar_engine::confinement::Network;
 use hangar_store::{KnowledgeState, TriggerState};
 use serde::Serialize;
 
@@ -282,7 +282,7 @@ pub fn confinement_view(
     settings: &hangar_core::spec::Settings,
     home: &std::path::Path,
 ) -> ConfinementView {
-    let g = grants(r, &settings.baseline_tools);
+    let g = hangar_engine::reads::preview_grants(home, r, settings);
     let spec = settings.complete(&r.executor);
     let strs =
         |v: &serde_json::Value| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -326,10 +326,7 @@ pub fn confinement_view(
         Network::Any => (vec![], true),
         Network::Hosts(h) => (h.iter().cloned().collect(), false),
     };
-    let mut unreadable: Vec<String> = hangar_engine::confinement::denials(home, settings, &r.automation.spec.capabilities.secrets, None)
-        .iter()
-        .map(|d| unreadable_label(d, home))
-        .collect();
+    let mut unreadable: Vec<String> = g.deny_read.iter().map(|d| unreadable_label(d, home)).collect();
     unreadable.dedup();
     ConfinementView {
         unreadable,

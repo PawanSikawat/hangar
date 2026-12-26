@@ -263,6 +263,11 @@ pub struct Inner {
     pub(crate) snoozing: std::sync::atomic::AtomicBool,
     /// Set once Hangar is stopping (`stop_all_runs`): no run starts after it.
     pub(crate) stopping: std::sync::atomic::AtomicBool,
+    /// Background tasks a run's end starts that a foreground command must not outlive (#88 T06-F005, T02-F005): the
+    /// delivery of an alert, the check of where a reply goes. Counted from before the task is spawned until it ends.
+    pub(crate) background: std::sync::atomic::AtomicUsize,
+    /// Notified each time `background` reaches zero.
+    pub(crate) background_idle: tokio::sync::Notify,
     /// Cancellation for runs that are queued or executing.
     pub(crate) active: Mutex<HashMap<String, CancellationToken>>,
     /// Runs being queued right now: saved, or about to be, but not yet in `active`. The sweep for runs whose process is
@@ -283,6 +288,9 @@ pub struct Inner {
     pub(crate) health: RwLock<BTreeMap<String, HealthReport>>,
     /// Event sources being polled right now (never two polls of one source at once).
     pub(crate) polling: Mutex<HashSet<String>>,
+    /// Polls in a row, per event automation, whose run could not be created for a storage or file error (cleared by
+    /// the next event that starts): the owner is told when it lasts (#88 review, triggers-defs-5).
+    pub(crate) start_failures: Mutex<HashMap<String, u32>>,
     /// Runs whose transcript lost a line (a full disk): held like unverifiable ones (#40 X1-F02).
     pub(crate) transcript_lost: Mutex<HashSet<String>>,
     /// Runs whose leftover processes were already stopped before the git settle: the settle of the workspace that
@@ -344,8 +352,13 @@ pub struct Inner {
     pub(crate) kindex: hangar_store::KnowledgeIndex,
     /// Packs being indexed right now (one job per pack).
     pub(crate) indexing: Mutex<HashSet<String>>,
+    /// Packs whose files changed (a refresh pulled) while an index job was running: indexed again when it ends (#88 R04-F001).
+    pub(crate) reindex_after: Mutex<HashSet<String>>,
     /// Knowledge packs being refreshed now (a slow pull is never started twice, #40 X1-F04).
     pub(crate) refreshing: Mutex<HashSet<String>>,
+    /// Held from reading a pack's state to writing it back: a refresh, a settled reindex, a run's version note and the
+    /// scheduler each change their own columns on the row as it is now, so none writes back an older view (rule 6).
+    pub(crate) knowledge_state_gate: tokio::sync::Mutex<()>,
     /// Live change feeds open on this engine (the server caps them).
     pub(crate) live: std::sync::atomic::AtomicUsize,
     /// Values derived from packs (#15), `state/derived.db`.
@@ -496,6 +509,8 @@ impl EngineBuilder {
             None => {
                 // Runs keep prompts, transcripts and workspaces: private, like state/.
                 let _ = hangar_store::private_dir(&layout.runs());
+                // A home kept in git must not commit what is in these folders (best effort).
+                let _ = hangar_core::layout::write_gitignore(layout.root());
                 (
                     Store::open(&layout.db())?,
                     hangar_store::KnowledgeIndex::open(&crate::kindex::index_path(layout.root()))?,
@@ -550,6 +565,8 @@ impl EngineBuilder {
                 digesting: std::sync::atomic::AtomicBool::new(false),
                 snoozing: std::sync::atomic::AtomicBool::new(false),
                 stopping: std::sync::atomic::AtomicBool::new(false),
+                background: std::sync::atomic::AtomicUsize::new(0),
+                background_idle: tokio::sync::Notify::new(),
                 described: Mutex::new(Vec::new()),
                 trial_gate: Arc::new(tokio::sync::Mutex::new(())),
                 setup: Mutex::new(Default::default()),
@@ -563,6 +580,7 @@ impl EngineBuilder {
                 slot_count,
                 health: RwLock::new(BTreeMap::new()),
                 polling: Mutex::new(HashSet::new()),
+                start_failures: Mutex::new(HashMap::new()),
                 transcript_lost: Mutex::new(HashSet::new()),
                 swept: Mutex::new(HashSet::new()),
                 git_gate: tokio::sync::Mutex::new(()),
@@ -592,7 +610,9 @@ impl EngineBuilder {
                 detected: Mutex::new(HashMap::new()),
                 kindex,
                 indexing: Mutex::new(HashSet::new()),
+                reindex_after: Mutex::new(HashSet::new()),
                 refreshing: Mutex::new(HashSet::new()),
+                knowledge_state_gate: tokio::sync::Mutex::new(()),
                 live: std::sync::atomic::AtomicUsize::new(0),
                 derived,
                 deriving: Mutex::new(HashSet::new()),
@@ -645,6 +665,19 @@ impl<S: crate::Scope> Engine<S> {
     /// handle, the snapshot the run started with, never the live ones.
     pub fn registry(&self) -> Arc<Registry> {
         self.scope.registry()
+    }
+}
+
+#[cfg(test)]
+impl Engine {
+    /// Put `edit`'s result in place of the loaded registry, as a definition the loader would refuse cannot be
+    /// loaded (a test of what a run does when its start fails for a reason only the runtime sees).
+    pub(crate) fn edit_registry_for_test(&self, edit: impl FnOnce(&mut Registry)) {
+        let mut reg = (*self.registry()).clone();
+        edit(&mut reg);
+        if let Ok(mut r) = self.scope.registry.write() {
+            *r = Arc::new(reg);
+        }
     }
 }
 
@@ -749,7 +782,16 @@ impl<S: crate::Scope> Engine<S> {
         &self.inner.layout
     }
 
-    /// Record an audit entry. Auditing never fails the operation it records.
+    /// Record an audit entry that must exist before what it records goes out: an outward send is never started
+    /// without its row, so the log's promise (every decision, with the exact text) holds when the disk does not.
+    pub(crate) async fn audit_first(&self, actor: &str, action: &str, subject: String, detail: serde_json::Value) -> crate::Result<()> {
+        self.inner.store.audit(AuditEntry::new(actor, action, subject, detail)).await.map_err(|e| {
+            tracing::warn!("could not write the audit log: {e}");
+            crate::drafts::unaudited()
+        })
+    }
+
+    /// Record an audit entry. Auditing never fails the operation it records (an outward send uses [`Self::audit_first`]).
     pub(crate) async fn audit(&self, actor: &str, action: &str, subject: String, detail: serde_json::Value) {
         if let Err(e) = self.inner.store.audit(AuditEntry::new(actor, action, subject, detail)).await {
             tracing::warn!("could not write the audit log: {e}");
@@ -952,7 +994,10 @@ impl Engine {
             );
         }
         if reaped.unknown > 0 {
-            tracing::warn!("could not check {} program(s) the last Hangar started (`ps` failed); they were left alone", reaped.unknown);
+            tracing::warn!(
+                "could not check {} program(s) the last Hangar started (neither `/proc` nor `ps` answered); they were left alone",
+                reaped.unknown
+            );
         }
         self.record_children();
         // What one-off calls left in `state/scratch` and `state/checks`: swept
@@ -1131,10 +1176,10 @@ impl Engine {
         let mut orphans = Vec::new();
         for run in listed.into_iter().filter(|r| !mine.contains(&r.id)) {
             // One that ended between the list and the look of `active` is not one (its claim goes after its last save).
-            if let Ok(now) = self.inner.store.get_run(&run.id).await {
-                if !now.status.is_terminal() {
-                    orphans.push(now);
-                }
+            if let Ok(now) = self.inner.store.get_run(&run.id).await
+                && !now.status.is_terminal()
+            {
+                orphans.push(now);
             }
         }
         // A set no task of this process runs belongs to an eval that is gone, whether or not one of its runs is left
@@ -1251,6 +1296,70 @@ impl Drop for ActiveClaim {
     }
 }
 
+/// A background task of this process (see `Inner::background`), counted until this is dropped.
+struct Background(Arc<Inner>);
+
+impl Background {
+    fn new(inner: &Arc<Inner>) -> Self {
+        inner.background.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(inner))
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        if self.0.background.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.0.background_idle.notify_waiters();
+        }
+    }
+}
+
+impl<S: Scope> Engine<S> {
+    /// Run `work` on a task that [`Engine::drain_background`] waits for. False (and `work` dropped) outside a runtime.
+    pub(crate) fn spawn_background<F>(&self, work: F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let Ok(h) = tokio::runtime::Handle::try_current() else { return false };
+        let guard = Background::new(&self.inner);
+        h.spawn(async move {
+            work.await;
+            drop(guard);
+        });
+        true
+    }
+}
+
+impl Engine {
+    /// What a foreground command (`hangar run`, `hangar eval`, `hangar verify`) does once its engine is built: record the
+    /// programs it starts so a restart can stop what a crash left (#21), and load what a snooze says so its alerts
+    /// honour it, as `serve` does at its start.
+    pub async fn begin_foreground(&self) {
+        self.record_children();
+        self.load_snoozing().await;
+    }
+
+    /// Wait, at most `limit`, until the work a run's end started in the background is finished: the alerts it raised are
+    /// delivered (their rows settled, not left claimed for a lease to lapse) and the drafts it made have their
+    /// recipients checked. A foreground command calls this before it exits, since its process is all there is to finish
+    /// them. True when everything finished.
+    pub async fn drain_background(&self, limit: std::time::Duration) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let idle = async {
+            loop {
+                let notified = self.inner.background_idle.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.inner.background.load(SeqCst) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(limit, idle).await.is_ok()
+    }
+}
+
 /// A run being queued (see `Inner::starting`), counted until this is dropped.
 pub(crate) struct Starting<'a>(&'a Inner);
 
@@ -1282,12 +1391,12 @@ impl Delivering {
 
 impl Drop for Delivering {
     fn drop(&mut self) {
-        if let Ok(mut m) = self.0.delivering.lock() {
-            if let Some(n) = m.get_mut(&self.1) {
-                *n -= 1;
-                if *n == 0 {
-                    m.remove(&self.1);
-                }
+        if let Ok(mut m) = self.0.delivering.lock()
+            && let Some(n) = m.get_mut(&self.1)
+        {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
             }
         }
     }
@@ -1486,5 +1595,33 @@ impl<S> Engine<S> {
     /// Now, on the engine's clock.
     pub(crate) fn now(&self) -> chrono::DateTime<chrono::Utc> {
         self.inner.clock.now()
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// T06-F005, T02-F005: a foreground command waits for background work, and gives up at its limit.
+    #[tokio::test(start_paused = true)]
+    async fn draining_waits_for_background_work_and_gives_up_at_its_limit() {
+        let home = tempfile::tempdir().expect("home");
+        let e = Engine::builder(home.path()).store(Store::in_memory().expect("store")).build().expect("engine");
+        assert!(e.drain_background(Duration::from_secs(1)).await, "nothing going: at once");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let g = Arc::clone(&gate);
+        assert!(e.spawn_background(async move { g.notified().await }));
+        assert!(!e.drain_background(Duration::from_secs(5)).await, "still going at the limit");
+        gate.notify_one();
+        assert!(e.drain_background(Duration::from_secs(5)).await, "finished once it is let go");
+        assert_eq!(e.inner.background.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn background_work_outside_a_runtime_is_refused() {
+        let home = tempfile::tempdir().expect("home");
+        let e = Engine::builder(home.path()).store(Store::in_memory().expect("store")).build().expect("engine");
+        assert!(!e.spawn_background(async {}));
     }
 }

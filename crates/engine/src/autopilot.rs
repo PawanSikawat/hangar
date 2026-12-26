@@ -781,17 +781,16 @@ impl Engine {
         let _ = self.inner.store.clear_autopilot_stop(automation_id, action).await;
         let note = format!("{}{why}.", core::REVERTED);
         let mut subject = format!("automation:{automation_id}");
-        if let Ok(Some(s)) = self.applied_autopilot(automation_id, action).await {
-            if self
+        if let Ok(Some(s)) = self.applied_autopilot(automation_id, action).await
+            && self
                 .inner
                 .store
                 .transition_suggestion(&s.id, SuggestionStatus::Applied, SuggestionStatus::Undone, Some(note.clone()))
                 .await
                 .unwrap_or(false)
-            {
-                subject = format!("suggestion:{}", s.id);
-                self.inner.bus.publish("suggestion", Some(&s.id));
-            }
+        {
+            subject = format!("suggestion:{}", s.id);
+            self.inner.bus.publish("suggestion", Some(&s.id));
         }
         self.audit(
             "hangar",
@@ -872,13 +871,20 @@ impl<S: crate::Scope> Engine<S> {
         if !self.inner.store.update_draft(d.clone(), DraftStatus::Sending).await.unwrap_or(false) {
             return;
         }
-        self.audit(
-            &d.automation_id,
-            "draft.sending",
-            format!("draft:{}", d.id),
-            json!({ "action": d.action, "send_at": at, "target": d.target, "subject": d.subject, "body": d.body, "autopilot": true }),
-        )
-        .await;
+        let recorded = self
+            .audit_first(
+                &d.automation_id,
+                "draft.sending",
+                format!("draft:{}", d.id),
+                json!({ "action": d.action, "send_at": at, "target": d.target, "subject": d.subject, "body": d.body, "autopilot": true }),
+            )
+            .await;
+        if recorded.is_err() {
+            // No row, no send: the owner decides it instead.
+            let automation = d.automation_id.clone();
+            self.wait_for_owner_from(d, DraftStatus::Sending, &automation, crate::drafts::UNAUDITED).await;
+            return;
+        }
         self.alert(
             Alert::new(AlertKind::Delivery, Rules::normal()).of(&d.automation_id).at(format!("inbox/{}", d.id)),
             &format!(

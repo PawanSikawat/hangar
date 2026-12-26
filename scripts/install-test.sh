@@ -248,6 +248,15 @@ ok "without gh, checksum only: no bundle needed" installed
 ok "never asks for it" "! logged sigstore"
 mv "$work/bundle" "$rel/$T.sigstore.json"
 
+# A relative install folder means the folder the owner stood in, not the installer's temp folder.
+rm -rf "$work/rel-cwd"; mkdir -p "$work/rel-cwd"
+here_cwd="$PWD"
+cd "$work/rel-cwd"
+run relative-dir 0 gh=1 STUB_GH_AUTHED=1 HANGAR_INSTALL_DIR=rel/bin
+ok "installed under the owner's folder" "[ -x '$work/rel-cwd/rel/bin/hangar' ]"
+ok "names the absolute path" "says '$work/rel-cwd/rel/bin/hangar'"
+cd "$here_cwd"
+
 # An archive whose hangar is a symlink: never installed, even when it checks out.
 mkdir -p "$work/evil/hangar-aarch64-apple-darwin"
 ln -s /bin/sh "$work/evil/hangar-aarch64-apple-darwin/hangar"

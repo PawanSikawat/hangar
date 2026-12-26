@@ -137,10 +137,10 @@ impl<S: crate::Scope> Engine<S> {
     /// flagged case or a run that showed signs of injection never count.
     pub(crate) async fn record_decision(&self, proposed: &Draft, approved: Option<&Draft>, reason: Option<&str>) {
         let run = self.inner.store.get_run(&proposed.run_id).await.ok();
-        if let Some(case) = run.as_ref().and_then(|r| r.case_id.as_deref()) {
-            if self.inner.store.get_case(case).await.map(|c| c.flag.is_some()).unwrap_or(true) {
-                return;
-            }
+        if let Some(case) = run.as_ref().and_then(|r| r.case_id.as_deref())
+            && self.inner.store.get_case(case).await.map(|c| c.flag.is_some()).unwrap_or(true)
+        {
+            return;
         }
         let audit = self
             .inner
@@ -565,10 +565,10 @@ impl Engine {
         let automation_id = p.element.strip_prefix("automation:").unwrap_or_default().to_string();
         if let Some(rule) = edited.filter(|r| r.trim() != p.rule) {
             // A step's rule stays that step's: the owner edits what follows the prefix.
-            if let Some(step) = core::step_of(&p.rule) {
-                if core::step_of(rule.trim()) != Some(step) {
-                    return Err(EngineError::Invalid(format!("keep “When doing “{step}”:” at the start: it is that step's rule")));
-                }
+            if let Some(step) = core::step_of(&p.rule)
+                && core::step_of(rule.trim()) != Some(step)
+            {
+                return Err(EngineError::Invalid(format!("keep “When doing “{step}”:” at the start: it is that step's rule")));
             }
             let path = self.learned_path(&automation_id)?;
             let rule = core::check_rule(&rule, &std::fs::read_to_string(&path).unwrap_or_default()).map_err(EngineError::Invalid)?;

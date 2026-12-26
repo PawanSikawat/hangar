@@ -102,19 +102,35 @@ export function tagLine(host, { tags, endpoint, filterHref, file = "", onSaved =
   let sel = 0;
   let options = [];
 
-  /** Save `next`; resolves to whether it worked. */
+  let saving = false;
+  /** The tags the definition holds now (its detail is the endpoint without `/tags`), or null when they cannot be read. */
+  async function storedTags() {
+    try { return (await api(endpoint.replace(/\/tags(\?|$)/, "$1"))).tags; } catch { return null; }
+  }
+  /** Save `next`; resolves to whether it worked. One save at a time, and the server checks the file still
+   *  holds the tags this page drew (`expected`), so a second click or tab never undoes the first change. */
   async function save(next, okText) {
+    if (saving) return false;
+    saving = true;
+    const removing = next.length < current.length;
     let ok = false;
     try {
-      const r = await put(endpoint, { tags: next });
+      const r = await put(endpoint, { tags: next, expected: current });
       current = r.tags;
       forgetVocab();
       toast(okText(current), "ok");
       onSaved(current);
       ok = true;
     } catch (e) {
-      toast(`Couldn’t save the tags: ${e.message}. Nothing was changed.`, "bad");
+      // A conflict says by itself that nothing was saved (the tags changed since this page was drawn).
+      // The page's copy is stale, so a retry would be refused the same way: show what is stored now and keep what was typed.
+      const fresh = e.status === 409 ? await storedTags() : null;
+      if (fresh) { current = fresh; if (editing) await suggest(); }
+      // The hint says what to do again with what was refused: a removal has nothing typed to retry.
+      const again = removing ? "remove it again" : "press Enter to add yours";
+      toast(e.status === 409 ? `Couldn’t save the tags: ${e.message}.${fresh ? ` The tags shown are what is saved now; ${again}.` : ""}` : `Couldn’t save the tags: ${e.message}. Nothing was changed.`, "bad");
     }
+    saving = false;
     draw();
     return ok;
   }

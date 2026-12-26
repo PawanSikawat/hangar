@@ -129,8 +129,9 @@ fn harness_with(automation: &str, evals: &[&str], store: Store) -> H {
 
 async fn checked(e: &Engine) -> hangar_engine::modelcheck::ModelCheckView {
     let set = e.check_model("vote", "me").await.expect("started");
-    tokio::time::timeout(Duration::from_secs(20), e.wait_for_evals(&set.id)).await.expect("in time").expect("set");
-    for _ in 0..200 {
+    // Hang guards only: a busy machine may take long, a stuck one fails after 10 minutes.
+    tokio::time::timeout(Duration::from_secs(600), e.wait_for_evals(&set.id)).await.expect("not stuck").expect("set");
+    for _ in 0..60_000 {
         let v = e.model_view("vote").await.expect("view");
         if let Some(l) = v.latest.filter(|l| l.outcome.is_some()) {
             return l;

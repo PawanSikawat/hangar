@@ -378,7 +378,7 @@ td .mono { font-size: var(--fs-sm); }
 .two { display: grid; grid-template-columns: 1.35fr 1fr; gap: var(--gap); align-items: start; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap); align-items: start; }
 .stack { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
-.diff { font-family: var(--mono); font-size: var(--fs-sm); padding: 10px 16px; line-height: 1.8; white-space: pre; overflow: hidden; }
+.diff { font-family: var(--mono); font-size: var(--fs-sm); padding: 10px 16px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; overflow: hidden; }
 .diff .a { color: var(--ok); background: var(--tint-ok); display: block; }
 .diff .d { color: var(--bad); background: var(--tint-bad); display: block; }
 .diff .k { color: var(--muted); display: block; }
@@ -549,6 +549,7 @@ details.menu.left > .pop { right: auto; left: 0; }
 .list .rows { display: flex; flex-direction: column; gap: 2px; }
 .sect-rows.closed, .list .sect-rows.closed { display: none; }
 .list .load-more { align-self: center; }
+.list .more { display: contents; }
 time { white-space: nowrap; }
 
 /* scrolling panes: thin scrollbars that appear on hover */

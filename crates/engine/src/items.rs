@@ -421,10 +421,10 @@ impl<S: crate::Scope> Engine<S> {
 /// Fill an item from the AI tool's suggestion without overwriting what the owner set.
 fn apply_suggestion(item: &mut ActionItem, s: TriageSuggestion, now: chrono::DateTime<Utc>) {
     let untouched = item.triage.state == TriageState::Pending;
-    if let Some(t) = s.title.filter(|t| !t.trim().is_empty()) {
-        if untouched {
-            item.title = t.trim().to_string();
-        }
+    if let Some(t) = s.title.filter(|t| !t.trim().is_empty())
+        && untouched
+    {
+        item.title = t.trim().to_string();
     }
     let (mut set_priority, mut set_owner) = (None, None);
     if untouched {

@@ -676,30 +676,38 @@ async fn fix_definitions(engine: &Engine, yes: bool) {
             continue;
         }
         let file = &p.problem.file;
+        // All of it is text from the owner's files (or from a hostile one in a pack): what is read before a fix is trusted
+        // goes through `plain`, as everything `check` prints does.
+        let shown = plain(file);
         let v = match engine.fix_preview(file, &p.key).await {
             Ok(v) if !v.fixes.is_empty() => v,
             Ok(_) => continue,
             Err(e) => {
-                println!("✗ {file}: {e}");
+                println!("✗ {shown}: {}", plain(&e.to_string()));
                 continue;
             }
         };
-        let diff: String = v.diff.iter().map(|[op, t]| if op == "@" { format!("    {t}\n") } else { format!("    {op} {t}\n") }).collect();
+        let diff: String = v
+            .diff
+            .iter()
+            .map(|[op, t]| if op == "@" { format!("    {}\n", plain(t)) } else { format!("    {} {}\n", plain(op), plain(t)) })
+            .collect();
+        let fixes = plain(&v.fixes.join(", then "));
         if (v.access || v.warning.is_some()) && !yes {
             // Either the changed lines are not wording, or the whole file goes live with the fix and brings more than words
             // into the runs that link it (#74): both are the owner's to read first.
-            let why = v.warning.clone().unwrap_or_else(|| "it touches more than wording".to_string());
-            println!("! {file}: not applied, {why} ({}):\n{diff}  Read it, then run hangar check --fix --yes.", v.fixes.join(", then "));
+            let why = plain(&v.warning.clone().unwrap_or_else(|| "it touches more than wording".to_string()));
+            println!("! {shown}: not applied, {why} ({fixes}):\n{diff}  Read it, then run hangar check --fix --yes.");
             continue;
         }
         match engine.apply_fix(file, &p.key, &v.hash, None).await {
             Ok(done) => {
-                println!("✓ {file}: {}\n{diff}", v.fixes.join(", then "));
+                println!("✓ {shown}: {fixes}\n{diff}");
                 if let Some(left) = done.left {
-                    println!("  still: {left}");
+                    println!("  still: {}", plain(&left));
                 }
             }
-            Err(e) => println!("✗ {file}: {e}"),
+            Err(e) => println!("✗ {shown}: {}", plain(&e.to_string())),
         }
     }
 }
@@ -749,9 +757,15 @@ async fn catalog(home: PathBuf, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The longest a foreground command waits for the background work its runs started (alert deliveries, the checks of
+/// where drafts go) before it exits.
+const FOREGROUND_DRAIN: Duration = Duration::from_secs(120);
+
 async fn verify(home: PathBuf, tool: Option<Agent>) -> Result<()> {
     let engine = Engine::builder(&home).build()?;
     if let Some(agent) = tool {
+        // It starts the AI tool: recorded, so a restart stops it if this process is killed (#88 T10-F012).
+        engine.begin_foreground().await;
         println!("Verifying {} (one short run in {}) …", agent.name(), home.join("state/verify").join(agent.as_str()).display());
         let v = engine.verify_agent(agent).await?;
         for c in &v.checks {
@@ -769,6 +783,7 @@ async fn verify(home: PathBuf, tool: Option<Agent>) -> Result<()> {
             v.version,
             if v.passed { "passed" } else { "FAILED; Hangar will not run it until this passes" }
         );
+        engine.drain_background(FOREGROUND_DRAIN).await;
         if !v.passed {
             std::process::exit(1);
         }
@@ -803,10 +818,10 @@ async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> 
     // Registered for as long as it works, so `serve` does not recover it away (#40 Y4-F02).
     let _working = hangar_engine::authority::hold_foreground(&home).await?;
     let engine = Engine::builder(&home).watch_disk(true).build()?;
-    engine.record_children();
+    engine.begin_foreground().await;
     let inputs: Map<String, Value> = inputs.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
     let run = engine.start_run(automation, StartRun { via: Some("cli"), ..StartRun::manual(inputs) }).await?;
-    println!("Run {} started: {}", run.id, run.title);
+    println!("Run {} started: {}", run.id, plain(&run.title));
     let mut stop = std::pin::pin!(stop);
     let mut stopped = false;
     let run = loop {
@@ -823,6 +838,9 @@ async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> 
             () = tokio::time::sleep(Duration::from_millis(500)) => {}
         }
     };
+    // The alerts it raised and the checks of its drafts' recipients are finished here: this process is all there is to
+    // finish them, and a claim left to lapse would wait out its lease (#88 T06-F005, T02-F005).
+    engine.drain_background(if stopped { Duration::from_secs(10) } else { FOREGROUND_DRAIN }).await;
     println!("Status: {} ({})", run.status, run.closure);
     if let Some(s) = &run.summary {
         println!("\n{}", terminal_safe(s));
@@ -834,7 +852,7 @@ async fn run(home: PathBuf, automation: &str, inputs: Vec<(String, String)>) -> 
     if !items.is_empty() {
         println!("\nAction items:");
         for i in items {
-            println!("  [{}] {} ({}, {})", i.status, plain(&i.title), i.priority, i.owner);
+            println!("  [{}] {} ({}, {})", i.status, plain(&i.title), i.priority, plain(&i.owner.to_string()));
         }
     }
     if run.status != hangar_core::enums::RunStatus::Succeeded {
@@ -851,6 +869,8 @@ async fn eval(home: PathBuf, automation: &str, names: &[String], accept: bool, l
     // Registered for as long as it works, so `serve` does not recover it away (#40 Y4-F02).
     let _working = hangar_engine::authority::hold_foreground(&home).await?;
     let engine = Engine::builder(&home).build()?;
+    // Its runs start the AI tool: recorded, so a restart stops what a killed eval leaves (#88 T10-F012).
+    engine.begin_foreground().await;
     let view = engine.evals_view(automation).await?;
     if list {
         if view.evals.is_empty() {
@@ -915,25 +935,26 @@ async fn eval(home: PathBuf, automation: &str, names: &[String], accept: bool, l
         set.status
     );
     if let Some(e) = &set.error {
-        println!("Stopped: {e}");
+        println!("Stopped: {}", plain(&e.to_string()));
     }
     if accept {
         engine.accept_evals(&set.id, "me").await?;
         println!("This set is now the baseline.");
     }
+    engine.drain_background(FOREGROUND_DRAIN).await;
     Ok(set.passed() < set.results.len())
 }
 
-/// Text a run wrote, for the terminal: control characters dropped.
+/// Text a run wrote, for the terminal: hidden and bidirectional characters dropped (`strip_hidden`), then control characters.
 fn plain(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+    hangar_core::kindex::strip_hidden(s).chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
 /// Outside text for the terminal (#8): control characters (escape sequences
 /// that could rewrite the screen or the title) are dropped; newlines and tabs stay.
 #[allow(clippy::disallowed_methods)]
 fn terminal_safe(s: &hangar_core::outside::Outside<String>) -> String {
-    s.inspect_unchecked().chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+    plain(s.inspect_unchecked())
 }
 
 #[cfg(test)]
@@ -942,6 +963,13 @@ mod terminal_tests {
     fn escape_sequences_never_reach_the_terminal() {
         let s = hangar_core::outside::Outside::new("ok\u{1b}]0;pwned\u{7}\n\tdone\u{1b}[2J".to_string());
         assert_eq!(super::terminal_safe(&s), "ok]0;pwned\n\tdone[2J");
+    }
+
+    #[test]
+    fn hidden_and_bidi_characters_never_reach_the_terminal() {
+        assert_eq!(super::plain("a\u{202e}b\u{200b}c\u{1b}[2J\n"), "abc[2J\n");
+        let s = hangar_core::outside::Outside::new("x\u{202e}y".to_string());
+        assert_eq!(super::terminal_safe(&s), "xy");
     }
 }
 

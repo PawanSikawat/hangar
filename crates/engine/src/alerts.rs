@@ -412,7 +412,8 @@ impl<S: crate::Scope> Engine<S> {
                 // never holds up the record or the chats' offers below. When it is not offered the plain
                 // notification goes, as before.
                 let (e, d, title, body) = (e.clone(), d.clone(), title.clone(), body.clone());
-                tokio::spawn(async move {
+                let engine = e.clone();
+                engine.spawn_background(async move {
                     if !matches!(e.offer_desktop(&d, now).await, Ok(crate::remote::Offered::Handled | crate::remote::Offered::Lost)) {
                         e.inner.notifier.notify(&title, &body);
                     }
@@ -491,11 +492,8 @@ impl<S: crate::Scope> Engine<S> {
             }
             e.inner.bus.publish("alert", Some(&id));
         };
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) => {
-                h.spawn(task);
-            }
-            Err(_) => tracing::warn!("an alert could not be recorded outside the runtime"),
+        if !self.spawn_background(task) {
+            tracing::warn!("an alert could not be recorded outside the runtime");
         }
     }
 

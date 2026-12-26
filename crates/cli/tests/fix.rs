@@ -75,3 +75,29 @@ fn check_fix_does_not_bring_a_skills_dormant_keys_live_without_the_owner_saying_
     let (_, out) = hangar(&home, &["check", "--fix", "--yes"]);
     assert!(out.contains("✓ skills/triage/SKILL.md: quote the value"), "{out}");
 }
+
+/// The preview and the result of `check --fix` are what the owner reads before trusting a fix: text from the files
+/// reaches the terminal without hidden or bidirectional characters, as in `check` itself. The hidden characters sit in
+/// a key the fix renames, so they are in the fix's name and in the `-` line it prints, and in the error of one it refuses.
+#[test]
+fn check_fix_prints_file_text_without_hidden_characters() {
+    let t = tempfile::tempdir().expect("tempdir");
+    let home = t.path().join("home");
+    let init = Command::new(BIN).args(["init", "--home"]).arg(&home).output().expect("init");
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let auto = home.join("automations/example-script/automation.yaml");
+    let text = std::fs::read_to_string(&auto).expect("read");
+    let broken = format!("{text}enab\u{202e}led: true\u{200b}\n");
+    std::fs::write(&auto, &broken).expect("write");
+
+    for args in [&["check", "--fix"][..], &["check", "--fix", "--yes"][..]] {
+        let (_, out) = hangar(&home, args);
+        assert!(out.contains("automations/example-script/automation.yaml"), "{out}");
+        assert!(out.contains("rename `enabled` to `enabled`"), "the fix is named, cleaned: {out:?}");
+        assert!(out.contains("- enabled: true\n"), "the old line is shown, cleaned: {out:?}");
+        for hidden in ['\u{202e}', '\u{200b}'] {
+            assert!(!out.contains(hidden), "{hidden:?} reached the terminal: {out:?}");
+        }
+        std::fs::write(&auto, &broken).expect("reset");
+    }
+}

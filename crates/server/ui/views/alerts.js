@@ -9,7 +9,8 @@ import { settingQuestion, bindSettings, undoSetting } from "../suggest.js";
 import { rhythmStatus, rhythmTitle, rhythmLines, rhythmDone, covered, canUndo, NOTHING_TO_UNDO, historyWanted, wantHistory } from "../rhythm.js";
 import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
 import { showHistory } from "../history.js";
-import { layout, load, hashFor, ago, dialog, toast } from "../page.js";
+import { layout, load, hashFor, ago, dialog, toast, heldWhileEditing } from "../page.js";
+import { serialDraw } from "../redraw.js";
 import { onChange } from "../live.js";
 import { desktopWords, sentWord } from "../desktop.js";
 import { DAYS, quietText, quietBody, heldText } from "../quiet.js";
@@ -225,13 +226,17 @@ async function setUp(ch, view, refresh) {
   refresh();
 }
 
-async function approveFromChat(ch, view, refresh) {
+/** The server refuses a Slack channel id that is not a direct message (an id starting with D): said inside the dialog. */
+const notDirect = (e) => e.status === 422 && /direct message/.test(e.message);
+
+async function approveFromChat(ch, view, refresh, again = null) {
   const c = view.channels.find((x) => x.channel === ch);
   const slack = ch === "slack";
   const on = !!c.interactive;
+  const was = again?.values || {};
   const body = html`<div class="stack">
-    ${field(slack ? "Your Slack member id" : "Your Telegram user id", input("", { name: "owner", ph: slack ? "U02ABCD8Q" : "5123456789" }), { help: OWNER_HELP[ch] })}
-    ${slack ? html`${field("Bot token", input("", { name: "bot_token", ph: "xoxb-…" }), { help: `Posts the message and updates it (chat:write). Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("App-level token", input("", { name: "app_token", ph: "xapp-…" }), { help: `Opens Socket Mode (connections:write), an outbound WebSocket. Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("Channel id", input("", { name: "channel", ph: "D02ABCD8Q" }), { help: "Where offers are posted: a direct message with the app is best." })}`
+    ${field(slack ? "Your Slack member id" : "Your Telegram user id", input(was.owner || "", { name: "owner", ph: slack ? "U02ABCD8Q" : "5123456789" }), { help: OWNER_HELP[ch] })}
+    ${slack ? html`${field("Bot token", input(was.bot_token || "", { name: "bot_token", ph: "xoxb-…" }), { help: `Posts the message and updates it (chat:write). Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("App-level token", input(was.app_token || "", { name: "app_token", ph: "xapp-…" }), { help: `Opens Socket Mode (connections:write), an outbound WebSocket. Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("Channel id", input(was.channel || "", { name: "channel", ph: "D02ABCD8Q" }), { help: "Where offers are posted. It must be a direct message with the Hangar app: an id starting with D." })}${again?.notDirect ? alert("That is not a direct message.", "Decisions from Slack work only in a direct message with the app (an id starting with D).", "bad") : ""}`
       : html`<div class="muted">Hangar asks Telegram for updates (long polling) with the bot you already set up: no public address, nothing listens on ${W.lower} but the app. Replies (snooze, why, reject) need no extra step; reply to Hangar's message. Use a chat with only you in it: the chat id above must be your own.</div>`}
     <div><b>What you will see in ${NAMES[ch]}</b></div><div class="mono ev-diff">${PREVIEW.map((l) => html`<div>${l || html`&nbsp;`}</div>`)}</div>
     <div class="muted">Each button works once, for 24 hours, for exactly the text shown. Approve goes through the same gate as the Inbox: if the draft changed, was decided elsewhere or the button was used, Hangar refuses and says so. An approval waits out the same undo window; Undo is in the Inbox. A draft too long to read in the chat can only be rejected there. Turning this on sends "A draft waits" to this channel as an offer instead of a plain alert.</div>
@@ -249,7 +254,11 @@ async function approveFromChat(ch, view, refresh) {
   if (slack) for (const k of ["bot_token", "app_token", "channel"]) if ((v[k] || "").trim()) payload[k] = v[k].trim();
   try {
     await put(`/alerts/channels/${ch}/interactive`, payload);
-  } catch (e) { toast(`Not saved: ${e.message}`, "bad"); return; }
+  } catch (e) {
+    if (slack && notDirect(e)) return approveFromChat(ch, view, refresh, { values: v, notDirect: true });
+    toast(`Not saved: ${e.message}`, "bad");
+    return;
+  }
   try {
     await post(`/alerts/channels/${ch}/interactive/test`);
     toast(`Saved · a test offer is in ${NAMES[ch]}: press Approve there; nothing is decided`, "ok");
@@ -306,8 +315,11 @@ function rhythmCard(r, mine, offers, problem) {
 export async function renderAlerts(host, params) {
   const { detail } = layout(host, "canvas");
   const kind = params.query.get("kind") || "";
-  const draw = async () => {
-    const both = await load(detail, () => Promise.all([api("/alerts/settings"), api(`/alerts?${new URLSearchParams(kind ? { kind } : {})}`), api("/alerts/rhythm").then((ok) => ({ ok }), (e) => ({ error: e.message }))]), { skel: skelDetail(3), what: "alerts" });
+  // The skeleton is for the first draw only; later draws (live or the page's own) replace the page in place, one at a
+  // time, and a live one waits while the owner is editing a setting.
+  const draw = () => d.run();
+  const d = serialDraw(async (first) => {
+    const both = await load(detail, () => Promise.all([api("/alerts/settings"), api(`/alerts?${new URLSearchParams(kind ? { kind } : {})}`), api("/alerts/rhythm").then((ok) => ({ ok }), (e) => ({ error: e.message }))]), { skel: first ? skelDetail(3) : "", what: "alerts" });
     if (!both) return;
     const [view, rows, read] = both;
     const rhythm = read.ok;
@@ -395,7 +407,7 @@ export async function renderAlerts(host, params) {
         slot?.querySelector("details")?.addEventListener("toggle", (e) => wantHistory(e.target.open));
       });
     }
-  };
-  await draw();
-  return onChange(["alert", "suggestion"], draw, 1000);
+  }, heldWhileEditing(detail));
+  await d.run();
+  return onChange(["alert", "suggestion"], d.live, 1000);
 }

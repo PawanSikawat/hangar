@@ -169,6 +169,42 @@ pub fn bad_char(c: char) -> bool {
         || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// The longest run of spaces, tabs or other blank characters inside a line of added text, and the deepest indent.
+const MAX_GAP: usize = 8;
+const MAX_INDENT: usize = 40;
+/// The most blank lines in a row added text may hold.
+const MAX_BLANKS: usize = 3;
+
+/// The most consecutive blank (or blank-looking) lines in `text`.
+fn blank_run(text: &str) -> usize {
+    let (mut best, mut run) = (0, 0);
+    for l in text.lines() {
+        run = if l.trim().is_empty() { run + 1 } else { 0 };
+        best = best.max(run);
+    }
+    best
+}
+
+/// Whether text a model wrote is padded with blank space (a long run inside a line, an indent far deeper than any
+/// definition needs, a block of blank lines), so that what follows would sit past the edge of the diff the owner
+/// reviews. What `old` already holds is not the model's padding: a line or a run it keeps is fine.
+pub fn padded(new: &str, old: &str) -> bool {
+    let known: std::collections::BTreeSet<&str> = old.lines().collect();
+    let line = |l: &str| {
+        let body = l.trim_start();
+        if body.is_empty() {
+            return false;
+        }
+        let (mut run, mut longest) = (0, 0);
+        for c in body.chars() {
+            run = if c.is_whitespace() { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        l.chars().count() - body.chars().count() > MAX_INDENT || longest > MAX_GAP
+    };
+    new.lines().any(|l| !known.contains(l) && line(l)) || (blank_run(new) > MAX_BLANKS && blank_run(new) > blank_run(old))
+}
+
 /// `indent [- ]…key:` → the column of the key and the key.
 fn key_of(l: &str) -> Option<(usize, String)> {
     let mut at = l.len() - l.trim_start_matches(' ').len();

@@ -130,7 +130,7 @@ round. Always ask about them unless the person already answered.
    A `fix:` line under a problem is a fix Hangar can make itself (`hangar check --fix`
    applies it; read a fix that touches more than wording before adding `--yes`).
 2. `hangar catalog` to confirm the new pieces read well next to the old ones.
-3. Offer one cheap run (`hangar run <id>`), and say what it will cost.
+3. Offer one cheap run (`hangar run <id>`), say what it will cost, and say what it can send: a real run carries out `auto` drafts and lets a connector above `read` act, so for those prefer `hangar eval <id>`. Never run it without the owner's go-ahead.
 4. Report: the lifecycle table filled in, each file created or changed (with
    the diff for edits), what it may do outward with which policy, and what is
    still a known gap the person chose to leave.

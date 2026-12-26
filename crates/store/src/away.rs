@@ -28,7 +28,7 @@ impl Store {
     pub async fn add_away_back(&self, episode: &str, targets: Vec<String>, at: DateTime<Utc>) -> Result<()> {
         let episode = episode.to_string();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for t in &targets {
                 tx.execute(
                     "INSERT INTO away_back (episode, target, state, at) VALUES (?1, ?2, 'due', ?3) ON CONFLICT DO NOTHING",
@@ -106,7 +106,7 @@ impl Store {
     /// both again). True when this call recorded the return. A return that waited on nothing is cleared at once.
     pub async fn record_return(&self, r: Return, targets: Vec<String>) -> Result<bool> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let cleared = if r.waiting == 0 { Some(r.returned_at) } else { None };
             let recorded = tx.execute(
                 "INSERT INTO away_returns (episode, returned_at, waiting, away_ms, cleared_at) VALUES (?1, ?2, ?3, ?4, ?5)

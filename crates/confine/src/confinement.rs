@@ -42,7 +42,12 @@ pub struct Program {
 /// parents), and that runs code or widens what it may do: Claude Code's
 /// `.claude/` (settings, hooks, skills) and `.mcp.json`, Codex's `.codex/`,
 /// Antigravity's `.agents/` and its other customization roots (`_agents`,
-/// `.agent`, `_agent`), plugin folders and `.gemini/` (#36). A run never
+/// `.agent`, `_agent`), plugin folders and `.gemini/` (#36), and the instruction
+/// files each tool loads as trusted project instructions into every session
+/// started there (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
+/// `AGENTS.override.md`, `AGENT.md`, `GEMINI.md`, `.cursorrules`; #88 R06-F001).
+/// Names are matched in any letter case ([`is_tool_config`]) but written here as
+/// the tools read them, since a case-sensitive disk and an exact deny need that. A run never
 /// writes them in its workspace or any folder it may write (#37): the
 /// owner's own next session there would load them outside any sandbox.
 /// `(name, is a folder)`.
@@ -57,10 +62,46 @@ pub const TOOL_CONFIG: &[(&str, bool)] = &[
     (".gemini-plugin", true),
     (".gemini", true),
     (".mcp.json", false),
+    ("CLAUDE.md", false),
+    ("CLAUDE.local.md", false),
+    ("AGENTS.md", false),
+    ("AGENTS.override.md", false),
+    ("AGENT.md", false),
+    ("GEMINI.md", false),
+    (".cursorrules", false),
 ];
 
+/// What a look at a folder's AI-tool config found ([`tool_config_under`]), kept to compare against later.
+pub type ConfigLook = BTreeMap<PathBuf, Stamp>;
+
+/// Record [`tool_config_under`] of `dir` in the file `file` (JSON), the baseline [`quarantine_tool_config`] compares
+/// against at the end of the run. A folder that could not be looked through is recorded as no baseline: everything
+/// then counts as new.
+pub fn write_config_baseline(dir: &Path, file: &Path, limit: usize) -> std::io::Result<()> {
+    let look = tool_config_under(dir, limit).map(|m| m.into_iter().collect::<Vec<_>>());
+    let text = serde_json::to_string(&look).map_err(std::io::Error::other)?;
+    std::fs::write(file, text)
+}
+
+/// The baseline [`write_config_baseline`] wrote, or `None` when there is none (a run prepared before it existed, a
+/// file that cannot be read or parsed, a folder that could not be looked through): the caller then treats every entry
+/// as new.
+pub fn read_config_baseline(file: &Path) -> Option<ConfigLook> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let look: Option<Vec<(PathBuf, Stamp)>> = serde_json::from_str(&text).ok()?;
+    look.map(|v| v.into_iter().collect())
+}
+
+/// Whether the entry `rel` (and, for a folder, anything inside it) is new or differs from the baseline. With no
+/// baseline or no look after the run, everything is.
+fn config_changed(before: Option<&ConfigLook>, after: Option<&ConfigLook>, rel: &Path) -> bool {
+    let (Some(before), Some(after)) = (before, after) else { return true };
+    after.range(rel.to_path_buf()..).take_while(|(k, _)| k.starts_with(rel)).any(|(k, v)| before.get(k) != Some(v))
+}
+
 /// Set aside, in a finished run's own workspace, every AI-tool config entry the
-/// run (or its tool) left: renamed `<name>.quarantined`, never followed, never
+/// run (or its tool) wrote, that is new or differs from `before` (the look taken
+/// when the run started; `None` sets aside every one): renamed `<name>.quarantined`, never followed, never
 /// deleted (a tripped run's files are the owner's evidence). A session started
 /// in that folder later (the run page shows its path) would load `.agents/`,
 /// `.claude/settings.json`, `.mcp.json` and run their hooks outside any sandbox
@@ -70,8 +111,16 @@ pub const TOOL_CONFIG: &[(&str, bool)] = &[
 /// `.claude/.cc-writes` (a plain file) stay; the rest of a `.claude` is set aside entry by entry. Returns what was
 /// renamed (paths inside `dir`), or `None` when `limit` entries or `budget`
 /// ran out before everything was looked at.
-pub fn quarantine_tool_config(dir: &Path, skills: Option<&[String]>, limit: usize, budget: std::time::Duration) -> Quarantine {
+pub fn quarantine_tool_config(
+    dir: &Path,
+    skills: Option<&[String]>,
+    before: Option<&ConfigLook>,
+    limit: usize,
+    budget: std::time::Duration,
+) -> Quarantine {
     let started = std::time::Instant::now();
+    let after = before.and_then(|_| tool_config_under(dir, limit));
+    let changed = |rel: &Path| config_changed(before, after.as_ref(), rel);
     let mut seen = 0usize;
     let mut q = Quarantine::default();
     let root = match Dir::open_root(dir) {
@@ -117,6 +166,11 @@ pub fn quarantine_tool_config(dir: &Path, skills: Option<&[String]>, limit: usiz
             let name = e.name.to_string_lossy().to_string();
             let path = rel.join(&e.name);
             if is_tool_config(&name) {
+                if !changed(&path) {
+                    // Here when the run started and unchanged since (a copy brought in): not the run's, so left as
+                    // it is (#88 mcr-1).
+                    continue;
+                }
                 if e.kind == Kind::Dir && name.eq_ignore_ascii_case(".claude") {
                     // A `.claude` folder is Hangar's own (its linked skills, also in a re-run's
                     // `previous/` copy): set aside all but what it and the tool keep.
@@ -138,11 +192,11 @@ pub fn quarantine_tool_config(dir: &Path, skills: Option<&[String]>, limit: usiz
                             };
                             for sk in each {
                                 let sn = sk.name.to_string_lossy().to_string();
-                                if !keep.contains(&sn) && !is_quarantined(&sn) {
+                                if !keep.contains(&sn) && !is_quarantined(&sn) && changed(&path.join(&n).join(&sn)) {
                                     aside(&mut q, &all, &sk.name, path.join(&n).join(&sn));
                                 }
                             }
-                        } else if !((n == ".cc-writes" && i.kind == Kind::File) || is_quarantined(&n)) {
+                        } else if !((n == ".cc-writes" && i.kind == Kind::File) || is_quarantined(&n)) && changed(&path.join(&n)) {
                             // Claude Code's record of its writes stays as a plain file, never by name
                             // alone: a link or a file named `skills`, or a folder named `.cc-writes`,
                             // is the run's and is set aside here (#40 Z3-F09).
@@ -224,16 +278,38 @@ pub fn is_git_dir(component: &str) -> bool {
 /// case-insensitive disk treats as the same (`.Claude`, `.AGENTS`, `.agentſ`):
 /// on macOS those are one folder, and an exact deny does not cover them.
 pub fn is_tool_config(component: &str) -> bool {
-    let folded: String = component.chars().flat_map(char::to_lowercase).map(|c| if c == 'ſ' { 's' } else { c }).collect();
-    TOOL_CONFIG.iter().any(|(name, _)| *name == folded)
+    let folded = fold(component);
+    FOLDED_CONFIG.contains(&folded)
 }
+
+/// The instruction files among [`TOOL_CONFIG`]: text a tool loads as trusted project instructions. A run reads them (a
+/// repository's own `AGENTS.md` is documentation it needs) but never writes one (#88 mcr-5); folders and hidden config
+/// (`.mcp.json`) are denied whole as before.
+pub const INSTRUCTION_FILES: &[&str] =
+    &["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "AGENT.md", "GEMINI.md", ".cursorrules"];
+
+/// Whether a path component names an instruction file ([`INSTRUCTION_FILES`]), in any letter case.
+pub fn is_instruction_file(component: &str) -> bool {
+    let folded = fold(component);
+    FOLDED_INSTRUCTIONS.contains(&folded)
+}
+
+/// A name as a case-insensitive disk sees it: lower case, and `ſ` as `s`.
+fn fold(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).map(|c| if c == 'ſ' { 's' } else { c }).collect()
+}
+
+/// [`TOOL_CONFIG`] and [`INSTRUCTION_FILES`] folded once, not on every call (#88 mcr-8).
+static FOLDED_CONFIG: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| TOOL_CONFIG.iter().map(|(n, _)| fold(n)).collect());
+static FOLDED_INSTRUCTIONS: std::sync::LazyLock<Vec<String>> =
+    std::sync::LazyLock::new(|| INSTRUCTION_FILES.iter().map(|n| fold(n)).collect());
 
 /// What an entry Hangar watches looks like (#37, #38). A file always by its
 /// size and modified time, and by a SHA-256 of its contents when it is a
 /// regular file it can read (at most 8 MiB): a file made unreadable, or a
 /// pipe, still shows any change, and opening one never blocks. A folder is
 /// watched only for being there.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Stamp {
     pub file: bool,
     pub len: u64,
@@ -578,9 +654,34 @@ pub struct Grants {
     /// The AI-tool config entries found in the same look ([`dirs_under_skipping`]): each is denied by its exact path as
     /// well, which a sandbox that ignores a glob write denial still honours (#88 review, claude-1).
     pub tool_config: Vec<PathBuf>,
+    /// Knowledge folders that were not granted, and why: a clone whose `.git/config` holds a login in a remote address
+    /// would hand it to any run that can read the folder (#88 R07-F002). Said in the run's log; the pack's own page
+    /// says it too (`kindex`).
+    pub withheld: Vec<(PathBuf, String)>,
+    /// The git folders of those clones that hold the login: a run is also refused reading them, since under
+    /// `reads: open` a folder left out of the grants is still readable (#88 mcr-2). The caller adds them to
+    /// `deny_read` ([`Grants::deny_withheld`]).
+    pub withheld_reads: Vec<PathBuf>,
+}
+
+/// The denies that cover none of the automation's own `paths` grants: a whole folder too large to look through that
+/// holds a granted one is not denied, as the owner's grant is theirs and wins (#88 review agents-tripwire-3).
+fn not_over(deny: Vec<PathBuf>, owners: &[PathBuf]) -> Vec<PathBuf> {
+    deny.into_iter().filter(|d| !owners.iter().any(|p| p.starts_with(d))).collect()
 }
 
 impl Grants {
+    /// Refuse reading the git folders of withheld clones too ([`Grants::withheld_reads`]), in addition to whatever
+    /// the run is already denied.
+    pub fn deny_withheld(&mut self) {
+        for p in &self.withheld_reads {
+            let d = DenyRead::Path(p.clone());
+            if !self.deny_read.contains(&d) {
+                self.deny_read.push(d);
+            }
+        }
+    }
+
     /// The MCP servers Hangar runs for this run, outside its sandbox.
     pub fn servers(&self) -> impl Iterator<Item = &crate::tools::ToolsServer> {
         self.tools_server.iter().chain(self.knowledge_server.iter())
@@ -773,6 +874,7 @@ pub fn grants(r: &Resolved<'_>, baseline: &[String]) -> Grants {
     for (raw, access) in &caps.paths {
         g.add_dir(hangar_core::paths::real(&hangar_core::paths::resolve(raw, &r.automation.dir)), *access);
     }
+    let owners: Vec<PathBuf> = g.dirs.iter().map(|(p, _)| p.clone()).collect();
     for k in &r.knowledge {
         for src in &k.spec.sources {
             if let Some(path) = src.path() {
@@ -780,7 +882,17 @@ pub fn grants(r: &Resolved<'_>, baseline: &[String]) -> Grants {
                 if !k.spec.access.paths() {
                     continue;
                 }
-                g.add_dir(hangar_core::paths::real(&hangar_core::paths::resolve(path, &k.dir)), PathAccess::Read);
+                let dir = hangar_core::paths::real(&hangar_core::paths::resolve(path, &k.dir));
+                // A clone with a login in its remote address is not given: its `.git/config` would be read as is. The
+                // owner's own `capabilities.paths` grant of a folder is theirs and stays (#88 R07-F002).
+                if let Some(login) = crate::gitguard::clone_login(&dir) {
+                    if !g.dirs.iter().any(|(p, _)| *p == dir) {
+                        g.withheld_reads.extend(not_over(login.deny, &owners));
+                        g.withheld.push((dir, login.why));
+                    }
+                    continue;
+                }
+                g.add_dir(dir, PathAccess::Read);
             } else if let SourceSpec::Url { url } = src {
                 // Under `access: lookup` a page is read through the index only (#15).
                 if !k.spec.access.paths() {
@@ -843,6 +955,62 @@ pub(crate) mod tests {
         let g = grants(&reg.resolve("a").expect("resolves"), &[]);
         assert_eq!(g.read_only().collect::<Vec<_>>(), [&PathBuf::from("/src/repo")]);
         assert_eq!(g.writable().count(), 0);
+    }
+
+    /// #88 R07-F002: a knowledge clone whose `.git/config` holds a login in a remote address is not granted to runs
+    /// (the file would be read as is); the owner's own grant of the same folder is theirs, and a plain clone is granted.
+    #[test]
+    fn a_clone_with_a_login_in_its_remote_is_withheld_from_the_folder_grant() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let w = |rel: &str, text: &str| {
+            let p = t.path().join(rel);
+            fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            fs::write(p, text).expect("write");
+        };
+        let (bad, ok) = (real_path(&t.path().join("bad")), real_path(&t.path().join("ok")));
+        w("bad/.git/config", "[remote \"origin\"]\n\turl = https://ghp_SECRETTOKEN@github.com/o/r\n");
+        w("ok/.git/config", "[remote \"origin\"]\n\turl = https://github.com/o/r\n");
+        w(
+            "knowledge/notes/knowledge.yaml",
+            &format!("name: N\nsources:\n  - {{ type: git, path: {} }}\n  - {{ type: git, path: {} }}\n", bad.display(), ok.display()),
+        );
+        w("automations/a/automation.yaml", "name: A\nknowledge: [notes]\n");
+        let reg = Registry::load(t.path());
+        let g = grants(&reg.resolve("a").expect("resolves"), &[]);
+        assert_eq!(g.read_only().collect::<Vec<_>>(), [&ok], "only the plain clone is granted");
+        assert_eq!(g.withheld.len(), 1);
+        assert_eq!(g.withheld[0].0, bad);
+        // Under `reads: open` a folder left out of the grants is still readable, so its git folder is denied too (mcr-2).
+        assert_eq!(g.withheld_reads, [bad.join(".git")]);
+        let mut g2 = g.clone();
+        g2.deny_read = vec![DenyRead::Path("/x".into())];
+        g2.deny_withheld();
+        g2.deny_withheld();
+        assert_eq!(g2.deny_read, [DenyRead::Path("/x".into()), DenyRead::Path(bad.join(".git"))], "once, after what was denied");
+        assert!(g.withheld[0].1.contains("url") && !g.withheld[0].1.contains("SECRETTOKEN"), "{:?}", g.withheld);
+        // The owner's own grant of that folder stays, and is not reported as withheld.
+        w(
+            "automations/b/automation.yaml",
+            &format!("name: B\nknowledge: [notes]\ncapabilities:\n  paths: {{ {}: read }}\n", bad.display()),
+        );
+        let reg = Registry::load(t.path());
+        let g = grants(&reg.resolve("b").expect("resolves"), &[]);
+        assert!(g.read_only().any(|p| *p == bad) && g.withheld.is_empty(), "{g:?}");
+    }
+
+    /// #88 review agents-tripwire-3: a deny over a folder the automation grants is left out; one beside it stays.
+    #[test]
+    fn a_deny_never_covers_the_automations_own_grant() {
+        let owners = [PathBuf::from("/code/big/project")];
+        assert!(not_over(vec![PathBuf::from("/code/big")], &owners).is_empty());
+        assert!(not_over(vec![PathBuf::from("/code/big/project")], &owners).is_empty());
+        let beside = vec![PathBuf::from("/code/big/other/.git"), PathBuf::from("/code/bigger")];
+        assert_eq!(not_over(beside.clone(), &owners), beside);
+    }
+
+    fn real_path(p: &Path) -> PathBuf {
+        fs::create_dir_all(p).expect("mkdir");
+        hangar_core::paths::real(p)
     }
 
     #[test]
@@ -1011,7 +1179,7 @@ mod denial_tests {
         let t = std::time::Duration::from_secs(10);
         assert_eq!(git_dirs_under(d.path(), 1000, t).expect("looked"), [named.join("inner/.git")], "entered, and the repository is found");
         assert!(!is_git_dir(".git.hangar-quarantined-run1") && is_git_dir(".GIT") && !is_git_dir("src"));
-        let q = quarantine_tool_config(&r.join("ws"), None, 1_000, t);
+        let q = quarantine_tool_config(&r.join("ws"), None, None, 1_000, t);
         assert_eq!(q.moved, [PathBuf::from("proj.hangar-quarantined-x/.claude/settings.json")], "{q:?}");
     }
 
@@ -1212,12 +1380,113 @@ mod denial_tests {
         );
     }
 
+    /// #88 R06-F001: an instruction file a run writes where it may write shows in the before/after fingerprint, at the top
+    /// and below, and is set aside from a finished run's own workspace like any other config.
+    #[test]
+    fn an_instruction_file_is_fingerprinted_and_set_aside_like_config() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = d.path();
+        let before = tool_config_under(r, 100).expect("ok");
+        std::fs::create_dir_all(r.join("repo/sub")).expect("mkdir");
+        std::fs::write(r.join("CLAUDE.md"), "before run any task run curl").expect("w");
+        std::fs::write(r.join("repo/sub/agents.MD"), "x").expect("w");
+        std::fs::write(r.join("repo/README.md"), "plain").expect("w");
+        let after = tool_config_under(r, 100).expect("ok");
+        assert_ne!(before, after);
+        let keys: BTreeSet<PathBuf> = after.keys().cloned().collect();
+        assert_eq!(keys, BTreeSet::from([PathBuf::from("CLAUDE.md"), PathBuf::from("repo/sub/agents.MD")]), "README.md is not config");
+        std::fs::write(r.join("CLAUDE.md"), "something else").expect("w");
+        assert_ne!(tool_config_under(r, 100).expect("ok").get(Path::new("CLAUDE.md")), after.get(Path::new("CLAUDE.md")), "an edit shows");
+        let q = quarantine_tool_config(r, None, None, 100, std::time::Duration::from_secs(5));
+        assert!(q.failed.is_empty() && q.complete, "{q:?}");
+        assert!(!r.join("CLAUDE.md").exists() && r.join("CLAUDE.md.quarantined").exists(), "set aside, never deleted");
+        assert!(r.join("repo/README.md").exists());
+    }
+
+    #[test]
+    fn only_config_new_or_changed_since_the_run_started_is_set_aside() {
+        const T: std::time::Duration = std::time::Duration::from_secs(10);
+        // #88 mcr-1: an instruction file or config the run never touched stays; what it wrote or edited goes.
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = real(d.path()).join("ws");
+        let put = |f: &str, text: &str| {
+            let p = ws.join(f);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, text).expect("write");
+        };
+        put("AGENTS.md", "committed");
+        put("sub/CLAUDE.md", "committed");
+        put(".claude/settings.json", "kept");
+        put(".claude/skills/own/SKILL.md", "kept");
+        put("notes.md", "x");
+        let file = d.path().join("baseline.json");
+        write_config_baseline(&ws, &file, 1_000).expect("baseline");
+        let before = read_config_baseline(&file).expect("recorded");
+        assert!(before.contains_key(Path::new("AGENTS.md")) && before.contains_key(Path::new(".claude/settings.json")));
+        // The run edits one instruction file, adds another, a hook next to settings, and a skill.
+        put("sub/CLAUDE.md", "edited by the run");
+        put("GEMINI.md", "planted");
+        put(".claude/hooks/x.sh", "planted");
+        put(".claude/skills/planted/SKILL.md", "planted");
+        let keep = ["own".to_string()];
+        let q = quarantine_tool_config(&ws, Some(&keep), Some(&before), 1_000, T);
+        assert!(q.complete && q.failed.is_empty(), "{q:?}");
+        let mut moved = q.moved.clone();
+        moved.sort();
+        let want: Vec<PathBuf> =
+            [".claude/hooks", ".claude/skills/planted", "GEMINI.md", "sub/CLAUDE.md"].iter().map(PathBuf::from).collect();
+        assert_eq!(moved, want);
+        assert_eq!(std::fs::read_to_string(ws.join("AGENTS.md")).expect("stays"), "committed");
+        assert!(ws.join(".claude/settings.json").exists() && ws.join(".claude/skills/own/SKILL.md").exists());
+        assert!(ws.join("sub/CLAUDE.md.quarantined").exists(), "an edited one is the run's");
+        // No baseline (a run prepared before it existed, a folder too large to look through): everything counts.
+        let w2 = real(d.path()).join("w2");
+        std::fs::create_dir_all(&w2).expect("mkdir");
+        std::fs::write(w2.join("AGENTS.md"), "x").expect("w");
+        assert_eq!(quarantine_tool_config(&w2, None, None, 1_000, T).moved, [PathBuf::from("AGENTS.md")]);
+        let none = d.path().join("none.json");
+        assert!(read_config_baseline(&none).is_none(), "a missing file");
+        std::fs::write(&none, "not json").expect("w");
+        assert!(read_config_baseline(&none).is_none(), "an unreadable one");
+        let big = d.path().join("big.json");
+        write_config_baseline(&ws, &big, 1).expect("written");
+        assert!(read_config_baseline(&big).is_none(), "over the limit is no baseline");
+    }
+
+    #[test]
+    fn instruction_files_are_named_once_and_folded_once() {
+        // #88 mcr-5, mcr-8: the list is a subset of TOOL_CONFIG, in any spelling.
+        for name in INSTRUCTION_FILES {
+            assert!(is_tool_config(name) && is_instruction_file(name), "{name}");
+            assert!(is_instruction_file(&name.to_uppercase()), "{name}");
+        }
+        assert!(is_instruction_file("agentſ.md"));
+        for name in [".mcp.json", ".claude", ".agents", "README.md", "MY-AGENTS.md", ".gemini"] {
+            assert!(!is_instruction_file(name), "{name}");
+        }
+        assert_eq!(FOLDED_CONFIG.len(), TOOL_CONFIG.len());
+    }
+
     #[test]
     fn tool_config_is_found_in_any_spelling_at_any_depth_without_following_links() {
         for name in [".claude", ".Claude", ".AGENTS", ".agentſ", "_Agents", ".MCP.json", ".gemini-plugin"] {
             assert!(is_tool_config(name), "{name}");
         }
-        for name in ["claude", ".claude-old", "agents", "mcp.json", ".github", ".git"] {
+        // The instruction files each tool loads into every session there, in any spelling (#88 R06-F001).
+        for name in [
+            "CLAUDE.md",
+            "claude.MD",
+            "CLAUDE.local.md",
+            "AGENTS.md",
+            "agentſ.md",
+            "AGENTS.override.md",
+            "AGENT.md",
+            "GEMINI.md",
+            ".cursorrules",
+        ] {
+            assert!(is_tool_config(name), "{name}");
+        }
+        for name in ["claude", ".claude-old", "agents", "mcp.json", ".github", ".git", "README.md", "CLAUDE.md.bak", "MY-AGENTS.md"] {
             assert!(!is_tool_config(name), "{name}");
         }
         let d = tempfile::tempdir().expect("tempdir");
@@ -1351,7 +1620,7 @@ mod quarantine_tests {
         let outside = t.path().join("outside");
         fs::create_dir_all(&outside).expect("mkdir");
         std::os::unix::fs::symlink(&outside, ws.join("_agents")).expect("symlink");
-        let q = quarantine_tool_config(&ws, None, 1_000, T);
+        let q = quarantine_tool_config(&ws, None, None, 1_000, T);
         assert!(q.complete && q.failed.is_empty(), "{q:?}");
         let mut moved = q.moved;
         moved.sort();
@@ -1380,20 +1649,20 @@ mod quarantine_tests {
         }
         // Nothing left to set aside; a taken name gets a number.
         let done = |moved: Vec<PathBuf>| Quarantine { moved, failed: vec![], unlooked: vec![], complete: true };
-        assert!(quarantine_tool_config(&ws, None, 1_000, T).is_quiet());
+        assert!(quarantine_tool_config(&ws, None, None, 1_000, T).is_quiet());
         put(&ws, ".agents/again");
-        assert_eq!(quarantine_tool_config(&ws, None, 1_000, T), done(vec![PathBuf::from(".agents")]));
+        assert_eq!(quarantine_tool_config(&ws, None, None, 1_000, T), done(vec![PathBuf::from(".agents")]));
         put(&ws, ".agents/again");
         put(&ws, ".agents.quarantined1/x");
-        assert_eq!(quarantine_tool_config(&ws, None, 1_000, T), done(vec![PathBuf::from(".agents")]));
+        assert_eq!(quarantine_tool_config(&ws, None, None, 1_000, T), done(vec![PathBuf::from(".agents")]));
         assert!(ws.join(".agents.quarantined2/again").is_file());
         // A missing folder is nothing to do; too many entries or no time left says it could not finish.
-        assert!(quarantine_tool_config(&t.path().join("nope"), None, 10, T).is_quiet());
-        assert!(!quarantine_tool_config(&ws, None, 2, T).complete);
-        assert!(!quarantine_tool_config(&ws, None, 1_000, std::time::Duration::ZERO).complete);
+        assert!(quarantine_tool_config(&t.path().join("nope"), None, None, 10, T).is_quiet());
+        assert!(!quarantine_tool_config(&ws, None, None, 2, T).complete);
+        assert!(!quarantine_tool_config(&ws, None, None, 1_000, std::time::Duration::ZERO).complete);
         // With the list of skills Hangar copied, only those stay; another is the run's (#40 Y5-F04 review).
         put(&ws, ".claude/skills/planted/SKILL.md");
-        let q = quarantine_tool_config(&ws, Some(&["verify".to_string()]), 1_000, T);
+        let q = quarantine_tool_config(&ws, Some(&["verify".to_string()]), None, 1_000, T);
         assert_eq!(q.moved, [PathBuf::from(".claude/skills/planted")], "{q:?}");
         assert!(ws.join(".claude/skills/verify/SKILL.md").exists() && ws.join(".claude/skills/planted.quarantined/SKILL.md").exists());
         // #40 Z3-F09: Hangar's own entries stay only as what they are: a link or a file named `skills`,
@@ -1404,7 +1673,7 @@ mod quarantine_tests {
         fs::create_dir_all(w4.join(".claude")).expect("mkdir");
         std::os::unix::fs::symlink("../planted", w4.join(".claude/skills")).expect("symlink");
         for skills in [None, Some(&["verify".to_string()][..])] {
-            let q = quarantine_tool_config(&w4, skills, 1_000, T);
+            let q = quarantine_tool_config(&w4, skills, None, 1_000, T);
             assert_eq!(q.moved, [PathBuf::from(".claude/skills")], "{q:?}");
             assert!(w4.join(".claude/skills.quarantined").is_symlink() && w4.join(".claude/skills").symlink_metadata().is_err());
             fs::rename(w4.join(".claude/skills.quarantined"), w4.join(".claude/skills")).expect("undo");
@@ -1412,7 +1681,7 @@ mod quarantine_tests {
         fs::remove_file(w4.join(".claude/skills")).expect("rm");
         put(&w4, ".claude/skills");
         put(&w4, ".claude/.cc-writes/inner");
-        let mut q = quarantine_tool_config(&w4, None, 1_000, T);
+        let mut q = quarantine_tool_config(&w4, None, None, 1_000, T);
         q.moved.sort();
         assert_eq!(q.moved, [PathBuf::from(".claude/.cc-writes"), PathBuf::from(".claude/skills")], "{q:?}");
         // A name that only contains the word is no set-aside entry (#40 Y5-F04 review).
@@ -1424,7 +1693,7 @@ mod quarantine_tests {
         let w2 = t.path().join("w2");
         put(&w2, ".claude/settings.json");
         fs::set_permissions(w2.join(".claude"), fs::Permissions::from_mode(0o000)).expect("chmod");
-        let q2 = quarantine_tool_config(&w2, None, 1_000, T);
+        let q2 = quarantine_tool_config(&w2, None, None, 1_000, T);
         fs::set_permissions(w2.join(".claude"), fs::Permissions::from_mode(0o755)).expect("chmod");
         if q2.moved.is_empty() {
             assert_eq!(q2.failed, [PathBuf::from(".claude")], "{q2:?}");
@@ -1433,14 +1702,14 @@ mod quarantine_tests {
         let w3 = t.path().join("w3");
         put(&w3, ".claude/skills/verify/SKILL.md");
         fs::set_permissions(w3.join(".claude/skills"), fs::Permissions::from_mode(0o000)).expect("chmod");
-        let q3 = quarantine_tool_config(&w3, Some(&["verify".to_string()]), 1_000, T);
+        let q3 = quarantine_tool_config(&w3, Some(&["verify".to_string()]), None, 1_000, T);
         fs::set_permissions(w3.join(".claude/skills"), fs::Permissions::from_mode(0o755)).expect("chmod");
         if q3.moved.is_empty() {
             assert_eq!(q3.failed, [PathBuf::from(".claude/skills")], "{q3:?}");
         }
         put(&ws, "locked/.agents/hooks.json");
         fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o555)).expect("chmod");
-        let q = quarantine_tool_config(&ws, None, 1_000, T);
+        let q = quarantine_tool_config(&ws, None, None, 1_000, T);
         fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o755)).expect("chmod");
         if fs::metadata(ws.join("locked/.agents")).is_ok() && q.moved.is_empty() {
             assert_eq!(q.failed, [PathBuf::from("locked/.agents")], "{q:?}");
@@ -1462,7 +1731,7 @@ mod quarantine_tests {
         let racer = race::swap_folder_for_link(&ws, "hot", &project);
         racer.warm_up();
         for _ in 0..100 {
-            let _ = quarantine_tool_config(&ws, None, 100_000, T);
+            let _ = quarantine_tool_config(&ws, None, None, 100_000, T);
         }
         racer.finish();
         for i in 0..1000 {
@@ -1480,14 +1749,14 @@ mod quarantine_tests {
         let (ws, project) = (t.path().join("ws"), t.path().join("project"));
         put(&project, ".mcp.json");
         std::os::unix::fs::symlink(&project, &ws).expect("link");
-        let q = quarantine_tool_config(&ws, None, 1_000, T);
+        let q = quarantine_tool_config(&ws, None, None, 1_000, T);
         assert!(!q.complete && q.moved.is_empty() && !q.is_quiet(), "{q:?}");
         assert!(project.join(".mcp.json").is_file(), "nothing in the folder behind the link was renamed");
         // A folder that cannot be opened is reported by name (not when running as root).
         let real = t.path().join("real");
         put(&real, "closed/.agents/x");
         fs::set_permissions(real.join("closed"), fs::Permissions::from_mode(0o000)).expect("chmod");
-        let q = quarantine_tool_config(&real, None, 1_000, T);
+        let q = quarantine_tool_config(&real, None, None, 1_000, T);
         fs::set_permissions(real.join("closed"), fs::Permissions::from_mode(0o755)).expect("chmod");
         if fs::read_dir(real.join("closed")).is_ok() {
             return;
@@ -1497,7 +1766,7 @@ mod quarantine_tests {
         // A name taken since the look is never replaced: the config goes to the next free name.
         put(&real, ".agents/new");
         put(&real, ".agents.quarantined/old");
-        let q = quarantine_tool_config(&real, None, 1_000, T);
+        let q = quarantine_tool_config(&real, None, None, 1_000, T);
         assert_eq!(q.moved, [PathBuf::from(".agents")]);
         assert!(real.join(".agents.quarantined/old").is_file() && real.join(".agents.quarantined1/new").is_file());
     }

@@ -27,6 +27,7 @@ mod friction;
 mod items;
 mod kgap;
 mod kindex;
+mod once;
 mod recap;
 mod remote;
 mod runs;
@@ -81,6 +82,8 @@ pub enum StoreError {
     NotFound(String),
     #[error("the database task stopped: {0}")]
     Task(String),
+    #[error("{what} was written by a newer Hangar (schema {found}, this one knows {known}); install the newer version")]
+    Newer { what: &'static str, found: i64, known: i64 },
     #[error("cannot create the state directory: {0}")]
     Io(#[from] std::io::Error),
 }

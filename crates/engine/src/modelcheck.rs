@@ -344,12 +344,15 @@ impl Engine {
                 }
             }
             let mut repeat = None;
-            if let (Some(c), Some(k), None) = (&control, &candidate, &failure) {
-                if c.passed && !k.passed && c.run_id.is_some() && k.run_id.is_some() {
-                    match self.run_one_eval(automation_id, set_id, &f, &spec, None, Some(TO)).await {
-                        Ok(r) => repeat = Some(r),
-                        Err(e) => failure = Some(e),
-                    }
+            if let (Some(c), Some(k), None) = (&control, &candidate, &failure)
+                && c.passed
+                && !k.passed
+                && c.run_id.is_some()
+                && k.run_id.is_some()
+            {
+                match self.run_one_eval(automation_id, set_id, &f, &spec, None, Some(TO)).await {
+                    Ok(r) => repeat = Some(r),
+                    Err(e) => failure = Some(e),
                 }
             }
             let why = failure.map(|e| match e {
@@ -507,7 +510,7 @@ impl<S: crate::Scope> Engine<S> {
                 continue;
             }
             let subject = format!("suggestion:{}", s.id);
-            if self.marked(&subject, "model.worse").await {
+            if !self.claim_once(&subject, "model.worse").await {
                 continue;
             }
             self.audit("hangar", "model.worse", subject, json!({ "from": s.from, "to": s.to, "measure": m.approvals })).await;

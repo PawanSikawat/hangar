@@ -364,10 +364,10 @@ impl<S: crate::Scope> Engine<S> {
         let Ok(accepted) = self.inner.store.proposals(None, &[ProposalStatus::Accepted]).await else { return };
         let mut done = BTreeSet::new();
         for p in accepted.iter().filter(|p| p.facet == AUTOMATION_FINDINGS.id) {
-            if let Some(a) = p.element.strip_prefix("automation:") {
-                if done.insert(a.to_string()) {
-                    self.check_measures(a).await;
-                }
+            if let Some(a) = p.element.strip_prefix("automation:")
+                && done.insert(a.to_string())
+            {
+                self.check_measures(a).await;
             }
         }
     }

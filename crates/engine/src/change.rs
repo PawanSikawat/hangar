@@ -546,10 +546,10 @@ impl<S: crate::Scope> Engine<S> {
             for c in r.context.usage.iter().flat_map(|u| u.refused.iter()) {
                 refused.push(format!("A command or tool call was refused. {}", outside("the call", c, 160)));
             }
-            if r.status == RunStatus::Succeeded {
-                if let Some(s) = r.summary.as_ref().map(summary_text).filter(|s| !s.trim().is_empty()) {
-                    summaries.push(format!("Run summary of {}. {}", r.created_at.format("%Y-%m-%d"), outside("its text", &s, 400)));
-                }
+            if r.status == RunStatus::Succeeded
+                && let Some(s) = r.summary.as_ref().map(summary_text).filter(|s| !s.trim().is_empty())
+            {
+                summaries.push(format!("Run summary of {}. {}", r.created_at.format("%Y-%m-%d"), outside("its text", &s, 400)));
             }
             if let Some(e) = &r.event {
                 events.push(format!("Event that started a run. {}", outside("its text", &e.to_string(), 300)));

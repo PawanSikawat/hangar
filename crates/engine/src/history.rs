@@ -115,10 +115,10 @@ impl<S: crate::Scope> Engine<S> {
         // A change's audit row holds counts and ids only: its sentence is in the changes row, read here for its words.
         let mut sentences: HashMap<String, String> = HashMap::new();
         for (_, e) in mine.iter().filter(|(_, e)| e.action.starts_with(core::CHANGE_PREFIX)) {
-            if let Some(id) = e.detail.get("change").and_then(serde_json::Value::as_str) {
-                if let Ok(Some(c)) = self.inner.store.change(id).await {
-                    sentences.insert(id.to_string(), c.sentence);
-                }
+            if let Some(id) = e.detail.get("change").and_then(serde_json::Value::as_str)
+                && let Ok(Some(c)) = self.inner.store.change(id).await
+            {
+                sentences.insert(id.to_string(), c.sentence);
             }
         }
         // A row made by Fix all safe (#74) names its journal row: it can be undone here while that fix is still applied.

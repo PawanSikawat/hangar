@@ -20,6 +20,9 @@ use crate::process;
 pub use crate::remote::Origin;
 use crate::{Engine, EngineError, Result};
 
+/// How late a window's timer may be before a send the owner approved is put back in the Inbox instead of waiting for it.
+const LAPSED_GRACE_SECS: i64 = 60;
+
 /// The default time a command action may take.
 const ACTION_TIMEOUT_SECS: u64 = 120;
 
@@ -30,6 +33,14 @@ pub struct DraftEdit {
     pub body: Option<String>,
     pub subject: Option<String>,
     pub target: Option<String>,
+}
+
+/// Why an outward send did not start: its audit row could not be written, and nothing goes out unrecorded.
+pub(crate) const UNAUDITED: &str = "Hangar could not write its audit log, so nothing was sent. Check the disk, then send it again.";
+
+/// The error for [`UNAUDITED`].
+pub(crate) fn unaudited() -> EngineError {
+    EngineError::Io(UNAUDITED.into())
 }
 
 /// What drafts decided in one batch share (#45): only that they were decided together. Each keeps its own
@@ -255,8 +266,27 @@ impl<S: crate::Scope> Engine<S> {
     /// a chat, #43). With `origin.expect` the draft must still be the text the
     /// owner was shown: the hash is compared before the draft is claimed and
     /// again once it is (a draft that changed in between is put back).
+    ///
+    /// The decision runs in a task of its own that the caller only waits for: a browser that goes away mid-decision
+    /// cannot leave the draft claimed, or a delivery unrecorded.
     pub async fn decide_draft_via(&self, id: &str, edit: DraftEdit, mode: Deliver, origin: Origin) -> Result<Draft> {
-        self.decide_draft_in(id, edit, mode, origin, None).await
+        let id = id.to_string();
+        self.detached(move |engine| async move { engine.decide_draft_in(&id, edit, mode, origin, None).await }).await
+    }
+
+    /// Run `work` on a task of the live engine and wait for its answer. Dropping the caller's future (a closed
+    /// browser tab, a timed-out request) does not stop the work: what it began it ends, recorded.
+    pub(crate) async fn detached<T, F, Fut>(&self, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Engine) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.scope.live_work(&self.inner).spawn(move |engine| async move {
+            let _ = tx.send(work(engine).await);
+        });
+        rx.await.unwrap_or_else(|_| Err(EngineError::Io("the decision stopped before it finished".into())))
     }
 
     /// The one approve path: the Inbox, a chat and a batch (#45) all end here.
@@ -380,16 +410,22 @@ impl<S: crate::Scope> Engine<S> {
             if !self.inner.store.update_draft(d.clone(), next).await? {
                 return Err(EngineError::Conflict("the draft changed while it was being approved; open it again".into()));
             }
-            self.audit(
-                by,
-                "draft.sending",
-                format!("draft:{id}"),
-                with_batch(
-                    json!({ "action": d.action, "send_at": at, "target": d.target, "subject": d.subject, "body": d.body, "channel": origin.via }),
-                    together,
-                ),
-            )
-            .await;
+            let recorded = self
+                .audit_first(
+                    by,
+                    "draft.sending",
+                    format!("draft:{id}"),
+                    with_batch(
+                        json!({ "action": d.action, "send_at": at, "target": d.target, "subject": d.subject, "body": d.body, "channel": origin.via }),
+                        together,
+                    ),
+                )
+                .await;
+            if let Err(e) = recorded {
+                self.unclaim(d, next).await;
+                return Err(e);
+            }
+            self.owner_decided(&mut d, countdown).await;
             self.inner.bus.publish("draft", Some(id));
             self.close_remote(
                 id,
@@ -408,16 +444,22 @@ impl<S: crate::Scope> Engine<S> {
         if !self.inner.store.update_draft(d.clone(), next).await? {
             return Err(EngineError::Conflict("the draft changed while it was being approved; open it again".into()));
         }
-        self.audit(
-            by,
-            "draft.approved",
-            format!("draft:{id}"),
-            with_batch(
-                json!({ "action": d.action, "mode": mode, "target": d.target, "subject": d.subject, "body": d.body, "channel": origin.via }),
-                together,
-            ),
-        )
-        .await;
+        let recorded = self
+            .audit_first(
+                by,
+                "draft.approved",
+                format!("draft:{id}"),
+                with_batch(
+                    json!({ "action": d.action, "mode": mode, "target": d.target, "subject": d.subject, "body": d.body, "channel": origin.via }),
+                    together,
+                ),
+            )
+            .await;
+        if let Err(e) = recorded {
+            self.unclaim(d, next).await;
+            return Err(e);
+        }
+        self.owner_decided(&mut d, countdown).await;
         self.close_remote(id, origin.via, crate::remote::decided_sentence(hangar_core::remote::Verb::Approve, origin.via, &d, self.now()))
             .await;
         let done = self.carry_out(d, by, true, mode).await;
@@ -426,6 +468,14 @@ impl<S: crate::Scope> Engine<S> {
             let _ = self.suggest_contract(&done.action).await;
         }
         Ok(done)
+    }
+
+    /// The owner's own approval of a draft proposed as `auto` (held for them) is recorded as theirs, so the recap and
+    /// Today never count it as sent on its own. A countdown's send is Hangar's, not the owner's (#75).
+    async fn owner_decided(&self, d: &mut Draft, countdown: bool) {
+        if !countdown && d.policy == hangar_core::enums::Policy::Auto && self.inner.store.decided_by_owner(&d.id).await.unwrap_or(false) {
+            d.policy = hangar_core::enums::Policy::Approve;
+        }
     }
 
     /// When the undo window ends, send, unless Undo put the draft back.
@@ -459,27 +509,29 @@ impl<S: crate::Scope> Engine<S> {
                     None => ("me", true),
                 };
                 // Held, stopped or narrowed while it waited: the owner decides (the draft goes back to pending).
-                if auto.is_some() {
-                    if let Some(why) = engine.autopilot_recheck(&d).await {
+                if auto.is_some()
+                    && let Some(why) = engine.autopilot_recheck(&d).await {
                         engine.wait_for_owner(d, actor, why).await;
                         return;
                     }
-                }
                 // A countdown's send is checked again as the countdown checks (#75): held, flagged, entry and policy.
-                if via == hangar_core::remote::Via::Countdown {
-                    if let Some(why) = engine.countdown_recheck(&d).await {
+                if via == hangar_core::remote::Via::Countdown
+                    && let Some(why) = engine.countdown_recheck(&d).await {
                         engine.wait_for_owner(d, actor, why).await;
                         return;
                     }
-                }
-                engine
-                    .audit(
+                let recorded = engine
+                    .audit_first(
                         actor,
                         "draft.approved",
                         format!("draft:{id}"),
-                        json!({ "action": d.action, "mode": Deliver::Send, "channel": via }),
+                        json!({ "action": d.action, "mode": Deliver::Send, "body": d.body, "target": d.target, "subject": d.subject, "channel": via }),
                     )
                     .await;
+                if recorded.is_err() {
+                    engine.wait_for_owner(d, actor, UNAUDITED).await;
+                    return;
+                }
                 engine.carry_out(d, actor, by_owner, Deliver::Send).await;
             }
         });
@@ -488,6 +540,11 @@ impl<S: crate::Scope> Engine<S> {
     /// Skip the rest of the undo window and send now. Claimed atomically, so
     /// the window's own timer (or a second click) finds nothing to send.
     pub async fn send_now(&self, id: &str) -> Result<Draft> {
+        let id = id.to_string();
+        self.detached(move |engine| async move { engine.send_now_in(&id).await }).await
+    }
+
+    async fn send_now_in(&self, id: &str) -> Result<Draft> {
         let _delivering = crate::engine::Delivering::new(&self.inner, id);
         if !self.inner.store.transition_draft(id, DraftStatus::Sending, DraftStatus::Approved).await? {
             let d = self.inner.store.get_draft(id).await?;
@@ -498,13 +555,21 @@ impl<S: crate::Scope> Engine<S> {
         }
         let d = self.inner.store.get_draft(id).await?;
         self.inner.bus.publish("draft", Some(id));
-        self.audit(
-            "me",
-            "draft.approved",
-            format!("draft:{id}"),
-            json!({ "action": d.action, "mode": Deliver::Send, "now": true, "channel": hangar_core::remote::Via::Inbox }),
-        )
-        .await;
+        let recorded = self
+            .audit_first(
+                "me",
+                "draft.approved",
+                format!("draft:{id}"),
+                json!({
+                    "action": d.action, "mode": Deliver::Send, "now": true, "target": d.target, "subject": d.subject,
+                    "body": d.body, "channel": hangar_core::remote::Via::Inbox
+                }),
+            )
+            .await;
+        if let Err(e) = recorded {
+            self.unclaim(d, DraftStatus::Approved).await;
+            return Err(e);
+        }
         Ok(self.carry_out(d, "me", true, Deliver::Send).await)
     }
 
@@ -631,17 +696,59 @@ impl<S: crate::Scope> Engine<S> {
             .unwrap_or_default();
         let mut n = 0;
         for d in sending {
-            if self.inner.store.transition_draft(&d.id, DraftStatus::Sending, DraftStatus::Pending).await.unwrap_or(false) {
-                let mut d = d.clone();
-                d.status = DraftStatus::Pending;
-                d.send_at = None;
-                d.decided_at = None;
-                d.outcome = Some("Hangar stopped during the undo window; nothing was sent. Send it again when ready.".into());
-                let id = d.id.clone();
-                let _ = self.inner.store.update_draft(d, DraftStatus::Pending).await;
-                self.countdown_returned(&id, "Hangar stopped during the undo window").await;
-                self.undone_remote(&id).await;
+            n += usize::from(
+                self.restore_window(d, "Hangar stopped during the undo window; nothing was sent. Send it again when ready.").await,
+            );
+        }
+        n
+    }
+
+    /// A draft in an undo window goes back to the Inbox, unsent, with `why`. False when it was no longer in a window.
+    async fn restore_window(&self, d: Draft, why: &str) -> bool {
+        if !self.inner.store.transition_draft(&d.id, DraftStatus::Sending, DraftStatus::Pending).await.unwrap_or(false) {
+            return false;
+        }
+        let mut d = d;
+        d.status = DraftStatus::Pending;
+        d.send_at = None;
+        d.decided_at = None;
+        d.outcome = Some(why.into());
+        let id = d.id.clone();
+        let _ = self.inner.store.update_draft(d, DraftStatus::Pending).await;
+        self.countdown_returned(&id, why).await;
+        self.undone_remote(&id).await;
+        self.inner.bus.publish("draft", Some(&id));
+        true
+    }
+
+    /// From every serving process's tick: a draft whose undo window ended with no timer left to end it. The timer is a
+    /// task of the process that started the window, and a foreground `hangar run` leaves as soon as its run does, so
+    /// the window of an autopilot's send is also ended here. An automatic send goes as the automation's own (the same
+    /// claim and checks as its timer, so a timer that is alive and this sweep never both send it); a send the owner
+    /// approved, whose timer is lost, goes back to the Inbox unsent once it is clearly late. Returns how many it saw.
+    pub(crate) async fn sweep_lapsed_windows(&self) -> usize {
+        let now = self.now();
+        let sending = self
+            .inner
+            .store
+            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Sending], uncapped: true, ..Default::default() })
+            .await
+            .unwrap_or_default();
+        let mut n = 0;
+        for d in sending {
+            let Some(at) = d.send_at.filter(|at| *at <= now) else { continue };
+            if d.outcome.as_deref() == Some(crate::autopilot::AUTO_NOTE) {
+                let automation = d.automation_id.clone();
+                self.send_after_undo_window(d.id, at, Duration::ZERO, hangar_core::remote::Via::Inbox, Some(automation));
                 n += 1;
+            } else if now - at > chrono::Duration::seconds(LAPSED_GRACE_SECS) {
+                n += usize::from(
+                    self.restore_window(
+                        d,
+                        "Its undo window ended while no Hangar was running it; nothing was sent. Send it again when ready.",
+                    )
+                    .await,
+                );
             }
         }
         n
@@ -713,7 +820,8 @@ impl Engine {
     /// [`Self::reject_draft`] for a decision made in `origin.via` (#43); with
     /// `origin.expect` the draft must still be the text that was shown.
     pub async fn reject_draft_via(&self, id: &str, reason: Option<String>, origin: Origin) -> Result<Draft> {
-        self.reject_draft_in(id, reason, origin, None, None).await
+        let id = id.to_string();
+        self.detached(move |engine| async move { engine.reject_draft_in(&id, reason, origin, None, None).await }).await
     }
 
     /// [`Self::reject_draft_via`] for a short reply in a chat (#80): the audit row says it was by reply.
@@ -781,6 +889,10 @@ impl<S: crate::Scope> Engine<S> {
             back.status = DraftStatus::Pending;
             back.decided_at = None;
             back.send_at = None;
+            // Back in the Inbox it is the owner's to decide, not an automatic send (as `undo_send` leaves it).
+            if back.outcome.as_deref() == Some(crate::autopilot::AUTO_NOTE) {
+                back.outcome = None;
+            }
             let _ = self.inner.store.update_draft(back, DraftStatus::Pending).await;
         }
     }
@@ -788,13 +900,19 @@ impl<S: crate::Scope> Engine<S> {
     /// Carry out an approved draft's action and record what happened.
     /// An automatic send whose message Hangar could not check goes back to
     /// the Inbox, where "not checked" is shown, with an approval alert.
-    pub(crate) async fn wait_for_owner(&self, mut d: Draft, actor: &str, why: impl Into<String>) -> Draft {
+    pub(crate) async fn wait_for_owner(&self, d: Draft, actor: &str, why: impl Into<String>) -> Draft {
+        self.wait_for_owner_from(d, DraftStatus::Approved, actor, why).await
+    }
+
+    /// [`Self::wait_for_owner`] for a draft claimed into `from` (`approved`, or `sending` in an undo window).
+    pub(crate) async fn wait_for_owner_from(&self, mut d: Draft, from: DraftStatus, actor: &str, why: impl Into<String>) -> Draft {
         let why: String = why.into();
-        if !self.inner.store.transition_draft(&d.id, DraftStatus::Approved, DraftStatus::Pending).await.unwrap_or(false) {
+        if !self.inner.store.transition_draft(&d.id, from, DraftStatus::Pending).await.unwrap_or(false) {
             return d;
         }
         d.status = DraftStatus::Pending;
         d.decided_at = None;
+        d.send_at = None;
         d.outcome = Some(why.clone());
         let _ = self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await;
         self.countdown_returned(&d.id, &why).await;

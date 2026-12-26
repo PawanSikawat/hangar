@@ -228,3 +228,113 @@ async fn a_month_really_spent_is_refused_as_budget_reached() {
     assert!(next.to_string().contains("Budget reached") && next.to_string().contains("spent $1.20 of $1.00"), "{next}");
     assert_eq!(exec.requests().len(), 1);
 }
+
+/// #88 A03-F002: "one required item and one notification per cap per month" is a unique claim, not a read of the audit log
+/// before a write: starts racing on a spent month make one item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starts_racing_on_a_spent_month_make_one_budget_item() {
+    let exec = ScriptedExecutor::new();
+    let (_home, e) = harness(&exec, "budget: { monthly_usd: 1 }\n");
+    exec.push(reported(2.0));
+    settle(&e, &e.start_run("a", StartRun::manual(Map::new())).await.expect("starts").id).await;
+    let tasks: Vec<_> = (0..16)
+        .map(|_| {
+            let e = e.clone();
+            tokio::spawn(async move { e.start_run("b", StartRun::manual(Map::new())).await.is_err() })
+        })
+        .collect();
+    for t in tasks {
+        assert!(t.await.expect("task"), "refused");
+    }
+    assert_eq!(budget_items(&e).await, 1);
+    let told = e.store().list_audit(hangar_store::AuditFilter::default()).await.expect("audit");
+    assert_eq!(told.iter().filter(|a| a.action == "budget.reached").count(), 1);
+}
+
+/// #88 R11-F006: a ledger that cannot be read refuses what a cap would have stopped, and counts nothing as room.
+#[tokio::test]
+async fn a_ledger_that_cannot_be_read_stops_runs_under_a_cap_and_none_without_one() {
+    let exec = ScriptedExecutor::new();
+    let (_home, e) = harness(&exec, "budget: { monthly_usd: 10 }\n");
+    e.store().hide_tables(&["spend"], true).await.expect("hide");
+    let err = e.start_run("a", StartRun::manual(Map::new())).await.expect_err("refused");
+    assert!(err.to_string().contains("spend ledger could not be read"), "{err}");
+    assert!(e.over_budget(Some("a")).await.is_some_and(|r| r.message.contains("could not be read")));
+    assert_eq!(budget_items(&e).await, 0, "no 'Budget reached' item for a ledger nobody could read");
+    assert!(exec.requests().is_empty(), "no call was made");
+    // No cap anywhere: nothing to enforce, so the run goes ahead (its spend cannot be recorded).
+    let exec = ScriptedExecutor::new();
+    let (_home, e) = harness(&exec, "");
+    e.store().hide_tables(&["spend"], true).await.expect("hide");
+    exec.push(reported(0.1));
+    let run = e.start_run("a", StartRun::manual(Map::new())).await.expect("no cap: starts");
+    settle(&e, &run.id).await;
+    assert_eq!(exec.requests().len(), 1);
+}
+
+/// #88 review (runner2-3): the month's notice is claimed together with its item, so a save that fails (the failing
+/// database an unreadable ledger points to) does not use the notice up: the next tick tells the owner once it can.
+#[tokio::test]
+async fn an_unreadable_ledger_notice_that_could_not_be_saved_is_made_on_the_next_tick() {
+    let exec = ScriptedExecutor::new();
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\nbudget: { monthly_usd: 10 }\n");
+    write(home.path(), "automations/a/automation.yaml", "name: a\ntrigger: { type: schedule, cron: \"* * * * *\", catch_up: skip }\n");
+    let clock = Clock::manual();
+    let e = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .clock(clock.clone())
+        .build()
+        .expect("engine");
+    e.store().hide_tables(&["spend"], true).await.expect("hide");
+    e.store().fail_writes(&["action_items"], true).await.expect("full disk");
+    clock.advance(Duration::from_secs(120));
+    e.tick().await;
+    e.store().fail_writes(&["action_items"], false).await.expect("space again");
+    for _ in 0..2 {
+        clock.advance(Duration::from_secs(120));
+        e.tick().await;
+    }
+    let all = e.store().list_items(hangar_store::ItemFilter::default()).await.expect("items");
+    assert_eq!(all.iter().filter(|i| i.title == "Spend ledger unreadable").count(), 1, "{all:#?}");
+}
+
+/// #88 review (runner-budget-3): a ledger that cannot be read halts every scheduled start under a cap, and the owner is told
+/// in the Inbox, once for the month, however many automations it stops and however many ticks pass.
+#[tokio::test]
+async fn an_unreadable_ledger_halting_scheduled_starts_raises_one_item() {
+    let exec = ScriptedExecutor::new();
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", "notifications: false\nclaude_binary: sh\nbudget: { monthly_usd: 10 }\n");
+    for id in ["a", "b"] {
+        write(
+            home.path(),
+            &format!("automations/{id}/automation.yaml"),
+            &format!("name: {id}\ntrigger: {{ type: schedule, cron: \"* * * * *\", catch_up: skip }}\n"),
+        );
+    }
+    let clock = Clock::manual();
+    let e = Engine::builder(home.path())
+        .store(Store::in_memory().expect("store"))
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .clock(clock.clone())
+        .build()
+        .expect("engine");
+    e.store().hide_tables(&["spend"], true).await.expect("hide");
+    for _ in 0..3 {
+        clock.advance(Duration::from_secs(120));
+        e.tick().await;
+    }
+    let all = e.store().list_items(hangar_store::ItemFilter::default()).await.expect("items");
+    let told: Vec<_> = all.iter().filter(|i| i.title == "Spend ledger unreadable").collect();
+    assert_eq!(told.len(), 1, "{all:#?}");
+    assert!(told[0].detail.contains("could not be read") && told[0].automation_id.is_none());
+    let audit = e.store().list_audit(hangar_store::AuditFilter::default()).await.expect("audit");
+    assert_eq!(audit.iter().filter(|a| a.action == "budget.unreadable").count(), 1);
+    assert!(exec.requests().is_empty(), "nothing started");
+    // No "Budget reached" item for a ledger nobody could read.
+    assert_eq!(budget_items(&e).await, 0);
+}

@@ -158,15 +158,17 @@ fn heredoc_marker(line: &str) -> Option<(usize, usize, String)> {
             (None, b'<') if line[i..].starts_with("<<<") => i += 2,
             (None, b'<') if arith == 0 && line[i..].starts_with("<<") => {
                 let rest = &line[i + 2..];
-                let skipped = rest.len() - rest.trim_start_matches('-').trim_start().len();
                 let after = rest.trim_start_matches('-').trim_start();
-                let quoted = after.starts_with(['\'', '"']);
-                let tag: String = after.trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                // Byte offsets of what was really consumed: the opening quotes, then the tag, then a closing quote if present.
+                let unquoted = after.trim_start_matches(['\'', '"']);
+                let tag: String = unquoted.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                 if tag.is_empty() {
                     return None;
                 }
-                let end = i + 2 + skipped + usize::from(quoted) * 2 + tag.len();
-                return Some((i, end.min(line.len()), tag));
+                let tag_end = line.len() - unquoted.len() + tag.len();
+                let closing = usize::from(after.len() != unquoted.len() && line[tag_end..].starts_with(['\'', '"']));
+                let end = tag_end + closing;
+                return Some((i, end, tag));
             }
             _ => {}
         }
@@ -668,5 +670,26 @@ mod tests {
         assert_eq!(got("sh -lc \"cat /inner/three\""), ["/inner/three"]);
         assert_eq!(got("echo \"$(cat /sub/one)\" `cat /sub/two`"), ["/sub/one", "/sub/two"]);
         assert_eq!(got("cat /a/one \\\n /a/two"), ["/a/one", "/a/two"], "a backslash before a line break joins the lines");
+    }
+
+    /// A05-F002: an unclosed or odd heredoc marker never panics the scan (no panics on input).
+    #[test]
+    fn a_malformed_heredoc_marker_never_panics() {
+        let home = Path::new("/h");
+        for cmd in [
+            "cat <<'A\u{2014}x /etc/hosts",
+            "cat <<\"A\u{2014}x /etc/hosts",
+            "cat <<-  'A\u{e9}\u{e9}",
+            "cat <<'\u{2014}",
+            "cat <<''A\u{2014}",
+            "cat <<A\u{2014}x /etc/hosts",
+            "x <<\"'\"'A\u{1f600}",
+        ] {
+            let t = tool(None, "Bash", serde_json::json!({ "command": cmd }));
+            let _ = candidate_paths(&t, home);
+            let _ = without_heredocs(cmd);
+        }
+        let t = tool(None, "Bash", serde_json::json!({ "command": "cat <<'A\u{2014}x /etc/hosts" }));
+        assert!(candidate_paths(&t, home).contains(Path::new("/etc/hosts")), "the rest of the line is still read");
     }
 }

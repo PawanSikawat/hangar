@@ -268,6 +268,21 @@ async fn drafts_are_decided_exactly_once() {
     let rejected = |uncapped| DraftFilter { statuses: vec![DraftStatus::Rejected], uncapped, ..Default::default() };
     assert_eq!(s.list_drafts(rejected(false)).await.expect("capped").len(), 200);
     assert_eq!(s.list_drafts(rejected(true)).await.expect("all").len(), 250);
+    // #88 ui-1: the Inbox's Load older continues after the last draft seen, with no overlap and nothing skipped.
+    let page = |before: Option<String>, limit| DraftFilter {
+        statuses: vec![DraftStatus::Rejected],
+        limit: Some(limit),
+        before,
+        ..Default::default()
+    };
+    let first = s.list_drafts(page(None, 100)).await.expect("first");
+    let second = s.list_drafts(page(first.last().map(|d| d.id.clone()), 1000)).await.expect("second");
+    let mut seen: Vec<_> = first.iter().chain(&second).map(|d| d.id.clone()).collect();
+    assert_eq!((first.len(), second.len()), (100, 150));
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 250, "every draft once");
+    assert!(s.list_drafts(page(Some("nope".into()), 10)).await.expect("unknown").is_empty(), "an id that is not a draft is no cursor");
     assert!(s.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Approved).await.expect("first"));
     assert!(!s.transition_draft(&d.id, DraftStatus::Pending, DraftStatus::Rejected).await.expect("second"));
     let got = s.get_draft(&d.id).await.expect("get");
@@ -1551,4 +1566,203 @@ async fn a_cap_below_the_floor_hands_out_the_whole_cap_until_it_is_spent() {
     assert!(matches!(s.reserve_share(row("c"), small.clone(), None, 1).await.expect("c"), Reservation::Spent(_, _)));
     // A call with a cap of its own that fits what is left is still handed it.
     assert_eq!(s.reserve_share(row("d"), small, Some(0.1), 1).await.expect("d"), Reservation::Held(0.1));
+}
+
+fn files_hold(path: &std::path::Path, marker: &str) -> bool {
+    ["", "-wal"].iter().any(|suffix| {
+        let bytes = std::fs::read(format!("{}{suffix}", path.display())).unwrap_or_default();
+        bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
+    })
+}
+
+/// #88 A08-F007: a forgotten conversation, a pruned one, a rolled-back change and a dropped journal row leave
+/// no owner text in the database file or its log.
+#[tokio::test]
+async fn deleted_conversations_changes_and_fix_journals_leave_no_text_behind() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("hangar.db");
+    let s = Store::open(&path).expect("open");
+    let now = Utc::now();
+
+    s.create_conversation("c1", now, r#"{"transcript":"zq-conversation-one-7731"}"#).await.expect("create");
+    assert!(files_hold(&path, "zq-conversation-one-7731"), "sanity: stored");
+    assert!(s.delete_conversation("c1").await.expect("delete"));
+    assert!(!files_hold(&path, "zq-conversation-one-7731"), "delete_conversation");
+
+    s.create_conversation("c2", now - Duration::days(30), r#"{"transcript":"zq-conversation-two-7732"}"#).await.expect("create");
+    assert!(files_hold(&path, "zq-conversation-two-7732"), "sanity: stored");
+    assert_eq!(s.prune_conversations(now).await.expect("prune"), 1);
+    assert!(!files_hold(&path, "zq-conversation-two-7732"), "prune_conversations");
+
+    let change = |id: &str, text: &str| ChangeRecord {
+        id: id.into(),
+        automation_id: "a".into(),
+        applied_at: now,
+        reverted_at: None,
+        state: "applying".into(),
+        sentence: "s".into(),
+        files: vec![ChangeFile { file: "automations/a/automation.yaml".into(), before: Some(text.into()), after: "x".into() }],
+        included: 1,
+        total: 1,
+        widening_offered: 0,
+        widening_ticked: 0,
+        checked: "untried".into(),
+        cost_usd: None,
+    };
+    s.add_change(change("ch1", "zq-before-text-7733")).await.expect("add");
+    assert!(files_hold(&path, "zq-before-text-7733"), "sanity: stored");
+    assert!(s.roll_back_change("ch1", None).await.expect("roll back"));
+    assert!(!files_hold(&path, "zq-before-text-7733"), "roll_back_change");
+    s.add_change(change("ch2", "zq-before-text-7734")).await.expect("add");
+    assert!(s.roll_back_change_audits("ch2", vec![]).await.expect("roll back"));
+    assert!(!files_hold(&path, "zq-before-text-7734"), "roll_back_change_audits");
+
+    let fix = BatchFix {
+        id: "f1".into(),
+        batch: "b".into(),
+        seq: 1,
+        kind: "definition".into(),
+        subject: "a".into(),
+        file: Some("automations/a/automation.yaml".into()),
+        words: "w".into(),
+        suggestions: vec![],
+        patch: Some(hangar_core::fixall::Patch { start: 0, removed: vec!["zq-patch-line-7735".into()], added: vec!["n".into()] }),
+        before_hash: None,
+        after_hash: None,
+        state: "pending".into(),
+        why: None,
+        applied_at: now,
+        reverted_at: None,
+    };
+    s.add_batch_fix(fix).await.expect("add");
+    assert!(files_hold(&path, "zq-patch-line-7735"), "sanity: stored");
+    assert!(s.drop_pending_batch_fix("f1").await.expect("drop"));
+    assert!(!files_hold(&path, "zq-patch-line-7735"), "drop_pending_batch_fix");
+}
+
+/// #88 A08-F002: every store transaction that reads then writes begins immediate; a plain `.transaction()` is deferred.
+#[test]
+fn no_store_transaction_begins_deferred() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in std::fs::read_dir(src).expect("src") {
+        let path = entry.expect("entry").path();
+        let text = std::fs::read_to_string(&path).expect("read");
+        let code = text.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(!code.contains(".transaction()"), "{} begins a deferred transaction: use TransactionBehavior::Immediate", path.display());
+        assert!(
+            !code.contains(".unchecked_transaction()"),
+            "{} begins a deferred transaction: use TransactionBehavior::Immediate",
+            path.display()
+        );
+    }
+}
+
+fn tripwire_item(run: &str, automation: &str, case: Option<&str>, priority: Priority) -> ActionItem {
+    let mut i = item("Check the run", priority, ItemStatus::Open);
+    i.run_id = Some(run.into());
+    i.automation_id = Some(automation.into());
+    i.case_id = case.map(str::to_string);
+    i.tags = vec!["tripwire".into()];
+    i
+}
+
+/// #88 T07-F004: the hold, the case flag and the item are one write; lifting the hold reads what is stored when it writes.
+#[tokio::test]
+async fn a_hold_and_its_item_are_written_together_and_lifted_by_what_is_stored_then() {
+    let s = Store::in_memory().expect("store");
+    let now = Utc::now();
+    let c = Case {
+        id: "c1".into(),
+        automation_id: "vote".into(),
+        key: "k".into(),
+        title: "t".into(),
+        url: None,
+        status: CaseStatus::Active,
+        created_at: now,
+        updated_at: now,
+        closed: None,
+        deadline: None,
+        flag: None,
+    };
+    s.save_case(c).await.expect("case");
+    for id in ["ra", "rb", "rc", "rd"] {
+        let mut r = run("vote", RunStatus::Succeeded);
+        r.id = id.into();
+        s.save_run(r).await.expect("run");
+    }
+    assert_eq!(s.lift_hold("vote", "ra", "tripwire").await.expect("lift"), None, "nothing held");
+
+    let a = tripwire_item("ra", "vote", Some("c1"), Priority::Required);
+    assert_eq!(s.record_signs(Some(("vote", "ra")), Some(("c1", "flagged")), vec![a.clone()]).await.expect("a"), Some("ra".into()));
+    let b = tripwire_item("rb", "vote", Some("c1"), Priority::Required);
+    let held = s.record_signs(Some(("vote", "rb")), Some(("c1", "flagged")), vec![b.clone()]).await.expect("b");
+    assert_eq!(held.as_deref(), Some("ra"), "held for the first run, and b's item is there with it");
+    assert_eq!(s.get_case("c1").await.expect("case").flag.as_deref(), Some("flagged"));
+    // Nothing to write: not held, no flag, no items.
+    assert_eq!(s.record_signs(None, None, vec![]).await.expect("none"), None);
+
+    // a is looked at: its item is done, the hold passes to b, whose item was written with its hold.
+    s.modify_item(&a.id, |i| {
+        i.status = ItemStatus::Done;
+        Ok(())
+    })
+    .await
+    .expect("closes")
+    .expect("done");
+    assert!(!s.clear_case_flag_unless_waiting("c1", "tripwire").await.expect("clear"), "b's item still waits on the case");
+    assert_eq!(s.lift_hold("vote", "ra", "tripwire").await.expect("lift"), Some(Some("rb".into())));
+    assert_eq!(s.trigger_state("vote").await.expect("state").tripped_by.as_deref(), Some("rb"));
+    // An item of another tag, a resolved one and a recommended one hand the hold to no one.
+    s.modify_item(&b.id, |i| {
+        i.status = ItemStatus::Dropped;
+        Ok(())
+    })
+    .await
+    .expect("closes")
+    .expect("dropped");
+    let mut other_tag = tripwire_item("rc", "vote", None, Priority::Required);
+    other_tag.tags = vec!["pr".into()];
+    s.save_items(vec![other_tag, tripwire_item("rd", "vote", None, Priority::Recommended)]).await.expect("items");
+    assert!(s.clear_case_flag_unless_waiting("c1", "tripwire").await.expect("clear"));
+    assert_eq!(s.get_case("c1").await.expect("case").flag, None);
+    assert_eq!(s.lift_hold("vote", "rb", "tripwire").await.expect("lift"), Some(None));
+    assert_eq!(s.trigger_state("vote").await.expect("state").tripped_by, None);
+}
+
+/// #88 mcr-7: an item raised once for the machine is the database's once: the second insert does nothing, whoever makes
+/// it, and a resolved one gives its key up so the next occurrence is new.
+#[tokio::test]
+async fn an_item_raised_once_is_inserted_once_until_it_is_resolved() {
+    let s = Store::in_memory().expect("store");
+    let (one, two) =
+        (item("Could not check", Priority::Required, ItemStatus::Open), item("Could not check", Priority::Required, ItemStatus::Open));
+    let (a, b) = tokio::join!(s.save_item_once(one.clone(), "blind"), s.save_item_once(two.clone(), "blind"));
+    let (a, b) = (a.expect("a"), b.expect("b"));
+    assert_eq!([a, b].iter().filter(|made| **made).count(), 1, "exactly one took the row");
+    // Either may win the race; the one that did is the one whose id is now taken.
+    let first = if a { one } else { two };
+    assert_eq!(s.list_items(ItemFilter::default()).await.expect("list").len(), 1);
+    // A different key is a different item; the same id is never taken twice.
+    assert!(s.save_item_once(item("Other", Priority::Required, ItemStatus::Open), "other").await.expect("other"));
+    assert!(!s.save_item_once(first.clone(), "elsewhere").await.expect("same id"));
+    // Resolving gives the key up (and a reopened one holds none, so it never collides).
+    let held = s.list_items(ItemFilter::default()).await.expect("list").into_iter().find(|i| i.title == "Could not check").expect("held");
+    s.modify_item(&held.id, |i| {
+        i.status = ItemStatus::Done;
+        i.resolved_at = Some(Utc::now());
+        Ok(())
+    })
+    .await
+    .expect("modify")
+    .expect("done");
+    assert!(s.save_item_once(item("Could not check", Priority::Required, ItemStatus::Open), "blind").await.expect("new one"));
+    s.modify_item(&held.id, |i| {
+        i.status = ItemStatus::Open;
+        i.resolved_at = None;
+        Ok(())
+    })
+    .await
+    .expect("modify")
+    .expect("reopened beside the new one");
+    assert!(!s.save_item_once(item("Could not check", Priority::Required, ItemStatus::Open), "blind").await.expect("taken"));
 }

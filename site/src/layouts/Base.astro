@@ -9,7 +9,7 @@ interface Props {
 const base = import.meta.env.BASE_URL; // "/hangar/" or "/hangar/dev/"
 const {
   title = 'Hangar: let AI agents do recurring work unattended, and still trust what they do',
-  description = 'Hangar is a local-first control plane for Claude Code, Codex and Antigravity. It confines each run, keeps outward actions waiting for your approval unless you have set an action to auto (inside a contract, with an undo window), and learns from your decisions.',
+  description = 'Hangar is a local-first control plane for Claude Code, Codex and Antigravity. It confines each run, keeps outward actions waiting for your approval unless you have set an action to auto (it goes at once, inside its contract if it has one), and learns from your decisions.',
 } = Astro.props;
 
 const canonical = new URL(Astro.url.pathname, Astro.site).href;

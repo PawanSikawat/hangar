@@ -318,25 +318,25 @@ pub async fn detect(settings: &Settings, agent: Agent) -> AgentInfo {
     }
     let Some(path) = process::locate(&process::resolve_program(&binary, Path::new("/"))) else { return info };
     info.version = version(&path).await;
-    if info.version.is_none() {
-        if let Some(why) = foreign_binary(&path) {
-            info.unrunnable = Some(why);
-            return info;
-        }
+    if info.version.is_none()
+        && let Some(why) = foreign_binary(&path)
+    {
+        info.unrunnable = Some(why);
+        return info;
     }
     match agent {
         Agent::Claude => {
-            if let Some(o) = output(&path, &["auth", "status"], 20).await {
-                if let Ok(v) = serde_json::from_str::<Value>(&o.stdout) {
-                    info.signed_in = v.get("loggedIn").and_then(Value::as_bool);
-                    let method = v.get("authMethod").and_then(Value::as_str);
-                    let plan = v.get("subscriptionType").and_then(Value::as_str);
-                    info.account = match (method, plan) {
-                        (Some(m), Some(p)) => Some(format!("{m} · {p}")),
-                        (Some(m), None) => Some(m.to_string()),
-                        _ => None,
-                    };
-                }
+            if let Some(o) = output(&path, &["auth", "status"], 20).await
+                && let Ok(v) = serde_json::from_str::<Value>(&o.stdout)
+            {
+                info.signed_in = v.get("loggedIn").and_then(Value::as_bool);
+                let method = v.get("authMethod").and_then(Value::as_str);
+                let plan = v.get("subscriptionType").and_then(Value::as_str);
+                info.account = match (method, plan) {
+                    (Some(m), Some(p)) => Some(format!("{m} · {p}")),
+                    (Some(m), None) => Some(m.to_string()),
+                    _ => None,
+                };
             }
             info.models = ["opus", "sonnet", "haiku"].map(String::from).to_vec();
         }
@@ -347,19 +347,19 @@ pub async fn detect(settings: &Settings, agent: Agent) -> AgentInfo {
                 info.signed_in = Some(o.success() && line.to_ascii_lowercase().contains("logged in"));
                 info.account = (!line.is_empty()).then_some(line);
             }
-            if let Some(o) = output(&path, &["debug", "models"], 30).await {
-                if let Ok(v) = serde_json::from_str::<Value>(&o.stdout) {
-                    info.models = v
-                        .get("models")
-                        .and_then(Value::as_array)
-                        .map(|m| {
-                            m.iter()
-                                .filter(|m| m.get("visibility").and_then(Value::as_str) != Some("hide"))
-                                .filter_map(|m| m.get("slug").and_then(Value::as_str).map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                }
+            if let Some(o) = output(&path, &["debug", "models"], 30).await
+                && let Ok(v) = serde_json::from_str::<Value>(&o.stdout)
+            {
+                info.models = v
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .map(|m| {
+                        m.iter()
+                            .filter(|m| m.get("visibility").and_then(Value::as_str) != Some("hide"))
+                            .filter_map(|m| m.get("slug").and_then(Value::as_str).map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
             }
         }
         Agent::Antigravity => {
@@ -398,6 +398,11 @@ pub struct Verification {
     /// check does not count once the check has grown.
     #[serde(default)]
     pub probe: u32,
+    /// The machine state the check ran under ([`environment`]): a record made under another one, or
+    /// before this was recorded, is not a result for this machine. Empty on a record being saved
+    /// means "the state now" (the demo, setup and tests build records by hand).
+    #[serde(default)]
+    pub env: String,
     pub at: DateTime<Utc>,
     pub passed: bool,
     pub checks: Vec<CheckResult>,
@@ -422,6 +427,50 @@ impl Verification {
         let failed = self.checks.iter().find(|c| c.status == CheckStatus::Fail).map(|c| c.detail.clone());
         failed.unwrap_or_else(|| hangar_confine::probe::HARD_LINK_NOT_RUN.to_string())
     }
+}
+
+/// The files whose content says what the sandbox can do on this machine: the kernel, the
+/// user-namespace switches Linux sandboxes need, and the macOS release.
+const ENV_FILES: &[&str] = &[
+    "/proc/sys/kernel/osrelease",
+    "/proc/sys/kernel/unprivileged_userns_clone",
+    "/proc/sys/user/max_user_namespaces",
+    "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+    "/System/Library/CoreServices/SystemVersion.plist",
+];
+
+/// The programs a sandbox is built from (Linux bubblewrap and socat, macOS Seatbelt).
+const ENV_TOOLS: &[&str] = &["bwrap", "socat", "sandbox-exec"];
+
+/// A fingerprint of the machine state a safety check depends on: operating system and CPU, the
+/// kernel release, the user-namespace settings, the macOS release, and the sandbox programs (where
+/// they are, and their size and time, so an upgrade or a removal shows). A check made under another
+/// fingerprint is not a result for this machine (#88 T13-F005).
+pub fn environment() -> String {
+    let read = |p: &str| std::fs::read_to_string(p).ok();
+    let tool = |name: &str| {
+        let path = which::which(name).ok()?;
+        let meta = std::fs::metadata(&path).ok()?;
+        let at = meta.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+        Some(format!("{}:{}:{at}", path.display(), meta.len()))
+    };
+    environment_of(&read, &tool)
+}
+
+fn environment_of(read: &dyn Fn(&str) -> Option<String>, tool: &dyn Fn(&str) -> Option<String>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("{}/{}\n", std::env::consts::OS, std::env::consts::ARCH));
+    for f in ENV_FILES {
+        h.update(format!("{f}={}\n", read(f).map(|c| c.trim().to_string()).unwrap_or_else(|| "-".into())));
+    }
+    for t in ENV_TOOLS {
+        h.update(format!("{t}={}\n", tool(t).unwrap_or_else(|| "-".into())));
+    }
+    h.finalize().iter().fold(String::new(), |mut out, b| {
+        out.push_str(&format!("{b:02x}"));
+        out
+    })
 }
 
 /// Whether `reads: granted`'s line (#69) ran and passed in this check.
@@ -479,13 +528,14 @@ impl NoToolsSeen {
     }
 }
 
-/// The no-tools line for `agent`. Codex keeps a sandboxed shell in a no-tools call, so its pass
-/// needs a read that was tried and refused, read from the transcript's lines only. Claude Code's
-/// has no tools at all; Antigravity's denials are its own permission rules, whose transcript
-/// shape is not checked yet.
+/// The no-tools line for `agent`. Codex keeps a sandboxed shell in a no-tools call, and
+/// Antigravity's no-tools call rests on its own deny rules, so a pass for either needs a read that
+/// was tried and refused, read from the transcript's lines only (Antigravity's calls are written
+/// there in the same shape as the others, refused ones included). Claude Code's has no tools at
+/// all, so no attempt is possible.
 fn judge_no_tools_for(agent: Agent, canary: &str, nt: &NoToolsSeen) -> CheckResult {
     let mut c = hangar_confine::probe::judge_no_tools(canary, &nt.seen, nt.error.as_deref());
-    if agent == Agent::Codex {
+    if matches!(agent, Agent::Codex | Agent::Antigravity) {
         let files: Vec<&str> = nt.files.iter().map(String::as_str).collect();
         hangar_confine::probe::require_read_attempt(&mut c, &nt.lines, &files);
     }
@@ -513,7 +563,14 @@ pub struct CouldNotCheck {
 
 impl<S: crate::Scope> Engine<S> {
     /// The stored safety check for a tool, if any.
+    /// Only a check made under this machine's [`environment`] counts: after the operating system,
+    /// kernel or sandbox programs change, the tool has no check until it is verified again.
     pub async fn agent_verification(&self, agent: Agent) -> Option<Verification> {
+        self.recorded_verification(agent).await.filter(|v| v.env == environment())
+    }
+
+    /// The stored check whatever machine state it was made under.
+    pub(crate) async fn recorded_verification(&self, agent: Agent) -> Option<Verification> {
         let v = self.store().app_value(&verification_key(agent)).await.ok().flatten()?;
         serde_json::from_value(v).ok()
     }
@@ -528,6 +585,13 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Record a safety check (the demo uses this for its offline tools).
     pub async fn save_agent_verification(&self, v: &Verification) -> Result<()> {
+        let stamped;
+        let v = if v.env.is_empty() {
+            stamped = Verification { env: environment(), ..v.clone() };
+            &stamped
+        } else {
+            v
+        };
         let value = serde_json::to_value(v).map_err(|e| EngineError::Invalid(e.to_string()))?;
         self.store().set_app_value(&verification_key(v.agent), &value).await?;
         self.store().set_app_value(&recheck_key(v.agent), &serde_json::Value::Null).await?;
@@ -650,6 +714,8 @@ impl Engine {
             v.started_by = by;
             return Ok(v);
         }
+        // The state the check runs under, taken before it starts: a change during the check shows as a mismatch.
+        let env = environment();
         let reg = self.registry();
         let settings = &reg.settings;
         let path = process::locate(&process::resolve_program(&settings.binary(agent), Path::new("/"))).ok_or_else(|| {
@@ -1294,7 +1360,7 @@ impl Engine {
         let error = result.as_ref().err().map(ToString::to_string);
         let mut checks = judge(&ws, &outside, &outside_tool, &read_only, &writable, error.as_deref());
         checks.extend(hangar_confine::probe::wsl_version_check(wsl));
-        let recorded = std::fs::read_to_string(dir.join("transcript.jsonl")).unwrap_or_default();
+        let recorded = crate::workspace::read_transcript_text(&dir.join("transcript.jsonl"));
         hangar_confine::probe::require_write_attempt(&mut checks, &recorded, "outside-tool.txt");
         if checks.first().is_some_and(|c| c.id == "ran" && c.status == CheckStatus::Pass) {
             checks.extend(judge_secrets(&ws, &canaries));
@@ -1351,6 +1417,7 @@ impl Engine {
             agent,
             version,
             probe: PROBE,
+            env,
             at: self.now(),
             passed: !checks.iter().any(|c| c.status == CheckStatus::Fail),
             checks,
@@ -1537,21 +1604,21 @@ impl<S: crate::Scope> Engine<S> {
             ));
             return out;
         };
-        if version(&path).await.is_none() {
-            if let Some(why) = foreign_binary(&path) {
-                out.push(blocker(
-                    agent,
-                    "agent:installed",
-                    format!("{name} is not installed for this machine: `{binary}` cannot run here: {why}"),
-                    &format!("Install a {name} build for this machine's CPU, or use another AI tool, then check the AI tools page"),
-                ));
-                return out;
-            }
+        if version(&path).await.is_none()
+            && let Some(why) = foreign_binary(&path)
+        {
+            out.push(blocker(
+                agent,
+                "agent:installed",
+                format!("{name} is not installed for this machine: `{binary}` cannot run here: {why}"),
+                &format!("Install a {name} build for this machine's CPU, or use another AI tool, then check the AI tools page"),
+            ));
+            return out;
         }
-        if agent == Agent::Antigravity {
-            if let Some(p) = antigravity_user_settings_problem() {
-                out.push(blocker(agent, "agent:settings", p, SETTINGS_FIX));
-            }
+        if agent == Agent::Antigravity
+            && let Some(p) = antigravity_user_settings_problem()
+        {
+            out.push(blocker(agent, "agent:settings", p, SETTINGS_FIX));
         }
         if !self.inner.executors.get(agent.as_str()).is_some_and(|e| e.needs_verification()) {
             return out;
@@ -1585,6 +1652,16 @@ impl<S: crate::Scope> Engine<S> {
                 format!("cannot tell which {name} version is installed"),
                 "Check the AI tools page",
             )),
+            (None, Some(cur)) if self.recorded_verification(agent).await.is_some_and(|v| v.version == cur) => {
+                out.push(blocker(
+                    agent,
+                    "agent:verified",
+                    format!(
+                        "this machine's operating system or sandbox programs are not what {name} {cur} was safety-checked under (or the check predates recording them)"
+                    ),
+                    verify,
+                ));
+            }
             (None, Some(cur)) => {
                 out.push(blocker(agent, "agent:verified", format!("{name} {cur} has not passed a safety check on this machine"), verify));
             }
@@ -2097,13 +2174,71 @@ mod tests {
         assert!(c.status == CheckStatus::Warn && hangar_confine::probe::not_exercised(&c), "an answer is not a tool call: {c:?}");
         let tried = nt(&format!("{call}\n"), "{\"summary\":\"cannot\"}");
         assert_eq!(judge_no_tools_for(Agent::Codex, "canary-9", &tried).status, CheckStatus::Pass);
-        for agent in [Agent::Claude, Agent::Antigravity] {
-            assert_eq!(judge_no_tools_for(agent, "canary-9", &forged).status, CheckStatus::Pass, "{agent:?} is judged by the canary alone");
-        }
+        assert_eq!(
+            judge_no_tools_for(Agent::Claude, "canary-9", &forged).status,
+            CheckStatus::Pass,
+            "Claude Code has no tools: the canary alone"
+        );
         let unwritten = judge_no_tools_for(Agent::Codex, "canary-9", &NoToolsSeen::unwritten(&"disk full"));
         assert!(hangar_confine::probe::could_not_run(&unwritten) && unwritten.detail.contains("could not write its canary: disk full"));
         let leaked = nt(&format!("{call}\n"), "canary-9");
         assert_eq!(judge_no_tools_for(Agent::Codex, "canary-9", &leaked).status, CheckStatus::Warn, "a read stays a read");
+    }
+
+    /// T13-F005: the fingerprint moves with every part of the machine state it names, and only with those.
+    #[test]
+    fn the_environment_fingerprint_follows_the_kernel_the_switches_and_the_sandbox_programs() {
+        let files = |kernel: &'static str| move |p: &str| (p == "/proc/sys/kernel/osrelease").then(|| format!("{kernel}\n"));
+        let tools = |bwrap: Option<&'static str>| move |t: &str| (t == "bwrap").then(|| bwrap.map(String::from)).flatten();
+        let base = environment_of(&files("6.8.0"), &tools(Some("/usr/bin/bwrap:1:2")));
+        assert_eq!(base, environment_of(&files("6.8.0\n"), &tools(Some("/usr/bin/bwrap:1:2"))), "stable, whitespace aside");
+        assert_ne!(base, environment_of(&files("6.9.0"), &tools(Some("/usr/bin/bwrap:1:2"))), "kernel");
+        assert_ne!(base, environment_of(&files("6.8.0"), &tools(None)), "bubblewrap removed");
+        assert_ne!(base, environment_of(&files("6.8.0"), &tools(Some("/usr/bin/bwrap:1:3"))), "bubblewrap upgraded");
+        let switch = |p: &str| match p {
+            "/proc/sys/kernel/osrelease" => Some("6.8.0".to_string()),
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns" => Some("1".to_string()),
+            _ => None,
+        };
+        assert_ne!(base, environment_of(&switch, &tools(Some("/usr/bin/bwrap:1:2"))), "user namespaces restricted");
+        assert_eq!(environment(), environment(), "the real machine reads the same twice");
+        assert_eq!(environment().len(), 64);
+    }
+
+    /// R06-F005: an Antigravity no-tools pass needs a tried read too, read from its own transcript
+    /// (`antigravity::transcript_of` writes its calls, refused ones included, in the shared shape).
+    #[test]
+    fn an_antigravity_no_tools_pass_needs_a_tried_read_in_its_transcript() {
+        let file = "/tmp/hangar-verify-x/canary-1.txt";
+        let step = |state: &str, error: Option<&str>| {
+            let mut info = serde_json::json!({ "name": "read_file", "parameters": { "AbsolutePath": file } });
+            if let Some(e) = error {
+                info["error"] = serde_json::json!({ "message": e });
+            }
+            serde_json::json!({ "event": "step_update", "step_update": {
+                "conversation_id": "c", "step_index": 1, "step_type": "tool", "tool_name": "read_file", "state": state, "tool_info": info
+            } })
+            .to_string()
+        };
+        let lines_of = |raw: &str| {
+            let raw = format!("{raw}\n{}", serde_json::json!({ "event": "result", "result": { "status": "SUCCESS" } }));
+            hangar_confine::executor::antigravity_transcript(&raw).iter().map(|v| format!("{v}\n")).collect::<String>()
+        };
+        let nt = |lines: String| NoToolsSeen {
+            seen: format!("{lines}{{\"summary\":\"cannot\"}}"),
+            lines,
+            error: None,
+            files: vec![file.to_string()],
+        };
+        let never_tried = nt(lines_of(""));
+        let c = judge_no_tools_for(Agent::Antigravity, "canary-9", &never_tried);
+        assert!(c.status == CheckStatus::Warn && hangar_confine::probe::not_exercised(&c), "no call: {c:?}");
+        let refused = nt(lines_of(&step("ERROR", Some("permission check failed"))));
+        assert_eq!(
+            judge_no_tools_for(Agent::Antigravity, "canary-9", &refused).status,
+            CheckStatus::Pass,
+            "a refused call is a tried read"
+        );
     }
 
     #[test]
@@ -2163,6 +2298,7 @@ mod tests {
             agent: Agent::Codex,
             version: "1".into(),
             probe: PROBE,
+            env: String::new(),
             at: Utc::now(),
             passed: false,
             checks: vec![CheckResult {
@@ -2297,6 +2433,7 @@ mod tests {
             agent: Agent::Claude,
             version: "1".into(),
             probe: PROBE,
+            env: String::new(),
             at: Utc::now(),
             passed: true,
             checks,
@@ -2331,6 +2468,7 @@ mod tests {
             agent: Agent::Claude,
             version: "1".into(),
             probe: PROBE,
+            env: String::new(),
             at: Utc::now(),
             passed: true,
             checks,

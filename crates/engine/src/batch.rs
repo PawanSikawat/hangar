@@ -201,10 +201,10 @@ impl Engine {
                 Err(_) => out.skipped.push(Skipped { id: s.id.clone(), why: "it is not there any more".into() }),
             }
         }
-        if let Some(first) = found.first().map(|(_, d)| batch::group_key(d)) {
-            if found.iter().any(|(_, d)| batch::group_key(d) != first) {
-                return Err(EngineError::Invalid("a batch is one automation's one action".into()));
-            }
+        if let Some(first) = found.first().map(|(_, d)| batch::group_key(d))
+            && found.iter().any(|(_, d)| batch::group_key(d) != first)
+        {
+            return Err(EngineError::Invalid("a batch is one automation's one action".into()));
         }
         // Each draft's undo window starts at its own claim and is the action's whole length, as for a single
         // approval: a batch never gives a draft less time to undo than approving it alone would.

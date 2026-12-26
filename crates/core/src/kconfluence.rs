@@ -559,10 +559,10 @@ impl Cx<'_> {
             let (lead, trail) = (&s[..s.len() - s.trim_start().len()], &s[s.trim_end().len()..]);
             s = if s.trim().is_empty() { s.clone() } else { format!("{lead}{}{trail}", bold(&s)) };
         }
-        if let Some(href) = marks.iter().find(|x| kind(x) == "link").and_then(|l| self.href(attr_str(l, "href"))) {
-            if !s.trim().is_empty() {
-                s = format!("[{s}]({href})");
-            }
+        if let Some(href) = marks.iter().find(|x| kind(x) == "link").and_then(|l| self.href(attr_str(l, "href")))
+            && !s.trim().is_empty()
+        {
+            s = format!("[{s}]({href})");
         }
         s
     }

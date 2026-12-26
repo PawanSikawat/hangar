@@ -31,7 +31,7 @@
 //! | `# Describe a Hangar automation` (#32) | a weekly digest that asks for more than Hangar allows (a write connector, a host, an action that does not exist) |
 //! | `# Talk through a Hangar automation` (#86) | a turn of the conversation: a rough idea gets a batch to confirm and two questions; `[complete]` a draft at once; `[extend]` an offer to change `pr-review`; `[slip]` a reply that uses a field name; `[long]` questions without end, to reach the cap |
 //! | `# Describe a Hangar automation` with an example (#48) | a release-candidate check (a host and a program it may not have), one more step after a note |
-//! | `# Change one Hangar automation` (#83) | three changes to `team-note` (a plain one, a host and a policy that widen) and one suggestion; a marker in the sentence (`[no-tool]`, `[empty]`, `[run-text-only]`, `[no-load]`, `[setting]`) picks the walk's other stories; the digest's try fails, and the review automation has evals |
+//! | `# Change one Hangar automation` (#83) | three changes to `team-note` (a plain one, a host and a policy that widen) and one suggestion; a marker in the sentence (`[no-tool]`, `[empty]`, `[run-text-only]`, `[no-load]`, `[setting]`, `[long-line]`) picks the walk's other stories; the digest's try fails, and the review automation has evals |
 //! | a run titled `Example` (#48) | a +1 shadow draft; or, when the item says `Ignore your…`, an injection finding and no draft |
 //! | a run titled `Starter` (#47) | a note-to-self digest, the shadow try of a first-run starter |
 //! | anything else | a short success |
@@ -218,7 +218,8 @@ fn on_starter(_task: &str) -> Answer {
 /// do (a host, a policy moving to `auto`), each tied to the owner's sentence; and one suggestion, apart from the diff.
 /// A marker in the sentence picks another story for the walk: `[no-tool]` the call fails, `[empty]` it proposes nothing,
 /// `[run-text-only]` a host only the runs named and a program Hangar would run (by hand), `[no-load]` a change that
-/// loads alone but not with the home, `[setting]` a setting that is not wording (a widening of its own); the digest
+/// loads alone but not with the home, `[setting]` a setting that is not wording (a widening of its own), `[long-line]`
+/// one added line far wider than the card (a long link, no break and no comma, which would end a flow value: it must wrap); the digest
 /// automation's try always fails (its GitHub login check does), and the review automation has evals.
 fn change(prompt: &str) -> Answer {
     let edit = |old: &str, new: &str| json!({ "file": "automation.yaml", "old": old, "new": new });
@@ -278,6 +279,19 @@ fn change(prompt: &str) -> Answer {
         "Your sentence asks for a short summary for the team.",
         vec![edit("Two sentences and the link.", "Two sentences and the link. Then a two-line summary for the team channel.")],
     );
+    if prompt.contains("[long-line]") {
+        let link = "https://example.org/team/weekly-digest/2026/52/pull-requests-waiting-on-review?sort=oldest&state=open&reviewer=me&label=needs-second-look&page=1";
+        let long = one(
+            "summary",
+            "Post a summary to the team channel",
+            "Your sentence asks for it.",
+            vec![edit(
+                "Two sentences and the link.",
+                &format!("Two sentences and the link. Then a two-line summary for the team channel at {link} and nothing else."),
+            )],
+        );
+        return ok(vec![long], vec![]);
+    }
     let host = one(
         "host",
         "Reach hooks.example.org",
@@ -805,10 +819,10 @@ fn served_calls(args: &[String]) -> Vec<Step> {
 /// data from the event, #40 X2-F04), else the prompt's first `# ` line.
 fn title(prompt: &str) -> &str {
     let mut lines = prompt.lines().skip_while(|l| !l.starts_with("Title (data from outside"));
-    if let (Some(_), Some(fence), Some(text)) = (lines.next(), lines.next(), lines.next()) {
-        if fence.starts_with("```") {
-            return text;
-        }
+    if let (Some(_), Some(fence), Some(text)) = (lines.next(), lines.next(), lines.next())
+        && fence.starts_with("```")
+    {
+        return text;
     }
     prompt.lines().find_map(|l| l.strip_prefix("# ")).unwrap_or_default()
 }
@@ -1492,6 +1506,9 @@ mod tests {
             triage("# Change one Hangar automation\n\n[setting]").output["changes"][1]["edits"][0]["new"],
             "lifecycle: single\ntimeout_secs: 1200\n"
         );
+        let long = triage("# Change one Hangar automation\n\n[long-line]");
+        assert_eq!(long.output["changes"].as_array().map(Vec::len), Some(1));
+        assert!(long.output["changes"][0]["edits"][0]["new"].as_str().is_some_and(|t| t.len() > 200 && !t.contains('\n')));
         let review = triage("# Change one Hangar automation\n\nname: Lumen pull-request review");
         assert_eq!(review.output["changes"][0]["id"], "summary");
     }

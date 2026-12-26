@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::definitions::GrantKind;
 use crate::health::INTERPRETERS;
+use crate::tripwire::clean_line;
 use crate::{Engine, Result};
 
 /// Why a command was refused.
@@ -218,16 +219,16 @@ fn input_names_host(input: &Value, host: &str) -> bool {
 fn classify(tool: &str, input: &Value, granted: &[String]) -> Vec<Cause> {
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     match tool {
-        "Edit" | "Write" | "NotebookEdit" => vec![Cause::Write(s("file_path"))],
+        "Edit" | "Write" | "NotebookEdit" => vec![Cause::Write(clean_line(&s("file_path")))],
         "Bash" => {
             let cmd = s("command");
             let Some(programs) = programs_in(&cmd) else { return vec![Cause::ShellConstruct] };
             let mut causes = Vec::new();
             for p in programs {
                 if p.contains('/') {
-                    causes.push(Cause::ProgramPath(p));
+                    causes.push(Cause::ProgramPath(clean_line(&p)));
                 } else if !granted.contains(&p) {
-                    causes.push(Cause::Program(p));
+                    causes.push(Cause::Program(clean_line(&p)));
                 }
             }
             if causes.is_empty() {
@@ -330,12 +331,12 @@ pub(crate) fn scan_offers(transcript: &str, granted: &[String]) -> ScanWithOffer
                     let refusal = sandbox_refused_host(&tool, is_error, &text);
                     let host = refusal.as_ref().map(|r| r.host.clone());
                     if let Some(r) = refusal {
-                        let h = r.host;
+                        let h = clean_line(&r.host);
                         seen.insert(h.clone());
                         if r.whole || input_names_host(&input, &h) {
                             confirmed.insert(h.clone());
                         }
-                        refused.entry(Cause::Host(h)).or_default().push(text.lines().next().unwrap_or_default().to_string());
+                        refused.entry(Cause::Host(h)).or_default().push(clean_line(text.lines().next().unwrap_or_default()));
                     }
                     let denied = text.contains("Permission to use")
                         || text.contains("blocked by a deny rule")
@@ -345,7 +346,7 @@ pub(crate) fn scan_offers(transcript: &str, granted: &[String]) -> ScanWithOffer
                         failed += 1;
                         let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string();
                         if !denied && host.is_none() && !first.is_empty() && errors.len() < 5 && !errors.contains(&first) {
-                            errors.push(first.chars().take(200).collect());
+                            errors.push(clean_line(&first.chars().take(200).collect::<String>()));
                         }
                     }
                 }
@@ -354,11 +355,10 @@ pub(crate) fn scan_offers(transcript: &str, granted: &[String]) -> ScanWithOffer
                 for d in v.get("permission_denials").and_then(Value::as_array).into_iter().flatten() {
                     let tool = d.get("tool_name").and_then(Value::as_str).unwrap_or_default();
                     let input = d.get("tool_input").cloned().unwrap_or_default();
-                    let shown = input
-                        .get("command")
-                        .or_else(|| input.get("file_path"))
-                        .and_then(Value::as_str)
-                        .map_or_else(|| tool.to_string(), |c| c.lines().next().unwrap_or_default().chars().take(160).collect());
+                    let shown = input.get("command").or_else(|| input.get("file_path")).and_then(Value::as_str).map_or_else(
+                        || clean_line(tool),
+                        |c| clean_line(&c.lines().next().unwrap_or_default().chars().take(160).collect::<String>()),
+                    );
                     for cause in classify(tool, &input, granted) {
                         refused.entry(cause).or_default().push(shown.clone());
                     }
@@ -389,7 +389,7 @@ impl<S: crate::Scope> Engine<S> {
         let run: Run = self.inner.store.get_run(run_id).await?;
         let reg = self.registry();
         let granted = granted_programs(&reg, &run.automation_id);
-        let transcript = std::fs::read_to_string(self.inner.layout.run_dir(&run.id).join("transcript.jsonl")).unwrap_or_default();
+        let transcript = crate::workspace::read_transcript_text(&self.inner.layout.run_dir(&run.id).join("transcript.jsonl"));
         let (tool_calls, failed_calls, mut errors, refused_map, offers) = scan_offers(&transcript, &granted);
         let mut refused: Vec<RefusedGroup> = refused_map
             .into_iter()
@@ -635,5 +635,33 @@ mod tests {
             result(Some("a"), true, "<sandbox_violations>\ndeny network-outbound real.example:443\n</sandbox_violations>\ntrailing mail"),
         ]);
         assert!(scan(&t, &[]).3.is_empty());
+    }
+
+    /// T05-F004: refused paths, programs, hosts and examples the owner reads carry no hidden characters.
+    #[test]
+    fn refused_groups_are_shown_without_hidden_characters() {
+        let granted: Vec<String> = vec!["cd".into()];
+        let transcript = [
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "ls"}}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a", "is_error": true, "content": "<sandbox_violations>\ndeny network-outbound ev\u{202e}il.org:443 (x)\n</sandbox_violations>"}]}}),
+            json!({"type": "result", "permission_denials": [
+                {"tool_name": "Write", "tool_input": {"file_path": "/etc/\u{202e}txt.sh\u{200b}"}},
+                {"tool_name": "Bash", "tool_input": {"command": "pyth\u{2066}on x \u{202e}y"}},
+            ]}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        let (_, _, _, refused) = scan(&transcript, &granted);
+        let hidden = ['\u{202e}', '\u{200b}', '\u{2066}'];
+        for (cause, examples) in &refused {
+            let (label, _, fix) = describe(cause);
+            let mut all = vec![label];
+            all.extend(examples.iter().cloned());
+            all.extend(fix.map(|f| f.value));
+            assert!(all.iter().all(|t| !t.contains(hidden)), "{cause:?}: {all:?}");
+        }
+        assert!(refused.contains_key(&Cause::Host("evil.org".into())));
+        assert!(refused.contains_key(&Cause::Write("/etc/txt.sh".into())));
+        assert!(refused.contains_key(&Cause::Program("python".into())));
     }
 }

@@ -8,10 +8,11 @@
 
 import { api, post, whenChanged, writesOutstanding, afterWrites } from "../api.js";
 import { mergeEdits, putBack, caret, changedNotice } from "../rebase.js";
-import { keyGuard } from "../key-guard.js";
+import { keyGuard, SETTLE_MS } from "../key-guard.js";
 import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing, alert, ticks, checkRing, tbl, diff } from "../components.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, heldWhileEditing, hasEdits } from "../page.js";
 import { onChange } from "../live.js";
+import { findDecided, SUGGESTION_STATUSES } from "../lookup.js";
 import { desktopWords } from "../desktop.js";
 import { setCrumbs } from "../shell.js";
 import { needHandlers } from "../need-handlers.js";
@@ -29,6 +30,8 @@ import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContrac
 
 // ---- send unless you stop it (#75) ----------------------------------------------------------
 const VIA = { inbox: "the Inbox", telegram: "Telegram", slack: "Slack" };
+/** One draft by id, however old (`GET /drafts/{id}`, not a search of the list's newest 1000); undefined when there is none. */
+const draftById = (id) => api(`/drafts/${encodeURIComponent(id)}`).catch((e) => { if (e && e.status === 404) return undefined; throw e; });
 const cap = (t) => String(t || "").replace(/^./, (c) => c.toUpperCase());
 const PAUSE = { quiet: "quiet hours", away: "away time", paused: "everything being paused", unreadable: "settings Hangar could not read", stopped: "Hangar not running", stop_gone: "the Stop in the chat being gone" };
 const PAUSE_DOWN = "the chat connection being down";
@@ -202,20 +205,62 @@ export async function renderInbox(host, params) {
   const deciding = inFlight();
   const showing = () => p.query.get("show") || "pending";
 
-  list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div><div class="keys"></div>`);
+  list.innerHTML = v(html`<div class="list-top"></div><div class="rows"></div><div class="more"></div><div class="keys"></div>`);
   const keysEl = list.querySelector(".keys");
   const setKeys = (group) => { keysEl.innerHTML = v(group ? html`<span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>x</kbd>take out</span><span><kbd>a</kbd>approve the rest</span><span><kbd>r</kbd>reject them</span>` : html`<span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>a</kbd>approve</span><span><kbd>r</kbd>reject</span>`); };
   setKeys(false);
   const top = list.querySelector(".list-top");
   const rowsEl = list.querySelector(".rows");
+  const moreEl = list.querySelector(".more");
+  // The Decided tab shows the newest 1000 decisions; "Load older" appends the ones before them (#88 ui-1). `joint` is the
+  // id of the newest page's last row, where the loaded rows join it: a live read that no longer holds it drops them.
+  const DECIDED_PAGE = 1000;
+  let olderDecided = [];
+  let decidedJoint = "";
+  let decidedMore = false;
+  let decidedLoaded = false;
+  const decidedPage = (before) => api(`/drafts?status=approved,sent,drafted,rejected,failed,superseded&limit=${DECIDED_PAGE}&include_snoozed=true${before ? `&before=${before}` : ""}`);
+  function drawMore(raw) {
+    if (showing() !== "decided" || !(decidedMore || decidedLoaded)) { moreEl.innerHTML = ""; return; }
+    const n = raw.length + olderDecided.length;
+    moreEl.innerHTML = v(decidedMore
+      ? html`<div class="muted pad">Showing the newest ${n} decisions. Older ones are kept.</div><div class="load-more">${btn("Load older", { icon: "plus", cls: "sm", data: { older: "1" } })}</div>`
+      : html`<div class="muted pad">Showing the newest ${n} decisions. Nothing older is left.</div>`);
+    const button = moreEl.querySelector("[data-older]");
+    if (button) button.onclick = async () => {
+      button.disabled = true;
+      const last = olderDecided[olderDecided.length - 1] || raw[raw.length - 1];
+      try {
+        const page = await decidedPage(last.id);
+        if (!decidedLoaded) decidedJoint = last.id;
+        decidedLoaded = true;
+        olderDecided = [...olderDecided, ...page];
+        decidedMore = page.length >= DECIDED_PAGE;
+      } catch (e) {
+        toast(`Couldn’t load older decisions: ${e.message}`, "bad");
+        button.disabled = false;
+        return;
+      }
+      await refresh();
+    };
+  }
 
   // Waiting for me: anything that needs a decision, including a delivery that
   // failed without sending anything (Back to Inbox, or create a draft).
   const waiting = (d) => d.status === "pending" || d.status === "sending" || (d.status === "failed" && d.nothing_sent);
 
   async function refresh() {
-    const status = showing() === "pending" ? "pending,sending,failed" : "approved,sent,drafted,rejected,failed,superseded";
-    drafts = (await api(`/drafts?status=${status}&limit=1000`)).filter((d) => waiting(d) === (showing() === "pending"));
+    // Waiting: what is pending or sending is read apart from the failed ones, so a long history of failed drafts can
+    // never push a draft that waits for a decision out of the cap.
+    let raw = [];
+    if (showing() === "pending") {
+      raw = (await Promise.all(["pending,sending", "failed"].map((status) => api(`/drafts?status=${status}&limit=1000`)))).flat();
+    } else {
+      raw = await decidedPage();
+      if (decidedLoaded && !raw.some((d) => d.id === decidedJoint)) { olderDecided = []; decidedLoaded = false; }
+      if (!decidedLoaded) decidedMore = raw.length >= DECIDED_PAGE;
+    }
+    drafts = (showing() === "pending" ? raw : [...raw, ...olderDecided]).filter((d) => waiting(d) === (showing() === "pending"));
     proposals = showing() === "pending" ? await api("/proposals?status=pending") : [];
     suggestions = showing() === "pending" ? await api("/suggestions?status=pending") : [];
     needs = showing() === "pending" ? await api("/needs") : [];
@@ -229,6 +274,7 @@ export async function renderInbox(host, params) {
     if (!single.length && !groups.length && !proposals.length && !suggestions.length && !needs.length) {
       patch(rowsEl, [empty(showing() === "pending" ? (snoozed.length ? "Nothing waits on you right now." : "Nothing waits on you.") : "No decisions yet.", snoozed.length && showing() === "pending" ? "What you snoozed comes back at its time." : "", { icon: "inbox" }), away]);
       wireSnoozed(rowsEl, async () => { await refresh(); await showDetail(); });
+      drawMore(raw);
       return;
     }
     patch(rowsEl, [...needs.map((n) => row(
@@ -263,6 +309,7 @@ export async function renderInbox(host, params) {
       { on: d.id === p.id, id: d.id },
     )), away]);
     wireSnoozed(rowsEl, async () => { await refresh(); await showDetail(); });
+    drawMore(raw);
   }
 
   /** Something besides a draft that waits on you (#28): what happened, and the one button. */
@@ -791,6 +838,9 @@ export async function renderInbox(host, params) {
   function next(after) {
     const all = [...proposals, ...suggestions, ...drafts];
     const n = nextPending(all, after);
+    // The next item has not been read yet: a second press of a decision key (a double tap, a bounce) must not
+    // decide it. Decision keys stay quiet for a moment once it is drawn; clicks are not affected.
+    keyGuard.arm(SETTLE_MS);
     location.hash = n ? hashFor(`#/inbox/${n.id}`, p.query) : hashFor("#/inbox", p.query);
   }
 
@@ -1289,17 +1339,15 @@ export async function renderInbox(host, params) {
       const x = await load(detail, () => api(`/suggestions/${want}`), { skel: skelDetail(2), what: "this suggestion" });
       return x && !stale() ? renderSuggestion(x) : undefined;
     }
-    const d = drafts.find((x) => x.id === p.id) || (await load(detail, async () => (await api("/drafts?limit=1000")).find((x) => x.id === want), { skel: skelDetail(2), what: "this draft" }));
+    const listedDraft = drafts.find((x) => x.id === p.id);
+    if (listedDraft) return renderDetail(listedDraft);
+    // Not in the lists the page holds: a proposal or suggestion no longer waiting (accepted, rejected, changed, kept as is,
+    // stale), or a draft older than the newest 1000 (read by id; the by-id read comes last so nothing 404s for the others).
+    const found = await load(detail, () => findDecided(want, { proposals: () => api("/proposals"), suggestions: () => api(`/suggestions?status=${SUGGESTION_STATUSES}`), draft: draftById }), { skel: skelDetail(2), what: "this item" });
     if (stale()) return undefined;
-    if (d) return renderDetail(d);
-    // Not a draft: a proposal no longer waiting (accepted, rejected, …).
-    const decided = (await api("/proposals")).find((x) => x.id === want);
-    if (stale()) return undefined;
-    if (decided) return renderProposal(decided);
-    // Or a suggestion no longer waiting (changed, kept as is, stale).
-    const s = await api(`/suggestions/${want}`).catch(() => null);
-    if (stale()) return undefined;
-    return s ? renderSuggestion(s) : renderDetail(null);
+    if (found?.kind === "proposal") return renderProposal(found.item);
+    if (found?.kind === "suggestion") return renderSuggestion(found.item);
+    return renderDetail(found?.item ?? null);
   }
 
   const current = () => {

@@ -957,7 +957,9 @@ await scenario(29, "Approve where you are: a draft decided from Telegram once, o
     if (r.status !== 200) throw new Error(`re-run: ${r.status} ${JSON.stringify(r.json)}`);
     return r.json.id;
   };
-  const draftOf = async (run) => s.until(async () => (await s.get("/drafts?limit=1000")).find((d) => d.run_id === run), 30000, "the run's draft");
+  // The run drafts three replies at one moment; the one offered is the reply on this thread, so pick it by subject, not by
+  // its place in a list whose ties are ordered by id.
+  const draftOf = async (run) => s.until(async () => (await s.get("/drafts?limit=1000")).find((d) => d.run_id === run && d.subject === "Re: [DISCUSS] Deprecate the legacy plugin API"), 30000, "the run's draft");
 
   // Not offered before it is on; then set up by its owner.
   const up = await s.api("PUT", "/alerts/channels/telegram", { secret: { type: "telegram", token: "123456789:AAEabcdefghijklmnopqrstuvwxyz0123", chat: OWNER }, kinds: ["run_failed"] });

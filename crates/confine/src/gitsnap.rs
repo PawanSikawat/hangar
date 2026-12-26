@@ -1154,10 +1154,10 @@ fn restore_folder(snap: &RepoSnap, parent: &Dir, name: &OsStr, kept_in: &Path, a
             }
             d.remove_tree(&leaf)
         });
-        if let Err(e) = gone {
-            if !absent(&e) {
-                out.failed.push(format!("{} could not be replaced ({e})", shown(root)));
-            }
+        if let Err(e) = gone
+            && !absent(&e)
+        {
+            out.failed.push(format!("{} could not be replaced ({e})", shown(root)));
         }
     }
     let in_over = |p: &Path| over.iter().any(|o| p.starts_with(o));
@@ -1248,10 +1248,10 @@ fn restore_folder(snap: &RepoSnap, parent: &Dir, name: &OsStr, kept_in: &Path, a
             }
         };
         keep.put(p, n, Some((&parent, &leaf)));
-        if let Err(e) = parent.remove_tree(&leaf) {
-            if !absent(&e) {
-                out.failed.push(format!("{} could not be removed ({e})", shown(p)));
-            }
+        if let Err(e) = parent.remove_tree(&leaf)
+            && !absent(&e)
+        {
+            out.failed.push(format!("{} could not be removed ({e})", shown(p)));
         }
     }
     // Shallowest first: a folder is made before what goes in it.

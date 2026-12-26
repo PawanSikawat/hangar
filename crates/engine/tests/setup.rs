@@ -82,6 +82,7 @@ impl Prober for Judge {
             agent,
             version: version(&bin).await.expect("a version"),
             probe: PROBE,
+            env: String::new(),
             at: Utc::now(),
             passed: failure.is_none(),
             checks,
@@ -361,6 +362,7 @@ async fn a_found_tool_that_is_known_to_fail_is_shown_with_its_reason_and_cannot_
         agent: Agent::Claude,
         version: version(&h.home.path().join("bin/claude")).await.expect("version"),
         probe: PROBE,
+        env: String::new(),
         at: Utc::now(),
         passed: false,
         checks: vec![CheckResult {

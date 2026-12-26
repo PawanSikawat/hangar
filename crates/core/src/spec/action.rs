@@ -44,6 +44,10 @@ pub type ActionsFile = BTreeMap<String, ActionSpec>;
 /// Placeholders a command action may use.
 pub const PLACEHOLDERS: &[&str] = &["target", "subject", "body", "run_id", "draft_id"];
 
+/// The most bytes of a draft's `{target}` or `{subject}` that go on a command line (#88 T11-F003): other programs of the
+/// owner can read a command line, so only a short value goes there; a longer one is put on stdin (`stdin:`).
+pub const MAX_ARGV_VALUE: usize = 512;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionSpec {
     pub name: String,
@@ -188,6 +192,11 @@ impl ActionSpec {
                 for name in placeholders(arg) {
                     if !PLACEHOLDERS.contains(&name) {
                         p.push(format!("`{{{name}}}` is not a placeholder ({})", PLACEHOLDERS.join(", ")));
+                    } else if name == "body" {
+                        p.push(
+                            "`{body}` would put the draft's text on the command line, where other programs can read it: use `stdin: body`"
+                                .into(),
+                        );
                     }
                 }
             }
@@ -218,12 +227,11 @@ pub fn placeholders(arg: &str) -> Vec<&str> {
 /// An argument that is a whole placeholder may not start with `-`, or the
 /// program would take a draft's text as an option.
 pub fn render_arg(arg: &str, values: &BTreeMap<&str, String>) -> Result<String, String> {
-    if let Some(k) = arg.strip_prefix('{').and_then(|a| a.strip_suffix('}')) {
-        if let Some(v) = values.get(k) {
-            if v.starts_with('-') {
-                return Err(format!("the draft's {k} starts with `-`, which the program would take as an option"));
-            }
-        }
+    if let Some(k) = arg.strip_prefix('{').and_then(|a| a.strip_suffix('}'))
+        && let Some(v) = values.get(k)
+        && v.starts_with('-')
+    {
+        return Err(format!("the draft's {k} starts with `-`, which the program would take as an option"));
     }
     let mut out = String::new();
     let mut rest = arg;
@@ -232,6 +240,9 @@ pub fn render_arg(arg: &str, values: &BTreeMap<&str, String>) -> Result<String, 
         let after = &rest[start + 1..];
         match after.find('}').map(|end| (&after[..end], end)) {
             Some((k, end)) if values.contains_key(k) => {
+                if matches!(k, "target" | "subject" | "body") && values[k].len() > MAX_ARGV_VALUE {
+                    return Err(format!("the draft's {k} is too long for a command line: put it on stdin (`stdin: {k}`)"));
+                }
                 out.push_str(&values[k]);
                 rest = &after[end + 1..];
             }
@@ -306,5 +317,16 @@ mod tests {
         assert_eq!(render_arg("--repo={target}", &tricky).as_deref(), Ok("--repo=--exec=x"), "inside a flag it is only a value");
         assert_eq!(render_arg("{x} {", &tricky).as_deref(), Ok("{x} {"));
         assert_eq!(placeholders("{a}-{b_c} {X} {}"), vec!["a", "b_c"]);
+    }
+
+    /// T11-F003: a draft's text is not put on a command line, where other programs can read it.
+    #[test]
+    fn a_drafts_text_stays_off_the_command_line() {
+        let a: ActionSpec = yaml::from_str("name: x\ntype: command\ncommand: [x, '--text={body}']").expect("parses");
+        assert!(a.validate().iter().any(|p| p.contains("stdin: body")), "{:?}", a.validate());
+        let long = BTreeMap::from([("subject", "s".repeat(MAX_ARGV_VALUE + 1)), ("target", "t".repeat(MAX_ARGV_VALUE))]);
+        assert!(render_arg("{subject}", &long).expect_err("too long").contains("stdin: subject"));
+        assert_eq!(render_arg("{target}", &long).map(|t| t.len()), Ok(MAX_ARGV_VALUE), "a short value goes");
+        assert!(render_arg("-m {subject}", &long).is_err(), "inside a longer argument too");
     }
 }

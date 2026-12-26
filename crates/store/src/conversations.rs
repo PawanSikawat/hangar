@@ -63,12 +63,26 @@ impl Store {
     /// Forget one. True when it was there.
     pub async fn delete_conversation(&self, id: &str) -> Result<bool> {
         let id = id.to_string();
-        self.call(move |c| Ok(c.execute("DELETE FROM conversations WHERE id = ?1", params![id])? == 1)).await
+        self.call(move |c| {
+            let did = c.execute("DELETE FROM conversations WHERE id = ?1", params![id])? == 1;
+            if did {
+                crate::empty_log(c);
+            }
+            Ok(did)
+        })
+        .await
     }
 
     /// Forget every one not touched since `before`. Returns how many.
     pub async fn prune_conversations(&self, before: DateTime<Utc>) -> Result<usize> {
-        self.call(move |c| Ok(c.execute("DELETE FROM conversations WHERE updated_at < ?1", params![before])?)).await
+        self.call(move |c| {
+            let n = c.execute("DELETE FROM conversations WHERE updated_at < ?1", params![before])?;
+            if n > 0 {
+                crate::empty_log(c);
+            }
+            Ok(n)
+        })
+        .await
     }
 }
 

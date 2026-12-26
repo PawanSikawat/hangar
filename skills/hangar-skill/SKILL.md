@@ -57,7 +57,10 @@ Never write the owner's address, name or handles out: use `{{profile.<key>}}`
 
 1. Link it from an automation (`skills: [<id>]`) if it is global.
 2. `hangar check` must report no problem for the skill's file.
-3. Run the automation once with a small budget and read the transcript: the
+3. Offer to run the automation once, and run it only when the owner agrees
+   (a real run carries out `auto` drafts and lets a connector above `read`
+   act; for such an automation prefer `hangar eval <id>`). With a small budget,
+   read the transcript: the
    agent should load the skill (`Skill: <id>`) and follow its steps. If it
    skipped or misread a step, sharpen that step, not the automation.
 

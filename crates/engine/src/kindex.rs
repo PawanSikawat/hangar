@@ -59,6 +59,11 @@ fn refusal(k: &Knowledge, home: &Path, writable: &[PathBuf], secrets: &[PathBuf]
         if within(&real(home), &root) {
             return Some(format!("{} holds this Hangar home; point the pack at a narrower folder", root.display()));
         }
+        // A login in a clone's remote address is in its `.git/config`, which a run that may read the folder would read;
+        // runs are not given the folder either (`confinement::grants`, #88 R07-F002).
+        if let Some(login) = hangar_confine::gitguard::clone_login(&root) {
+            return Some(format!("{} is not indexed or given to runs: {}. {}", root.display(), login.why, advice(login.kind)));
+        }
         if let Some(sp) = secrets.iter().find(|sp| within(sp, &root)) {
             return Some(format!("{} holds a secret path ({}); point the pack at a narrower folder", root.display(), sp.display()));
         }
@@ -269,10 +274,14 @@ fn index_blocking(
         let code = hangar_core::ksplit::lang_of(name);
         // Split by an older splitter (#15 slice 5): read again and split silently.
         let stale_split = code.is_some() && before.is_some_and(|d| d.split < hangar_core::ksplit::SPLIT_VERSION) && resplit < MAX_RESPLIT;
-        if let Some(d) = before {
-            if d.size == f.stat.size && d.mtime_ns == f.stat.mtime_ns && d.inode == f.stat.inode && d.mtime_ns < recent && !stale_split {
-                continue;
-            }
+        if let Some(d) = before
+            && d.size == f.stat.size
+            && d.mtime_ns == f.stat.mtime_ns
+            && d.inode == f.stat.inode
+            && d.mtime_ns < recent
+            && !stale_split
+        {
+            continue;
         }
         let text = match read(f) {
             Ok(t) => t,
@@ -476,15 +485,18 @@ impl<S: crate::Scope> Engine<S> {
             .map_err(|e| EngineError::Io(e.to_string()))
             .and_then(|r| r);
         drop(_busy);
-        if let Ok(r) = &res {
-            if r.changed > 0 || r.refused.is_some() || r.error.is_some() {
-                self.audit("hangar", "knowledge.indexed", format!("knowledge:{id}"), json!(r)).await;
-            }
+        // A refresh that pulled while this job ran asked for another pass over what it pulled (#88 R04-F001).
+        self.run_requested_reindex(id);
+        if let Ok(r) = &res
+            && (r.changed > 0 || r.refused.is_some() || r.error.is_some())
+        {
+            self.audit("hangar", "knowledge.indexed", format!("knowledge:{id}"), json!(r)).await;
         }
-        if owner && remote {
-            if let Ok(r) = &res {
-                self.settle_waiting(id, r).await;
-            }
+        if owner
+            && remote
+            && let Ok(r) = &res
+        {
+            self.settle_waiting(id, r).await;
         }
         self.inner.bus.publish("knowledge", Some(id));
         res
@@ -493,21 +505,27 @@ impl<S: crate::Scope> Engine<S> {
     /// The owner's Reindex approved and fetched what a refresh was waiting for: the pack is fresh again, now (a
     /// refresh that also failed to pull keeps its error, and stays not fresh).
     async fn settle_waiting(&self, id: &str, r: &IndexReport) {
-        let Ok(mut state) = self.inner.store.knowledge_state(id).await else { return };
-        if state.waiting.is_none() {
-            return;
-        }
         let done =
             crate::triggers::refresh_outcome(r, self.inner.kindex.pack(id).ok().flatten().as_ref()) == crate::triggers::Refreshed::Fresh;
         if !done {
             return;
         }
-        state.waiting = None;
-        if state.error.is_none() {
-            state.refreshed_at = Some(self.now());
+        let now = self.now();
+        let settled = self
+            .update_knowledge_state(id, |state| {
+                if state.waiting.is_none() {
+                    return false;
+                }
+                state.waiting = None;
+                if state.error.is_none() {
+                    state.refreshed_at = Some(now);
+                }
+                true
+            })
+            .await;
+        if settled {
+            self.inner.bus.publish("knowledge", Some(id));
         }
-        let _ = self.inner.store.set_knowledge_state(id, state).await;
-        self.inner.bus.publish("knowledge", Some(id));
     }
 
     /// Fetch a pack's remote sources, when the owner started them (now or
@@ -1211,8 +1229,47 @@ pub async fn serve(spec_path: &Path) -> std::io::Result<()> {
     .await
 }
 
+/// What the owner can do about a knowledge folder held back for `kind`: chosen from the kind, never from the words,
+/// which may hold a setting's name from the file.
+fn advice(kind: hangar_confine::gitguard::Withheld) -> &'static str {
+    use hangar_confine::gitguard::Withheld;
+    match kind {
+        Withheld::Login => {
+            "Take the login out of that git config (drop a user name from the address too; your credential helper supplies it) and reindex."
+        }
+        Withheld::Include => "Take the include out of that git config and reindex.",
+        Withheld::Unjudgeable => "Fix that git config and reindex.",
+        Withheld::NotPlain => "Replace that file with a plain file and reindex.",
+        Withheld::Busy => "Reindex when the machine is less busy.",
+        Withheld::NoGit => "Make git available to Hangar (on its PATH) and reindex.",
+        Withheld::TooLarge => "Point the pack at a narrower folder and reindex.",
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// #88 review: the advice comes from the kind of reason, never from its words (which may hold a setting's name).
+    #[test]
+    fn each_kind_of_held_back_folder_gets_its_own_advice() {
+        use hangar_confine::gitguard::Withheld;
+        let all = [
+            Withheld::Login,
+            Withheld::Include,
+            Withheld::Unjudgeable,
+            Withheld::NotPlain,
+            Withheld::Busy,
+            Withheld::NoGit,
+            Withheld::TooLarge,
+        ];
+        let said: Vec<&str> = all.iter().map(|k| advice(*k)).collect();
+        assert!(said[0].contains("credential helper") && !said[0].contains("capabilities.paths"), "a grant does not index it");
+        assert!(said[4].contains("less busy") && said[5].contains("PATH") && said[6].contains("narrower"));
+        let mut unique = said.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len(), "one advice per kind");
+    }
+
     use super::*;
 
     /// #40 KNOW-F01: a derived store that cannot forget never stops a refresh.

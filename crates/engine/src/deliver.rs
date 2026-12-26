@@ -519,7 +519,7 @@ impl<S: crate::Scope> Engine<S> {
                 sink,
             )
             .await;
-        let transcript = std::fs::read_to_string(&path).unwrap_or_default();
+        let transcript = crate::workspace::read_transcript_text(&path);
         let (calls, error, output) = tool_calls(&transcript, tool);
         let answered = error.is_some() || output.is_some();
         let said = out.as_ref().ok().and_then(|o| o.structured.clone()).unwrap_or_default();

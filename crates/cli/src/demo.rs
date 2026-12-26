@@ -182,6 +182,7 @@ pub async fn seed(engine: &Engine, with_running: bool) -> Result<Seeded> {
                 agent,
                 version: FAKE_VERSION.into(),
                 probe: hangar_engine::agents::PROBE,
+                env: String::new(),
                 at: chrono::Utc::now(),
                 passed: true,
                 checks: [

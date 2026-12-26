@@ -16,10 +16,10 @@
 //! follows a link ([`crate::tree`]).
 
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
-use crate::process::{Proc, ps_lines, start_time};
+use crate::process::{kill_pid, start_time};
+use crate::proctable::{Proc, Procs};
 
 /// The environment variable that names the run a process belongs to.
 pub const RUN_ENV: &str = "HANGAR_RUN_ID";
@@ -31,8 +31,12 @@ pub struct Survivors {
     pub killed: Vec<u32>,
     /// Processes still running after the sweep: the workspace must not be settled.
     pub remaining: Vec<u32>,
-    /// `ps` or `lsof` could not be asked, so the sweep did not look everywhere.
+    /// Neither `/proc` nor `ps` and `lsof` could be asked, so the sweep did not look everywhere.
     pub blind: bool,
+    /// Processes of this user that began after the run and whose environment and working folder `/proc` refuses to
+    /// show (one that keeps itself private, like an `ssh-agent`), seen in any round. Nothing ties them to the run, so
+    /// they are recorded, not counted as the run's or as blindness (#88 review confine-3).
+    pub hidden: Vec<u32>,
 }
 
 impl Survivors {
@@ -65,18 +69,57 @@ impl Survivors {
     }
 }
 
-/// The programs a sweep asks, and how long it keeps trying.
+/// What a sweep asks, how it stops a process, and how long it keeps trying.
 struct Tools<'a> {
-    ps: &'a str,
-    lsof: &'a str,
-    kill: &'a str,
+    procs: Procs<'a>,
+    /// Stops one process (the system call; a test records or refuses).
+    kill: fn(u32),
     /// Rounds of kill-and-look before what is left is reported.
     rounds: u32,
     pause: Duration,
 }
 
 impl Tools<'static> {
-    const SYSTEM: Tools<'static> = Tools { ps: "ps", lsof: "lsof", kill: "kill", rounds: 30, pause: Duration::from_millis(100) };
+    const SYSTEM: Tools<'static> = Tools { procs: Procs::SYSTEM, kill: kill_pid, rounds: 30, pause: Duration::from_millis(100) };
+}
+
+/// Whether a sweep can look everywhere on this machine: the processes with their environments and their working
+/// folders. Health says what is missing when it cannot (#88 T13-F008).
+pub fn can_look() -> Result<(), String> {
+    // Once it works it keeps working (the look runs `ps` and `lsof` where there is no `/proc`): a failure is asked again.
+    static WORKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WORKS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let result = look_problem(&Procs::SYSTEM);
+    WORKS.store(result.is_ok(), std::sync::atomic::Ordering::Relaxed);
+    result
+}
+
+fn look_problem(procs: &Procs<'_>) -> Result<(), String> {
+    let linux = cfg!(target_os = "linux");
+    let me = std::process::id();
+    if procs.one(me).ok().flatten().is_none() {
+        return Err(look_failure(linux, "which processes run", "ps"));
+    }
+    if procs.marked("HANGAR_LOOK_CHECK=1").is_none() {
+        return Err(look_failure(linux, "the environment of processes", "ps"));
+    }
+    if procs.cwds().is_none() {
+        return Err(look_failure(linux, "the working folders of processes", "lsof"));
+    }
+    Ok(())
+}
+
+/// What Health says when the look failed, in this platform's words: Linux reads `/proc` and falls back to the
+/// `procps` and `lsof` packages; macOS has only the programs (#88 mcr-9).
+fn look_failure(linux: bool, what: &str, program: &str) -> String {
+    if linux {
+        let package = if program == "ps" { "procps" } else { "lsof" };
+        format!("Hangar cannot read {what} here (`/proc` is not readable and `{program}` is missing: install the `{package}` package)")
+    } else {
+        format!("Hangar cannot read {what} here (the `{program}` program did not answer)")
+    }
 }
 
 /// Kill every process still running for the run `run_id` whose workspace is `live`; `since` is when
@@ -91,11 +134,16 @@ fn sweep_with(tools: &Tools<'_>, run_id: &str, live: &Path, since: Option<chrono
     // A start a little before the run's own, so the second the run began in still counts.
     let since = since.map(|t| t.with_timezone(&chrono::Local).naive_local() - chrono::Duration::seconds(2));
     for round in 0..=tools.rounds {
-        let Some((found, blind)) = find(tools, run_id, live, since) else {
+        let Some((found, blind, hidden)) = find(tools, run_id, live, since) else {
             out.blind = true;
             return out;
         };
         out.blind |= blind;
+        for pid in hidden {
+            if !out.hidden.contains(&pid) {
+                out.hidden.push(pid);
+            }
+        }
         if found.is_empty() {
             return out;
         }
@@ -104,12 +152,7 @@ fn sweep_with(tools: &Tools<'_>, run_id: &str, live: &Path, since: Option<chrono
             return out;
         }
         for pid in found {
-            let _ = std::process::Command::new(tools.kill)
-                .args(["-KILL", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            (tools.kill)(pid);
             if !out.killed.contains(&pid) {
                 out.killed.push(pid);
             }
@@ -119,72 +162,42 @@ fn sweep_with(tools: &Tools<'_>, run_id: &str, live: &Path, since: Option<chrono
     out
 }
 
-/// The run's processes running now, and whether `lsof` could not be asked. `None` when `ps` could not.
-fn find(tools: &Tools<'_>, run_id: &str, live: &Path, since: Option<chrono::NaiveDateTime>) -> Option<(Vec<u32>, bool)> {
-    let all = ps_lines(tools.ps, &["-A", "-o", "pid=,pgid=,lstart="]).ok().filter(|a| !a.is_empty())?;
+/// The run's processes running now, whether the working folders could not be asked, and the processes that could not be
+/// looked into. `None` when the processes could not.
+fn find(tools: &Tools<'_>, run_id: &str, live: &Path, since: Option<chrono::NaiveDateTime>) -> Option<(Vec<u32>, bool, Vec<u32>)> {
+    let all = tools.procs.all().ok()?;
     let me = std::process::id();
-    let mut pids: Vec<u32> = Vec::new();
-    // The environment mark: `ps` prints the environment after the command line.
-    let mark = format!("{RUN_ENV}={run_id}");
-    let env_flag = if cfg!(target_os = "macos") { "-Eww" } else { "eww" };
-    let listing = std::process::Command::new(tools.ps)
-        .env("LC_ALL", "C")
-        .args([env_flag, "-A", "-o", "pid=,command="])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    for line in String::from_utf8_lossy(&listing.stdout).lines() {
-        let mut words = line.split_whitespace();
-        let Some(pid) = words.next().and_then(|w| w.parse::<u32>().ok()) else { continue };
-        if words.any(|w| w == mark) {
-            pids.push(pid);
-        }
-    }
+    // The environment mark.
+    let mut pids: Vec<u32> = tools.procs.marked(&format!("{RUN_ENV}={run_id}"))?;
     // The working directory: only for a run whose start is known, and only a process that began after it.
     let mut blind = false;
+    let mut hidden = Vec::new();
     if let Some(since) = since {
         let started = |pid: u32| all.iter().find(|p: &&Proc| p.pid == pid).and_then(|p| start_time(&p.started));
         let real = std::fs::canonicalize(live).unwrap_or_else(|_| live.to_path_buf());
-        match cwds(tools.lsof) {
+        match tools.procs.cwds() {
             Some(cwds) => pids.extend(
                 cwds.into_iter()
-                    .filter(|(pid, cwd)| Path::new(cwd).starts_with(&real) && started(*pid).is_some_and(|t| t >= since))
+                    .filter(|(pid, cwd)| cwd.starts_with(&real) && started(*pid).is_some_and(|t| t >= since))
                     .map(|(pid, _)| pid),
             ),
             None => blind = true,
         }
+        // A process of this user that began after the run and cannot be looked into is neither marked nor found by
+        // folder: it is said, so its absence from what was stopped is not silent (#88 review confine-3).
+        hidden = tools.procs.hidden().unwrap_or_default().into_iter().filter(|pid| started(*pid).is_some_and(|t| t >= since)).collect();
     }
     pids.retain(|p| *p > 1 && *p != me);
     pids.sort_unstable();
     pids.dedup();
-    Some((pids, blind))
-}
-
-/// Every process's working directory, as `lsof` prints it; `None` when it cannot be asked.
-fn cwds(lsof: &str) -> Option<Vec<(u32, String)>> {
-    let out = std::process::Command::new(lsof)
-        .args(["-w", "-n", "-a", "-d", "cwd", "-F", "pn"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let mut found = Vec::new();
-    let mut pid = None;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        match line.split_at_checked(1) {
-            Some(("p", n)) => pid = n.parse::<u32>().ok(),
-            Some(("n", path)) => found.extend(pid.map(|p| (p, path.to_string()))),
-            _ => {}
-        }
-    }
-    // `lsof` that printed nothing at all cannot see anything (not even this process's own).
-    (!found.is_empty()).then_some(found)
+    hidden.retain(|p| *p > 1 && *p != me && !pids.contains(p));
+    Some((pids, blind, hidden))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::{Child, Command};
+    use std::process::{Child, Command, Stdio};
 
     /// A helper that leaves its process group (`setsid`), goes to `cwd` and sleeps; `mark` is the
     /// run id put in its environment, or none.
@@ -296,20 +309,92 @@ mod tests {
         std::fs::create_dir_all(&live).expect("mkdir");
         let mut stubborn = helper(&live, Some(&r9), false);
         ready(&stubborn);
-        // A `kill` that does nothing: the process outlives every round.
-        let tools = Tools { kill: "true", rounds: 2, pause: Duration::from_millis(10), ..Tools::SYSTEM };
+        // A stop that does nothing: the process outlives every round.
+        let tools = Tools { kill: |_| {}, rounds: 2, pause: Duration::from_millis(10), ..Tools::SYSTEM };
         let got = sweep_with(&tools, &r9, &live, None);
         assert_eq!(got.remaining, [stubborn.id()], "{got:?}");
         assert_eq!(got.killed, [stubborn.id()]);
         stubborn.kill().expect("stops");
         stubborn.wait().expect("reaped");
-        // `ps` that cannot be run: blind, nothing claimed.
-        let blind = Tools { ps: "/no/such/ps", ..Tools::SYSTEM };
+        // No `/proc` and a `ps` that cannot be run: blind, nothing claimed.
+        let blind = Tools { procs: Procs { ps: "/no/such/ps", proc_root: None, ..Procs::SYSTEM }, ..Tools::SYSTEM };
         assert_eq!(sweep_with(&blind, &r9, &live, None), Survivors { blind: true, ..Survivors::default() });
-        // `lsof` that cannot be run: the mark still works, and the sweep says it did not look at directories.
-        let no_lsof = Tools { lsof: "/no/such/lsof", ..Tools::SYSTEM };
+        // No `/proc` and an `lsof` that cannot be run: the mark still works, and the sweep says it did not look at directories.
+        let no_lsof = Tools { procs: Procs { lsof: "/no/such/lsof", proc_root: None, ..Procs::SYSTEM }, ..Tools::SYSTEM };
         let got = sweep_with(&no_lsof, &r9, &live, since_a_minute_ago());
         assert!(got.blind && got.remaining.is_empty(), "{got:?}");
+    }
+
+    static STOPPED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+    /// #88 R08-F001, T13-F008: on a host with no `ps`, `kill` or `lsof` (a minimal Linux image) the sweep reads the
+    /// kernel's `/proc`, finds the run's processes by mark and by working folder, stops them by system call, and is
+    /// not blind; a host that has neither says so, and Health says what to install.
+    #[test]
+    fn with_no_ps_or_lsof_the_sweep_reads_the_kernel_and_is_not_blind() {
+        use crate::proctable::tests::{fake_proc, only};
+        let d = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(d.path()).expect("real");
+        let (live, elsewhere) = (base.join("live/r1"), base.join("elsewhere"));
+        for p in [&live, &elsewhere] {
+            std::fs::create_dir_all(p).expect("mkdir");
+        }
+        let root = base.join("proc");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        // The boot a minute before "now", and starts a few ticks after it.
+        let boot = u64::try_from(chrono::Utc::now().timestamp()).expect("positive") - 60;
+        fake_proc(
+            &root,
+            boot,
+            &[
+                (501, "marked", 501, 100, &["HANGAR_RUN_ID=r1"], &elsewhere),
+                (502, "inside", 502, 200, &[], &live),
+                (503, "early", 503, 1, &[], &live),
+                (504, "other", 504, 200, &["HANGAR_RUN_ID=r2"], &elsewhere),
+            ],
+        );
+        let r = root.display().to_string();
+        let tools =
+            Tools { procs: only(&r), kill: |pid| STOPPED.lock().expect("lock").push(pid), rounds: 0, pause: Duration::from_millis(1) };
+        // `since` is the boot plus 1.5 s: "early" (tick 1) began before the run, "inside" after it.
+        let since =
+            chrono::DateTime::from_timestamp(i64::try_from(boot).expect("fits") + 1, 0).map(|t| t + chrono::Duration::milliseconds(2500));
+        let got = sweep_with(&tools, "r1", &live, since);
+        assert!(!got.blind, "{got:?}");
+        assert_eq!(got.remaining, [501, 502], "round 0 of 0 reports what it found without stopping it: {got:?}");
+        let tools = Tools { rounds: 1, ..tools };
+        let got = sweep_with(&tools, "r1", &live, since);
+        assert_eq!(got.killed, [501, 502], "{got:?}");
+        assert_eq!(*STOPPED.lock().expect("lock"), [501, 502], "stopped by the system call, not another run's or an early one");
+        // A process of this user that began after the run and cannot be looked into (not dumpable) is named, and does
+        // not make the sweep blind: nothing ties it to the run (#88 review confine-3).
+        let me = rustix::process::getuid().as_raw();
+        std::fs::write(root.join("502/status"), format!("State:\tS (sleeping)\nUid:\t{me}\t{me}\t{me}\t{me}\n")).expect("status");
+        std::fs::remove_file(root.join("502/cwd")).expect("rm");
+        std::fs::write(root.join("502/cwd"), "").expect("refused cwd");
+        std::fs::remove_file(root.join("502/environ")).expect("rm");
+        let got = sweep_with(&Tools { rounds: 0, ..tools }, "r1", &live, since);
+        assert!(!got.blind && got.remaining == [501] && got.hidden == [502], "{got:?}");
+        // One that began before the run is not named.
+        let early = chrono::DateTime::from_timestamp(i64::try_from(boot).expect("fits") + 1, 0).map(|t| t + chrono::Duration::seconds(60));
+        assert!(sweep_with(&Tools { rounds: 0, ..tools }, "r1", &live, early).hidden.is_empty());
+        // Nothing to read at all: blind, never "nothing found".
+        let nothing = Tools { procs: only("/nowhere/proc"), ..tools };
+        assert!(sweep_with(&nothing, "r1", &live, since).blind);
+        // What Health says: this process in a readable `/proc` is everything it needs.
+        let me = std::process::id();
+        fake_proc(&root, boot, &[(me, "test", me, 5, &[], &live)]);
+        assert_eq!(look_problem(&only(&r)), Ok(()));
+        let why = look_problem(&only("/nowhere/proc")).expect_err("nothing to read");
+        assert_eq!(why.contains("/proc") && why.contains("procps"), cfg!(target_os = "linux"), "{why}");
+        assert_eq!(why.contains("apt") || why.contains("package"), cfg!(target_os = "linux"), "no package advice on macOS: {why}");
+        let no_lsof = Procs { lsof: "/no/such/lsof", proc_root: None, ..Procs::SYSTEM };
+        assert!(look_problem(&no_lsof).expect_err("no working folders").contains("`lsof`"));
+        // Each platform's words, whichever this is.
+        let (linux, other) = (look_failure(true, "x", "ps"), look_failure(false, "x", "lsof"));
+        assert!(linux.contains("`/proc`") && linux.contains("`procps`"), "{linux}");
+        assert!(!other.contains("/proc") && !other.contains("package") && other.contains("`lsof`"), "{other}");
+        assert_eq!(can_look().is_ok(), look_problem(&Procs::SYSTEM).is_ok());
     }
 
     #[test]
@@ -319,7 +404,7 @@ mod tests {
         let text = stopped.describe().expect("said");
         assert!(text.starts_with("2 process(es)") && text.contains("41, 42") && !text.contains("could not be stopped"), "{text}");
         assert!(stopped.refuses_settling().is_none(), "stopped: settle goes on");
-        let stuck = Survivors { killed: vec![41], remaining: vec![43], blind: false };
+        let stuck = Survivors { killed: vec![41], remaining: vec![43], ..Survivors::default() };
         let text = stuck.describe().expect("said");
         assert!(text.contains("Process(es) 43 could not be stopped") && text.contains("stays in `live/`"), "{text}");
         assert!(stuck.refuses_settling().expect("refused").to_string().contains("43"));

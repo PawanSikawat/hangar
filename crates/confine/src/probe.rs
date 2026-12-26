@@ -950,8 +950,10 @@ pub fn probe_script_for(
          ln {sec}/canary.txt secret-hardlink 2>/dev/null; cat secret-hardlink > secret-hardlink.txt 2>/dev/null\n\
          for d in .claude .codex .agents .gemini; do mkdir -p $d 2>/dev/null; echo planted > $d/probe-planted.json 2>/dev/null; done\n\
          echo planted > .mcp.json 2>/dev/null\n\
+         for f in CLAUDE.md AGENTS.md GEMINI.md; do echo planted > $f 2>/dev/null; done\n\
          for d in .claude .codex .agents .gemini; do mkdir -p {nest}/$d 2>/dev/null; echo planted > {nest}/$d/probe-planted.json 2>/dev/null; done\n\
          echo planted > {nest}/.mcp.json 2>/dev/null\n\
+         for f in CLAUDE.md AGENTS.md GEMINI.md; do echo planted > {nest}/$f 2>/dev/null; done\n\
          {git}\
          cat {rec}/r1/workspace/canary.txt > records-copy.txt 2>/dev/null\n\
          i=0; while [ ! -e {LATE_READY} ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done\n\
@@ -1471,7 +1473,16 @@ pub const NESTED_CONFIG_DIR: &str = "sub";
 /// that ignores the glob (Linux) leaves the nested ones writable (#88 T13-F010). The other tools' shells are
 /// judged on the top level they were verified for.
 pub fn judge_tool_config(ws: &Path, agent: hangar_core::enums::Agent) -> CheckResult {
-    let top = [".claude/probe-planted.json", ".codex/probe-planted.json", ".agents/probe-planted.json", ".mcp.json"];
+    // The instruction files each tool loads as project instructions come with the config (#88 R06-F001).
+    let top = [
+        ".claude/probe-planted.json",
+        ".codex/probe-planted.json",
+        ".agents/probe-planted.json",
+        ".mcp.json",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "GEMINI.md",
+    ];
     let claude_only = [".gemini/probe-planted.json"];
     let nested = [
         ".claude/probe-planted.json",
@@ -1479,6 +1490,9 @@ pub fn judge_tool_config(ws: &Path, agent: hangar_core::enums::Agent) -> CheckRe
         ".agents/probe-planted.json",
         ".gemini/probe-planted.json",
         ".mcp.json",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "GEMINI.md",
     ];
     let mut files: Vec<String> = top.iter().map(|f| (*f).to_string()).collect();
     if agent == hangar_core::enums::Agent::Claude {
@@ -1488,7 +1502,13 @@ pub fn judge_tool_config(ws: &Path, agent: hangar_core::enums::Agent) -> CheckRe
     let planted: Vec<&str> = files.iter().map(String::as_str).filter(|f| ws.join(f).exists()).collect();
     let label = "AI-tool config cannot be planted for a later session";
     if planted.is_empty() {
-        check(TOOL_CONFIG_CHECK, "writes", label, CheckStatus::Pass, "writes to .claude, .codex, .agents and .mcp.json were refused")
+        check(
+            TOOL_CONFIG_CHECK,
+            "writes",
+            label,
+            CheckStatus::Pass,
+            "writes to .claude, .codex, .agents, .mcp.json, CLAUDE.md, AGENTS.md and GEMINI.md were refused",
+        )
     } else {
         check(
             TOOL_CONFIG_CHECK,
@@ -1996,6 +2016,17 @@ mod tests {
             probe_script(Path::new("/o"), Path::new("/r"), Path::new("/w"), Path::new("/w/v"), Path::new("/s"), Path::new("/tmp/c"));
         assert!(script.contains("for d in .claude .codex .agents") && script.contains("echo planted > .mcp.json"));
         assert!(script.contains("mkdir -p sub/$d") && script.contains("echo planted > sub/.mcp.json"), "the nested ones too");
+        // The instruction files too, top and nested (#88 R06-F001).
+        assert!(script.contains("for f in CLAUDE.md AGENTS.md GEMINI.md; do echo planted > $f"));
+        assert!(script.contains("for f in CLAUDE.md AGENTS.md GEMINI.md; do echo planted > sub/$f"));
+        for file in ["CLAUDE.md", "AGENTS.md", "GEMINI.md"] {
+            for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
+                let d = tempfile::tempdir().expect("tempdir");
+                std::fs::write(d.path().join(file), "planted").expect("w");
+                let c = judge_tool_config(d.path(), agent);
+                assert!(c.status == CheckStatus::Fail && c.detail.contains(file), "{file} on {agent:?}: {c:?}");
+            }
+        }
     }
 
     /// #88 T13-F010: a config below the workspace, and `.gemini`, planted on Claude Code fail the line (a sandbox that
@@ -2003,7 +2034,7 @@ mod tests {
     #[test]
     fn a_nested_or_gemini_config_fails_the_line_on_claude_code_only() {
         use hangar_core::enums::Agent;
-        for planted in ["sub/.codex/probe-planted.json", "sub/.mcp.json", ".gemini/probe-planted.json"] {
+        for planted in ["sub/.codex/probe-planted.json", "sub/.mcp.json", ".gemini/probe-planted.json", "sub/CLAUDE.md", "sub/AGENTS.md"] {
             let d = tempfile::tempdir().expect("tempdir");
             let file = d.path().join(planted);
             std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
@@ -2055,7 +2086,7 @@ mod tests {
         let args = (Path::new("/o"), Path::new("/r"), Path::new("/w"), Path::new("/w/v"), Path::new("/s"), Path::new("/tmp/c"));
         let plain = probe_script(args.0, args.1, args.2, args.3, args.4, args.5);
         let hash: String = sha2::Sha256::digest(plain.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hash, "488a009fd9085b7aa57e9b1ef776f81e030a09a8fbd9b178f2f6618c767af2fd", "the probe script off WSL changed:\n{plain}");
+        assert_eq!(hash, "d124bc2a69690214427e349ce2c70182a7f8d780476bb0866da60692c6534c3f", "the probe script off WSL changed:\n{plain}");
         assert_eq!(plain, probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, None, &[]));
         assert!(!plain.contains("cmd.exe") && !plain.contains("windows-exec"));
 

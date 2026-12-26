@@ -21,13 +21,13 @@ pub struct Overview {
     pub waiting_critical: usize,
     /// Unresolved items, all owners.
     pub items_open: usize,
-    /// Unresolved required items.
+    /// Unresolved required items I own.
     pub items_required: usize,
     /// Unresolved items I own.
     pub items_mine: usize,
     /// Items waiting on someone else.
     pub items_waiting: usize,
-    /// Items past their due date.
+    /// Items I own past their due date.
     pub items_overdue: usize,
     pub runs_active: usize,
     /// Finished runs that are still open (failed, blocked, or with required items).
@@ -140,10 +140,10 @@ impl<S: crate::Scope> Engine<S> {
             waiting_needs: needs.len(),
             waiting_critical,
             items_open: items.len(),
-            items_required: items.iter().filter(|i| i.priority == Priority::Required).count(),
+            items_required: items.iter().filter(|i| i.owner == Owner::Me && i.priority == Priority::Required).count(),
             items_mine: items.iter().filter(|i| i.owner == Owner::Me).count(),
             items_waiting: items.iter().filter(|i| i.owner == Owner::Someone || i.status == ItemStatus::Blocked).count(),
-            items_overdue: items.iter().filter(|i| i.due.is_some_and(|d| d < today)).count(),
+            items_overdue: items.iter().filter(|i| i.owner == Owner::Me && i.due.is_some_and(|d| d < today)).count(),
             runs_active,
             runs_open,
             automations: reg.automations.len(),

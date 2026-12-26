@@ -377,6 +377,13 @@ impl Engine {
                 ask.tool
             )));
         }
+        // All that is written is in the diff the owner reads: no run of blank space moves text out of view.
+        if deffix::padded(&with.join("\n"), &old.join("\n")) {
+            return Err(EngineError::Invalid(format!(
+                "{}'s answer was not offered: it holds a long run of blank space or blank lines. Nothing was written.",
+                ask.tool
+            )));
+        }
         let new_text = deffix::splice(&text, lo, hi, &with);
         if new_text == text {
             return Err(EngineError::Invalid(format!("{} changed nothing. Nothing was written.", ask.tool)));
@@ -526,9 +533,13 @@ impl Engine {
         write_atomic(&path, &new_text, &text).map_err(|e| file_error(file, e))?;
         let after = self.reload();
         if let Some(why) = put_back_reason(kind, file, key, &before, &after) {
-            write_atomic(&path, &text, &new_text).map_err(|e| file_error(file, e))?;
-            self.reload();
-            return Err(EngineError::Invalid(format!("{file} was put back: {why}. Nothing was changed.")));
+            return Err(self.put_back_file(
+                &path,
+                &text,
+                &new_text,
+                format!("{file} was put back: {why}. Nothing was changed."),
+                &format!("{file} would not hold with the fix: {why}"),
+            ));
         }
         let (old_l, new_l) = (deffix::lines(&text), deffix::lines(&new_text));
         let changed: Vec<usize> = (0..old_l.len().max(new_l.len())).filter(|&i| old_l.get(i) != new_l.get(i)).map(|i| i + 1).collect();

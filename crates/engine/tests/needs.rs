@@ -250,6 +250,7 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
         agent: Agent::Claude,
         version: "9.8.7".into(),
         probe: hangar_engine::agents::PROBE,
+        env: String::new(),
         at: Utc::now(),
         passed: true,
         checks: [checks, vec![hangar_engine::agents::standin_hard_link_check("refused")]].concat(),
@@ -363,6 +364,7 @@ async fn a_pass_without_the_hard_link_line_is_a_failed_row_not_a_not_run_yet_row
         agent: Agent::Claude,
         version: "9.8.7".into(),
         probe: hangar_engine::agents::PROBE,
+        env: String::new(),
         at: Utc::now(),
         passed: true,
         checks: vec![CheckResult {

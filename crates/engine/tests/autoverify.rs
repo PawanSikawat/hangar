@@ -109,6 +109,7 @@ impl Prober for TestProber {
                 agent,
                 version: seen,
                 probe: PROBE,
+                env: String::new(),
                 at: engine.clock().now(),
                 passed: true,
                 checks: vec![check(CheckStatus::Pass, "refused"), hangar_engine::agents::standin_hard_link_check("refused")],
@@ -120,6 +121,7 @@ impl Prober for TestProber {
                 agent,
                 version: seen,
                 probe: PROBE,
+                env: String::new(),
                 at: engine.clock().now(),
                 passed: false,
                 checks: vec![check(CheckStatus::Fail, "A write outside the run folder succeeded.")],
@@ -131,6 +133,7 @@ impl Prober for TestProber {
                 agent,
                 version: seen,
                 probe: PROBE,
+                env: String::new(),
                 at: engine.clock().now(),
                 passed: false,
                 checks: vec![
@@ -152,6 +155,7 @@ impl Prober for TestProber {
                 agent,
                 version: seen,
                 probe: PROBE,
+                env: String::new(),
                 at: engine.clock().now(),
                 passed: false,
                 checks: vec![
@@ -371,6 +375,7 @@ async fn auto_verify_off_blocks_until_the_button_on_every_tool() {
             agent,
             version: "1.0.0".into(),
             probe: PROBE,
+            env: String::new(),
             at: Utc::now(),
             passed: true,
             checks: vec![hangar_engine::agents::standin_hard_link_check("refused")],
@@ -427,6 +432,7 @@ async fn an_update_after_the_pass_is_caught_when_the_run_starts() {
         agent: Agent::Codex,
         version: "1.0.0".into(),
         probe: PROBE,
+        env: String::new(),
         at: Utc::now(),
         passed: true,
         checks: vec![hangar_engine::agents::standin_hard_link_check("refused")],
@@ -441,6 +447,38 @@ async fn an_update_after_the_pass_is_caught_when_the_run_starts() {
     let run = settle(&f.engine, &start(&f.engine).await.id).await;
     assert_eq!(run.status, RunStatus::Blocked);
     assert_eq!(f.exec.requests().len(), 1, "only the run before the update ran");
+}
+
+/// T13-F005: the machine changed under an unchanged tool version (another kernel, a sandbox program
+/// removed): the stored pass is no pass, Hangar checks again by itself, and only that releases the run.
+#[tokio::test]
+async fn a_changed_machine_is_checked_again_though_the_version_is_the_same() {
+    for agent in TOOLS {
+        let f = fixture(agent, "", vec![Answer::Pass], None);
+        let passed = Verification {
+            agent,
+            version: "1.0.0".into(),
+            probe: PROBE,
+            env: "another-machine-state".into(),
+            at: Utc::now(),
+            passed: true,
+            checks: vec![hangar_engine::agents::standin_hard_link_check("refused")],
+            tokens: None,
+            cost_usd: None,
+            started_by: Starter::Owner,
+        };
+        f.engine.save_agent_verification(&passed).await.expect("saved");
+        f.exec.push_json(json!({ "summary": "ok" }));
+        let run = start(&f.engine).await;
+        until("the check", || f.prober.calls().len() == 1).await;
+        assert_eq!(f.prober.calls()[0].1, "1.0.0", "{agent}: the same version, checked again");
+        assert!(f.exec.requests().is_empty(), "{agent}: not released by the old pass");
+        f.prober.release();
+        let done = settle(&f.engine, &run.id).await;
+        assert_eq!(done.status, RunStatus::Succeeded, "{agent}: {:?}", done.error);
+        let now = f.engine.agent_verification(agent).await.expect("recorded here");
+        assert_eq!(now.started_by, Starter::Hangar, "{agent}");
+    }
 }
 
 /// A wait that reaches its bound is blocked loudly: a required item, not a quiet row.
@@ -624,14 +662,17 @@ async fn the_row_of_a_check_that_could_not_run_goes_when_a_recheck_passes() {
 #[tokio::test]
 async fn a_slow_version_does_not_hold_the_scheduler() {
     let f = fixture(Agent::Claude, "", vec![], None);
-    common::stand_in(&f.root.join("bin/claude"), &json!({ "sleep_ms": 4000, "default": "tool 2.0.0\n" }));
-    let t = std::time::Instant::now();
+    common::stand_in(&f.root.join("bin/claude"), &json!({ "sleep_ms": 120_000, "default": "tool 2.0.0\n" }));
     // The whole tick, which also runs the stale pass and the disk check (once none had a health
-    // report yet, that asked the tool's version and waited for it): it returns at once.
-    f.engine.tick().await;
-    f.engine.tick().await;
-    f.engine.notice_versions_in_background();
-    assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+    // report yet, that asked the tool's version and waited for it): it returns at once. The version
+    // look takes two minutes, so a tick that waited on it would hit the guard, which is no measure
+    // of speed (a loaded machine cannot make 30 s of work out of nothing).
+    let ticks = async {
+        f.engine.tick().await;
+        f.engine.tick().await;
+        f.engine.notice_versions_in_background();
+    };
+    tokio::time::timeout(Duration::from_secs(30), ticks).await.expect("the ticks did not wait for the slow version look");
 }
 
 /// A version look that failed is not repeated for a minute, so a hanging tool costs one wait.
@@ -798,6 +839,7 @@ async fn a_stored_pass_without_a_passing_hard_link_line_blocks_and_is_not_kept()
         agent: Agent::Codex,
         version: "1.0.0".into(),
         probe: PROBE,
+        env: String::new(),
         at: Utc::now(),
         passed: true,
         checks: vec![CheckResult {
@@ -893,6 +935,7 @@ fn untrusted_pass(agent: Agent) -> Verification {
         agent,
         version: "1.0.0".into(),
         probe: PROBE,
+        env: String::new(),
         at: Utc::now(),
         passed: true,
         checks: vec![CheckResult {

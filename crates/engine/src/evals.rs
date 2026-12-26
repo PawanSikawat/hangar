@@ -143,10 +143,10 @@ pub(crate) fn hash_path(h: &mut impl sha2::Digest, path: &Path, skip: Option<&Pa
         }
     } else if meta.is_file() {
         h.update(format!("file {} {}\n", path.display(), meta.len()));
-        if meta.len() <= HASH_LIMIT {
-            if let Ok(bytes) = std::fs::read(path) {
-                h.update(&bytes);
-            }
+        if meta.len() <= HASH_LIMIT
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            h.update(&bytes);
         }
     }
 }

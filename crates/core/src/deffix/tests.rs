@@ -40,7 +40,7 @@ fn every_kind_is_checked_with_its_own_type_and_validation() {
     let ok = [
         (FileKind::Settings, "default_agent: claude\n"),
         (FileKind::Connectors, "github:\n  name: GitHub\n  levels:\n    read: [\"Bash(gh pr view *)\"]\n"),
-        (FileKind::Actions, "note:\n  name: Note\n  type: command\n  command: [echo, \"{body}\"]\n"),
+        (FileKind::Actions, "note:\n  name: Note\n  type: command\n  command: [cat]\n  stdin: body\n"),
         (FileKind::Profile, "name: Sam\n"),
         (FileKind::Automation, "name: A\ntrigger: { type: manual }\nsteps:\n  - title: T\n    instructions: I\n"),
         (FileKind::Knowledge, "name: K\nsources:\n  - { type: dir, path: /tmp/k }\n"),
@@ -164,4 +164,19 @@ fn front_matter_lines_are_file_lines() {
     let (fixed, f) = crate::yaml_fix::fix(&msg, text).expect("a fix");
     assert_eq!(f.line, 3);
     assert_eq!(syntax_problem(FileKind::Skill, &fixed), None);
+}
+
+#[test]
+fn padding_is_blank_space_that_moves_text_out_of_view_and_only_what_the_old_text_lacks() {
+    assert!(!padded("a: b    # note\n  - x\n\n\nend", ""), "a short gap, ordinary indent and two blank lines are not padding");
+    assert!(padded(&format!("a:{}b", " ".repeat(9)), ""));
+    assert!(padded(&format!("a:{}b", "\u{3000}".repeat(9)), ""), "wide spaces count");
+    assert!(padded(&format!("{}b", " ".repeat(41)), ""));
+    assert!(padded("a\n\n\n\n\nb", ""));
+    assert!(!padded("   \n", ""), "a line of only blank space shows nothing");
+    // What the file already held is not the model's.
+    let old = format!("a:{}b\nx\n\n\n\n\n\ny", " ".repeat(20));
+    assert!(!padded(&old, &old));
+    assert!(!padded("x\n\n\n\n\ny", &old), "a blank run no longer than the file's own");
+    assert!(padded(&format!("x\n\n\n\n\n\n\n\ny\na:{}c", " ".repeat(20)), "x\n\n\n\n\n\ny"));
 }

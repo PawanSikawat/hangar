@@ -58,7 +58,7 @@ impl Store {
     /// and is not counted: the caller learns from the count whether it was the one that recorded it.
     pub async fn add_friction(&self, events: Vec<Event>) -> Result<usize> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut n = 0;
             {
                 let mut st = tx.prepare(&format!(

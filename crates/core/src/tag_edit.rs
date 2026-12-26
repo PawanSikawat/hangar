@@ -101,6 +101,15 @@ pub fn set_top_entry(src: &str, key: &str, entry: Option<&str>, after: &[&str]) 
     out
 }
 
+/// The tags a definition file holds right now, cleaned, read from its text (a YAML document's top-level
+/// `tags:`, or a Markdown document's front matter). `None` when the entry cannot be read as a list of names.
+pub fn current_tags(src: &str, front_matter: bool) -> Option<Vec<String>> {
+    let body = if front_matter { split_front(src).ok()?.map_or("", |(front, _)| front) } else { src };
+    let Some(entry) = top_entry(body, "tags") else { return Some(Vec::new()) };
+    let map: std::collections::BTreeMap<String, Option<Vec<String>>> = crate::yaml::from_str(&entry).ok()?;
+    Some(normalize_tags(map.get("tags").cloned().flatten().unwrap_or_default()))
+}
+
 /// Set the top-level `tags:` of a YAML document. `tags` must already be clean.
 /// A file without tags gets them after its `name:` line (else at the top).
 pub fn set_yaml_tags(src: &str, tags: &[String]) -> String {
@@ -424,10 +433,10 @@ pub fn nested_value(src: &str, entry: &str, block: &str, key: &str) -> Option<St
 /// other values as written.
 fn unquote(v: &str) -> String {
     for q in ['"', '\''] {
-        if let Some(inner) = v.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
-            if !inner.contains(q) {
-                return inner.to_string();
-            }
+        if let Some(inner) = v.strip_prefix(q).and_then(|r| r.strip_suffix(q))
+            && !inner.contains(q)
+        {
+            return inner.to_string();
         }
     }
     v.to_string()
@@ -543,6 +552,18 @@ fn quoted_comma(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_tags_a_file_holds_are_read_from_its_text() {
+        assert_eq!(current_tags("name: x\ntags: [B, a, b]\n", false), Some(vec!["b".into(), "a".into()]));
+        assert_eq!(current_tags("name: x\ntags:\n  - one\n  - two # note\nother: 1\n", false), Some(vec!["one".into(), "two".into()]));
+        assert_eq!(current_tags("name: x\n", false), Some(vec![]));
+        assert_eq!(current_tags("name: x\ntags:\n", false), Some(vec![]));
+        assert_eq!(current_tags("name: x\ntags: {a: 1}\n", false), None);
+        assert_eq!(current_tags("---\nname: x\ntags: [p]\n---\nbody\n", true), Some(vec!["p".into()]));
+        assert_eq!(current_tags("no front matter\n", true), Some(vec![]));
+        assert_eq!(current_tags("---\nnever closes\n", true), None);
+    }
+
     #[test]
     fn a_top_entry_is_read_as_written_and_put_back_exactly() {
         use super::{set_top_entry, top_entry};

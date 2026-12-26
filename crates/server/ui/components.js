@@ -23,8 +23,10 @@ export const v = (x) => (x instanceof Raw ? x.s : Array.isArray(x) ? x.map(v).jo
 /** A link the app may follow: `#…`, `/…`, `./…`, `http(s)://…` or `mailto:`; anything else becomes `#`. */
 export function safeHref(u) {
   const s = String(u ?? "").trim();
-  if (/^(#|\/(?!\/)|\.\/)/.test(s)) return s;
-  return /^(https?:\/\/|mailto:)/i.test(s) && !/[\s\u0000-\u001f]/.test(s) ? s : "#";
+  // Browsers drop tabs and newlines and read `\` as `/` inside a URL, so `/\host`, `/<tab>/host` are `//host`: refused.
+  if (/[\s\u0000-\u001f\\]/.test(s)) return "#";
+  if (/^(#|\/(?![/\\])|\.\.?\/)/.test(s)) return s;
+  return /^(https?:\/\/|mailto:)/i.test(s) ? s : "#";
 }
 const LINK_ATTR = /\s(href|src)="$/;
 

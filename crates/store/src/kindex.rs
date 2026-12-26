@@ -243,34 +243,40 @@ impl KnowledgeIndex {
         Ok(KnowledgeIndex { conn: Arc::new(Mutex::new(conn)) })
     }
 
-    fn init(conn: Connection, triggers: bool) -> Result<KnowledgeIndex> {
+    fn init(mut conn: Connection, triggers: bool) -> Result<KnowledgeIndex> {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         // A deleted row's bytes are overwritten, not left in the free page (#40 Z4-F04).
         conn.pragma_update(None, "secure_delete", true)?;
         let _: std::result::Result<String, _> = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0));
-        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v == MIGRATES_FROM {
-            // #15 slice 5: nodes in file order, and which splitter split each
-            // document. Migrated in place: a rebuild would drop the owner's
-            // approvals of remote sources.
-            // One transaction: a stop half-way leaves version 2, to migrate again.
-            conn.execute_batch(&format!(
-                "BEGIN;
-                 ALTER TABLE kn_nodes ADD COLUMN ord INTEGER NOT NULL DEFAULT 0;
-                 ALTER TABLE kn_docs ADD COLUMN split INTEGER NOT NULL DEFAULT 1;
-                 PRAGMA user_version = {VERSION};
-                 COMMIT;"
-            ))?;
-        } else if v != VERSION {
-            // Rebuildable: an older schema is dropped and the packs reindexed.
-            for t in ["kn_fts", "kn_history", "kn_nodes", "kn_docs", "kn_packs"] {
-                conn.execute_batch(&format!("DROP TABLE IF EXISTS {t};"))?;
+        let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+        if version(&conn)? != VERSION {
+            // Immediate, and the version read again inside: two processes on an old index, one migrates and
+            // the other waits and finds it done. A newer index is refused, never dropped (it holds the
+            // owner's approvals of remote sources).
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let v = version(&tx)?;
+            if v > VERSION {
+                return Err(StoreError::Newer { what: "the knowledge index", found: v, known: VERSION });
             }
-            conn.execute_batch(SCHEMA)?;
-            if triggers {
-                conn.execute_batch(TRIGGERS)?;
+            if v == MIGRATES_FROM {
+                // #15 slice 5: nodes in file order, and which splitter split each
+                // document. Migrated in place: a rebuild would drop the owner's
+                // approvals of remote sources.
+                tx.execute_batch("ALTER TABLE kn_nodes ADD COLUMN ord INTEGER NOT NULL DEFAULT 0;")?;
+                tx.execute_batch("ALTER TABLE kn_docs ADD COLUMN split INTEGER NOT NULL DEFAULT 1;")?;
+                tx.pragma_update(None, "user_version", VERSION)?;
+            } else if v != VERSION {
+                // Rebuildable: an older schema is dropped and the packs reindexed.
+                for t in ["kn_fts", "kn_history", "kn_nodes", "kn_docs", "kn_packs"] {
+                    tx.execute_batch(&format!("DROP TABLE IF EXISTS {t};"))?;
+                }
+                tx.execute_batch(SCHEMA)?;
+                if triggers {
+                    tx.execute_batch(TRIGGERS)?;
+                }
+                tx.pragma_update(None, "user_version", VERSION)?;
             }
-            conn.pragma_update(None, "user_version", VERSION)?;
+            tx.commit()?;
         }
         Ok(KnowledgeIndex { conn: Arc::new(Mutex::new(conn)) })
     }
@@ -868,5 +874,46 @@ mod tests {
         drop(c);
         let ix = KnowledgeIndex::open(&t.path().join("state/knowledge.db")).expect("rebuilt");
         assert!(ix.packs().expect("packs").is_empty());
+    }
+
+    #[test]
+    fn an_index_from_a_newer_hangar_is_refused_and_keeps_its_approvals() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let path = t.path().join("state/knowledge.db");
+        let ix = KnowledgeIndex::open(&path).expect("index");
+        ix.set_pack(&PackIndex { pack: "p".into(), generation: 1, approved: Some("r".into()), ..Default::default() }).expect("pack");
+        drop(ix);
+        Connection::open(&path).expect("open").pragma_update(None, "user_version", VERSION + 1).expect("version");
+        let err = KnowledgeIndex::open(&path).expect_err("refused").to_string();
+        assert!(err.contains("newer Hangar"), "{err}");
+        let c = Connection::open(&path).expect("open");
+        let n: i64 = c.query_row("SELECT count(*) FROM kn_packs WHERE approved IS NOT NULL", [], |r| r.get(0)).expect("count");
+        assert_eq!(n, 1, "nothing was dropped");
+    }
+
+    #[test]
+    fn two_processes_opening_a_version_2_index_at_once_both_get_it_migrated() {
+        let t = tempfile::tempdir().expect("tempdir");
+        for round in 0..20 {
+            let path = t.path().join(format!("k{round}.db"));
+            drop(KnowledgeIndex::open(&path).expect("index"));
+            let c = Connection::open(&path).expect("open");
+            c.execute_batch("ALTER TABLE kn_nodes DROP COLUMN ord; ALTER TABLE kn_docs DROP COLUMN split;").expect("older schema");
+            c.pragma_update(None, "user_version", MIGRATES_FROM).expect("version");
+            drop(c);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let opens: Vec<_> = (0..2)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        KnowledgeIndex::open(&path).map(|_| ()).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for o in opens {
+                assert_eq!(o.join().expect("thread"), Ok(()), "round {round}");
+            }
+        }
     }
 }

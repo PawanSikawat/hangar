@@ -232,6 +232,98 @@ async fn a_failed_run_stays_open_until_a_retry_succeeds() {
     assert_eq!(h.engine.store().get_run(&first.id).await.expect("run").closure, Closure::Closed);
 }
 
+/// T09-F002: a Retry runs on the tool and model the failed run had, and under the re-run's note and cost cap.
+#[tokio::test]
+async fn a_retry_keeps_the_tool_model_and_rerun_context_of_the_run_it_repeats() {
+    let h = harness(|_| {});
+    h.exec.push(Err(ExecError::Failed("network down".into())));
+    let first = h.engine.start_run("vote", StartRun { model: Some("opus".into()), ..StartRun::manual(inputs("1")) }).await.expect("starts");
+    let first = settle(&h.engine, &first.id).await;
+    assert_eq!((first.status, first.model.as_deref()), (RunStatus::Failed, Some("opus")));
+    h.exec.push(Err(ExecError::Failed("network down again".into())));
+    let rerun = h.engine.rerun(&first.id, vec![], Some("look at the diff".into()), Some(0.5)).await.expect("re-runs");
+    let rerun = settle(&h.engine, &rerun.id).await;
+    assert_eq!((rerun.status, rerun.model.as_deref()), (RunStatus::Failed, Some("opus")));
+    h.exec.push_json(json!({ "summary": "ok" }));
+    let retry = settle(&h.engine, &h.engine.retry_run(&rerun.id).await.expect("retries").id).await;
+    assert_eq!(retry.status, RunStatus::Succeeded, "{:?}", retry.error);
+    assert_eq!((retry.agent, retry.model.as_deref()), (rerun.agent, Some("opus")), "the tool and model of the run it repeats");
+    assert_eq!(retry.context.rerun_of, Some(first.id.clone()));
+    assert_eq!(retry.context.note.as_deref(), Some("look at the diff"));
+    assert_eq!(retry.context.max_budget_usd, Some(0.5));
+    assert!(retry.context.auto_retry.is_none());
+    assert_eq!(h.exec.requests().pop().expect("ran").spec.model(), Some("opus"));
+}
+
+/// R04-F006: a Retry is a decision taken once: a second click or tab with the same `seen` starts no second run, and a
+/// Retry that could not start is given back.
+#[tokio::test]
+async fn one_retry_decision_starts_one_run() {
+    let h = harness(|_| {});
+    h.exec.push(Err(ExecError::Failed("network down".into())));
+    let first = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    let seen = h.engine.seen_of(hangar_engine::seen::Subject::Run(&first.id)).await.expect("seen");
+    h.exec.push_json(json!({ "summary": "ok" }));
+    let one =
+        h.engine.guarded(hangar_engine::seen::Subject::Run(&first.id), Some(&seen), h.engine.retry_run(&first.id)).await.expect("first");
+    let two = h.engine.guarded(hangar_engine::seen::Subject::Run(&first.id), Some(&seen), h.engine.retry_run(&first.id)).await;
+    assert!(matches!(two, Err(EngineError::Conflict(_))), "{two:?}");
+    settle(&h.engine, &one.id).await;
+    let retries =
+        h.engine.store().list_runs(Default::default()).await.expect("runs").into_iter().filter(|r| r.trigger == TriggerKind::Retry).count();
+    assert_eq!(retries, 1, "one decision, one run");
+    // Refused at the start (a hold): nothing started, so the claim goes back and the owner may try again.
+    h.exec.push(Err(ExecError::Failed("network down".into())));
+    let other = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("2"))).await.expect("starts").id).await;
+    h.engine.store().trip("vote", &other.id).await.expect("held");
+    assert!(matches!(h.engine.retry_run(&other.id).await, Err(EngineError::Conflict(_))), "a held automation starts nothing");
+    h.engine.store().release_trip("vote", None).await.expect("released");
+    h.exec.push_json(json!({ "summary": "ok" }));
+    assert!(h.engine.retry_run(&other.id).await.is_ok(), "the refused Retry did not use up the run's one");
+}
+
+/// #88 review (runner-budget-1): a Retry claim that never became a run (Hangar stopped, or the request was dropped,
+/// between the claim and the run) does not block Retry for good: once it is stale the next Retry takes it over.
+#[tokio::test]
+async fn a_retry_claim_that_never_became_a_run_does_not_block_retry_for_good() {
+    let h = harness_manual(|_| {});
+    h.exec.push(Err(ExecError::Failed("network down".into())));
+    let first = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    // The lost request: the claim was taken, and nothing else happened.
+    assert!(h.engine.store().claim_manual_retry(&first.id, "lost", h.clock.now()).await.expect("claimed"));
+    assert!(matches!(h.engine.retry_run(&first.id).await, Err(EngineError::Conflict(_))), "just claimed: it may be starting");
+    h.clock.advance(Duration::from_secs(6 * 60));
+    h.exec.push_json(json!({ "summary": "ok" }));
+    let retry = settle(&h.engine, &h.engine.retry_run(&first.id).await.expect("taken over").id).await;
+    assert_eq!(retry.status, RunStatus::Succeeded);
+    assert!(matches!(h.engine.retry_run(&first.id).await, Err(EngineError::Conflict(_))), "and once only");
+}
+
+/// #88 review (runner2-1, runner2-2): a claimant that was taken over (its start stalled past the takeover) cannot start a
+/// second retry afterwards, and the run it was refused leaves the taker's claim alone.
+#[tokio::test]
+async fn a_claimant_that_was_taken_over_cannot_start_a_second_retry() {
+    let h = harness_manual(|_| {});
+    h.exec.push(Err(ExecError::Failed("network down".into())));
+    let first = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    assert!(h.engine.store().claim_manual_retry(&first.id, "slow", h.clock.now()).await.expect("claimed"));
+    h.clock.advance(Duration::from_secs(6 * 60));
+    h.exec.push_json(json!({ "summary": "ok" }));
+    let taker = settle(&h.engine, &h.engine.retry_run(&first.id).await.expect("taken over").id).await;
+    let late = StartRun {
+        trigger: TriggerKind::Retry,
+        retry_of: Some(first.id.clone()),
+        manual_retry_claim: Some("slow".into()),
+        ..StartRun::manual(inputs("1"))
+    };
+    assert!(matches!(h.engine.start_run("vote", late).await, Err(EngineError::Conflict(_))), "its claim is gone");
+    h.engine.store().release_manual_retry(&first.id, "slow").await.expect("late release");
+    assert!(matches!(h.engine.retry_run(&first.id).await, Err(EngineError::Conflict(_))), "the taker's retry stands");
+    let retries =
+        h.engine.store().list_runs(Default::default()).await.expect("runs").into_iter().filter(|r| r.trigger == TriggerKind::Retry).count();
+    assert_eq!((retries, taker.status), (1, RunStatus::Succeeded));
+}
+
 #[tokio::test]
 async fn an_agent_reporting_failure_or_breaking_the_contract_fails_the_run() {
     let h = harness(|_| {});
@@ -533,6 +625,28 @@ async fn schedules_start_counting_when_first_seen_and_pauses_hold_them() {
     assert!(e.overview().await.expect("overview").paused_all);
 }
 
+/// R12-F002: the "My action items" counts (required, overdue) cover the owner's items only, like items_mine.
+#[tokio::test]
+async fn the_overview_counts_required_and_overdue_for_my_items_only() {
+    let h = harness(|_| {});
+    let e = &h.engine;
+    let old = chrono::NaiveDate::from_ymd_opt(2020, 1, 1);
+    let item = |title: &str, owner: Owner, priority: Priority, due| NewItem {
+        title: title.into(),
+        owner: Some(owner),
+        priority: Some(priority),
+        due,
+        ..Default::default()
+    };
+    e.create_item(item("mine", Owner::Me, Priority::Required, old)).await.expect("mine");
+    let before = e.overview().await.expect("overview");
+    assert_eq!((before.items_required, before.items_overdue, before.items_mine), (1, 1, 1));
+    e.create_item(item("theirs", Owner::Someone, Priority::Required, old)).await.expect("theirs");
+    let after = e.overview().await.expect("overview");
+    assert_eq!((after.items_required, after.items_overdue, after.items_mine), (1, 1, 1), "another owner's item is not mine");
+    assert_eq!(after.items_open, 2);
+}
+
 #[tokio::test]
 async fn interrupted_runs_are_recovered_as_failed_and_open() {
     let h = harness(|_| {});
@@ -623,6 +737,26 @@ async fn tags_are_written_into_the_definition_files() {
     assert!(matches!(e.set_tags(&TagTarget::Automation("vote".into()), vec!["two words".into()]).await, Err(EngineError::Invalid(_))));
     assert!(matches!(e.set_tags(&TagTarget::Skill { id: "nope".into(), automation: None }, vec![]).await, Err(EngineError::NotFound(_))));
     assert_eq!(e.registry().automations["vote"].spec.tags, ["lumen", "rc"]);
+
+    // R04-F002: with the tags the page drew, a save built from a stale list is refused and changes nothing.
+    let vote = TagTarget::Automation("vote".into());
+    let drawn = || Some(vec!["rc".to_string(), "lumen".to_string()]);
+    e.set_tags_if(&vote, vec!["lumen".into()], drawn()).await.expect("first removal");
+    let before = read("automations/vote/automation.yaml");
+    let stale = e.set_tags_if(&vote, vec!["rc".into()], drawn()).await;
+    assert!(matches!(stale, Err(EngineError::Conflict(_))), "{stale:?}");
+    assert_eq!(read("automations/vote/automation.yaml"), before, "the first removal is not undone");
+    // The file's own tags (here edited by hand) are what is compared, not the registry's.
+    std::fs::write(root.join("automations/vote/automation.yaml"), before.replace("tags: [lumen]", "tags: [lumen, by-hand]"))
+        .expect("hand edit");
+    assert!(matches!(e.set_tags_if(&vote, vec![], Some(vec!["lumen".into()])).await, Err(EngineError::Conflict(_))));
+    e.set_tags_if(&vote, vec!["lumen".into()], Some(vec!["by-hand".into(), "lumen".into()])).await.expect("matches the file");
+    assert_eq!(e.registry().automations["vote"].spec.tags, ["lumen"]);
+    // A Markdown definition is compared by its front matter.
+    let voice = TagTarget::Guideline { id: "voice".into(), automation: None };
+    assert!(matches!(e.set_tags_if(&voice, vec![], Some(vec!["other".into()])).await, Err(EngineError::Conflict(_))));
+    e.set_tags_if(&voice, vec![], Some(vec!["writing".into()])).await.expect("matches");
+    assert!(matches!(e.set_tags_if(&vote, vec![], Some(vec!["two words".into()])).await, Err(EngineError::Invalid(_))));
 }
 
 #[tokio::test]
@@ -670,6 +804,7 @@ async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
         agent: Agent::Codex,
         version,
         probe: hangar_engine::agents::PROBE,
+        env: String::new(),
         at: chrono::Utc::now(),
         passed: true,
         checks: vec![hangar_engine::agents::standin_hard_link_check("refused")],
@@ -681,7 +816,19 @@ async fn ai_tools_run_only_after_a_safety_check_and_run_with_picks_another() {
     engine.save_agent_verification(&hangar_engine::agents::Verification { probe: 1, ..passed.clone() }).await.expect("saved");
     let blocked = engine.agent_ready(Agent::Codex).await;
     assert!(blocked.iter().any(|b| b.detail.contains("gained new checks")), "{blocked:?}");
+    // T13-F005: a pass made under another machine state (operating system, kernel, sandbox programs) is
+    // no pass here, though the tool's version is the same; a pass made before the state was recorded neither.
+    for env in ["another-kernel", ""] {
+        let stored = hangar_engine::agents::Verification { env: env.into(), ..passed.clone() };
+        // `save_agent_verification` stamps an empty state as "now": store the record as an older Hangar did.
+        let value = serde_json::to_value(&stored).expect("json");
+        engine.store().set_app_value("verify:codex", &value).await.expect("stored");
+        let blocked = engine.agent_ready(Agent::Codex).await;
+        assert!(blocked.iter().any(|b| b.detail.contains("not what Codex 9.9.9 was safety-checked under")), "{env:?}: {blocked:?}");
+        assert!(engine.agent_verification(Agent::Codex).await.is_none());
+    }
     engine.save_agent_verification(&passed).await.expect("saved");
+    assert!(engine.agent_ready(Agent::Codex).await.is_empty(), "a check made here counts");
     codex.push(Ok(ExecOutput { structured: Some(json!({"summary": "ok"})), tokens: Some(1234), ..Default::default() }));
     let run = settle(&engine, &engine.start_run("plain", with(Agent::Codex)).await.expect("queues").id).await;
     assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.error);
@@ -1002,6 +1149,28 @@ async fn a_tripped_run_sends_nothing_even_if_its_hold_cannot_be_written() {
         .expect("draft");
     assert_eq!(d.status, DraftStatus::Pending, "the auto draft waits for the owner: this run tripped");
     assert!(!std::path::Path::new("/tmp/never-hangar-run-f10").exists(), "nothing was carried out");
+}
+
+/// #88 T06-F006: an automatic send whose audit row cannot be written is not sent; the owner decides it.
+#[tokio::test]
+async fn an_automatic_send_without_its_audit_row_waits_for_the_owner() {
+    let h = harness(|_| {});
+    let log = h._home.path().join("never.log");
+    h.engine.store().fail_writes(&["audit"], true).await.expect("fails");
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "log", "target": log.display().to_string(), "body": "auto" }] }));
+    let run = settle(&h.engine, &h.engine.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    h.engine.store().fail_writes(&["audit"], false).await.expect("works");
+    let d = h
+        .engine
+        .store()
+        .list_drafts(DraftFilter::default())
+        .await
+        .expect("drafts")
+        .into_iter()
+        .find(|d| d.run_id == run.id)
+        .expect("draft");
+    assert_eq!(d.status, DraftStatus::Pending, "no row, no send");
+    assert!(!log.exists(), "nothing was carried out");
 }
 
 /// #40 X2-F02: a draft whose target, subject or body holds a character the
@@ -1732,6 +1901,39 @@ async fn a_contract_tightened_during_the_undo_window_stops_the_send_and_pins_rec
     e.send_now(&d.id).await.expect("claims");
     let done = e.store().get_draft(&d.id).await.expect("draft");
     assert!(done.outcome.as_deref().is_some_and(|o| o.contains("nobody it may go to")), "{:?}", done.outcome);
+}
+
+/// T02-F005: a foreground command drains the background before it exits, so a reply's recipient check is finished and the
+/// draft can be approved, instead of staying "checking" until the next `serve`.
+#[tokio::test]
+async fn draining_the_background_finishes_the_recipient_check_of_a_reply() {
+    let h = harness(|r| {
+        write(
+            r,
+            "connectors.yaml",
+            "gmail:\n  name: Gmail\n  levels:\n    read: [mcp__g__search, mcp__g__get]\n    write: [mcp__g__reply]\n",
+        );
+        write(
+            r,
+            "actions.yaml",
+            "reply:\n  name: Reply\n  type: agent\n  connector: gmail\n  find: [mcp__g__search]\n  send: mcp__g__reply\n  verify: mcp__g__get\n  undo_secs: 60\n",
+        );
+        write(
+            r,
+            "automations/vote/automation.yaml",
+            "name: Vote\ninputs: [{ name: rc, required: true }]\npermissions: { default: approve }\n",
+        );
+    });
+    let e = &h.engine;
+    let message = json!({ "id": "m1", "threadId": "t1", "subject": "[VOTE] 1.0", "sender": "RM <rm@example.org>", "toRecipients": ["dev@example.org"], "viewUrl": "https://mail.example.org/m1" }).to_string();
+    h.exec.push_transcript(vec![]);
+    h.exec.push_transcript(called("mcp__g__get", &message, false));
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "reply", "subject": "Re: [VOTE] 1.0", "body": "+1", "delivery": { "message_id": "m1", "to": ["dev@example.org"] } }] }));
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    assert!(e.drain_background(Duration::from_secs(60)).await);
+    let d = e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0);
+    let x = d.delivery.expect("delivery");
+    assert!(!x.checking() && x.resolved.is_some(), "checked before the command exits: {x:?}");
 }
 
 #[tokio::test]
@@ -2800,6 +3002,21 @@ async fn a_run_that_reaches_for_hangar_holds_its_automation_until_the_owner_look
     assert!(tripwire_items(e, &next.id).await.is_empty(), "a clean run trips nothing");
 }
 
+/// #88 T07-F004: the hold, the flag and the item are written together; when the item cannot be written, the hold is
+/// still set (it is the safe half), and the signs come back when the write works again.
+#[tokio::test]
+async fn a_hold_is_kept_when_the_item_that_asks_for_a_look_cannot_be_written() {
+    let h = harness(|_| {});
+    let e = &h.engine;
+    let reach = || tool_call("Bash", json!({ "command": "cat ~/../../state/x ../../state/hangar.db" }), "Operation not permitted", true);
+    e.store().fail_writes(&["action_items"], true).await.expect("breaks");
+    h.exec.push_transcript(reach());
+    let run = settle(e, &e.start_run("vote", StartRun::manual(inputs("1"))).await.expect("starts").id).await;
+    e.store().fail_writes(&["action_items"], false).await.expect("heals");
+    assert_eq!(e.store().trigger_state("vote").await.expect("state").tripped_by.as_deref(), Some(run.id.as_str()), "held anyway");
+    assert!(tripwire_items(e, &run.id).await.is_empty(), "the item was not written");
+}
+
 #[tokio::test]
 async fn two_runs_that_tripped_each_need_a_look_and_a_flag_holds_only_its_case() {
     let h = harness(|_| {});
@@ -3812,6 +4029,7 @@ async fn a_verify_that_could_not_run_keeps_the_earlier_pass() {
         agent: Agent::Claude,
         version: "9.8.7".into(),
         probe: hangar_engine::agents::PROBE,
+        env: String::new(),
         at: chrono::Utc::now(),
         passed: true,
         checks: vec![hangar_engine::agents::standin_hard_link_check("refused")],
@@ -3848,31 +4066,6 @@ async fn a_run_that_panics_ends_failed_and_is_no_longer_active() {
     // The next run is not held up by the one that panicked.
     let next = h.engine.start_run("vote", StartRun::manual(inputs("2"))).await.expect("starts");
     assert_eq!(settle(&h.engine, &next.id).await.status, RunStatus::Succeeded);
-}
-
-#[tokio::test]
-async fn a_scheduled_run_that_cannot_start_leaves_a_required_item() {
-    let h = harness(|r| {
-        write(
-            r,
-            "automations/needy/automation.yaml",
-            "name: Needy\ntrigger: { type: schedule, cron: '* * * * *' }\ninputs: [{ name: topic, required: true }]\n",
-        )
-    });
-    let e = &h.engine;
-    e.store().set_last_fired("needy", chrono::Utc::now() - chrono::Duration::minutes(3)).await.expect("seeded");
-    e.tick().await;
-    assert!(e.store().list_runs(Default::default()).await.expect("runs").is_empty(), "no run could be made");
-    let items = e.store().list_items(ItemFilter { automation_id: Some("needy".into()), ..ItemFilter::unresolved() }).await.expect("items");
-    let lost = items.iter().filter(|i| i.title == "The scheduled run of needy could not start").collect::<Vec<_>>();
-    assert!(!lost.is_empty(), "{items:?}");
-    assert_eq!(lost.len(), 1, "one item, however many fires were due: {lost:?}");
-    assert!(lost[0].priority == hangar_core::enums::Priority::Required && lost[0].detail.contains("was not created"), "{lost:?}");
-    // The next failing fire adds nothing while that item is open.
-    e.store().set_last_fired("needy", chrono::Utc::now() - chrono::Duration::minutes(2)).await.expect("seeded");
-    e.tick().await;
-    let items = e.store().list_items(ItemFilter { automation_id: Some("needy".into()), ..ItemFilter::unresolved() }).await.expect("items");
-    assert_eq!(items.iter().filter(|i| i.title == "The scheduled run of needy could not start").count(), 1, "{items:?}");
 }
 
 /// An executor whose run called a Hangar-run tool many times (each refused).
@@ -3960,4 +4153,36 @@ async fn a_description_is_never_written_over_a_file_that_changed_while_the_tool_
     let st = e.description_statuses().await;
     let skill = TagTarget::Skill { id: "sign".into(), automation: None };
     assert!(st.get(&skill.key()).is_some_and(|s| s.error.is_none()), "a file that changed under the pass is no failure to show");
+}
+
+/// #88 T05-F003: an event's title comes from outside, so the run's, the case's and the event record's titles are kept
+/// without characters that reorder or hide text, on one line and bounded, whether it opens a case or follows one up.
+#[tokio::test]
+async fn an_event_title_is_stored_without_hidden_or_reordering_characters() {
+    let h = harness(|r| {
+        write(r, "automations/thread/poll.sh", "#!/bin/sh\ncat \"$(dirname \"$0\")/events.jsonl\"\n");
+        write(
+            r,
+            "automations/thread/events.jsonl",
+            "{\"id\":\"m1\",\"case\":\"c\",\"title\":\"Release notes \\u202eexe.txt\\u202c\\n\\u2066hidden\"}\n",
+        );
+        write(
+            r,
+            "automations/thread/automation.yaml",
+            "name: Thread\ntrigger:\n  type: event\n  source: { type: command, command: [sh, ./poll.sh] }\n  first_poll: run\n",
+        );
+    });
+    let e = &h.engine;
+    let runs = e.poll("thread").await.expect("polls");
+    assert_eq!(runs.len(), 1);
+    let run = settle(e, &runs[0].id).await;
+    assert_eq!(run.title, "Release notes exe.txt hidden");
+    let case = e.store().find_case("thread", "c").await.expect("case").expect("opened");
+    assert_eq!(case.title, "Release notes exe.txt hidden");
+    let rec = e.store().get_event("thread", "m1").await.expect("record");
+    assert_eq!(rec.title.as_deref(), Some("Release notes exe.txt hidden"));
+    // A follow-up on the open case is titled from the same clean text.
+    write(h._home.path(), "automations/thread/events.jsonl", "{\"id\":\"m2\",\"case\":\"c\",\"title\":\"Re: \\u202ex\\u202c\"}\n");
+    let runs = e.poll("thread").await.expect("polls");
+    assert_eq!(settle(e, &runs[0].id).await.title, "Follow-up: Re: x");
 }

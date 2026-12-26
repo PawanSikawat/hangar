@@ -15,6 +15,10 @@ pub const PENDING: &str = "pending";
 pub const STARTED: &str = "started";
 pub const DROPPED: &str = "dropped";
 
+/// How old a manual retry's claim with no run must be before another Retry takes it over: well past the moment between
+/// the claim and the run being made.
+pub const STALE_CLAIM: chrono::Duration = chrono::Duration::minutes(5);
+
 /// One automatic retry.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AutoRetryRow {
@@ -77,6 +81,63 @@ impl Store {
                 params![run_id, now],
             )?;
             Ok(n == 1)
+        })
+        .await
+    }
+
+    /// Take the one manual retry of a failed run (Retry in the app or the API). True only for the caller whose insert
+    /// took the row; it alone starts the run (AGENTS.md rules 6 and 8). `token` names this claim: the run is linked to it
+    /// by [`Store::save_run_for_manual_retry`] and a release must present it. A claim that never became a run (Hangar
+    /// stopped, or the request was dropped, between the claim and the run) is taken over, with the taker's token, once it
+    /// is [`STALE_CLAIM`] old and no run was saved against it, so a lost claim never blocks Retry for good.
+    pub async fn claim_manual_retry(&self, run_id: &str, token: &str, now: DateTime<Utc>) -> Result<bool> {
+        let (run_id, token, stale_before) = (run_id.to_string(), token.to_string(), now - STALE_CLAIM);
+        self.call(move |c| {
+            let n = c.execute(
+                "INSERT OR IGNORE INTO manual_retries (run_id, claimed_at, token) VALUES (?1, ?2, ?3)",
+                params![run_id, now, token],
+            )?;
+            if n == 1 {
+                return Ok(true);
+            }
+            let n = c.execute(
+                "UPDATE manual_retries SET claimed_at = ?2, token = ?3
+                 WHERE run_id = ?1 AND new_run_id IS NULL AND claimed_at <= ?4",
+                params![run_id, now, token, stale_before],
+            )?;
+            Ok(n == 1)
+        })
+        .await
+    }
+
+    /// Save the run a claimed manual retry became, and link the claim to it, in one transaction: a run exists for the
+    /// claim exactly when the claim says so. False (nothing saved) when the claim is no longer the caller's: it was
+    /// taken over, given back, or already holds a run.
+    pub async fn save_run_for_manual_retry(&self, run: hangar_core::model::Run, retry_of: &str, token: &str) -> Result<bool> {
+        let (retry_of, token) = (retry_of.to_string(), token.to_string());
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let n = tx.execute(
+                "UPDATE manual_retries SET new_run_id = ?3 WHERE run_id = ?1 AND token = ?2 AND new_run_id IS NULL",
+                params![retry_of, token, run.id],
+            )?;
+            if n != 1 {
+                return Ok(false);
+            }
+            crate::runs::save(&tx, &run)?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Give a manual retry's claim back, because no run was started: the owner may press Retry again. Only the claim
+    /// `token` names is given back, never a taker's.
+    pub async fn release_manual_retry(&self, run_id: &str, token: &str) -> Result<()> {
+        let (run_id, token) = (run_id.to_string(), token.to_string());
+        self.call(move |c| {
+            c.execute("DELETE FROM manual_retries WHERE run_id = ?1 AND token = ?2 AND new_run_id IS NULL", params![run_id, token])?;
+            Ok(())
         })
         .await
     }
@@ -195,6 +256,98 @@ mod tests {
             created_at: due,
             settled_at: None,
         }
+    }
+
+    fn a_run(id: &str) -> hangar_core::model::Run {
+        hangar_core::model::Run {
+            id: id.into(),
+            automation_id: "a".into(),
+            case_id: None,
+            trigger: hangar_core::enums::TriggerKind::Retry,
+            title: "t".into(),
+            status: hangar_core::enums::RunStatus::Queued,
+            closure: hangar_core::enums::Closure::Open,
+            summary: None,
+            error: None,
+            inputs: serde_json::json!({}),
+            event: None,
+            findings: vec![],
+            cost_usd: None,
+            agent: None,
+            model: None,
+            tokens: None,
+            steps: vec![],
+            deadline: None,
+            context: Default::default(),
+            kind: hangar_core::model::RunKind::Real,
+            eval: None,
+            stop: None,
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z").expect("time").with_timezone(&Utc),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    fn at() -> DateTime<Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-12-23T10:00:00Z").expect("time").with_timezone(&Utc)
+    }
+
+    #[tokio::test]
+    async fn a_manual_retry_is_claimed_once_and_given_back_when_no_run_started() {
+        let s = Store::in_memory().expect("store");
+        let t = at();
+        assert!(s.claim_manual_retry("r1", "a", t).await.expect("claim"));
+        assert!(!s.claim_manual_retry("r1", "b", t).await.expect("again"), "the second request finds it taken");
+        s.release_manual_retry("r1", "b").await.expect("not its token");
+        assert!(!s.claim_manual_retry("r1", "b", t).await.expect("kept"), "a release names its own claim");
+        s.release_manual_retry("r1", "a").await.expect("release");
+        assert!(s.claim_manual_retry("r1", "c", t).await.expect("after a release"), "no run started: it may be pressed again");
+        assert!(s.save_run_for_manual_retry(a_run("r2"), "r1", "c").await.expect("saved"));
+        assert_eq!(s.get_run("r2").await.expect("the run exists").id, "r2");
+        s.release_manual_retry("r1", "c").await.expect("release");
+        assert!(!s.claim_manual_retry("r1", "d", t).await.expect("kept"), "a retry that started is never given back");
+        assert!(!s.claim_manual_retry("r1", "d", t + STALE_CLAIM * 100).await.expect("old"), "nor taken over, however old");
+        assert!(!s.save_run_for_manual_retry(a_run("r3"), "r1", "c").await.expect("twice"), "one run per claim");
+        assert!(s.get_run("r3").await.is_err(), "and the refused one was not saved");
+    }
+
+    /// #88 review (runner2-1): "a run was started" is the run's own transaction, not an audit row that may be lost.
+    #[tokio::test]
+    async fn a_claim_with_a_saved_run_is_never_taken_over_even_with_no_audit_row() {
+        let s = Store::in_memory().expect("store");
+        let t = at();
+        assert!(s.claim_manual_retry("r1", "a", t).await.expect("claim"));
+        assert!(s.save_run_for_manual_retry(a_run("r2"), "r1", "a").await.expect("saved"));
+        assert!(!s.claim_manual_retry("r1", "b", t + STALE_CLAIM * 2).await.expect("started"), "no audit row was ever written");
+    }
+
+    #[tokio::test]
+    async fn a_manual_retry_claim_that_never_became_a_run_is_taken_over_when_stale() {
+        let s = Store::in_memory().expect("store");
+        let t = at();
+        assert!(s.claim_manual_retry("r1", "a", t).await.expect("claim"));
+        // Killed before the run was made: a second press at once is still refused (the first may be starting it) ...
+        assert!(!s.claim_manual_retry("r1", "b", t + chrono::Duration::minutes(1)).await.expect("soon"));
+        // ... and taken over once the claim is stale, by one caller only.
+        let later = t + STALE_CLAIM + chrono::Duration::seconds(1);
+        assert!(s.claim_manual_retry("r1", "b", later).await.expect("stale"), "no run came of it: Retry works again");
+        assert!(!s.claim_manual_retry("r1", "c", later).await.expect("again"), "the takeover is a claim too");
+        // The claimant that was taken over can neither save a run nor give the taker's claim back (runner2-2).
+        assert!(!s.save_run_for_manual_retry(a_run("r2"), "r1", "a").await.expect("late"), "its claim is gone");
+        s.release_manual_retry("r1", "a").await.expect("late release");
+        assert!(!s.claim_manual_retry("r1", "d", later).await.expect("kept"), "the taker's claim stands");
+        assert!(s.save_run_for_manual_retry(a_run("r3"), "r1", "b").await.expect("taker"));
+    }
+
+    /// #88 review (runner2-2): a re-run or an automatic retry queues `run.queued` with `retry_of` too; it is not a claim's run.
+    #[tokio::test]
+    async fn another_run_that_retries_the_same_run_does_not_hold_the_claim() {
+        use hangar_core::model::AuditEntry;
+        let s = Store::in_memory().expect("store");
+        let t = at();
+        assert!(s.claim_manual_retry("r1", "a", t).await.expect("claim"));
+        s.audit(AuditEntry::new("me", "run.queued", "run:r9", serde_json::json!({ "retry_of": "r1" }))).await.expect("audit");
+        assert!(s.claim_manual_retry("r1", "b", t + STALE_CLAIM * 2).await.expect("taken over"));
     }
 
     #[tokio::test]

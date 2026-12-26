@@ -60,10 +60,10 @@ impl KnowledgeSpec {
         for (i, s) in self.sources.iter().enumerate() {
             s.validate(&format!("sources[{i}]"), &mut p);
         }
-        if let Some(cron) = &self.refresh {
-            if let Err(e) = parse_cron(cron) {
-                p.push(format!("refresh: {e}"));
-            }
+        if let Some(cron) = &self.refresh
+            && let Err(e) = parse_cron(cron)
+        {
+            p.push(format!("refresh: {e}"));
         }
         if self.max_staleness_hours == Some(0) {
             p.push("`max_staleness_hours` must be above 0".into());
@@ -194,10 +194,10 @@ impl DeriveSpec {
             if d.prompt.trim().is_empty() || d.prompt.chars().count() > MAX_DERIVE_PROMPT {
                 p.push(format!("derive: `{}`'s prompt must be 1 to {MAX_DERIVE_PROMPT} characters", d.name));
             }
-            if let Some(m) = &d.model {
-                if crate::outside::model_problem(m).is_some() {
-                    p.push(format!("derive: `{}`'s model is not a model name", d.name));
-                }
+            if let Some(m) = &d.model
+                && crate::outside::model_problem(m).is_some()
+            {
+                p.push(format!("derive: `{}`'s model is not a model name", d.name));
             }
         }
     }

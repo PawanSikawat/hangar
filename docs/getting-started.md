@@ -4,7 +4,7 @@ Installing Hangar, trying it offline, starting your own home, the command line, 
 
 ## Install
 
-One command installs the release binary for your Mac (Apple silicon or Intel) or Linux (x86_64 or ARM64, such as a Raspberry Pi 4 or 5 on a 64-bit system) into `~/.local/bin`:
+One command installs the release binary for your Mac (Apple silicon or Intel) or Linux x86_64 into `~/.local/bin`. Linux ARM64 (such as a Raspberry Pi 4 or 5 on a 64-bit system) has a release build from the first release after v0.1.1; v0.1.1 and earlier have none, so on ARM64 until then use the source install below:
 
 ```sh
 curl -fsSL https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh | sh
@@ -12,11 +12,13 @@ curl -fsSL https://github.com/PawanSikawat/hangar/releases/latest/download/insta
 
 To read the script first: `curl -fsSLO https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh`, then `sh install.sh`. It needs the [GitHub CLI](https://cli.github.com) installed (not signed in) to check the binary's attestation.
 
-`install.sh` picks the binary for your machine, checks its SHA-256 and where it was built (the release's attestation must say this exact file came from this repository's release workflow, for that release's tag), and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder). The check needs the GitHub CLI installed (a version with `gh attestation verify --source-ref`), not signed in. Without the GitHub CLI `install.sh` refuses unless you set `HANGAR_ALLOW_UNVERIFIED=1`, which checks the SHA-256 only; with it, a failed check always refuses.
+`install.sh` picks the binary for your machine, checks its SHA-256 and where it was built (the release's attestation must say this exact file came from this repository's release workflow, for that release's tag), and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder; a relative one means the folder you run it from). The check needs the GitHub CLI installed (a version with `gh attestation verify --source-ref`), not signed in. Without the GitHub CLI `install.sh` refuses unless you set `HANGAR_ALLOW_UNVERIFIED=1`, which checks the SHA-256 only; with it, a failed check always refuses.
 
 32-bit ARM (`armv7`, `armhf`) has no release binary: `install.sh` says so and points here. An AI tool that has no Linux ARM64 build shows on the AI tools page as not installed, with the reason, not as a failure; Verify safety runs on ARM like anywhere else, so a tool whose sandbox does not hold there is blocked.
 
-From source: `cargo install --git https://github.com/PawanSikawat/hangar hangar`, or `cargo build --release` in a clone.
+Hangar looks for processes a run left running by reading `/proc` on Linux and by the `ps` and `lsof` programs on macOS, and stops a run's processes itself, so a minimal Linux image needs no `procps`, `lsof` or `kill` package. Where it cannot look (no readable `/proc` and no `ps` or `lsof`), Health shows a failing row that names the packages (`apt install procps lsof`).
+
+From source (Rust 1.88 or newer; CI builds with exactly 1.88): `cargo install --git https://github.com/PawanSikawat/hangar hangar`, or `cargo build --release` in a clone.
 
 Runs need an AI tool signed in: [Claude Code](https://claude.com/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or Antigravity (`agy`). Each must pass `hangar verify <tool>` (or Verify safety on the AI tools page) once per installed version before it runs anything. The demo below needs none of them.
 
@@ -56,6 +58,8 @@ hangar serve --open    # the app, at http://127.0.0.1:7878
 
 The app answers only a browser you opened from the terminal: `hangar serve --open` signs it in, and `hangar open` signs in another browser or tab later (a one-time link, good for 30 seconds). Each browser keeps its session until it sits unused for 30 days; Settings → Sessions, or `hangar open --rotate`, signs every browser out.
 
+The home is plain files you can keep in git: `hangar init` writes a `.gitignore` that leaves out `state/`, `runs/`, `live/` and `exports/`, which hold the database, alert tokens and run records.
+
 The example `example-script` automation runs offline and shows the whole flow: a summary, action items and a draft in the inbox. `example-review` has your default AI tool review a GitHub PR. `hangar-tour` runs on your default AI tool over your own home, read-only: it suggests tags and drafts a note to self, so a first run is safe and cheap.
 
 ### Find, check and try: the two-minute first run
@@ -63,7 +67,7 @@ The example `example-script` automation runs offline and shows the whole flow: a
 In a terminal, `hangar init` goes on from the files (`hangar init --yes` also when there is no terminal, `--no-setup` to write only the files). The app's first-run page (`#/start`, offered on the first visit to a home that has never run anything, and again for a setup left half-done) does the same:
 
 1. **Find.** It looks at which of Claude Code, Codex and Antigravity are installed and signed in, whether the GitHub CLI is signed in (`gh auth status`; only its exit status is read, and no token is ever stored), and which connectors of your Claude account (`claude mcp list`) your home defines. It shows what it found and proposes the default tool and up to three starters that fit. Finding changes nothing: no file, no setting.
-2. **Confirm once.** This is the only step that writes. Hangar first runs Verify safety on the chosen tool, and only if it passes writes the default tool (when it changes) and the starters, each paused, read-only, capped at $5 a month and drafting only a note to yourself. A tool that fails its check (or does not run it) is passed over with the reason and the next one is offered; with no usable tool the offline demo (`hangar test`) is offered.
+2. **Confirm once.** This is the only step that writes. Hangar first runs Verify safety on the chosen tool, and only if it passes writes the default tool (when it changes) and the starters, each paused, read-only, capped at $5 a month on Claude Code (Codex and Antigravity runs are bounded by their timeout, as their spend never moves a dollar cap) and drafting only a note to yourself. A tool that fails its check (or does not run it) is passed over with the reason and the next one is offered; with no usable tool the offline demo (`hangar test`) is offered.
 3. **Try.** Each starter is tried once, one at a time, on your real data as a shadow run: the same private copy and eval run as New… from an example, so nothing it drafts is saved and nothing is sent. Its first draft is shown.
 4. **Switch on.** A starter stays paused until you switch it on (the button, or the question in the terminal; `--yes` never switches anything on).
 

@@ -720,10 +720,10 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn live_countdown_views(&self) -> Vec<(Draft, CountdownView)> {
         let mut out = Vec::new();
         for row in self.inner.store.live_countdowns().await.unwrap_or_default() {
-            if let Ok(d) = self.inner.store.get_draft(&row.draft_id).await {
-                if d.status == DraftStatus::Pending {
-                    out.push((d, self.view_of_countdown(&row).await));
-                }
+            if let Ok(d) = self.inner.store.get_draft(&row.draft_id).await
+                && d.status == DraftStatus::Pending
+            {
+                out.push((d, self.view_of_countdown(&row).await));
             }
         }
         out
@@ -847,18 +847,16 @@ impl Engine {
                 None
             }
         };
-        if change == SendAfterChange::Off {
-            if let Ok(Some(s)) = self.applied_send_after(automation_id, action).await {
-                if self
-                    .inner
-                    .store
-                    .transition_suggestion(&s.id, SuggestionStatus::Applied, SuggestionStatus::Undone, Some("Turned off by you.".into()))
-                    .await
-                    .unwrap_or(false)
-                {
-                    self.inner.bus.publish("suggestion", Some(&s.id));
-                }
-            }
+        if change == SendAfterChange::Off
+            && let Ok(Some(s)) = self.applied_send_after(automation_id, action).await
+            && self
+                .inner
+                .store
+                .transition_suggestion(&s.id, SuggestionStatus::Applied, SuggestionStatus::Undone, Some("Turned off by you.".into()))
+                .await
+                .unwrap_or(false)
+        {
+            self.inner.bus.publish("suggestion", Some(&s.id));
         }
         self.inner.bus.publish("automation", Some(automation_id));
         Ok(SendAfterPreview { audit: audit_id, ..preview })
@@ -951,18 +949,16 @@ impl Engine {
                 None
             }
         };
-        if off {
-            if let Some(sid) = text("suggestion") {
-                if self
-                    .inner
-                    .store
-                    .transition_suggestion(&sid, SuggestionStatus::Undone, SuggestionStatus::Applied, None)
-                    .await
-                    .unwrap_or(false)
-                {
-                    self.inner.bus.publish("suggestion", Some(&sid));
-                }
-            }
+        if off
+            && let Some(sid) = text("suggestion")
+            && self
+                .inner
+                .store
+                .transition_suggestion(&sid, SuggestionStatus::Undone, SuggestionStatus::Applied, None)
+                .await
+                .unwrap_or(false)
+        {
+            self.inner.bus.publish("suggestion", Some(&sid));
         }
         self.inner.bus.publish("automation", Some(automation_id));
         Ok(SendAfterPreview { audit: audit_id, ..preview })
@@ -1003,17 +999,16 @@ impl Engine {
         let _ = self.inner.store.countdown_switched_off(draft_id).await;
         let note = format!("{}{why}.", core::REVERTED);
         let mut subject = format!("automation:{automation_id}");
-        if let Ok(Some(s)) = self.applied_send_after(automation_id, action).await {
-            if self
+        if let Ok(Some(s)) = self.applied_send_after(automation_id, action).await
+            && self
                 .inner
                 .store
                 .transition_suggestion(&s.id, SuggestionStatus::Applied, SuggestionStatus::Undone, Some(note.clone()))
                 .await
                 .unwrap_or(false)
-            {
-                subject = format!("suggestion:{}", s.id);
-                self.inner.bus.publish("suggestion", Some(&s.id));
-            }
+        {
+            subject = format!("suggestion:{}", s.id);
+            self.inner.bus.publish("suggestion", Some(&s.id));
         }
         self.audit(
             "hangar",

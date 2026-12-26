@@ -25,6 +25,7 @@ pub mod links;
 mod open_pin;
 pub mod probe;
 pub mod process;
+mod proctable;
 pub mod reads;
 pub mod survivors;
 pub mod tools;

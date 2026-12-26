@@ -89,7 +89,7 @@ impl Store {
     /// that could not be posted is released with [`Store::drop_offer`].
     pub async fn add_offer(&self, o: Offer, tokens: Vec<(String, Verb)>) -> Result<bool> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let inserted = tx.execute(
                 &format!(
                     "INSERT INTO remote_offers ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT DO NOTHING"
@@ -139,7 +139,7 @@ impl Store {
     ) -> Result<Vec<Offer>> {
         let (id, chat, config) = (draft_id.to_string(), chat.to_string(), config.to_string());
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let open = {
                 let mut q =
                     tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND channel = ?2 AND state = 'open'"))?;
@@ -162,7 +162,7 @@ impl Store {
     pub async fn close_unposted_offers(&self, cutoff: DateTime<Utc>) -> Result<Vec<Offer>> {
         let now = self.now();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let open = {
                 let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE state = 'open' AND message_ref = ''"))?;
                 q.query_map([], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
@@ -196,7 +196,7 @@ impl Store {
     pub async fn drop_offer(&self, id: &str) -> Result<()> {
         let id = id.to_string();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM remote_tokens WHERE offer_id = ?1", [&id])?;
             tx.execute("DELETE FROM remote_offers WHERE id = ?1", [&id])?;
             tx.commit()?;
@@ -210,7 +210,7 @@ impl Store {
     pub async fn use_token(&self, token_hash: &str, now: DateTime<Utc>) -> Result<TokenUse> {
         let hash = token_hash.to_string();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let found: Option<(String, String, Option<DateTime<Utc>>)> = tx
                 .query_row("SELECT offer_id, verb, used_at FROM remote_tokens WHERE token_hash = ?1", [&hash], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -245,7 +245,7 @@ impl Store {
         let by = by.map(str::to_string);
         let id = draft_id.to_string();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let open = {
                 let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND state = 'open'"))?;
                 q.query_map([&id], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
@@ -270,7 +270,7 @@ impl Store {
         let now = self.now();
         let id = draft_id.to_string();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let open = {
                 let mut q = tx.prepare(&format!(
                     "SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND state = 'open' AND message_ref <> ''"
@@ -306,7 +306,7 @@ impl Store {
         let now = self.now();
         let id = id.to_string();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let closed = tx.execute("UPDATE remote_offers SET state = 'closed' WHERE id = ?1 AND state = 'open'", [&id])? == 1;
             tx.execute("UPDATE remote_tokens SET used_at = COALESCE(used_at, ?1) WHERE offer_id = ?2", params![now, id])?;
             tx.commit()?;
@@ -321,7 +321,7 @@ impl Store {
     pub async fn close_channel_offers(&self, channel: ChannelKind) -> Result<Vec<Offer>> {
         let now = self.now();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let open = {
                 let mut q = tx
                     .prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE channel = ?1 AND state = 'open' AND message_ref <> ''"))?;
@@ -341,7 +341,7 @@ impl Store {
     /// returned so their messages can say so.
     pub async fn expire_offers(&self, now: DateTime<Utc>) -> Result<Vec<Offer>> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let all = {
                 let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE state = 'open'"))?;
                 q.query_map([], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
@@ -475,7 +475,7 @@ impl Store {
     pub async fn clear_decided(&self, draft_id: &str) -> Result<Vec<Offer>> {
         let id = draft_id.to_string();
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let was = {
                 let mut q = tx.prepare(&format!("SELECT {COLUMNS} FROM remote_offers WHERE draft_id = ?1 AND decided_via IS NOT NULL"))?;
                 q.query_map([&id], offer)?.collect::<rusqlite::Result<Vec<_>>>()?
@@ -490,7 +490,7 @@ impl Store {
     /// Forget closed offers made before `before` (their buttons are long dead).
     pub async fn prune_offers(&self, before: DateTime<Utc>) -> Result<usize> {
         self.call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let old: Vec<String> = {
                 let mut q = tx.prepare("SELECT id, created_at FROM remote_offers WHERE state = 'closed'")?;
                 let rows: Vec<(String, DateTime<Utc>)> =
@@ -505,5 +505,67 @@ impl Store {
             Ok(old.len())
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// #88 A08-F002: a press that reads, then writes, waits for another process's write instead of failing at once.
+    /// Ordered by events, not time: the other connection commits only once the press's own connection has been told the
+    /// database is busy (a counting busy handler), and a hang guard ends the wait if it never is.
+    #[tokio::test]
+    async fn a_chat_press_waits_for_a_write_in_another_process() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("hangar.db");
+        let s = Store::open(&path).expect("open");
+        let now = Utc::now();
+        let offer = Offer {
+            id: "o1".into(),
+            draft_id: "d1".into(),
+            channel: ChannelKind::Telegram,
+            text_hash: "h".into(),
+            chat: "1".into(),
+            message_ref: String::new(),
+            created_at: now,
+            expires_at: now + chrono::Duration::hours(24),
+            state: "open".into(),
+            decided_via: None,
+            config: "c".into(),
+            retiring: false,
+        };
+        s.add_offer(offer, vec![("ta".into(), Verb::Approve)]).await.expect("offer");
+        let busy = Arc::new(AtomicUsize::new(0));
+        {
+            let seen = Arc::clone(&busy);
+            let mut conn = s.conn.lock().expect("conn");
+            // The same wait as the store's own busy timeout, but counted, and ending (a hang guard) if never released.
+            conn.busy_handler(Some(move |n: i32| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                std::thread::yield_now();
+                n < 2_000_000
+            }))
+            .expect("handler");
+        }
+        let other = rusqlite::Connection::open(&path).expect("other process");
+        other.execute_batch("BEGIN IMMEDIATE").expect("holds the write lock");
+        let press = {
+            let s = s.clone();
+            tokio::spawn(async move { s.use_token("ta", Utc::now()).await })
+        };
+        while busy.load(Ordering::SeqCst) == 0 {
+            assert!(!press.is_finished(), "the press went through while the lock was held");
+            tokio::task::yield_now().await;
+        }
+        other
+            .execute_batch(
+                "INSERT INTO conversations (id, created_at, updated_at, state) VALUES ('x', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ''); COMMIT",
+            )
+            .expect("commits");
+        let got = press.await.expect("joined").expect("the press waited and then went through");
+        assert!(matches!(got, TokenUse::Consumed(..)), "{got:?}");
     }
 }

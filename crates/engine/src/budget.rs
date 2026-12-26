@@ -6,8 +6,9 @@
 //! outcome (the last `result` line carries it even when the tool stopped at
 //! its budget). Caps are in USD and monthly (local time), for the home
 //! (`hangar.yaml` `budget`) and each automation (`automation.yaml` `budget`).
-//! Runs and background calls (triage, descriptions, analyses) are stopped
-//! by a cap; Verify safety and approved deliveries are only counted.
+//! Runs and background calls (triage, descriptions, analyses, delivery checks) are stopped
+//! by a cap; Verify safety and approved deliveries are only counted. A ledger that cannot be
+//! read or written stops a capped call too: a cap that cannot be seen is not taken for room.
 
 use hangar_core::alerts::{Alert, Kind as AlertKind, Rules};
 use hangar_core::registry::Registry;
@@ -64,9 +65,10 @@ impl Kind {
     }
 
     /// Whether a cap stops it. Verify safety (blocking it would block every
-    /// run even after a raise) and approved deliveries are only counted.
+    /// run even after a raise) and approved deliveries are only counted. A delivery check is skippable (an
+    /// unchecked draft stays pending and says so), so it is stopped.
     pub fn capped(self) -> bool {
-        matches!(self, Kind::Run | Kind::Triage | Kind::Describe | Kind::Analyse | Kind::Knowledge)
+        matches!(self, Kind::Run | Kind::Triage | Kind::Describe | Kind::Analyse | Kind::Resolve | Kind::Knowledge)
     }
 }
 
@@ -113,6 +115,22 @@ pub struct Reached {
     pub spent: f64,
     pub cap: f64,
     pub message: String,
+    /// The ledger could not be read, so what is spent is not known: nothing capped goes on, and nobody is told a cap was reached.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+}
+
+impl Reached {
+    /// The stop for a ledger that cannot be read.
+    fn unreadable(why: &dyn std::fmt::Display) -> Reached {
+        Reached {
+            automation_id: None,
+            spent: 0.0,
+            cap: 0.0,
+            message: format!("The spend ledger could not be read ({why}), so nothing under a budget starts until it can."),
+            unreadable: true,
+        }
+    }
 }
 
 /// What the overview's spend card shows.
@@ -157,10 +175,10 @@ impl<S: crate::Scope> Engine<S> {
         if let Some(m) = reg.settings.budget.monthly_usd {
             caps.push(Cap { automation_id: None, monthly_usd: m });
         }
-        if let Some(a) = automation_id.and_then(|a| reg.automations.get(a)) {
-            if let Some(b) = &a.spec.budget {
-                caps.push(Cap { automation_id: Some(a.id.clone()), monthly_usd: b.monthly_usd });
-            }
+        if let Some(a) = automation_id.and_then(|a| reg.automations.get(a))
+            && let Some(b) = &a.spec.budget
+        {
+            caps.push(Cap { automation_id: Some(a.id.clone()), monthly_usd: b.monthly_usd });
         }
         caps
     }
@@ -180,6 +198,7 @@ impl<S: crate::Scope> Engine<S> {
             automation_id: cap.automation_id.clone(),
             spent,
             cap: cap.monthly_usd,
+            unreadable: false,
             message: format!(
                 "Budget reached: {scope} spent ${spent:.2} of ${:.2} this month. Raise `budget.monthly_usd` in {file}, or wait until {}.",
                 cap.monthly_usd,
@@ -209,8 +228,18 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     /// The cap an automation (or the home) is over this month, if any.
+    ///
+    /// A ledger that cannot be read counts as over: a cap that cannot be checked is not room.
     pub async fn over_budget(&self, automation_id: Option<&str>) -> Option<Reached> {
-        self.over_budget_read(automation_id).await.ok().flatten()
+        self.over_budget_closed(&self.registry(), automation_id).await
+    }
+
+    /// [`Self::over_budget`] against `reg`.
+    pub(crate) async fn over_budget_closed(&self, reg: &Registry, automation_id: Option<&str>) -> Option<Reached> {
+        match self.over_budget_in(reg, automation_id).await {
+            Ok(r) => r,
+            Err(e) => Some(Reached::unreadable(&e)),
+        }
     }
 
     /// [`Self::over_budget`], with a ledger that cannot be read said rather
@@ -232,20 +261,34 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     /// Tell the owner, once per scope per month, that a cap stopped something:
-    /// one required item and one notification.
+    /// one required item and one notification. A ledger that cannot be read is told the same way (once per month for
+    /// the home, whatever the number of automations it stops), so a halt is never only a line in the log.
     pub(crate) async fn budget_reached(&self, r: &Reached) {
-        let subject = format!("budget:{}:{}", r.automation_id.as_deref().unwrap_or("home"), self.inner.clock.period());
-        if self.marked(&subject, "budget.reached").await {
-            return;
-        }
-        self.audit("hangar", "budget.reached", subject, json!({ "spent": r.spent, "cap": r.cap })).await;
+        let period = self.inner.clock.period();
+        let (subject, action, title, how, headline) = if r.unreadable {
+            (
+                format!("budget-ledger:{period}"),
+                "budget.unreadable",
+                "Spend ledger unreadable".to_string(),
+                "Nothing under a budget starts until it can be read; check the database file (disk space, permissions) and restart Hangar if it stays unreadable.",
+                "Spend ledger unreadable",
+            )
+        } else {
+            (
+                format!("budget:{}:{period}", r.automation_id.as_deref().unwrap_or("home")),
+                "budget.reached",
+                hangar_core::analyse::cut(&r.message, 200),
+                "Raise the cap if the spend is expected; otherwise look at what ran (the overview's spend card).",
+                "Budget reached",
+            )
+        };
         let now = self.now();
         let item = hangar_core::model::ActionItem {
             id: new_id(),
             run_id: None,
             case_id: None,
             automation_id: r.automation_id.clone(),
-            title: hangar_core::analyse::cut(&r.message, 200),
+            title,
             detail: r.message.clone(),
             priority: hangar_core::enums::Priority::Required,
             owner: hangar_core::enums::Owner::Me,
@@ -253,7 +296,7 @@ impl<S: crate::Scope> Engine<S> {
             tags: vec![crate::runner::ENGINE_TAG.into()],
             due: None,
             source_url: None,
-            how: Some("Raise the cap if the spend is expected; otherwise look at what ran (the overview's spend card).".into()),
+            how: Some(how.into()),
             prompt: None,
             blocked_on: None,
             drop_reason: None,
@@ -262,17 +305,28 @@ impl<S: crate::Scope> Engine<S> {
             updated_at: now,
             resolved_at: None,
         };
-        let _ = self.inner.store.save_items(vec![item]).await;
-        self.alert(Alert::new(AlertKind::Budget, Rules::normal()).at("settings"), "Budget reached", &r.message);
+        // The claim and the item are one transaction: a save that fails (the same failing database an unreadable ledger
+        // points to) keeps no claim, so the next refusal tells the owner again instead of the month going without.
+        match self.inner.store.save_items_claiming_once(vec![item], &format!("{action}|{subject}"), now).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!("could not save the notice `{action}`: {e}");
+                return;
+            }
+        }
+        if r.unreadable {
+            tracing::warn!("{}", r.message);
+        }
+        self.audit("hangar", action, subject, json!({ "spent": r.spent, "cap": r.cap })).await;
+        self.alert(Alert::new(AlertKind::Budget, Rules::normal()).at("settings"), headline, &r.message);
         self.inner.bus.publish("item", None);
     }
 
-    pub(crate) async fn marked(&self, subject: &str, action: &str) -> bool {
-        self.inner
-            .store
-            .list_audit(hangar_store::AuditFilter { subject: Some(subject.to_string()), ..Default::default() })
-            .await
-            .is_ok_and(|a| a.iter().any(|e| e.action == action))
+    /// Take the one claim on `action` for `subject`: `true` for the one caller that did, in this process or any other on
+    /// the home. A claim that cannot be written is not taken (the notice is skipped, never repeated).
+    pub(crate) async fn claim_once(&self, subject: &str, action: &str) -> bool {
+        self.inner.store.claim_once(&format!("{action}|{subject}"), self.now()).await.unwrap_or(false)
     }
 
     /// Make an AI-tool call through the ledger: reserve and check, call with a
@@ -388,10 +442,7 @@ impl<S: crate::Scope> Engine<S> {
             return match self.inner.store.reserve(row.clone(), caps.to_vec(), kind.capped() && !claude).await {
                 Ok(None) => Ok((applies(row.reserved), Duration::ZERO)),
                 Ok(Some((cap, spent))) => Err(self.refuse(row, &cap, spent).await),
-                Err(e) => {
-                    tracing::warn!("could not record a call in the spend ledger: {e}");
-                    Ok((applies(row.reserved), Duration::ZERO))
-                }
+                Err(e) => self.unrecorded(&e, kind, caps).map(|()| (applies(row.reserved), Duration::ZERO)),
             };
         }
         // The wait is bounded by the call's timeout, measured on the engine's clock; what it takes is taken from the
@@ -432,12 +483,20 @@ impl<S: crate::Scope> Engine<S> {
                         () = self.inner.clock.sleep(WAIT_POLL) => {}
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("could not record a call in the spend ledger: {e}");
-                    return Ok((applies(row.reserved), waited()));
-                }
+                Err(e) => return self.unrecorded(&e, kind, caps).map(|()| (applies(row.reserved), waited())),
             }
         }
+    }
+
+    /// A call whose reservation could not be written or read: a capped call under a cap is refused (what is spent
+    /// cannot be seen, so room is not assumed); one no cap stops goes on, uncounted, with the reason logged.
+    fn unrecorded(&self, e: &hangar_store::StoreError, kind: Kind, caps: &[Cap]) -> std::result::Result<(), ExecError> {
+        if kind.capped() && !caps.is_empty() {
+            tracing::warn!("a capped call was refused: the spend ledger could not be used: {e}");
+            return Err(ExecError::Failed(Reached::unreadable(e).message));
+        }
+        tracing::warn!("could not record a call in the spend ledger: {e}");
+        Ok(())
     }
 
     /// A call refused because a cap's month is spent: recorded as skipped, the owner told once.
@@ -456,7 +515,7 @@ impl<S: crate::Scope> Engine<S> {
                 continue;
             }
             let subject = format!("budget:{}:{period}", cap.automation_id.as_deref().unwrap_or("home"));
-            if self.marked(&subject, "budget.warned").await {
+            if !self.claim_once(&subject, "budget.warned").await {
                 continue;
             }
             self.audit("hangar", "budget.warned", subject, json!({ "spent": t.usd, "cap": cap.monthly_usd })).await;
@@ -546,12 +605,58 @@ mod tests {
         assert_eq!(usage_of(r#"{"type":"assistant"}"#), None);
         assert_eq!(usage_of("not json"), None);
         assert!(
-            Kind::Run.capped() && Kind::Analyse.capped() && !Kind::Verify.capped() && !Kind::Deliver.capped() && !Kind::Resolve.capped()
+            Kind::Run.capped() && Kind::Analyse.capped() && Kind::Resolve.capped() && !Kind::Verify.capped() && !Kind::Deliver.capped()
         );
         let clock = crate::Clock::system();
         assert_eq!(clock.period().len(), 7);
         assert_eq!(next_month(chrono::NaiveDate::from_ymd_opt(2026, 12, 5).expect("date")), "1 January");
         assert_eq!(next_month(chrono::NaiveDate::from_ymd_opt(2026, 3, 31).expect("date")), "1 April");
+    }
+
+    /// #88 R11-F002: a delivery check is stopped by a spent cap like any other background call; Verify and Deliver
+    /// are still only counted. #88 R11-F006: a ledger that cannot be used refuses a capped call under a cap only.
+    #[tokio::test]
+    async fn a_delivery_check_is_refused_over_a_cap_and_an_unusable_ledger_stops_a_capped_call() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("hangar.yaml"), "notifications: false\n").expect("settings");
+        let clock = crate::Clock::manual();
+        let e = Engine::builder(home.path())
+            .store(hangar_store::Store::in_memory().expect("store"))
+            .clock(clock.clone())
+            .build()
+            .expect("engine");
+        let caps = vec![Cap { automation_id: None, monthly_usd: 1.0 }];
+        let period = clock.period();
+        let mut spent = pending("spent", &period);
+        spent.status = "done".into();
+        spent.cost_usd = Some(2.0);
+        e.store().reserve(spent, vec![], false).await.expect("spent");
+        let go = |id: &'static str, kind: Kind, claude: bool, caps: Vec<Cap>| {
+            let (e, period) = (e.clone(), period.clone());
+            async move {
+                e.reserve_call(
+                    &pending(id, &period),
+                    &caps,
+                    (kind, claude),
+                    Some(0.2),
+                    2,
+                    Duration::from_secs(60),
+                    &CancellationToken::new(),
+                )
+                .await
+            }
+        };
+        let refused = go("resolve", Kind::Resolve, true, caps.clone()).await;
+        assert!(matches!(&refused, Err(ExecError::Failed(m)) if m.contains("Budget reached")), "{refused:?}");
+        assert!(go("verify", Kind::Verify, true, caps.clone()).await.is_ok(), "counted only");
+        assert!(go("deliver", Kind::Deliver, false, caps.clone()).await.is_ok(), "counted only");
+        e.store().hide_tables(&["spend"], true).await.expect("hide");
+        for (id, kind, claude) in [("r", Kind::Run, true), ("t", Kind::Triage, false)] {
+            let r = go(id, kind, claude, caps.clone()).await;
+            assert!(matches!(&r, Err(ExecError::Failed(m)) if m.contains("could not be read")), "{kind:?}: {r:?}");
+        }
+        assert!(go("v", Kind::Verify, true, caps.clone()).await.is_ok(), "never stopped, even unrecorded");
+        assert!(go("n", Kind::Run, true, vec![]).await.is_ok(), "no cap, nothing to enforce");
     }
 
     fn pending(id: &str, period: &str) -> SpendRow {

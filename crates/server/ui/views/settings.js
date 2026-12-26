@@ -5,6 +5,7 @@ import { html, v, head, card, kv, grid, btn, toggle, skelDetail, code, tbl, lnk,
 import { layout, load, toast, dialog } from "../page.js";
 import { refreshBadges } from "../shell.js";
 import { onChange } from "../live.js";
+import { setPausedAll } from "../pause.js";
 import { awayCard } from "../away.js";
 import { awayModel, wireAway } from "../away-actions.js";
 import { fmtAge } from "../utils.js";
@@ -227,9 +228,8 @@ export async function renderSettings(host) {
       ${card({ icon: "folder", title: "Where things live", body: tbl(["Path", "Holds"], LAYOUT.map(([p, h]) => [html`<span class="mono">${p}</span>`, h])) })}
       ${card({ icon: "terminal", title: "From the terminal", body: html`<div class="pad">${code("hangar open              # this app, signed in (--rotate signs every browser out)\nhangar serve --open      # start Hangar and open it\nhangar check             # validate definitions and run every health check\nhangar verify [tool]     # what each AI tool enforces; check one on this machine\nhangar run <automation> -i name=value\nhangar init              # add the example definitions (keeps your files)", { lang: "text" })}</div>` })}`);
     detail.querySelector('input[name="pause"]').onchange = async (e) => {
-      await post("/pause", { paused: e.target.checked });
-      toast(e.target.checked ? "Everything paused" : "Resumed", e.target.checked ? "warn" : "ok");
-      refreshBadges();
+      // Whatever happened, the switch is drawn from what the server says, never from the click.
+      await setPausedAll(e.target.checked, { post, toast, refreshBadges, pausedText: "Everything paused" });
       draw();
     };
     detail.querySelector("[data-rotate]").onclick = async () => {
@@ -246,7 +246,13 @@ export async function renderSettings(host) {
     wireTriage(detail.querySelector("#triage-slot"), triage);
     wireAnalyse(detail.querySelector("#analyse-slot"), answers);
     detail.querySelector("[data-reload]").onclick = async () => {
-      const r = await post("/reload");
+      let r;
+      try {
+        r = await post("/reload");
+      } catch (e) {
+        toast(`Couldn’t reload the definitions: ${e.message}`, "bad");
+        return;
+      }
       toast(`Reloaded: ${r.automations} automation(s), ${r.problems.length} problem(s)`, r.problems.length ? "warn" : "ok");
     };
   };

@@ -100,7 +100,8 @@ impl<S: crate::Scope> Engine<S> {
     /// startup for drafts a stop left unchecked).
     pub(crate) fn spawn_resolve(&self, id: &str) {
         let (e, id) = (self.clone(), id.to_string());
-        tokio::spawn(async move {
+        // Waited for by a foreground command before it exits: a draft left "checking" cannot be approved (#88 T02-F005).
+        self.spawn_background(async move {
             e.resolve_delivery(&id).await;
         });
     }
@@ -213,7 +214,7 @@ impl<S: crate::Scope> Engine<S> {
                 sink,
             )
             .await;
-        let transcript = std::fs::read_to_string(&path).unwrap_or_default();
+        let transcript = crate::workspace::read_transcript_text(&path);
         let (_, error, _) = crate::deliver::tool_calls(&transcript, &verify);
         if let Some(e) = error {
             let missing =

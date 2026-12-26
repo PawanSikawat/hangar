@@ -283,10 +283,10 @@ fn call(info: &Value, fallback: &str) -> (String, Value) {
     let params = info.get("parameters").and_then(Value::as_object).cloned().unwrap_or_default();
     let same = SAME_AS.iter().find(|(t, ..)| *t == raw);
     let mut input = serde_json::Map::new();
-    if let Some((_, _, from, to)) = same {
-        if let Some(v) = params.get(*from) {
-            input.insert((*to).to_string(), v.clone());
-        }
+    if let Some((_, _, from, to)) = same
+        && let Some(v) = params.get(*from)
+    {
+        input.insert((*to).to_string(), v.clone());
     }
     for (k, v) in &params {
         if same.is_some_and(|(_, _, from, _)| k == from) {
@@ -306,18 +306,18 @@ fn call(info: &Value, fallback: &str) -> (String, Value) {
     }
     // Another tool that changes a file reads as an edit of it, so the check
     // for writes into Hangar's home sees it; its own name is kept beside.
-    if raw.split('_').any(|w| WRITE_WORDS.contains(&w)) {
-        if let Some(f) = FILE_FIELDS.iter().find_map(|f| input.get(*f).filter(|v| v.is_string()).cloned()) {
-            let mut edit = serde_json::Map::new();
-            edit.insert("file_path".into(), f);
-            edit.insert("tool".into(), Value::String(raw.to_string()));
-            for (k, v) in input {
-                if !edit.contains_key(&k) {
-                    edit.insert(k, v);
-                }
+    if raw.split('_').any(|w| WRITE_WORDS.contains(&w))
+        && let Some(f) = FILE_FIELDS.iter().find_map(|f| input.get(*f).filter(|v| v.is_string()).cloned())
+    {
+        let mut edit = serde_json::Map::new();
+        edit.insert("file_path".into(), f);
+        edit.insert("tool".into(), Value::String(raw.to_string()));
+        for (k, v) in input {
+            if !edit.contains_key(&k) {
+                edit.insert(k, v);
             }
-            return ("Edit".into(), Value::Object(edit));
         }
+        return ("Edit".into(), Value::Object(edit));
     }
     (raw.to_string(), Value::Object(input))
 }
@@ -523,8 +523,8 @@ mod tests {
             run_id: "r".into(),
             workdir: "/runs/r/workspace".into(),
             run_dir: "/runs/r".into(),
-            prompt: "task".into(),
-            system_prompt: "rules".into(),
+            prompt: "the-task-text".into(),
+            system_prompt: "the-rules-text".into(),
             grants: g,
             schema: json!({"type": "object"}),
             timeout: Duration::from_secs(600),
@@ -635,6 +635,19 @@ mod tests {
         assert!(!deny(true).to_string().contains("release-keys"), "a call with no tools has no write grants");
     }
 
+    /// #88 mcr-5: an instruction file is denied for writing by its exact path and for nothing else: a run may read it.
+    #[test]
+    fn instruction_files_are_denied_for_writing_only() {
+        let g = Grants { tool_config: vec!["/work/sub/AGENTS.md".into()], ..Grants::default() };
+        let deny = settings_json(&g, w(), false)["permissions"]["deny"].clone();
+        let deny: Vec<String> = serde_json::from_value(deny).expect("list");
+        for name in crate::confinement::INSTRUCTION_FILES {
+            let rules: Vec<&String> = deny.iter().filter(|r| r.contains(name)).collect();
+            assert!(!rules.is_empty() && rules.iter().all(|r| r.starts_with("write_file(")), "{name}: {rules:?}");
+        }
+        assert!(deny.contains(&"write_file(/work/sub/AGENTS.md)".to_string()));
+    }
+
     /// claude-1: a config entry found below the top of a writable folder before the run is denied by its exact path.
     #[test]
     fn config_entries_found_before_the_run_are_denied_for_writing() {
@@ -650,10 +663,13 @@ mod tests {
         let a = build_args(&req(Grants::default()));
         assert_eq!(after(&a, "-p"), Some(""), "the prompt is not an argument");
         assert_eq!(after(&a, "--input-format"), Some("stream-json"));
-        assert!(!a.iter().any(|x| x.contains("rules") || x.contains("task")), "neither the instructions nor the task are in the arguments");
+        assert!(
+            !a.iter().any(|x| x.contains("the-rules-text") || x.contains("the-task-text")),
+            "neither the instructions nor the task are in the arguments"
+        );
         let message: Value = serde_json::from_str(stdin_message(&req(Grants::default())).trim()).expect("json");
         assert_eq!(message["event"], "user");
-        assert!(message["message"]["content"].as_str().is_some_and(|p| p.contains("rules") && p.contains("task")));
+        assert!(message["message"]["content"].as_str().is_some_and(|p| p.contains("the-rules-text") && p.contains("the-task-text")));
         assert_eq!(after(&a, "--output-format"), Some("stream-json"));
         assert_eq!(after(&a, "--mode"), Some("accept-edits"));
         assert_eq!(after(&a, "--print-timeout"), Some("600s"));

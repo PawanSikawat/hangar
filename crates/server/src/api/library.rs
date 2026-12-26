@@ -267,6 +267,9 @@ pub async fn actions(State(e): State<Engine>) -> Json<Vec<ActionView>> {
 #[serde(deny_unknown_fields)]
 pub struct TagsBody {
     tags: Vec<String>,
+    /// The tags the page drew: the save is refused when the file holds others now.
+    #[serde(default)]
+    expected: Option<Vec<String>>,
 }
 
 /// One tag and how many definitions of each kind carry it.
@@ -305,7 +308,7 @@ pub async fn tags(State(e): State<Engine>) -> Json<Vec<TagCount>> {
 }
 
 async fn set_tags(e: &Engine, target: TagTarget, body: TagsBody) -> ApiResult<Value> {
-    Ok(Json(json!({ "tags": e.set_tags(&target, body.tags).await? })))
+    Ok(Json(json!({ "tags": e.set_tags_if(&target, body.tags, body.expected).await? })))
 }
 
 pub async fn set_skill_tags(

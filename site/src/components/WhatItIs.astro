@@ -19,8 +19,8 @@ const flow = [
         Hangar runs on your Mac; release builds also exist for Linux x86_64 (glibc 2.35+). It schedules and follows runs of{' '}
         <strong>Claude Code</strong>, <strong>Codex</strong> and <strong>Antigravity</strong>, confines each run to what its
         definition declares (within what each tool can enforce, see below), keeps outward actions waiting for your decision
-        unless you&rsquo;ve set an action to auto, and learns from how you decide. Every auto action runs inside its contract,
-        with an undo window.
+        unless you&rsquo;ve set an action to auto, and learns from how you decide. An action set to auto goes at once, inside its
+        contract if it has one; an undo window comes with an earned autopilot or a send-after countdown.
       </p>
       <p>
         Scheduled agents are now built into the coding tools themselves. Hangar is the layer around them for work that

@@ -155,6 +155,19 @@ pub const SAFE_KEYS: &[&str] = &[
     "user.email",
     "user.signingkey",
     "user.useconfigonly",
+    // Written by `git maintenance register`, git-lfs, the GitHub CLI, editors and Gerrit's hook installer: inert.
+    "maintenance.auto",
+    "maintenance.strategy",
+    "lfs.repositoryformatversion",
+    "lfs.url",
+    "lfs.*.access",
+    "remote.*.gh-resolved",
+    "branch.*.gh-merge-base",
+    "branch.*.github-pr-owner-number",
+    "index.sparse",
+    "rebase.autostash",
+    "merge.conflictstyle",
+    "gerrit.createchangeid",
 ];
 
 /// Entries of a git folder that make git read configuration from somewhere else: a shared directory (`commondir`) or
@@ -350,7 +363,14 @@ fn key_allowed(key: &str) -> bool {
 /// git can read as an address or a command is missed (`branch.*.remote`, `pushurl`, a submodule's `url`; #88 review,
 /// cr-7).
 fn value_runs_a_program(value: &str) -> Option<&'static str> {
-    if value.contains("::") {
+    // `<transport>::<address>` (`ext::`, `fd::`, `foo::bar`) starts a helper; an IPv6 address (`https://[fd00::1]/r`)
+    // or `::` later in a text does not.
+    let helper = value
+        .trim_start()
+        .split_once("::")
+        // An empty name (`::x`) still makes git look for a helper.
+        .is_some_and(|(t, _)| t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.' | '_')));
+    if helper {
         Some("a transport helper")
     } else if value.trim_start().starts_with('!') {
         Some("a command")
@@ -415,6 +435,433 @@ pub fn config_file_problem(path: &Path) -> Option<String> {
         Ok(_) => Some("is larger than a plain config".into()),
         Err(_) => Some("cannot be read".into()),
     }
+}
+
+/// The key of the first setting of a git config (its bytes) that holds a login, or `None` (a status in `<...>` when
+/// it cannot be told). A login is: an address in any value with a user and password, with any user on a scheme other
+/// than ssh (`ssh`, `git+ssh`, `ssh+git`), `git://` or `file://` (a token used as the user name cannot be told from a
+/// plain one), or with a query parameter named as a secret; any `extraheader` (`PRIVATE-TOKEN:`, `Cookie:`); a setting named for a secret
+/// (`password`, `smtpPass`, `github.token`); a `proxy` with a login; a credential `helper` that holds `password=`; an
+/// `include`/`includeIf` path (`include.path`: settings from a file not judged); and a section whose own name is such
+/// an address (`[url "https://TOKEN@host/"]`). Judged on what git itself lists, plus a look through the text for an
+/// address git does not list; a config git rejects counts as holding one. Never says the value (#88 R07-F002, mcr-4).
+/// A plain `git@host:path`, `ssh://git@host/path` or `https://host/path` has none.
+pub fn credential_in_config(bytes: &[u8]) -> Option<String> {
+    judge_config(bytes, list_settings)
+}
+
+/// [`credential_in_config`] with git's reading passed in (so a test can stand in for a git that cannot run).
+fn judge_config(bytes: &[u8], listing: impl FnOnce(&[u8]) -> Result<Vec<Setting>, String>) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    // Git does not list a section with no settings, so the text itself is looked through for any address that carries
+    // a login, wherever it stands (a header, a comment), as written and with backslashes dropped (git's header
+    // escapes): it is in the file a run would read.
+    let in_text = address_in_text(&text) || address_in_text(&text.replace('\\', ""));
+    // A config made only of the plain lines a clone has is settled without starting git: most clones.
+    if !in_text && plain_shape(&text) {
+        return None;
+    }
+    // Git's own reading (continuations joined, comments dropped, quotes and escapes decoded, includes listed but not
+    // followed), never a hand parse, which a comment or a split value could fool (#88 review confine2-1, confine3-1);
+    // it names the setting. A config git rejects, or one git could not be run to read, cannot be checked: it counts as
+    // holding one.
+    match listing(bytes) {
+        Ok(all) => {
+            if let Some(name) = all.iter().find_map(setting_login) {
+                return Some(name);
+            }
+        }
+        // A login the text look found is said whatever git did.
+        Err(_) if in_text => {}
+        // A git that fails on everything (missing, a stub, broken, hanging) is this machine's fault, not the file's.
+        Err(why) if git_unavailable(&why) || !git_runs() => return Some("<no git>".into()),
+        // A git that runs but took too long on this file: the machine may be busy.
+        Err(why) if why == "git did not finish" => return Some("<timeout>".into()),
+        Err(_) => return Some("<unreadable>".into()),
+    }
+    in_text.then(|| "<address>".into())
+}
+
+/// Whether a config's text is made only of the plain lines a clone has, so no reading of it can hold a login beyond
+/// what the text look sees: ASCII with no backslash; each line blank, a comment, a header `[section]` or
+/// `[section "name"]` (a plain name: no quote, bracket or backslash) with nothing after it, or `key = value` whose key
+/// is one a plain clone holds ([`SAFE_KEYS`]) and whose value has no space, quote, `?`, `&`, `;`, `#`, second `://`,
+/// or `@` other than an ssh user's or an e-mail address's. Anything else is read by git.
+fn plain_shape(text: &str) -> bool {
+    if !text.is_ascii() || text.contains('\\') {
+        return false;
+    }
+    let mut section = String::new();
+    text.lines().all(|line| {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with(';') {
+            return true;
+        }
+        if let Some(head) = l.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            let (name, sub) = match head.split_once(' ') {
+                Some((n, q)) => match q.trim().strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
+                    Some(sub) if !sub.contains(['"', '[', ']']) => (n, Some(sub)),
+                    _ => return false,
+                },
+                None => (head, None),
+            };
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')) {
+                return false;
+            }
+            section = sub.map_or_else(|| name.to_ascii_lowercase(), |sub| format!("{}.{sub}", name.to_ascii_lowercase()));
+            return true;
+        }
+        let (key, value) = l.split_once('=').map_or((l, ""), |(k, v)| (k.trim(), v.trim()));
+        !section.is_empty()
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !value.contains([' ', '\t', '"', '?', '&', ';', '#'])
+            && value.matches("://").count() <= 1
+            && (!value.contains('@') || ssh_user(value) || (key.eq_ignore_ascii_case("email") && !value.contains(['/', ':'])))
+            && key_allowed(&format!("{section}.{}", key.to_ascii_lowercase()))
+    })
+}
+
+/// Whether an address's `@` is an ssh user's (`git@host:path`, `ssh://git@host/path`), which holds no secret.
+fn ssh_user(value: &str) -> bool {
+    let user = |u: &str| !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    match ["ssh://", "git+ssh://", "ssh+git://"].iter().find_map(|scheme| value.strip_prefix(scheme)) {
+        Some(rest) => rest.split_once('@').is_some_and(|(u, _)| user(u)),
+        None => !value.contains("://") && value.split_once('@').is_some_and(|(u, host)| user(u) && host.contains(':')),
+    }
+}
+
+/// Whether git runs at all (`git --version`), to tell a git that fails on everything from one that rejected a file.
+fn git_runs() -> bool {
+    // A success is remembered for a minute, a quick failure (no git, a broken one) for 5 seconds, so a burst of
+    // repositories asks once; a probe that only timed out is not remembered (a busy machine is not "no git"). Each
+    // file's own listing still waits for itself.
+    static LAST: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    if let Ok(last) = LAST.lock()
+        && let Some((at, ok)) = *last
+        && at.elapsed() < Duration::from_secs(if ok { 60 } else { 5 })
+    {
+        return ok;
+    }
+    let probe = git_capture(&["--version"], b"", &hardened_env());
+    let ok = probe.is_ok();
+    if probe.as_ref().err().is_none_or(|why| why != "git did not finish")
+        && let Ok(mut last) = LAST.lock()
+    {
+        *last = Some((Instant::now(), ok));
+    }
+    ok
+}
+
+/// Whether [`list_settings`] failed because git could not be run (a fault of this machine), not because of the file:
+/// every such error of [`git_capture`] starts with `git ` (a test pins it), except `git did not finish`, which this
+/// file may have caused.
+fn git_unavailable(why: &str) -> bool {
+    why.starts_with("git ") && why != "git did not finish"
+}
+
+/// Whether any `scheme://authority` in `text` names a login ([`address_holds_a_login`]). Each address is read up to
+/// the next whitespace or the next `://`, so the look is linear in the text; on bytes, as a scheme is ASCII. One
+/// longer than 2 KiB is not read further and counts as holding one.
+fn address_in_text(text: &str) -> bool {
+    const LONGEST: usize = 2048;
+    let b = text.as_bytes();
+    let marks: Vec<usize> = text.match_indices("://").map(|(at, _)| at).collect();
+    marks.iter().enumerate().any(|(n, &at)| {
+        let mut start = at;
+        while start > 0 && (b[start - 1].is_ascii_alphanumeric() || matches!(b[start - 1], b'+' | b'-' | b'.')) {
+            start -= 1;
+        }
+        let next = marks.get(n + 1).copied().unwrap_or(b.len());
+        let mut end = at + 3;
+        while end < next && !b[end].is_ascii_whitespace() {
+            if end - at >= LONGEST {
+                return true;
+            }
+            end += 1;
+        }
+        // `start` is an ASCII byte or 0, `end` is whitespace, a `://` or the end: character boundaries.
+        text.get(start..end).is_some_and(address_holds_a_login)
+    })
+}
+
+/// The name of a setting git listed that holds a login, or `None` ([`credential_in_config`]).
+fn setting_login(s: &Setting) -> Option<String> {
+    let (Some((section, rest)), Some((_, name))) = (s.key.split_once('.'), s.key.rsplit_once('.')) else { return None };
+    // A subsection keeps its spelling and may hold dots (`url.https://tok@host/.insteadof`).
+    let sub = rest.strip_suffix(name).and_then(|r| r.strip_suffix('.')).unwrap_or_default();
+    if !sub.is_empty() && matches!(section, "url" | "http" | "credential") && address_holds_a_login(sub) {
+        return Some(format!("[{section}]"));
+    }
+    let value = s.value.as_deref().unwrap_or_default();
+    let holds = match name {
+        "url" | "pushurl" | "insteadof" | "pushinsteadof" => any_address_login(value),
+        // Settings from another file, which this look does not read: judged as holding one.
+        "path" if matches!(section, "include" | "includeif") => return Some("include.path".into()),
+        // Any extra header can carry a token (`PRIVATE-TOKEN:`, `X-Api-Key:`, `Cookie:`), so none is judged by name.
+        "extraheader" | "password" => !value.is_empty(),
+        // A helper command (`!gh auth git-credential`) holds no secret itself; one that spells the password out does.
+        "helper" => value.to_ascii_lowercase().contains("password="),
+        // git also takes a proxy without a scheme (`user:password@host:port`), as `http://`.
+        "proxy" => address_holds_a_login(&if value.contains("://") { value.to_string() } else { format!("http://{value}") }),
+        // A setting named for a secret (`sendemail.smtpPass`, `github.token`, `imap.pass`).
+        n if secret_setting(n) => !value.is_empty(),
+        // Any other value holding an address with a login (`branch.main.pushRemote`, `remote.pushDefault`), every
+        // address in it.
+        _ => any_address_login(value),
+    };
+    holds.then(|| name.to_string())
+}
+
+/// Whether a value git listed holds an address with a login: read whole (git keeps a space inside a user,
+/// `https://user: pw@host`) and address by address (a second address after a space).
+fn any_address_login(value: &str) -> bool {
+    address_holds_a_login(value) || address_in_text(value)
+}
+
+/// Whether a setting's name (as git lists it, lower-cased) is named for a secret.
+fn secret_setting(name: &str) -> bool {
+    let program = ["askpass", "bypass"].iter().any(|p| name.ends_with(p));
+    !program && ["pass", "password", "passwd", "token", "secret", "apikey"].iter().any(|w| name.ends_with(w))
+}
+
+/// Whether a remote address names a login: `user:password@`, any user on an address other than ssh's, `git://` or
+/// `file://` (a token used as the user name cannot be told from a plain one), or a secret-looking query parameter.
+fn address_holds_a_login(address: &str) -> bool {
+    let Some((before, rest)) = address.split_once("://") else { return false };
+    // The scheme is the run of scheme characters right before `://` (a value may have text before the address).
+    let scheme = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).next().unwrap_or_default();
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    // A `?` in the fragment is not a query.
+    let tail = tail.split_once('#').map_or(tail, |(t, _)| t);
+    let query = tail.split_once('?').map_or("", |(_, q)| q).to_ascii_lowercase();
+    let secret_query = query.split(['&', ';']).any(|pair| secret_parameter(pair.split_once('=').map_or(pair, |(n, _)| n)));
+    let user = authority.rsplit_once('@').map(|(u, _)| u);
+    // A user with a password always, and any user on an address other than ssh's: Hangar cannot tell a token used as the user name
+    // from a plain user name (`alice@bitbucket.org`), and a missed token is a secret a run reads, while a folder held
+    // back is one the owner can give by dropping the user from the address or granting it in `capabilities.paths`.
+    let user_login = user.is_some_and(|u| {
+        // Any scheme but the ones whose user is a plain account name (`ssh://git@`, `git://`, `file://`): `https`,
+        // `ftp`, `persistent-https`, `git+https`...
+        u.contains(':')
+            || (!u.is_empty() && !matches!(scheme.to_ascii_lowercase().as_str(), "ssh" | "git+ssh" | "ssh+git" | "git" | "file"))
+    });
+    user_login || secret_query
+}
+
+/// Whether a query parameter's name (lower-cased) says it carries a secret, read without `-`, `_` and their encodings:
+/// a short known name (`key`, `sig`, `auth`, `pat`, `jwt`, `authorization`) or one that ends in a secret word
+/// (`accessToken`, `github_token`, `X-Amz-Signature`, `clientSecret`, `x-api-key`), so `monkey`, `tokenizer`,
+/// `sort_key` or `public_key` are not.
+fn secret_parameter(name: &str) -> bool {
+    const NAMES: &[&str] = &["key", "sig", "auth", "pat", "jwt", "pwd", "authorization"];
+    const ENDS: &[&str] = &[
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "signature",
+        "credential",
+        "credentials",
+        "apikey",
+        "accesskey",
+        "secretkey",
+        "privatekey",
+    ];
+    // Read without separators, so `access_token`, `access-token`, `accessToken` and `access%5Ftoken` are one name.
+    let name = name.replace("%5f", "").replace("%2d", "").replace(['-', '_'], "");
+    NAMES.contains(&name.as_str()) || ENDS.iter().any(|end| name.ends_with(end))
+}
+
+/// Why a folder must not be given to a run, and what of it no run may read either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    /// In words for the owner; never the secret.
+    pub why: String,
+    /// What kind of reason it is, so a caller can say what to do without reading the words (which may hold a setting's
+    /// name from the file).
+    pub kind: Withheld,
+    /// The git folders (and a `.git` file and the folder it points to) that hold or lead to the login: denied to reads
+    /// under `reads: open`, where a withheld folder is otherwise still readable (#88 mcr-2).
+    pub deny: Vec<PathBuf>,
+}
+
+/// The kind of reason a folder is held back for ([`Login::kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withheld {
+    /// A setting holds a login.
+    Login,
+    /// The config takes settings from another file.
+    Include,
+    /// The config cannot be read, is too large, or git rejects it.
+    Unjudgeable,
+    /// The config is a link or not a plain file.
+    NotPlain,
+    /// git took too long on it.
+    Busy,
+    /// git could not be run.
+    NoGit,
+    /// The folder is too large to look through.
+    TooLarge,
+}
+
+/// How many entries and how long [`clone_login`] looks through a folder for repositories.
+const LOGIN_SCAN_LIMIT: usize = 200_000;
+const LOGIN_SCAN_TIME: Duration = Duration::from_secs(5);
+
+/// Why the folder `dir` (a clone, or a folder holding clones, at any depth) must not be read by a run, or `None`: a
+/// repository there has a `.git/config` that holds a login ([`credential_in_config`]), or one that cannot be judged (over
+/// [`CONFIG_LIMIT`], unreadable, a folder too large to look through) and is treated as holding one. A `.git` that is a
+/// file (a worktree or submodule) is followed to the folder it names and that folder's `commondir`. `None` when there is
+/// no repository, or its config is plainly not a file (a link is never followed; the config's own safety is
+/// [`config_file_problem`]'s).
+pub fn clone_login(dir: &Path) -> Option<Login> {
+    clone_login_within(dir, LOGIN_SCAN_LIMIT, LOGIN_SCAN_TIME, LOGIN_LOOK_TIME)
+}
+
+/// How long the git reads of one folder's configs may take together (only configs that need git are read by it, so
+/// plain clones cost none of it); past it, the folder counts as too large to check.
+const LOGIN_LOOK_TIME: Duration = Duration::from_secs(30);
+
+fn clone_login_within(dir: &Path, limit: usize, budget: Duration, looks: Duration) -> Option<Login> {
+    // The clock starts at the first repository judged, after the walk that finds them (which has its own time).
+    let mut deadline: Option<Instant> = None;
+    clone_login_until(dir, limit, budget, &mut || Instant::now() > *deadline.get_or_insert_with(|| Instant::now() + looks))
+}
+
+/// [`clone_login_within`] with the end of the git reads' budget asked of `expired` before each repository.
+fn clone_login_until(dir: &Path, limit: usize, budget: Duration, expired: &mut dyn FnMut() -> bool) -> Option<Login> {
+    let found = match crate::confinement::git_dirs_under_skipping(dir, limit, budget) {
+        Ok((found, _)) => found,
+        Err(_) => {
+            let deny = vec![hangar_core::paths::real(dir)];
+            let why = "it is too large to check its repositories for a login, so runs may not read it (a folder the automation grants inside it stays readable)";
+            return Some(Login { why: why.into(), kind: Withheld::TooLarge, deny });
+        }
+    };
+    let mut login: Option<Login> = None;
+    // A config git must read costs a process, so those reads share a budget: past it, the folder is too large.
+    for entry in found {
+        if expired() {
+            let mut deny = vec![hangar_core::paths::real(dir)];
+            // A login found already is still the reason to show (the folder is denied whole as well); any other finding
+            // is not what the owner must do next, as the rest was never judged.
+            if let Some(mut l) = login {
+                l.deny.append(&mut deny);
+                if l.kind == Withheld::Login {
+                    return Some(l);
+                }
+                deny = l.deny;
+            }
+            let why = "it is too large to check its repositories for a login, so runs may not read it (a folder the automation grants inside it stays readable)";
+            return Some(Login { why: why.into(), kind: Withheld::TooLarge, deny });
+        }
+        let Some((why, kind, deny)) = entry_login(&entry) else { continue };
+        merge(&mut login, why, kind, deny);
+    }
+    login
+}
+
+/// The owner's words for what [`credential_in_config`] said of the config file `file` (`config`, `config.worktree`);
+/// a setting's name comes from the file, so it is cut short and kept to plain characters.
+fn reason(key: &str, file: &str) -> String {
+    match key {
+        "include.path" => format!("its .git/{file} takes settings from another file (`include.path`), which Hangar does not judge"),
+        "<unreadable>" => format!("its .git/{file} cannot be read by git, so it cannot be checked for a login"),
+        "<address>" => format!("its .git/{file} holds an address with a login"),
+        "<no git>" => format!("git could not be run to check its .git/{file} for a login"),
+        "<timeout>" => format!("git took too long to read its .git/{file}, so it could not be checked for a login"),
+        _ => format!("its .git/{file} holds a login in `{}`", tidy(key, NAME_SHOWN)),
+    }
+}
+
+/// Add one repository's finding to a folder's: every path is denied, and of several reasons a login is the one shown,
+/// as it is the one the owner must act on.
+fn merge(login: &mut Option<Login>, why: String, kind: Withheld, deny: Vec<PathBuf>) {
+    match login {
+        None => *login = Some(Login { why, kind, deny }),
+        Some(l) => {
+            if kind == Withheld::Login && l.kind != Withheld::Login {
+                (l.why, l.kind) = (why, kind);
+            }
+            l.deny.extend(deny);
+        }
+    }
+}
+
+/// The kind of what [`credential_in_config`] said.
+fn kind_of(key: &str) -> Withheld {
+    match key {
+        "include.path" => Withheld::Include,
+        "<unreadable>" => Withheld::Unjudgeable,
+        "<timeout>" => Withheld::Busy,
+        "<no git>" => Withheld::NoGit,
+        _ => Withheld::Login,
+    }
+}
+
+/// The text of a small regular file (a pointer such as `commondir`), or `None`: never a link, a pipe or more than 4 KiB.
+fn small_file(path: &Path) -> Option<String> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(4096).read_to_end(&mut bytes)).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The login a repository entry (`.git` folder or `.git` pointer file, or a bare folder) holds, with the paths to deny.
+fn entry_login(entry: &Path) -> Option<(String, Withheld, Vec<PathBuf>)> {
+    let meta = std::fs::symlink_metadata(entry).ok()?;
+    let mut homes = vec![];
+    if meta.is_dir() {
+        homes.push(entry.to_path_buf());
+    } else if meta.is_file() {
+        // `gitdir: <path>`, relative to the folder the file is in; and a linked worktree's `commondir`.
+        let mut bytes = Vec::new();
+        std::fs::File::open(entry).and_then(|f| f.take(4096).read_to_end(&mut bytes)).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+        let target = entry.parent()?.join(target);
+        if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+            if let Some(common) = small_file(&target.join("commondir")).and_then(|t| t.lines().next().map(|l| target.join(l.trim()))) {
+                homes.push(common);
+            }
+            homes.push(target);
+        }
+    }
+    let mut found: Option<(String, Withheld)> = None;
+    // `config.worktree` is read by git too when the repository uses worktree settings.
+    for config in homes.iter().flat_map(|h| [h.join("config"), h.join("config.worktree")]) {
+        let file = config.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let Ok(meta) = std::fs::symlink_metadata(&config) else { continue };
+        let why = if !meta.is_file() {
+            // git follows a link or reads a pipe; this look does not, so it cannot judge one.
+            Some((format!("its .git/{file} is not a plain file, so it cannot be checked for a login"), Withheld::NotPlain))
+        } else {
+            let mut bytes = Vec::new();
+            match std::fs::File::open(&config).and_then(|f| f.take(CONFIG_LIMIT + 1).read_to_end(&mut bytes)) {
+                Err(_) => Some((format!("its .git/{file} cannot be read, so it cannot be checked for a login"), Withheld::Unjudgeable)),
+                Ok(_) if bytes.len() as u64 > CONFIG_LIMIT => Some((
+                    format!("its .git/{file} is larger than a plain config, so it cannot be checked for a login"),
+                    Withheld::Unjudgeable,
+                )),
+                Ok(_) => credential_in_config(&bytes).map(|key| (reason(&key, &file), kind_of(&key))),
+            }
+        };
+        if why.is_some() {
+            found = why;
+            break;
+        }
+    }
+    let (why, kind) = found?;
+    let mut deny = vec![entry.to_path_buf()];
+    for home in homes {
+        if !deny.contains(&home) {
+            deny.push(home);
+        }
+    }
+    Some((why, kind, deny))
 }
 
 /// Why the git folder `git` is not safe to run git against (the knowledge pull's question), or `None`: it must be a
@@ -812,7 +1259,16 @@ pub fn new_git_folders_skipping(
 mod tests {
     use super::*;
 
+    /// [`clone_login`]'s reason only.
+    fn clone_credential(dir: &Path) -> Option<String> {
+        clone_login(dir).map(|l| l.why)
+    }
+
     const T: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn real(p: &Path) -> PathBuf {
+        hangar_core::paths::real(p)
+    }
 
     /// A git folder shaped like one, with a config.
     fn repo(at: &Path, config: impl AsRef<[u8]>) -> PathBuf {
@@ -835,6 +1291,431 @@ mod tests {
         let mut own = BTreeMap::from([(TEMPLATE_ENV.to_string(), "/mine".to_string())]);
         no_templates(&mut own, false);
         assert_eq!(own[TEMPLATE_ENV], "/mine");
+    }
+
+    /// #88 R07-F002: a login in a remote address is found in any spelling of the key, and a plain address is not one.
+    #[test]
+    fn a_login_in_a_remote_address_is_found_and_a_plain_address_is_not() {
+        for line in [
+            "url = https://ghp_x@github.com/o/r",
+            "url = https://user:pw@example.org/o/r.git",
+            "\tURL = \"https://ghp_tok@example.org/r\"",
+            "pushurl = ftp://u:p@h/r",
+            "url = https://example.org/r?access_token=abc",
+            "extraheader = AUTHORIZATION: bearer abc",
+            "extraheader = X-Other: 1",
+        ] {
+            let text = format!("[remote \"origin\"]\n\t{line}\n");
+            assert!(credential_in_config(text.as_bytes()).is_some(), "{line}");
+        }
+        for line in [
+            "url = git@github.com:o/r.git",
+            "url = ssh://git@github.com/o/r",
+            "url = https://github.com/o/r",
+            "url = https://example.org/author/r?ref=main",
+            "url = /srv/git/r",
+            "fetch = +refs/heads/*:refs/remotes/origin/*",
+        ] {
+            let text = format!("[remote \"origin\"]\n\t{line}\n");
+            assert_eq!(credential_in_config(text.as_bytes()), None, "{line}");
+        }
+        assert_eq!(credential_in_config(b"[remote \"o\"]\nurl = https://ghp_t@h/r\n").as_deref(), Some("url"));
+        assert_eq!(credential_in_config(b"[remote \"o\"]\nurl = \"https://ghp_t@h/r\"\n").as_deref(), Some("url"), "read by git");
+    }
+
+    #[test]
+    fn a_clone_with_a_login_says_so_without_the_value_and_other_folders_say_nothing() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let clone = d.path().join("c");
+        repo(&clone, "[remote \"origin\"]\n\turl = https://ghp_SECRETTOKEN@github.com/o/r\n");
+        let said = clone_credential(&clone).expect("a login");
+        assert!(said.contains("url") && !said.contains("SECRETTOKEN"), "{said}");
+        let plain = d.path().join("p");
+        repo(&plain, "[remote \"origin\"]\n\turl = https://github.com/o/r\n");
+        assert_eq!(clone_credential(&plain), None);
+        assert_eq!(clone_credential(&d.path().join("missing")), None, "not a clone");
+        assert!(clone_credential(d.path()).is_some(), "a folder holding a clone with a login is withheld too");
+        let empty = d.path().join("e");
+        std::fs::create_dir_all(&empty).expect("mkdir");
+        assert_eq!(clone_credential(&empty), None, "a folder with no repository");
+        // A config that is a link is not followed, and git would follow it: it cannot be judged, so it is withheld.
+        let linked = d.path().join("l");
+        std::fs::create_dir_all(linked.join(".git")).expect("mkdir");
+        std::os::unix::fs::symlink(clone.join(".git/config"), linked.join(".git/config")).expect("symlink");
+        assert!(clone_credential(&linked).is_some_and(|w| w.contains("not a plain file")));
+        // A pointer a worktree reads (`commondir`) is read only when it is a small plain file: a pipe is never opened.
+        let pointer = d.path().join("ptr");
+        let target = d.path().join("ptr-git");
+        std::fs::create_dir_all(&pointer).expect("mkdir");
+        std::fs::create_dir_all(&target).expect("mkdir");
+        std::fs::write(pointer.join(".git"), format!("gitdir: {}\n", target.display())).expect("pointer");
+        assert!(std::process::Command::new("mkfifo").arg(target.join("commondir")).status().expect("mkfifo").success());
+        assert_eq!(clone_credential(&pointer), None, "the pipe is not read");
+    }
+
+    /// #88 review of 7380474: the text look never panics, is linear, matches secret query names whole, sees through a
+    /// header's escapes, and a config git rejects or a header-only login are withheld end to end with their reasons.
+    #[test]
+    fn the_text_look_is_safe_linear_and_exact_and_reasons_are_named() {
+        // Non-ASCII right before a scheme, and a byte that is not UTF-8.
+        assert_eq!(credential_in_config("[core]\n# note \u{201c}https://github.com/o/r\n".as_bytes()), None);
+        assert_eq!(credential_in_config(b"[core]\n# \xffhttps://h/r\n"), None);
+        assert!(address_in_text("\u{201c}https://ghp_tok@h/r"));
+        // Many addresses with no space between them: each is read up to the next.
+        let many = format!("[core]\n# {}\n", "a://".repeat(200_000));
+        assert_eq!(credential_in_config(many.as_bytes()), None);
+        assert!(address_in_text(&format!("{}https://ghp_tok@h/", "a://".repeat(200_000))));
+        // Query names are matched whole, with `-` as `_` and an encoded `_`; a `?` in the fragment is no query.
+        for plain in [
+            "?monkey=1",
+            "?tokenizer=1",
+            "?oauth=1",
+            "?x=credentials",
+            "?ref=main&page=2",
+            "?sort_key=name",
+            "?public_key=x",
+            "#frag?token=x",
+        ] {
+            assert!(!address_holds_a_login(&format!("https://git.example.com/o/r{plain}")), "{plain}");
+        }
+        for secret in [
+            "?access_token=a",
+            "?key=abcd",
+            "?sig=x",
+            "?github_token=t",
+            "?a=1&private_token=t",
+            "?api_key=k;x=1",
+            "?X-Amz-Signature=a&X-Amz-Credential=b",
+            "?x-api-key=k",
+            "?access%5Ftoken=t",
+            "?Authorization=b",
+            "?accessToken=t",
+            "?authtoken=t",
+            "?auth=t",
+            "?clientSecret=s",
+            "?pat=p",
+            "?csrftoken=c",
+        ] {
+            assert!(address_holds_a_login(&format!("https://example.org/o/r{secret}")), "{secret}");
+        }
+        // Any user on an address other than ssh, git or file is a login (a token cannot be told from a user name).
+        assert!(!address_holds_a_login("ssh://git@h/r"));
+        for login in [
+            "https://alice@bitbucket.org/team/r.git",
+            "https://org@dev.azure.com/org/p/_git/r",
+            "https://ghp_x@github.com/o/r",
+            "https://abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst@dev.azure.com/o/p/_git/r",
+        ] {
+            assert!(address_holds_a_login(login), "{login}");
+        }
+        // Settings named for a secret, and any value that is an address with a login, whatever its key.
+        for text in [
+            "[sendemail]\n\tsmtpPass = hunter2\n",
+            "[github]\n\ttoken = ghp_x\n",
+            "[branch \"main\"]\n\tpushRemote = \"https:/\"/ghp_tok@h/\n",
+        ] {
+            assert!(credential_in_config(text.as_bytes()).is_some(), "{text}");
+        }
+        // Ordinary configs never start git: ssh remotes, a branch named like a key, a plain web remote.
+        let never = |_: &[u8]| -> Result<Vec<Setting>, String> { panic!("git is not needed") };
+        for text in [
+            "[remote \"o\"]\n\turl = ssh://git@h/o/r.git\n",
+            "[branch \"fix-helper\"]\n\tremote = o\n\tmerge = refs/heads/fix-helper\n",
+            "[remote \"o\"]\n\turl = https://github.com/o/r.git\n[core]\n\tbare = false\n",
+        ] {
+            assert_eq!(judge_config(text.as_bytes(), never), None, "{text}");
+        }
+        // A user on such an address is withheld, whatever it looks like.
+        for text in [
+            "[remote \"o\"]\n\turl = https://alice@bitbucket.org/team/r.git\n",
+            "[remote \"o\"]\n\turl = https://ContosoEngineering2024@dev.azure.com/c/p/_git/r\n",
+        ] {
+            assert!(credential_in_config(text.as_bytes()).is_some(), "{text}");
+        }
+        // Anything else is read by git: a byte-order mark, a bracket inside a quoted name, a space in a value.
+        for text in [
+            "\u{feff}[include]\n\tpath = /x\n",
+            "\u{feff}[http] extraheader = Authorization: x\n",
+            "[http \"a]b\"] extraheader = X\n",
+            "[remote \"o\"]\n\turl = https://user: pw@host/x\n",
+        ] {
+            assert!(!plain_shape(text), "{text}");
+            assert!(credential_in_config(text.as_bytes()).is_some(), "{text}");
+        }
+        // A second address in a value does not end the first one's query for git: the value is read by git.
+        let two = "[remote \"origin\"]\n\turl = https://host/repo?next=ftp://z&token=abc\n";
+        assert!(!plain_shape(two) && credential_in_config(two.as_bytes()).is_some());
+        // The settings tools write are plain and need no git.
+        for text in [
+            "[maintenance]\n\tauto = false\n\tstrategy = incremental\n[remote \"origin\"]\n\tgh-resolved = base\n",
+            "[lfs]\n\trepositoryformatversion = 0\n[lfs \"https://h/r.git/info/lfs\"]\n\taccess = basic\n",
+            "[remote \"o\"]\n\turl = git@github.com:o/r.git\n\tpushurl = ssh://git@[::1]/r\n",
+        ] {
+            assert_eq!(judge_config(text.as_bytes(), never), None, "{text}");
+        }
+        // A web user never takes the fast path; a login the text look found is said whatever git did.
+        assert!(!plain_shape("[remote \"o\"]\n\turl = https://alice@host/r\n"));
+        assert!(address_holds_a_login("persistent-https://ghp_tok@github.com/o/r") && address_holds_a_login("ftp://alice@h/r"));
+        assert!(!address_holds_a_login("git://alice@h/r") && !address_holds_a_login("file://alice@h/r"));
+        let web = b"[remote \"o\"]\n\turl = https://alice@host/r\n\textraheader = x\n";
+        let stalls = |_: &[u8]| -> Result<Vec<Setting>, String> { Err("git did not finish".into()) };
+        assert_eq!(judge_config(web, stalls).as_deref(), Some("<address>"));
+        // The scheme is the one right before `://`, so text before an ssh address does not make it a login.
+        assert!(!address_holds_a_login("!git fetch ssh://git@host/o/r") && address_holds_a_login("see https://alice@h/r"));
+        // Of several repositories a login is the reason shown, whichever came first; every path is denied.
+        for order in [[Withheld::Include, Withheld::Login], [Withheld::Login, Withheld::Include]] {
+            let mut merged = None;
+            for (n, kind) in order.into_iter().enumerate() {
+                merge(&mut merged, format!("{kind:?}"), kind, vec![PathBuf::from(format!("/r{n}"))]);
+            }
+            let merged = merged.expect("merged");
+            assert_eq!((merged.kind, merged.why.as_str(), merged.deny.len()), (Withheld::Login, "Login", 2), "{order:?}");
+        }
+        // Past the budget, a login already found is kept; any other finding gives way to "too large".
+        let dd = tempfile::tempdir().expect("tempdir");
+        for (first, kind) in
+            [("[remote \"o\"]\n\turl = https://alice@h/r\n", Withheld::Login), ("[include]\n\tpath = x\n", Withheld::TooLarge)]
+        {
+            let folder = dd.path().join(format!("{kind:?}"));
+            repo(&folder.join("a"), first);
+            repo(&folder.join("b"), "[core]\n");
+            let mut asked = 0;
+            let got = clone_login_until(&folder, LOGIN_SCAN_LIMIT, LOGIN_SCAN_TIME, &mut || {
+                asked += 1;
+                asked > 1
+            })
+            .expect("withheld");
+            assert_eq!(got.kind, kind);
+            assert!(got.deny.contains(&real(&folder)) && got.deny.len() > 1, "{got:?}");
+        }
+        // Every address in a value is judged, and the compound ssh schemes are ssh.
+        let two = Setting { key: "remote.o.url".into(), value: Some("ssh://git@h/r https://ghp_tok@h2/".into()) };
+        assert_eq!(setting_login(&two).as_deref(), Some("url"));
+        assert!(ssh_user("ssh+git://git@h/r") && !address_holds_a_login("ssh+git://git@h/r"));
+        // Each status has its kind.
+        for (key, kind) in [
+            ("include.path", Withheld::Include),
+            ("<unreadable>", Withheld::Unjudgeable),
+            ("<timeout>", Withheld::Busy),
+            ("<no git>", Withheld::NoGit),
+            ("<address>", Withheld::Login),
+            ("url", Withheld::Login),
+        ] {
+            assert_eq!(kind_of(key), kind, "{key}");
+        }
+        // An e-mail address is a plain value; a stuck git is told as such.
+        assert_eq!(judge_config(b"[user]\n\temail = me@example.com\n", never), None);
+        let stuck = |_: &[u8]| -> Result<Vec<Setting>, String> { Err("git did not finish".into()) };
+        assert!(
+            reason(judge_config(b"[http]\n\textraheader = A: b\n", stuck).as_deref().unwrap_or_default(), "config").contains("too long")
+        );
+        assert!(value_runs_a_program("::x").is_some());
+        // A transport helper is a value that starts with its name; an IPv6 address is not one.
+        assert!(value_runs_a_program("ext::sh -c x").is_some() && value_runs_a_program("fd::3").is_some());
+        assert!(value_runs_a_program("https://[fd00::1]/x.git").is_none() && value_runs_a_program("git@[::1]:r").is_none());
+        // A status is never taken for a setting of the same name.
+        assert!(reason("unreadable", "config").contains("holds a login in `unreadable`"));
+        // A program for a password prompt is not a secret.
+        assert_eq!(credential_in_config(b"[core]\n\taskPass = /usr/bin/ssh-askpass\n"), None);
+        // An address too long to read whole counts as holding one, wherever the window ends.
+        assert!(address_in_text(&format!("# https://{}:pw@h/\n", "x".repeat(2100))));
+        assert!(address_in_text(&format!("[url \"https://h/{}\"]\n", "\u{e9}".repeat(1030))));
+        // A header-only section whose name git would decode.
+        for text in ["[url \"ht\\tps://ghp_tok@h/\"]\n", "[remote \"https:\\//ghp_tok@h/\"]\n"] {
+            assert!(credential_in_config(text.as_bytes()).is_some(), "{text}");
+        }
+        // A git that cannot run: a config that needs reading is withheld for it, a plain one never asks git.
+        let no_git = |_: &[u8]| -> Result<Vec<Setting>, String> { Err("git could not be run: no such file".into()) };
+        // git that ran on this file and did not finish is the file's doing, not the machine's.
+        let stuck = |_: &[u8]| -> Result<Vec<Setting>, String> { Err("git did not finish".into()) };
+        assert_eq!(judge_config(b"[http]\n\textraheader = A: b\n", stuck).as_deref(), Some("<timeout>"));
+        let header = "[http]\n\textraheader = Authorization: Bearer x\n";
+        assert_eq!(judge_config(header.as_bytes(), no_git).as_deref(), Some("<no git>"));
+        let plain = "[remote \"origin\"]\n\turl = git@github.com:o/r.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n";
+        assert_eq!(judge_config(plain.as_bytes(), |_| -> Result<Vec<Setting>, String> { panic!("git is not needed") }), None);
+        let rejected = |_: &[u8]| -> Result<Vec<Setting>, String> { Err("cannot be read by git".into()) };
+        assert_eq!(judge_config(header.as_bytes(), rejected).as_deref(), Some("<unreadable>"));
+        assert!(!git_unavailable("cannot be read by git") && !git_unavailable("has settings from another source"));
+        // End to end: the reasons.
+        let d = tempfile::tempdir().expect("tempdir");
+        let broken = d.path().join("broken");
+        repo(&broken, "[core]\n\tx = \"unclosed\n");
+        assert!(clone_login(&broken).expect("withheld").why.contains("cannot be read by git"));
+        let header = d.path().join("header");
+        repo(&header, "[url \"https://ghp_tok@h/\"]\n");
+        let said = clone_login(&header).expect("withheld").why;
+        assert!(said.contains("an address with a login") && !said.contains("tok"), "{said}");
+        // A worktree config is read by git too; and a judged file is judged once until it changes.
+        let wt = d.path().join("wt");
+        repo(&wt, "[core]\n");
+        std::fs::write(wt.join(".git/config.worktree"), "[http]\n\textraHeader = Authorization: Bearer x\n").expect("worktree config");
+        assert!(clone_login(&wt).expect("withheld").why.contains("extraheader"));
+        assert!(clone_login(&wt).expect("still withheld").why.contains("extraheader"), "from what was judged");
+        // The git reads of one folder share a budget: past it, the folder is too large to check.
+        let needs = d.path().join("needs");
+        repo(&needs, "[credential]\n\thelper = osxkeychain\n");
+        assert_eq!(clone_login(&needs), None, "an ordinary helper, read by git");
+        // The clock starts at the first read, so a budget of nothing still judges the first repository.
+        assert_eq!(clone_login_within(&needs, LOGIN_SCAN_LIMIT, LOGIN_SCAN_TIME, Duration::ZERO), None);
+        // With two, the second is past a budget of nothing: the folder is too large to check, and denied whole.
+        let pair = d.path().join("pair");
+        repo(&pair.join("a"), "[core]\n");
+        repo(&pair.join("b"), "[core]\n");
+        let two = clone_login_within(&pair, LOGIN_SCAN_LIMIT, LOGIN_SCAN_TIME, Duration::ZERO).expect("past the budget");
+        assert!(two.kind == Withheld::TooLarge && two.deny == [real(&pair)], "{two:?}");
+        let late = clone_login_until(&needs, LOGIN_SCAN_LIMIT, LOGIN_SCAN_TIME, &mut || true).expect("past the budget");
+        assert!(late.why.contains("too large") && late.deny == [real(&needs)], "{late:?}");
+    }
+
+    /// #88 mcr-4: the login may be in a section's own name, and a config that cannot be judged is not plain.
+    #[test]
+    fn a_login_in_a_section_name_is_found_and_an_unjudgeable_config_counts_as_one() {
+        for text in [
+            "[url \"https://ghp_x@github.com/\"]\n\tinsteadOf = https://github.com/\n",
+            "[http \"https://u:pw@example.org/\"]\n\tsslVerify = true\n",
+            "[credential \"https://ghp_tok@example.org\"]\n\tusername = x\n",
+            "[URL \"https://ghp_tok@example.org/\"] insteadOf = https://example.org/\n",
+            "[url \"https://ghp_a\\\"b@example.org/\"]\n",
+        ] {
+            assert!(credential_in_config(text.as_bytes()).is_some(), "{text}");
+        }
+        assert!(credential_in_config(b"[url \"https://ghp_tok@h/\"]\n").is_some(), "a header with no settings");
+        // A login anywhere in the text is in the file a run reads: a comment, another key, another section's name.
+        for text in [
+            "# url = https://ghp_tok@example.org/r\n",
+            "[remote \"o\"]\n\tname = https://ghp_tok@example.org/r\n",
+            "[remote \"https://ghp_tok@h/\"]\n",
+        ] {
+            assert!(credential_in_config(text.as_bytes()).is_some(), "{text}");
+        }
+        for text in [
+            "[url \"https://github.com/\"]\n\tinsteadOf = gh:\n",
+            "[url \"git@github.com:\"]\n",
+            "[core]\n\tbare = false\n",
+            "[core] bare = false\n",
+            "[url \"https://github.com/\"] insteadOf = gh:\n",
+        ] {
+            assert_eq!(credential_in_config(text.as_bytes()), None, "{text}");
+        }
+        // A config git refuses cannot be judged: it counts as holding one, malformed headers included (git cannot use
+        // such a clone either).
+        for text in ["[core]\n\tx = \"unclosed\n", "[core]\n\tx = a\\q\n"] {
+            assert_eq!(credential_in_config(text.as_bytes()).as_deref(), Some("<unreadable>"), "{text}");
+        }
+        for text in ["[url \"unclosed\n", "[nothing\n"] {
+            assert_eq!(credential_in_config(text.as_bytes()).as_deref(), Some("<unreadable>"), "{text}");
+        }
+        let d = tempfile::tempdir().expect("tempdir");
+        let big = d.path().join("big");
+        let filler = "# padding\n".repeat(CONFIG_LIMIT as usize / 10);
+        repo(&big, format!("{filler}[remote \"o\"]\n\turl = https://ghp_tok@h/r\n"));
+        let said = clone_login(&big).expect("cannot judge, so withheld");
+        assert!(said.why.contains("cannot be checked") && said.deny.contains(&real(&big.join(".git"))), "{said:?}");
+        // An unreadable config is not plain either.
+        use std::os::unix::fs::PermissionsExt as _;
+        let locked = d.path().join("locked");
+        let git = repo(&locked, "[core]\n");
+        std::fs::set_permissions(git.join("config"), std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::File::open(git.join("config")).is_err() {
+            assert!(clone_login(&locked).expect("unreadable").why.contains("cannot be read"));
+        }
+    }
+
+    /// #88 review confine-1: every header, stored password, inline credential helper and proxy login counts, not only an
+    /// `Authorization` header and an address.
+    #[test]
+    fn any_extra_header_a_stored_password_an_inline_helper_and_a_proxy_login_count_as_a_login() {
+        for text in [
+            "[http]\n\textraheader = PRIVATE-TOKEN: glpat-x\n",
+            "[http \"https://example.org/\"]\n\textraHeader = X-Api-Key: k\n",
+            "[http]\n\textraheader = Cookie: session=abc\n",
+            "[credential]\n\thelper = !f() { echo password=x; }; f\n",
+            "[url \"git@github.com:\"]\n\tinsteadOf = https://ghp_x@github.com/\n",
+            "[url \"git@github.com:\"]\n\tpushInsteadOf = https://u:p@example.org/\n",
+            "[include]\n\tpath = ../secrets.inc\n",
+            "[http]\n\tproxy = \\\n\t\thttp://u:pw@proxy:3128\n",
+            "[remote \"o\"]\n\turl = https://\\\r\nghp_tok@example.org/r\n",
+            "[credential]\n\thelper = !f() { echo \\\npassword=x; }; f\n",
+            "[remote \"o\"]\n# see docs \\\n\turl = https://ghp_x@github.com/o/r\n",
+            "[remote \"o\"]\n# c \\\n\turl = https://\\\nghp_tok@example.org/r\n",
+            "[remote \"o\"]\n\turl = https://x/ # c \\\n\tpushurl = https://\\\nghp_tok@h/r\n",
+            "[remote \"o\"]\n\turl = ht\"tps\"://ghp_x@github.com/o/r\n",
+            "[remote \"o\"]\n\turl = https://example.org/o/r.git?key=abcd1234\n",
+            "[remote \"o\"]\n; note \\\r\n\tpushurl = https://u:p@example.org/r\n",
+            "[includeIf \"gitdir:~/work/\"]\n\tpath = ~/.gitconfig-work\n",
+            "[credential]\n\thelper = store --file=/x\n\tpassword = hunter2\n",
+            "[http]\n\tproxy = http://u:pw@proxy:3128\n",
+            "[http]\n\tproxy = u:pw@proxy:3128\n",
+            "[remote \"o\"\n\turl = broken\n",
+            "[http \"https://example.org/\"]\n\tproxy = socks5://u:pw@proxy:1080\n",
+        ] {
+            assert!(credential_in_config(text.as_bytes()).is_some(), "{text}");
+        }
+        for text in [
+            "[credential]\n\thelper = osxkeychain\n",
+            "[credential]\n\thelper = cache --timeout 300\n",
+            "[credential]\n\thelper = !gh auth git-credential\n",
+            "[url \"git@github.com:\"]\n\tinsteadOf = https://github.com/\n",
+            "[submodule \"lib\"]\n\tpath = lib\n\turl = https://example.org/lib\n",
+            "[http]\n\tproxy = http://proxy:3128\n\tsslVerify = true\n",
+            "[http]\n\tproxy = proxy:3128\n",
+        ] {
+            assert_eq!(credential_in_config(text.as_bytes()), None, "{text}");
+        }
+    }
+
+    /// #88 review agents-tripwire-3: a folder too large to look through is withheld and, under `reads: open`, denied.
+    #[test]
+    fn a_folder_too_large_to_look_through_is_denied_to_reads_not_only_withheld() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let clone = d.path().join("big");
+        repo(&clone, "[core]\n");
+        for n in 0..20 {
+            std::fs::write(clone.join(format!("f{n}")), "x").expect("file");
+        }
+        let said = clone_login_within(&clone, 3, Duration::from_secs(5), LOGIN_LOOK_TIME).expect("too large to check");
+        assert!(said.why.contains("too large"), "{said:?}");
+        assert_eq!(said.deny, [real(&clone)], "the folder itself is denied, so reads: open cannot reach its .git/config");
+    }
+
+    /// #88 mcr-3, mcr-2: repositories nested in a folder and a `.git` that is a pointer file are judged too, and the
+    /// paths a run must not read come with the answer.
+    #[test]
+    fn nested_repositories_and_pointer_files_are_judged_and_their_paths_named() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let r = real(d.path());
+        let bad = "[remote \"o\"]\n\turl = https://ghp_SECRETTOKEN@github.com/o/r\n";
+        // A folder holding a clone two levels down.
+        repo(&r.join("src/team/repo-a"), bad);
+        repo(&r.join("src/repo-b"), "[remote \"o\"]\n\turl = https://github.com/o/r\n");
+        let found = clone_login(&r.join("src")).expect("a nested login");
+        assert!(found.why.contains("url") && !found.why.contains("SECRETTOKEN"), "{}", found.why);
+        assert_eq!(found.deny, [r.join("src/team/repo-a/.git")], "only the repository that holds it");
+        assert_eq!(clone_credential(&r.join("src")), Some(found.why));
+        assert_eq!(clone_login(&r.join("src/repo-b")), None);
+        // A worktree: `.git` is a file naming a folder whose `commondir` leads to the real config.
+        let common = repo(&r.join("main"), bad);
+        let wt = common.join("worktrees/w1");
+        std::fs::create_dir_all(&wt).expect("mkdir");
+        std::fs::write(wt.join("commondir"), "../..\n").expect("w");
+        std::fs::create_dir_all(r.join("wt")).expect("mkdir");
+        std::fs::write(r.join("wt/.git"), format!("gitdir: {}\n", wt.display())).expect("w");
+        let found = clone_login(&r.join("wt")).expect("through the pointer");
+        assert!(found.deny.contains(&r.join("wt/.git")) && found.deny.contains(&wt), "{found:?}");
+        // A relative pointer, to a folder with a plain config; a pointer to nowhere, and one that is no pointer.
+        std::fs::create_dir_all(r.join("sub/inner/gd")).expect("mkdir");
+        std::fs::write(r.join("sub/inner/gd/config"), bad).expect("w");
+        std::fs::write(r.join("sub/inner/.git"), "gitdir: gd\n").expect("w");
+        assert!(clone_login(&r.join("sub")).is_some(), "a relative pointer");
+        std::fs::write(r.join("sub/inner/.git"), "gitdir: nowhere\n").expect("w");
+        assert_eq!(clone_login(&r.join("sub")), None);
+        std::fs::write(r.join("sub/inner/.git"), "just text\n").expect("w");
+        assert_eq!(clone_login(&r.join("sub")), None);
+        std::fs::write(r.join("sub/inner/.git"), [0xff, 0xfe, 0x00]).expect("w");
+        assert_eq!(clone_login(&r.join("sub")), None);
+        // Too large to look through: not granted either.
+        let big = clone_login_within(&r.join("src"), 1, T, LOGIN_LOOK_TIME);
+        assert!(big.expect("fail closed").why.contains("too large"));
     }
 
     #[test]
@@ -1500,7 +2381,7 @@ mod tests {
     fn a_git_that_cannot_be_run_is_an_error_with_its_reason() {
         let env = BTreeMap::from([("PATH".to_string(), "/nonexistent-hangar-path".to_string())]);
         let e = git_capture(&["config", "--list"], b"", &env).expect_err("no git on that path");
-        assert!(e.starts_with("git could not be run"), "{e}");
+        assert!(e.starts_with("git could not be run") && git_unavailable(&e), "{e}");
     }
 
     /// A setting with no `=` is listed by git without a value (a bare switch): it is a setting with no value, not lost.

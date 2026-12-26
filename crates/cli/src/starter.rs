@@ -40,6 +40,9 @@ pub fn write(home: &Path) -> std::io::Result<Vec<String>> {
         std::fs::write(&path, text)?;
         written.push((*rel).to_string());
     }
+    if hangar_core::layout::write_gitignore(home)? {
+        written.push(".gitignore".to_string());
+    }
     Ok(written)
 }
 
@@ -64,10 +67,42 @@ mod tests {
     #[test]
     fn writing_twice_keeps_existing_files() {
         let t = tempfile::tempdir().expect("tempdir");
-        assert_eq!(write(t.path()).expect("writes").len(), FILES.len());
+        assert_eq!(write(t.path()).expect("writes").len(), FILES.len() + 1, "the starter files and the .gitignore");
         std::fs::write(t.path().join("hangar.yaml"), "tick_secs: 30\n").expect("edit");
         assert!(write(t.path()).expect("writes").is_empty());
         assert_eq!(std::fs::read_to_string(t.path().join("hangar.yaml")).expect("read"), "tick_secs: 30\n");
+    }
+
+    /// Runs `git` in `dir`; the repository is the home an owner keeps in git (README).
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").args(args).current_dir(dir).output().expect("git runs");
+        String::from_utf8(out.stdout).expect("utf8")
+    }
+
+    #[test]
+    fn t10_f004_a_fresh_home_keeps_its_runtime_folders_out_of_git() {
+        let t = tempfile::tempdir().expect("tempdir");
+        write(t.path()).expect("writes");
+        for dir in ["state", "runs", "live", "exports"] {
+            std::fs::create_dir_all(t.path().join(dir)).expect("dir");
+            std::fs::write(t.path().join(dir).join("secret"), "token").expect("file");
+        }
+        git(t.path(), &["init", "-q"]);
+        git(t.path(), &["add", "-A"]);
+        let staged = git(t.path(), &["ls-files"]);
+        assert!(!staged.contains("secret") && staged.contains("hangar.yaml"), "{staged}");
+    }
+
+    #[test]
+    fn t10_f004_an_owners_own_gitignore_is_kept_and_a_serving_home_gets_one() {
+        let t = tempfile::tempdir().expect("tempdir");
+        std::fs::write(t.path().join(".gitignore"), "mine\n").expect("own");
+        write(t.path()).expect("writes");
+        assert_eq!(std::fs::read_to_string(t.path().join(".gitignore")).expect("read"), "mine\n");
+        let served = tempfile::tempdir().expect("tempdir");
+        Engine::builder(served.path()).build().expect("engine");
+        assert_eq!(std::fs::read_to_string(served.path().join(".gitignore")).expect("read"), hangar_core::layout::GITIGNORE_TEXT);
+        assert!(hangar_core::layout::RUNTIME_DIRS.contains(&"live"));
     }
 
     #[test]

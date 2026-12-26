@@ -41,10 +41,13 @@ pub const MAX_OFFERED: usize = 12;
 /// The most of one transcript read, as for usage (`cap_tune`).
 const MAX_TRANSCRIPT: u64 = 32 * 1024 * 1024;
 
-/// The extra folders a granted run may read, besides its workspace and its path grants.
+/// The extra folders a granted run may read, besides its workspace and its path grants: its automation folder, the
+/// folder of each linked pack that gives runs its folders (not a `lookup` pack's), and the folders its programs are in.
 pub fn extras(r: &Resolved<'_>, path_var: &std::ffi::OsStr, home: &Path) -> Vec<PathBuf> {
     let mut out = vec![real(&r.automation.dir)];
-    out.extend(r.knowledge.iter().map(|k| real(&k.dir)));
+    // The same test as the folder grants (`confinement::grants`): a `lookup` pack is reached through the knowledge tool
+    // only, so its folder is neither granted nor in the print, and not readable here either (#88 R02-F001).
+    out.extend(r.knowledge.iter().filter(|k| k.spec.access.paths()).map(|k| real(&k.dir)));
     out.extend(tool_dirs(path_var, home));
     out
 }
@@ -58,6 +61,51 @@ pub fn plan_for(settings: &Settings, r: &Resolved<'_>) -> Option<ReadPlan> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let path = std::env::var_os("PATH").unwrap_or_default();
     Some(ReadPlan::here(extras(r, &path, &home)))
+}
+
+/// The grants of a run of `r` before anything is prepared for it: the plan from its capabilities, the denials,
+/// the read plan and the environment it is passed. A run adds its Hangar-run tool and knowledge servers to
+/// this; [`preview_grants`] adds placeholders for them. One place, so the owner's view and a run agree.
+pub fn planned_grants(r: &Resolved<'_>, settings: &Settings, deny_read: Vec<crate::confinement::DenyRead>) -> crate::confinement::Grants {
+    let mut g = crate::confinement::grants(r, &settings.baseline_tools);
+    g.deny_read = deny_read;
+    // #88 mcr-2: a clone withheld for holding a login is also kept from reading under `reads: open`.
+    g.deny_withheld();
+    g.reads = plan_for(settings, r);
+    g.env.pass = settings.pass_env.clone();
+    g
+}
+
+/// What an automation's run is told to allow, for the owner to read (#88 T09-F004): the grants of a run
+/// ([`planned_grants`], with the denials as the home sets them) and a placeholder for each server a run
+/// prepares for its Hangar-run tools and knowledge lookup, so their rules show.
+pub fn preview_grants(root: &Path, r: &Resolved<'_>, settings: &Settings) -> crate::confinement::Grants {
+    let denials = crate::confinement::denials(root, settings, &r.automation.spec.capabilities.secrets, None);
+    let mut g = planned_grants(r, settings, denials);
+    let server = |name: &str, tools: Vec<String>, command: &'static str| crate::tools::ToolsServer {
+        server: name.to_string(),
+        spec: PathBuf::from("<spec>"),
+        tools,
+        program: PathBuf::from("hangar"),
+        command,
+    };
+    let tools: Vec<String> = r
+        .automation
+        .spec
+        .capabilities
+        .tools
+        .iter()
+        .filter_map(|t| t.hangar())
+        .flat_map(|t| t.commands.iter().map(|c| t.tool_name(c)))
+        .collect();
+    if !tools.is_empty() && r.executor.agent().is_some() {
+        g.tools_server = Some(server("hangar_tools", tools, "tools-mcp"));
+    }
+    if r.knowledge.iter().any(|k| k.spec.access.lookup()) && r.executor.agent().is_some() {
+        g.knowledge_server =
+            Some(server("hangar_knowledge", crate::kindex::TOOLS.iter().map(|t| (*t).to_string()).collect(), "knowledge-mcp"));
+    }
+    g
 }
 
 // ---- the report -------------------------------------------------------------------------------
@@ -311,12 +359,11 @@ fn scanned(path: &Path) -> Option<Scanned> {
     let meta = std::fs::metadata(path).ok()?;
     let key = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
     let cache = CACHE.get_or_init(Default::default);
-    if let Ok(c) = cache.lock() {
-        if let Some((m, l, found)) = c.get(path) {
-            if (*m, *l) == key {
-                return Some(found.clone());
-            }
-        }
+    if let Ok(c) = cache.lock()
+        && let Some((m, l, found)) = c.get(path)
+        && (*m, *l) == key
+    {
+        return Some(found.clone());
     }
     // The cap can cut a transcript in the middle of a character: decoded lossily, so such a run still counts (EF8).
     let mut bytes = Vec::new();
@@ -658,6 +705,33 @@ mod tests {
         let next = scanned(&f).expect("scanned");
         assert!(next.contains(Path::new("/b/two")), "a changed file is read again");
         assert!(scanned(&t.path().join("missing.jsonl")).is_none());
+    }
+
+    /// #88 R02-F001: under `reads: granted` a linked pack's folder is readable only when its sources are granted as
+    /// folders (`access: paths`, `both`): a `lookup` pack is reached through the knowledge tool, so its folder is no
+    /// more in the plan than it is in the confinement grants or the print.
+    #[test]
+    fn a_lookup_packs_folder_is_not_readable_under_granted_and_a_paths_pack_is() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let w = |rel: &str, text: &str| {
+            let p = t.path().join(rel);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, text).expect("w");
+        };
+        w("knowledge/kb/knowledge.yaml", "name: KB\naccess: lookup\nsources:\n  - { type: dir, path: docs }\n");
+        w("knowledge/both/knowledge.yaml", "name: Both\naccess: both\nsources:\n  - { type: dir, path: docs }\n");
+        w("knowledge/plain/knowledge.yaml", "name: Plain\nsources:\n  - { type: dir, path: docs }\n");
+        w("knowledge/kb/docs/x.md", "x");
+        w("automations/a/automation.yaml", "name: A\nknowledge: [kb, both, plain]\n");
+        let reg = Registry::load(t.path());
+        let r = reg.resolve("a").expect("resolves");
+        let got = extras(&r, std::ffi::OsStr::new(""), Path::new("/nowhere"));
+        let pack = |id: &str| real(&t.path().join("knowledge").join(id));
+        assert!(!got.contains(&pack("kb")), "a lookup pack's folder is not in the plan: {got:?}");
+        assert!(got.contains(&pack("both")) && got.contains(&pack("plain")), "{got:?}");
+        assert!(got.contains(&real(&t.path().join("automations/a"))));
+        let plan = plan_for(&Settings { reads: Reads::Granted, ..Settings::default() }, &r).expect("a plan");
+        assert!(!plan.extra.contains(&pack("kb")), "the same through the run's plan");
     }
 
     /// U2: what is too wide or too sensitive to offer.

@@ -37,6 +37,7 @@ impl Prober for Failing {
             agent,
             version: version(&self.bin).await.expect("a version"),
             probe: PROBE,
+            env: String::new(),
             at: chrono::Utc::now(),
             passed: false,
             checks: vec![CheckResult {

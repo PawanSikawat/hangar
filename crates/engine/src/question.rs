@@ -101,7 +101,7 @@ impl<S: crate::Scope> Engine<S> {
             if r.id == run.id || r.is_eval() || self.suspect(&r).await || !inputs.insert(input_of(&r)) {
                 continue;
             }
-            let transcript = std::fs::read_to_string(self.inner.layout.run_dir(&r.id).join("transcript.jsonl")).unwrap_or_default();
+            let transcript = crate::workspace::read_transcript_text(&self.inner.layout.run_dir(&r.id).join("transcript.jsonl"));
             let (.., refused, offers) = crate::overview_run::scan_offers(&transcript, &granted);
             out.push(refused.into_keys().filter(|c| !matches!(c, Cause::Host(h) if offers.contains(h))).collect());
         }

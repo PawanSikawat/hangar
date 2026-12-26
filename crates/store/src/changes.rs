@@ -130,6 +130,9 @@ impl Store {
                 crate::audit::append(&tx, e)?;
             }
             tx.commit()?;
+            if did {
+                crate::empty_log(c);
+            }
             Ok(did)
         })
         .await
@@ -148,6 +151,9 @@ impl Store {
                 crate::audit::append(&tx, e)?;
             }
             tx.commit()?;
+            if did {
+                crate::empty_log(c);
+            }
             Ok(did)
         })
         .await
@@ -166,6 +172,9 @@ impl Store {
                 crate::audit::append(&tx, e)?;
             }
             tx.commit()?;
+            if did {
+                crate::empty_log(c);
+            }
             Ok(did)
         })
         .await
@@ -183,6 +192,9 @@ impl Store {
                 }
             }
             tx.commit()?;
+            if did {
+                crate::empty_log(c);
+            }
             Ok(did)
         })
         .await
@@ -202,6 +214,9 @@ impl Store {
                 }
             }
             tx.commit()?;
+            if did {
+                crate::empty_log(c);
+            }
             Ok(did)
         })
         .await
@@ -221,6 +236,9 @@ impl Store {
                 }
             }
             tx.commit()?;
+            if did {
+                crate::empty_log(c);
+            }
             Ok(did)
         })
         .await

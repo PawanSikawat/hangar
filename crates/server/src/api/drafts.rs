@@ -21,6 +21,8 @@ use hangar_engine::seen::Subject;
 pub struct DraftQuery {
     status: Option<String>,
     limit: Option<usize>,
+    /// The id of the oldest draft already shown: the page continues with the drafts created before it.
+    before: Option<String>,
     /// Include drafts the owner snoozed (#50), which the Inbox's list leaves out until they return.
     #[serde(default)]
     include_snoozed: bool,
@@ -60,6 +62,7 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
             statuses: parse_list::<DraftStatus>(q.status.as_deref())?,
             run_id: None,
             limit: q.limit,
+            before: q.before,
             ..Default::default()
         })
         .await?;
@@ -69,6 +72,12 @@ pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiRe
         out.push(view(&e, d).await);
     }
     Ok(Json(out))
+}
+
+/// One draft by id, whatever its age or status (a link to an old draft must not depend on the list's cap).
+pub async fn get(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<DraftView> {
+    let d = e.store().get_draft(&id).await?;
+    Ok(Json(view(&e, d).await))
 }
 
 /// One draft as the Inbox shows it.

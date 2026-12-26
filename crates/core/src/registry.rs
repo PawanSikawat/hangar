@@ -94,17 +94,16 @@ pub struct Registry {
     pub profile: crate::profile::Profile,
     /// Where each profile key is used, by key.
     pub profile_uses: BTreeMap<String, Vec<crate::profile::Use>>,
-    /// Changes whenever a definition file changes; see [`fingerprint`].
+    /// Changes whenever a definition file changes; see [`fingerprint`]. Taken before anything is read, so a file
+    /// saved while the load runs differs from it and the next check loads it again.
     pub fingerprint: u64,
-    /// When loading began: a definition file modified after it is not what was loaded.
-    pub loaded_at: std::time::SystemTime,
 }
 
 impl Registry {
     /// Load the home at `root`.
     pub fn load(root: impl Into<PathBuf>) -> Registry {
-        let loaded_at = std::time::SystemTime::now();
         let layout = Layout::new(root);
+        let fingerprint = fingerprint(layout.root());
         let mut l = Loader { layout: layout.clone(), problems: Vec::new() };
         let settings = l.settings();
         let connectors = l.map_file::<ConnectorsFile, _>(&layout.connectors(), "connector", |c: &ConnectorSpec| c.validate());
@@ -113,9 +112,10 @@ impl Registry {
         let guidelines = l.guidelines(&layout.guidelines(), Scope::Global);
         let knowledge = l.knowledge();
         let automations = l.automations();
+        #[cfg(test)]
+        after_read_hook();
         let mut reg = Registry {
-            loaded_at,
-            fingerprint: fingerprint(layout.root()),
+            fingerprint,
             layout,
             settings,
             automations,
@@ -254,10 +254,10 @@ impl Registry {
                     }
                 }
                 for g in &r.connectors {
-                    if let Some(max) = g.spec.and_then(ConnectorSpec::max_level) {
-                        if g.level > max {
-                            push(format!("asks for `{}` on connector `{}`, which goes up to `{max}`", g.level, g.id));
-                        }
+                    if let Some(max) = g.spec.and_then(ConnectorSpec::max_level)
+                        && g.level > max
+                    {
+                        push(format!("asks for `{}` on connector `{}`, which goes up to `{max}`", g.level, g.id));
                     }
                 }
             }
@@ -635,6 +635,19 @@ fn ignored_as_definition(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy().starts_with('.')
 }
 
+// A test's hand on the moment every definition has been read, to save a file there.
+#[cfg(test)]
+thread_local! {
+    static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn after_read_hook() {
+    if let Some(f) = AFTER_READ.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
 /// A fingerprint of every definition file (path, size, modification time): the
 /// root YAML files, everything under `automations/`, `skills/` and
 /// `guidelines/`, and each pack's `knowledge.yaml`. Nothing else in the home
@@ -707,6 +720,25 @@ mod tests {
         write(r, "automations/vote/skills/local-one/SKILL.md", "# Local\n\nOnly here.");
         write(r, "automations/vote/guidelines/vote-format.md", "# Format\n\n+1 (non-binding).");
         t
+    }
+
+    #[test]
+    fn a_definition_saved_while_the_registry_loads_makes_the_next_check_reload() {
+        // R04-F004: the fingerprint is the files as they were before anything was read, so a file saved
+        // after it was read is not "unchanged" afterwards.
+        let t = home();
+        let root = t.path().to_path_buf();
+        AFTER_READ.with(|h| {
+            let root = root.clone();
+            *h.borrow_mut() =
+                Some(Box::new(move || write(&root, "actions.yaml", "reply:\n  name: Reply, saved while loading\n  type: manual\n")));
+        });
+        let reg = Registry::load(&root);
+        assert_eq!(reg.actions["reply"].name, "Reply", "the load read the file before the save");
+        assert_ne!(fingerprint(&root), reg.fingerprint, "the save is seen as a change, so the next tick reloads it");
+        let again = Registry::load(&root);
+        assert_eq!(again.actions["reply"].name, "Reply, saved while loading");
+        assert_eq!(fingerprint(&root), again.fingerprint);
     }
 
     #[test]
@@ -862,7 +894,7 @@ mod tests {
         assert!(own.iter().any(|m| m.contains(&format!("starts `{name}` outside any sandbox"))), "{own:#?}");
         assert!(msgs_of(&reg, "look").is_empty(), "read-only is fine");
         let programs: Vec<String> = crate::exposed::programs(&reg).into_iter().map(|p| p.0).collect();
-        for want in if cfg!(target_os = "macos") { &["ps", "kill", "lsof", "osascript"][..] } else { &["ps", "kill", "lsof"][..] } {
+        for want in if cfg!(target_os = "macos") { &["ps", "lsof", "osascript"][..] } else { &["ps", "lsof"][..] } {
             assert!(programs.iter().any(|p| p == want), "{want}: {programs:?}");
         }
     }
