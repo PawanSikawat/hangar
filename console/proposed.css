@@ -211,3 +211,7 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .secret-toggle { flex: none; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: var(--fs-sm); padding: 2px 8px; border-radius: var(--r-sm); cursor: pointer; }
 .secret-toggle:hover { color: var(--text); background: var(--panel-2); }
 .secret-toggle[aria-pressed="true"] { color: var(--text-2); }
+
+/* #88 Away form: part of what waits could not be read. A muted line with a warn mark, never the colour of an error. */
+.away-unread { display: flex; gap: 8px; align-items: flex-start; padding: 6px 10px; border-left: 3px solid var(--warn); color: var(--muted); font-size: var(--fs-sm); }
+.away-unread svg.i { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--warn); fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
