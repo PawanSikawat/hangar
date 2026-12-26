@@ -793,8 +793,9 @@ async fn a_reload_keeps_a_need_snoozed() {
     assert!(h.e.needs().await.iter().any(|n| n.key == "disk"), "the disk is low");
     h.e.snooze("need", "disk", SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
     assert!(!h.e.needs().await.iter().any(|n| n.key == "disk"));
-    // A definition saved: the cache is empty, so the need is missing from what a read sees.
-    h.e.reload();
+    // A definition saved: the cache is empty, so the need is missing from what a read sees. (Not `reload`: its re-check,
+    // or one `disk_at` left running, could see the need again before the next line.)
+    h.e.cold_health_cache();
     assert!(h.e.needs_all().await.iter().all(|n| n.key != "disk"), "not there until it is checked again");
     assert!(!h.e.snoozed_with(Some(&[])).await.iter().any(|s| s.key == "need:disk"), "not covering what is not there");
     assert!(h.e.store().active_snooze("need:disk", h.clock.now()).await.expect("row").is_some(), "but kept");
@@ -1007,8 +1008,9 @@ async fn an_expiry_during_a_cold_cache_still_reports_back_once() {
     let mut row = h.e.store().active_snoozes(h.clock.now()).await.expect("rows").remove(0);
     row.until = h.clock.now() - Dur::minutes(1);
     h.e.store().set_snooze(row).await.expect("expired");
-    // A definition was saved: the cache is empty, and the need is not in what a read sees.
-    h.e.reload();
+    // A definition was saved: the cache is empty, and the need is not in what a read sees. (Not `reload`: its re-check,
+    // or one `disk_at` left running, could see the need again before the next line.)
+    h.e.cold_health_cache();
     assert!(h.e.needs_all().await.iter().all(|n| n.key != "disk"));
     assert_eq!(h.e.return_snoozes(h.clock.now()).await, 0, "nothing to say yet");
     assert!(h.e.store().ended_snoozes(h.clock.now()).await.expect("rows").iter().any(|s| s.key == "need:disk"), "and nothing lost");

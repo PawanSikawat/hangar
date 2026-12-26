@@ -682,8 +682,10 @@ impl Engine {
 }
 
 impl Engine {
-    /// Re-read every definition from disk.
-    pub fn reload(&self) -> Arc<Registry> {
+    /// The first half of [`Engine::reload`]: a fresh registry (so any health check still under way is stale and not
+    /// cached) and an empty health cache, without the re-check `reload` starts next. Tests that look at a cold cache call
+    /// it on its own.
+    pub(crate) fn cold_health_cache(&self) -> Arc<Registry> {
         let fresh = Arc::new(Registry::load(self.inner.layout.root()));
         if let Ok(mut r) = self.scope.registry.write() {
             *r = Arc::clone(&fresh);
@@ -691,6 +693,12 @@ impl Engine {
         if let Ok(mut h) = self.inner.health.write() {
             h.clear();
         }
+        fresh
+    }
+
+    /// Re-read every definition from disk.
+    pub fn reload(&self) -> Arc<Registry> {
+        let fresh = self.cold_health_cache();
         self.end_gone_episodes(&fresh);
         self.inner.bus.publish("registry", None);
         self.refresh_health_in_background();
