@@ -535,7 +535,7 @@ function suggestionPage(opts = {}) {
   D(suggestionDetail(opts));
 }
 
-function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, remind = false, model = false, contract = false, needs = false, ap = "", extra = [] } = {}) {
+function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, remind = false, model = false, contract = false, needs = false, ap = "", extra = [], cut = false } = {}) {
   const all = [...extra, ...DRAFTS].map((d) => (over[d.id] ? { ...d, ...over[d.id] } : d));
   const drafts = none ? [] : all.filter((d) => (show === "pending" ? waiting(d) : !waiting(d)));
   const proposal = show === "pending" && !none;
@@ -544,6 +544,7 @@ function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, 
       const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
+    ${cut && show === "decided" ? html`<div class="muted pad">Showing the newest 1000 decisions. Older ones are kept.</div><div class="load-more">${btn("Load older", { icon: "plus", cls: "sm" })}</div>` : ""}
     ${keys([["j k", "move"], ["a", "approve"], ["r", "reject"]])}`;
 }
 
@@ -830,6 +831,7 @@ view("inbox", {
     reject: { label: "Reject dialog", sel: true, covers: ["POST /drafts/:id/reject", "reason"], render: () => { page("pending", "d1"); dialog("Reject this draft?", html`<div>The automation is not told; the rejection is recorded.</div>${input("Already said this on the thread", { name: "reason", ph: "Why (optional)" })}`, dialogActions("Reject", { kind: "danger" }), { icon: "x" }); } },
     approved: { label: "Approved, next draft opens", sel: true, covers: ["toast", "moves to the next pending"], render: () => { page("pending", "d2"); toasts([["Approved; the text is on your clipboard"]]); } },
     decided: { label: "Decided tab · sent", sel: true, render: () => page("decided", "d3") },
+    "decided-newest-1000": { label: "Decided tab · cut at the newest 1000 decisions, with Load older", sel: true, covers: ["GET /drafts?decided limit 1000", "note says the list is cut", "Load older appends older decisions"], render: () => page("decided", "d3", { cut: true }) },
     superseded: { label: "Decided tab · superseded by a newer draft", sel: true, covers: ["one pending version per reply", "link to the newer draft"], render: () => page("decided", "d6") },
     "send-agent": { label: "Send through Gmail, or create a draft there", sel: true, covers: ["Send (primary)", "Create draft only when the outbox supports it", "Delivery card"], render: () => page("pending", "d1") },
     shadow: { label: "A shadow draft: auto, but held for you while the automation earns trust", sel: true, covers: ["shadow: N", "approved as written counts", "label in list and detail"], render: () => pageWith("d1", { shadow: true }) },

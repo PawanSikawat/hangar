@@ -137,6 +137,7 @@ view("settings", {
   states: {
     default: { label: "Settings", covers: ["GET /meta", "pause all", "reload"], render: () => page({ reloaded: true }) },
     paused: { label: "Everything paused", paused: true, render: () => page({ paused: true }) },
+    "pause-failed": { label: "Pausing failed: the switch stays off, and the toast says nothing was changed", covers: ["PUT /pause error", "switch shows the real state: not paused"], render: () => { page(); toasts([["Couldn’t pause everything: the state file is not writable (permission denied). Nothing was changed.", "bad"]]); } },
     away: { label: "Away: the switch, what it does, what you get on return", covers: ["PUT /away", "critical alerts break through by default", "deadlines inside the period named, not decided", "the message each channel gets"], narrow: true, render: () => page({ away: awayModel() }) },
     "away-on": { label: "Away until Fri 18:00", covers: ["GET /away", "Back now", "Change…", "what is held so far"], narrow: true, render: () => page({ away: awayModel({ on: true }) }) },
     "away-critical-off": { label: "Away with critical alerts turned off for the period", covers: ["explicit, per period", "deadlines then wait too, and it says so"], render: () => page({ away: awayModel({ critical: false }) }) },

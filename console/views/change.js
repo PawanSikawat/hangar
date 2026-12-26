@@ -92,6 +92,8 @@ const STEP_DIFF = [
   ["", "    reviews waiting on me first."],
   ["+", "    Then a two-line summary for the team channel."],
 ];
+// One very long added line (a URL and a sentence, no break): it wraps inside the card, it never scrolls sideways.
+const LONG_LINE = "    Then a two-line summary for the team channel, with the link https://example.org/team/weekly-digest/2026/52/pull-requests-waiting-on-review?sort=oldest&state=open&reviewer=me&label=needs-second-look&page=1 at the end.";
 const SKILL_DIFF = [
   ["@", "skills/classify-pr/SKILL.md"],
   ["", "## What to flag"],
@@ -169,7 +171,7 @@ function proposalBody(o = {}) {
   return html`<div class="stack">
     <div class="muted">Proposed by Claude Code for $0.06 from your sentence and your recent runs. This is the exact edit to <b>this automation's own files</b>. Hangar has changed nothing yet.</div>
     ${echo()}
-    ${w ? html`<div class="muted">Changes 1 and 2 as in the plain proposal: the summary step and the docs-only rule. They widen nothing.</div>${change(3, "Allow the team channel post, waiting for your approval", POST_DIFF, html`Needed by change 1; it starts at ${mono("approve")}: nothing posts without you.`, { widening: POST_WIDEN })}` : html`${change(1, "Post a summary to the team channel", STEP_DIFF, html`Your sentence: “also post a short summary to the team channel”.`, { evidence: ["you kept the opening to two lines in 5 of 6 edited drafts"] })}
+    ${w ? html`<div class="muted">Changes 1 and 2 as in the plain proposal: the summary step and the docs-only rule. They widen nothing.</div>${change(3, "Allow the team channel post, waiting for your approval", POST_DIFF, html`Needed by change 1; it starts at ${mono("approve")}: nothing posts without you.`, { widening: POST_WIDEN })}` : html`${change(1, "Post a summary to the team channel", o.longLine ? [...STEP_DIFF.slice(0, -1), ["+", LONG_LINE]] : STEP_DIFF, html`Your sentence: “also post a short summary to the team channel”.`, { evidence: ["you kept the opening to two lines in 5 of 6 edited drafts"] })}
     ${change(2, "Do not flag documentation-only pull requests", SKILL_DIFF, html`Your sentence: “stop flagging documentation-only pull requests”.`, { evidence: ["you dropped 3 such findings"] })}
     ${change(3, "Allow the team channel post, waiting for your approval", POST_DIFF, html`Needed by change 1; it starts at ${mono("approve")}: nothing posts without you.`, { widening: POST_WIDEN })}`}
     ${w === "all" ? change(4, "Reach hooks.example.org", HOST_DIFF, html`A refused ${mono("curl")} in 1 run points at it; your sentence names the channel, not a host.`, { widening: html`let the automation reach ${mono("hooks.example.org")}`, ticked: o.tickedHost }) : ""}
@@ -294,6 +296,7 @@ view("change", {
     "widening-setting": { label: "Any setting that is not wording is a widening, with its path and old → new", sel: true, tall: true, covers: ["generic widening for every other setting", "path and old → new", "own tick"], render: P(() => proposalDialog({ widen: "setting" }), OPEN) },
     "step-shadow-running": { label: "Before it is written: the shadow try is running", sel: true, covers: ["progress", "running state in a modal"], render: P(() => stepDialog("shadow", "running"), OPEN) },
     "no-tool": { label: "The call failed (also: no AI tool ready, or nothing proposed)", sel: true, covers: ["no tool", "usage limit", "empty proposal"], render: P(() => failedCallDialog("limit"), OPEN) },
+    "diff-long-line": { label: "A very long added line wraps inside the diff card: no sideways scrolling", sel: true, tall: true, covers: ["long diff line wraps", "no horizontal overflow in the card"], render: P(() => proposalDialog({ longLine: true }), OPEN) },
     proposal: { label: "The proposal: one diff, a reason per change, suggestions apart", sel: true, tall: true, covers: ["diff of own files only", "reason tied to the sentence or the runs", "suggestions listed apart", "evidence fold"], render: P(() => proposalDialog({ openEvidence: true }), OPEN) },
     "proposal-evals": { label: "The proposal for an automation with evals", sel: true, tall: true, covers: ["evals run first"], render: P(() => proposalDialog({ evals: true }), OPEN) },
     widening: { label: "Widening: host, level and auto each marked, each with its own tick", sel: true, tall: true, covers: ["new hosts", "connector levels", "policy toward auto", "own tick, none ticked, nothing silent"], render: P(() => proposalDialog({ widen: "all" }), OPEN) },
