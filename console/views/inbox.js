@@ -541,7 +541,7 @@ function list(show, sel, { empty: none = false, kb = "", over = {}, sug = true, 
   const proposal = show === "pending" && !none;
   return html`<div class="list-top">${tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], show, "", { hrefFor: () => "#" })}</div>
     <div class="rows">${needs && show === "pending" ? NEEDS.filter((n) => n.critical).map((n) => needRow(n, sel === n.key)) : ""}${needs && show === "pending" ? NEEDS.filter((n) => !n.critical).map((n) => needRow(n, sel === n.key)) : ""}${proposal ? proposalRow(sel === "p1") : ""}${proposal && sug ? suggestionRow(sel === "s1") : ""}${proposal && remind ? remindRow(sel === "s2") : ""}${proposal && model ? modelRow(sel === "s3") : ""}${proposal && contract ? contractRow(sel === "s4") : ""}${proposal && ap ? apRows(sel, ap) : ""}${drafts.length ? drafts.map((d) => {
-      const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
+      const r = row(runRing(RING[d.status]), html`<a href="#">${d.subject}</a>`, d.age, meta([d.flagged ? html`<span class="bad">flagged case</span>` : "", d.never ? html`<span class="warn">action now never</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.actionName, RUNS.find((x) => x.id === d.run).title, d.status === "failed" && d.nothingSent ? "failed · nothing sent" : d.status !== "pending" ? d.status : ""]), { on: d.id === sel, id: d.id });
       return d.id === kb ? raw(String(r).replace('class="row', 'class="row kb')) : r;
     }) : empty(show === "pending" ? "Nothing waiting for approval." : "No decisions yet.", "", { icon: "inbox" })}</div>
     ${cut && show === "decided" ? html`<div class="muted pad">Showing the newest 1000 decisions. Older ones are kept.</div><div class="load-more">${btn("Load older", { icon: "plus", cls: "sm" })}</div>` : ""}
@@ -578,6 +578,11 @@ function deliveryCard(d) {
     note: where === "checking" ? "" : html`${undo.toString().includes("60 s") ? "Send waits 60 s so you can undo. " : ""}The run named message <span class="mono">18c2f…a9</span>; Hangar read it itself, never the run's word for it.` });
 }
 
+// The action's policy was changed to never after this draft was proposed: approving it would be refused, so the page
+// says so first and Approve looks unavailable. Reject stays; the draft is never decided for the owner.
+const NEVER_TIP = "Not available: its action is set to Never";
+const neverNote = (d) => alert("Its action is now set to Never: approving it will be refused.", html`${d.actionName} was changed to Never after ${d.auto} proposed this draft. Change the policy in ${lnk("Actions", "#")}, or discard it with Reject.`, "warn");
+
 function detailFor(d0, over = {}) {
   const d = { ...d0, ...over };
   const pending = d.status === "pending";
@@ -588,7 +593,8 @@ function detailFor(d0, over = {}) {
   const rationale = d.id === "d8" ? "The rename touches the queue docs you maintain; a short approval with one question is enough." : d.id === "d2" ? "The PR adds the deprecation check; a positional call slips through. A short review comment is enough." : "You asked to weigh in on deprecations in your areas. The proposal affects the plugin docs you maintain.";
   return html`
     ${dhead(html`${pill(d.refused || d.pillRefused ? "refused" : d.status, d.refused || d.pillRefused ? "bad" : TONE[d.status])}${d.shadow ? pill("shadow", "info") : ""}<span class="muted">${d.actionName} · ${manual ? "you carry it out" : agent ? `sent through ${d.via}` : "runs a command"}</span>`,
-      pending ? html`${btn("Reject", { icon: "x", kbd: "r" })}${manual ? btn("Copy & approve", { kind: "primary", icon: "check", kbd: "a" })
+      pending && d.never ? html`${btn("Reject", { icon: "x", kbd: "r" })}${agent && d.canDraft ? btn(`Create draft in ${d.via}`, { icon: "edit", disabled: true, title: NEVER_TIP }) : ""}${btn(manual ? "Copy & approve" : agent && d.canSend === false ? `Create draft in ${d.via}` : "Send", { kind: "primary", icon: manual ? "check" : agent && d.canSend === false ? "edit" : "send", disabled: true, title: NEVER_TIP })}`
+      : pending ? html`${btn("Reject", { icon: "x", kbd: "r" })}${manual ? btn("Copy & approve", { kind: "primary", icon: "check", kbd: "a" })
         : agent && d.canSend === false ? btn(`Create draft in ${d.via}`, { kind: "primary", icon: "edit", kbd: "d" })
         : d.where === "checking" ? btn("Checking where it goes…", { kind: "primary", icon: "send", disabled: true })
         : html`${agent && d.canDraft ? btn(`Create draft in ${d.via}`, { icon: "edit", kbd: "d" }) : ""}${btn("Send", { kind: "primary", icon: "send", kbd: "a" })}`}`
@@ -597,6 +603,7 @@ function detailFor(d0, over = {}) {
         : d.status === "failed" && agent ? html`${btn("I sent it myself", { icon: "check", kbd: "h" })}${btn("Back to Inbox", { icon: "inbox", kbd: "b" })}` : "",
       { href: "#", label: "Inbox" })}
     ${head(d.subject, [lnk(run.title, "#"), lnk(d.auto, "#"), html`proposed ${d.age} ago`, ...(agent && (d.where || "pinned") === "pinned" ? [html`<b>replies to author@example.org's message of 14 Dec · to dev@lists.example.org</b>`] : agent && d.where === "search" ? [html`<span class="warn">Claude Code finds the thread itself</span>`] : agent && d.where === "new" ? [html`<b>a new message to ${d.to || "dev@lists.example.org"}</b>`] : [])])}
+    ${pending && d.never ? neverNote(d) : ""}
     ${d.shadow ? alert("Shadow: it would have gone on its own.", html`Its action's policy is <b>auto</b>, but ${d.auto} is in shadow mode until you approve its drafts as written on 5 runs (2 so far). Approve it unchanged to count this run; edit or reject it and this run does not count.`, "info") : ""}
     ${d.flagged ? alert("From a case flagged for possible prompt injection.", html`${d.held ? "Its action's policy is auto, but Hangar held it: " : ""}the run that wrote it ${lnk("tripped a check", "#")} after reading outside text. Read every word and where it goes before sending; the run may have been steered.`, "bad") : ""}
     ${d.status === "approved" && agent ? alert("Sending now.", html`The countdown stopped; Claude Code is replying in the thread through ${d.via}. Undo is no longer possible. This updates when it is done.`, "info") : ""}
@@ -618,7 +625,7 @@ function detailFor(d0, over = {}) {
       : html`<div class="draft-text">${body}</div>` })}
     ${agent ? deliveryCard(d) : ""}
     ${d.action === "list-reply" && d.kind === "agent" ? contractCard(d.refused ? REFUSED : over.broken || {}) : ""}
-    ${card({ title: "Decision", body: grid(3, [kv("Policy", d.ap ? html`auto <span class="muted">· autopilot since 18 Dec</span>` : d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : "approve"), kv("Decided", pending ? "—" : `${d.age} ago`, pending ? "" : html`from ${d.chat || (d.ap ? "autopilot" : "the Inbox")}`), kv("Outcome", d.status === "sent" ? (d.changed ? "sent; Gmail changed 1 link" : "copied; sent by hand") : d.status === "failed" ? (agent ? "nothing sent" : "exit 1") : d.status === "rejected" ? (d.refused ? "refused by the contract" : "rejected: already voted on the thread") : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
+    ${card({ title: "Decision", body: grid(3, [kv("Policy", d.never ? html`never <span class="warn">· changed since this draft was proposed</span>` : d.ap ? html`auto <span class="muted">· autopilot since 18 Dec</span>` : d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : "approve"), kv("Decided", pending ? "—" : `${d.age} ago`, pending ? "" : html`from ${d.chat || (d.ap ? "autopilot" : "the Inbox")}`), kv("Outcome", d.status === "sent" ? (d.changed ? "sent; Gmail changed 1 link" : "copied; sent by hand") : d.status === "failed" ? (agent ? "nothing sent" : "exit 1") : d.status === "rejected" ? (d.refused ? "refused by the contract" : "rejected: already voted on the thread") : d.status === "superseded" ? "superseded by a newer draft" : "—")]) })}`;
 }
 
 
@@ -834,6 +841,8 @@ view("inbox", {
     "decided-newest-1000": { label: "Decided tab · cut at the newest 1000 decisions, with Load older", sel: true, covers: ["GET /drafts?decided limit 1000", "note says the list is cut", "Load older appends older decisions"], render: () => page("decided", "d3", { cut: true }) },
     superseded: { label: "Decided tab · superseded by a newer draft", sel: true, covers: ["one pending version per reply", "link to the newer draft"], render: () => page("decided", "d6") },
     "send-agent": { label: "Send through Gmail, or create a draft there", sel: true, covers: ["Send (primary)", "Create draft only when the outbox supports it", "Delivery card"], render: () => page("pending", "d1") },
+    "never-agent": { label: "A waiting draft whose action is now Never: the note, Approve unavailable, Reject still there", sel: true, covers: ["Policy.Never at decide time refuses", "page and refusal agree", "Create draft also unavailable"], render: () => pageWith("d1", { never: true }) },
+    "never-command": { label: "The same for a command draft: Send unavailable, the list row says it", sel: true, covers: ["Policy.Never at decide time refuses", "row meta: action now never"], render: () => pageWith("d2", { never: true }) },
     shadow: { label: "A shadow draft: auto, but held for you while the automation earns trust", sel: true, covers: ["shadow: N", "approved as written counts", "label in list and detail"], render: () => pageWith("d1", { shadow: true }) },
     "via-telegram-sending": { label: "Approved from Telegram: the same undo window (#43)", sel: true, covers: ["decided_via: telegram", "POST /drafts/:id/undo still works", "audit names the channel"], render: () => pageWith("d1", { status: "sending", chat: "Telegram" }) },
     "via-notification-sending": { label: "Approved from the desktop notification: the same undo window (#72)", sel: true, covers: ["decided_via: desktop", "POST /drafts/:id/undo still works", "audit names the channel"], render: () => pageWith("d1", { status: "sending", chat: "the notification" }) },
