@@ -23,7 +23,7 @@ const BODY = `Thanks for writing this up.
 I'm in favour of deprecating the legacy plugin compatibility layer in 3.3 and removing it in 4.0, with two asks:
 
 1. The deprecation warning should name the new hook for each LegacyPlugin argument, so the migration is mechanical.
-2. Ruff's AIR rules should flag it, like the other 3.x removals.
+2. The linter should flag it, like the other 3.x removals.
 
 I looked at the 41 example plugins in the repo: none use legacy plugins, but three system tests do (listed in the PR). Happy to take those.`;
 
