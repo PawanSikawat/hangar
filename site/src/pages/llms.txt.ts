@@ -11,8 +11,6 @@ export const GET: APIRoute = ({ site }) => {
 
 Hangar runs on your Mac; release builds also exist for Linux x86_64 (glibc 2.35+). Definitions are plain files in a folder you own; runs, costs and decisions stay on your machine in a hash-chained audit log. Licensed MIT OR Apache-2.0.
 
-Not built yet: export and import of automations, storage providers (Notion, Confluence), and a native macOS wrapper.
-
 ## Site
 
 - [Home](${u('')}): what Hangar is, how it keeps you in control, install

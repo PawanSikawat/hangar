@@ -20,47 +20,23 @@ Open **Automations**, click **New…** and say what you want done, in your own w
   <img alt="The New automation dialog with the sentence: Every Monday at 9, summarise my open pull requests and post a team note." src="docs/assets/screens/new-automation-light.png" width="100%">
 </picture>
 
-Your AI tool drafts the automation and you see the exact file Hangar will write. Hangar, not the AI tool, decides what it may do. Every new automation starts safe: nothing sent without your approval, read-only connectors, no programs, hosts or write access, at most 15 minutes a run and $5 a month, and paused. Anything more it would need is listed for you to add yourself.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/new-automation-drafted-dark.png">
-  <img alt="The drafted automation.yaml: a Monday 9:00 schedule, two steps, read-only GitHub access, nothing sent without approval." src="docs/assets/screens/new-automation-drafted-light.png" width="100%">
-</picture>
-
-Click **Save**, then **Run** (or resume it to run on its schedule). What it wants to send waits in your **Inbox**: read it, edit it, press `a` to send or `r` to reject. When a run looks like it was steered by what it read, Hangar holds its drafts and says why.
+Your AI tool drafts the automation; Hangar, not the AI tool, decides what it may do, and every new automation starts paused, read-only and with nothing sent without your approval. What it wants to send waits in your **Inbox**: read it, edit it, press `a` to send or `r` to reject.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/inbox-draft-dark.png">
   <img alt="A reply waiting in the Inbox with Send, Reject and Create draft buttons, flagged because the run tripped a prompt-injection check." src="docs/assets/screens/inbox-draft-light.png" width="100%">
 </picture>
 
-Prefer your terminal? `hangar skills install` adds agent skills, for Claude Code, Codex and Antigravity alike, that design an automation with you from a description of the job ([Getting started](docs/getting-started.md#writing-definitions-with-your-ai-tool)).
-
 ## What it does
 
-- **Confinement it checks rather than assumes.**
-  - Each run gets only the programs, folders, hosts and connector levels its definition declares, enforced by the AI tool's own sandbox.
-  - Before a tool version runs anything, *Verify safety* probes that sandbox for real: a write outside the run, a secret folder, an unlisted host, Hangar's own API on loopback. Hangar judges the result itself, not by what the tool reports.
-- **Nothing leaves without you.**
-  - Agents never send or post; they propose drafts.
-  - Each action has a policy (`auto`, `approve`, `never`) and an optional contract that Hangar checks on every draft.
-  - A gate lets the outward tool fire once, with exactly the text you approved.
-  - Credentials stay out of runs: commands that need your login run inside Hangar, typed and read-only.
-- **Built for untrusted input.** Tripwires judge what a run *did*, not what it said. When one trips, Hangar holds the automation and keeps its drafts waiting for you.
-- **Improves from your decisions, with you in charge.**
-  - Hangar learns rules from how you edit and reject drafts, checks them against your evals before you accept, measures them afterwards, and flags one that made things worse.
-  - It suggests slower schedules, cheaper models, tighter contracts and narrower grants. Each is a one-line change you see first, with its history kept.
-  - You can let it apply low-risk wording on its own, only when every eval passes.
-- **Repairs what it safely can.**
-  - A run that hit its own limit gets a one-click raise, and a definition that does not load gets *Fix…*.
-  - An event source that keeps failing is reported once, and its open problem closes when it recovers.
-  - A full disk, a killed process and two edits racing each other are all handled and tested.
-- **Work that carries on.** Cases follow a thread across replies, and each follow-up run sees what earlier runs did. Action items have owners, deadlines and reminders.
-- **Knowledge that stays current.**
-  - Repositories, folders, web pages, Google Docs and Confluence are indexed incrementally.
-  - Runs look things up instead of reading whole folders.
-  - Answers carry their source and version.
-- **Yours, in plain files.** Definitions are files in a folder you own (keep it in git). Runs, costs and decisions stay on your machine, in a hash-chained audit log. Each automation's page shows what it is made of and everything that changed it.
+- **Confinement it checks rather than assumes:** each run gets only the programs, folders, hosts and connector levels its definition declares, and *Verify safety* probes each tool's sandbox for real before it runs anything.
+- **Nothing leaves without you:** agents propose drafts; each action has a policy and an optional contract, and an approved draft goes out once, with exactly the text you approved.
+- **Built for untrusted input:** tripwires judge what a run *did*, not what it said, and hold the automation when one trips.
+- **Improves from your decisions:** rules learned from your edits and rejections, checked against your evals, applied only when you accept them.
+- **Repairs what it safely can:** one-click raises, *Fix…* for a definition that does not load, and failures reported once.
+- **Work that carries on:** cases follow a thread across replies, and action items have owners, deadlines and reminders.
+- **Knowledge that stays current:** repositories, folders, web pages, Google Docs and Confluence, indexed incrementally and looked up with their source.
+- **Yours, in plain files:** definitions in a folder you own ([every field](docs/definitions.md)); runs, costs and decisions stay on your machine, in a hash-chained audit log.
 
 ```text
 trigger ──► run ──► AI tool (confined) ──► result
@@ -68,24 +44,6 @@ trigger ──► run ──► AI tool (confined) ──► result
  event,                                         ├─ action items ──► Action items (yours, your agent's, waiting on others)
  by hand)                                       └─ drafts ────────► Inbox ──► approve / reject ──► outward action
 ```
-
-## Components
-
-What a Hangar home is made of. Every field of every file: [Writing definitions](docs/definitions.md).
-
-| Component | What it is | Where it lives |
-|---|---|---|
-| **Automation** | A trigger, steps, an executor, capabilities, linked skills, knowledge and guidelines, permissions, and rules for findings | `automations/<id>/automation.yaml` |
-| **Trigger** | `manual`, `schedule` (cron) or `event` (a program that reports new events) | in the automation |
-| **Skill** | How to do a task. Global skills are shared; local skills belong to one automation. Each is an agent skill: a folder with a `SKILL.md`, the format Claude Code, Codex and Antigravity share. | `skills/<id>/SKILL.md`, `automations/<id>/skills/<id>/SKILL.md` |
-| **Knowledge** | Deep, changing context (a codebase, notes, a mailing list), read-only to agents, with freshness tracking | `knowledge/<id>/knowledge.yaml` |
-| **Guideline** | How an automation must behave (tone, format, conventions) | `guidelines/<id>.md`, `automations/<id>/guidelines/<id>.md` |
-| **Connector** | A service (GitHub, Gmail…) and the tools each access level grants (`read` < `draft` < `write` < `destructive`) | `connectors.yaml` |
-| **Action** | An outward action an approved draft carries out: by hand (`manual`) or by a program (`command`) | `actions.yaml` |
-| **Run** | One execution: its prompt, transcript, result, items and drafts | `state/hangar.db`, `runs/<id>/` |
-| **Case** | A thread of related runs (one mailing-list thread, one PR); follow-up runs see what earlier runs did | `state/hangar.db` |
-| **Action item** | Something to do: priority `required` / `recommended` / `optional`; owner `me` / `agent` / `automation` / `someone`; status `open` → `in_progress` / `blocked` → `done` / `dropped` | `state/hangar.db` |
-| **Health check** | Derived from what an automation declares (executor, tools, paths, connectors, knowledge) plus extra checks; a failure blocks runs and comes with a fix | computed |
 
 ## Get started
 
@@ -96,32 +54,8 @@ hangar init            # example definitions in ~/Hangar
 hangar serve --open    # the app, at http://127.0.0.1:7878
 ```
 
-Runs need an AI tool signed in (Claude Code, Codex or Antigravity) that has passed Hangar's safety check; the demo needs none. Installing from source, what the demo shows, signing in, and every command: [Getting started](docs/getting-started.md).
-
-## Documentation
-
-| File | For |
-|---|---|
-| [Getting started](docs/getting-started.md) | Installing, the offline demo, your own home, every command, writing definitions with your AI tool |
-| [Using the app](docs/using-the-app.md) | The pages of the web app, their keys, and when a run counts as closed |
-| [Writing definitions](docs/definitions.md) | Every field of every file (automations, skills, knowledge, guidelines, connectors, actions), with examples |
-| [Principles](docs/principles.md) | The rules Hangar is built on |
-| [Architecture](docs/architecture.md) | Crates, the run lifecycle, confinement, storage, the API |
-| [Extending Hangar](docs/extending.md) | New executors, event sources, actions, health checks and pages |
-| [UI design rules](docs/design.md) | The design system the web UI follows |
-| [Roadmap](docs/roadmap.md) | What comes next, and why |
-| [Releasing](docs/releasing.md) | CI, cutting a release, checking one |
-| [Contributing](CONTRIBUTING.md) | Building and testing Hangar, and the working rules |
-| [Security](SECURITY.md) | How to report a security hole |
-
-## Status
-
-Built and tested: definitions and validation, the scheduler (cron and event sources with cases and follow-ups), the Claude Code, Codex, Antigravity and command executors with per-tool confinement and a safety check, preflight health checks, the inbox and outward actions, action items with triage, knowledge refresh, the audit log, the web UI and the CLI.
-
-Not built yet: export and import of automations, storage providers (Notion, Confluence), and a native macOS wrapper (menu bar, global capture hotkey). Plans: [Roadmap](docs/roadmap.md).
+Runs need a signed-in AI tool (Claude Code, Codex or Antigravity); the demo needs none. More in [Getting started](docs/getting-started.md), [Using the app](docs/using-the-app.md), [Writing definitions](docs/definitions.md) and [Architecture](docs/architecture.md).
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Hangar by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

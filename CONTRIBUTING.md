@@ -22,6 +22,6 @@ Questions and ideas go to [Discussions](https://github.com/PawanSikawat/hangar/d
 
 New here? Issues labelled [`good first issue`](https://github.com/PawanSikawat/hangar/labels/good%20first%20issue) are small, self-contained and meant as a way in; say on the issue that you are taking one.
 
-Contributions are dual licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as the README says.
+Hangar is licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Hangar by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
 Security holes: report them privately, as [SECURITY.md](SECURITY.md) says, not in an issue.
