@@ -283,7 +283,7 @@ pub const OWNER_PULL_KEYS: &[&str] = &[
 /// The settings of [`OWNER_PULL_KEYS`] in the owner's global and system git config, in git's own order, for the
 /// knowledge pull to pass with `-c` (the pull otherwise reads no global or system config, [`hardened_env`]). Empty when
 /// there are none or git could not list them. The owner's own environment (`HOME`, `XDG_CONFIG_HOME`,
-/// `GIT_CONFIG_GLOBAL`) says where their config is.
+/// `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`) says where their config is.
 pub fn owner_pull_settings() -> Vec<Setting> {
     let mut env = BTreeMap::new();
     for key in ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"] {
@@ -1852,7 +1852,35 @@ mod tests {
         ]);
         let got: Vec<String> = owner_pull_settings_in(&env).into_iter().map(|s| s.key).collect();
         assert_eq!(got, ["credential.helper", "url./srv/.insteadof"]);
-        assert!(owner_pull_settings_in(&BTreeMap::from([("GIT_CONFIG_GLOBAL".to_string(), "/nonexistent/x".to_string())])).is_empty());
+        // No system file either: the machine's own (a CI runner's sets a helper) is not read here.
+        let nothing = BTreeMap::from([
+            ("GIT_CONFIG_GLOBAL".to_string(), "/nonexistent/x".to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+        ]);
+        assert!(owner_pull_settings_in(&nothing).is_empty());
+        // The system scope counts as the owner's too.
+        let system = t.path().join("system");
+        std::fs::write(&system, "[credential]\n\thelper = osxkeychain\n[core]\n\tsshCommand = ssh -v\n").expect("w");
+        let env = BTreeMap::from([
+            ("GIT_CONFIG_GLOBAL".to_string(), "/nonexistent/x".to_string()),
+            ("GIT_CONFIG_SYSTEM".to_string(), system.display().to_string()),
+        ]);
+        let got: Vec<String> = owner_pull_settings_in(&env).into_iter().map(|s| s.key).collect();
+        assert_eq!(got, ["credential.helper"]);
+        // Both scopes, in git's order: the system file first, then the global one.
+        let env = BTreeMap::from([
+            ("GIT_CONFIG_GLOBAL".to_string(), global.display().to_string()),
+            ("GIT_CONFIG_SYSTEM".to_string(), system.display().to_string()),
+        ]);
+        let got: Vec<(String, String)> = owner_pull_settings_in(&env).into_iter().map(|s| (s.key, s.value.unwrap_or_default())).collect();
+        assert_eq!(
+            got,
+            [
+                ("credential.helper".to_string(), "osxkeychain".to_string()),
+                ("credential.helper".to_string(), "cache".to_string()),
+                ("url./srv/.insteadof".to_string(), "https://example.org/".to_string()),
+            ]
+        );
         let _ = owner_pull_settings();
     }
 
