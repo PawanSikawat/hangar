@@ -342,3 +342,73 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .chg.out { opacity: .6; }
 .chg.out .diff { text-decoration: line-through; text-decoration-color: var(--line-strong); }
 .apply-link { margin-right: auto; align-self: center; }
+
+/* #86 Talk it through */
+.talk { display: grid; grid-template-columns: minmax(0, 1fr) 210px; gap: 16px; align-items: start; }
+.talk-main { display: grid; gap: 8px; min-width: 0; }
+.talk-scroll { display: grid; gap: 10px; max-height: 34vh; overflow: auto; padding-right: 4px; }
+.bubble { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); background: var(--panel); }
+.bubble.me { justify-self: end; max-width: 80%; background: transparent; border-color: var(--line-strong); }
+.bubble .who { color: var(--muted); font-size: var(--fs-sm); }
+.bubble p { margin: 0; }
+.confirm, .extends { display: grid; gap: 6px; padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); }
+.ask { display: grid; gap: 4px; }
+.ask > label { font-weight: 600; }
+.sentence-echo { padding: 8px 12px; border-left: 2px solid var(--accent); background: var(--panel); }
+.cap-line { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; color: var(--muted); font-size: var(--fs-sm); padding-top: 6px; border-top: 1px solid var(--line-soft); }
+.cap-line.reached { color: var(--warn); }
+.checklist { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); }
+.cl-head { display: flex; justify-content: space-between; gap: 8px; }
+.cl-row { display: grid; gap: 2px; padding: 6px 0; border-top: 1px solid var(--line-soft); }
+.cl-top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cl-note { color: var(--muted); font-size: var(--fs-sm); }
+.grounded { display: grid; gap: 4px; font-size: var(--fs-sm); }
+.grounded .bad { color: var(--bad); }
+.summary { display: grid; gap: 4px; padding: 10px 12px; border-left: 2px solid var(--accent); background: var(--panel); }
+.summary p { margin: 0; }
+.resume { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+@media (max-width: 760px) { .talk { grid-template-columns: 1fr; } }
+.talk-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; width: 100%; }
+.talk-actions .btn { min-width: 0; }
+.record { font-size: var(--fs-sm); padding-left: 12px; border-left: 2px solid var(--line-soft); }
+.bubble .ask input { width: 100%; }
+/* The weekly recap (#79): the one next step under the figures. */
+.recap-step { display: grid; gap: 6px; padding: 12px 16px; border-top: 1px solid var(--line-soft); }
+.recap-step-head { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; align-items: baseline; }
+.recap-step-title { font-weight: 600; }
+.recap-step.none { color: var(--muted); }
+.recap-note, .recap-foot { padding: 8px 16px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: var(--fs-sm); }
+
+
+/* #87 Share a general instruction: one guideline for many automations */
+/* The offer inside Change…'s proposal: two choices, "just this automation" first and the default. */
+.share-offer { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-sm); }
+.share-q { color: var(--text-2); }
+.share-rule { padding: 8px 12px; border-left: 3px solid var(--line-strong); background: var(--panel); border-radius: var(--r-sm); overflow-wrap: anywhere; }
+.share-rule.quiet { color: var(--muted); }
+.share-modes { display: grid; gap: 8px; }
+.share-modes.tight { gap: 4px; }
+.share-modes .radio { display: flex; gap: 8px; align-items: flex-start; padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); cursor: pointer; }
+.share-modes .radio.on { border-color: var(--accent); }
+.share-modes .radio input { margin-top: 3px; }
+.share-modes .radio i { display: none; }
+.share-body { display: grid; gap: 10px; }
+.share-list { display: grid; gap: 4px; }
+.share-row { display: flex; gap: 10px; align-items: flex-start; padding: 6px 10px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); }
+.share-row.is-held, .share-row.is-paused { background: var(--panel); }
+.share-who { min-width: 0; overflow-wrap: anywhere; }
+.share-who .sub2 { display: block; }
+.share-extend { display: grid; gap: 8px; padding: 10px 12px; border: 1px dashed var(--line-strong); border-radius: var(--r-sm); }
+.share-ext-h { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+.share-files { display: grid; gap: 6px; }
+/* #87 review: a tick follows the input (the class is only how it was drawn), and a row that cannot be ticked looks it. */
+.share-row .check:has(input:checked) i { background: var(--text-2); border-color: var(--text-2); }
+.share-row .check:has(input:checked) i::after { content: ""; width: 4px; height: 7px; border-right: 2px solid var(--panel); border-bottom: 2px solid var(--panel); transform: rotate(45deg) translate(-1px, -1px); }
+.share-row .check.on:not(:has(input:checked)) i { background: var(--panel); border-color: var(--line-strong); }
+.share-row .check.on:not(:has(input:checked)) i::after { content: none; }
+.share-row .check:has(input:disabled) { cursor: not-allowed; }
+.share-row .check:has(input:disabled) i { opacity: .45; }
+.share-note { padding: 8px 12px; border-left: 3px solid var(--line-soft); }
+/* #69 reads: granted: the Health card */
+.rd-list { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.rd-list .muted { font-size: var(--fs-sm); }
