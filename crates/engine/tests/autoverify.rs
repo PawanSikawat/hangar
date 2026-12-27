@@ -423,6 +423,23 @@ async fn a_version_change_under_the_check_never_releases_a_run_for_the_old_one()
     }
 }
 
+/// A gate that read the stored check before the worker recorded its pass, and looks at the worker
+/// after it went idle, sees "tried, not working, no result": that is a pass read late, not a check
+/// that ended without one. It must not block the run (the race behind a flaky CI failure).
+#[tokio::test]
+async fn a_gate_that_read_the_record_before_the_pass_never_blocks_the_run() {
+    use hangar_engine::autoverify::Gate;
+    let f = fixture(Agent::Claude, "", vec![Answer::Pass], None);
+    f.exec.push_json(json!({ "summary": "ok" }));
+    let run = start(&f.engine).await;
+    until("the check", || f.prober.calls().len() == 1).await;
+    f.prober.release();
+    assert_eq!(settle(&f.engine, &run.id).await.status, RunStatus::Succeeded);
+    idle(&f.engine, Agent::Claude).await;
+    // The worker is idle and has tried 1.0.0; the gate's older read found no record yet.
+    assert_eq!(f.engine.gate_for(Agent::Claude, "1.0.0", None).await, Gate::Clear);
+}
+
 /// A pass that is stale at the moment a run starts is caught by the preflight, read from the
 /// binary then: an update between the wait and the start blocks the run.
 #[tokio::test]

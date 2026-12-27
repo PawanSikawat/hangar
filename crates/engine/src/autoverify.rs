@@ -61,8 +61,9 @@ pub struct AutoState {
 }
 
 /// Whether a run may start, wait or must stop.
+#[doc(hidden)]
 #[derive(Debug, PartialEq)]
-pub(crate) enum Gate {
+pub enum Gate {
     /// Nothing to wait for: either verified, or today's behaviour applies (the preflight decides).
     Clear,
     /// A check is pending or running for the installed version.
@@ -156,6 +157,14 @@ impl<S: crate::Scope> Engine<S> {
         }
         let Some(current) = self.installed_version(agent).await else { return Gate::Clear };
         let stored = self.agent_verification(agent).await;
+        self.gate_for(agent, &current, stored).await
+    }
+
+    /// [`Engine::verify_gate`] once the version and the stored check have been read. The stored
+    /// check may be older than the worker's state by the time this runs: see `Next::Stop` below.
+    #[doc(hidden)]
+    pub async fn gate_for(&self, agent: Agent, current: &str, stored: Option<Verification>) -> Gate {
+        let current = current.to_string();
         if stored.as_ref().is_some_and(|v| verified_for(v, &current)) {
             return Gate::Clear;
         }
@@ -182,7 +191,14 @@ impl<S: crate::Scope> Engine<S> {
             .unwrap_or(Next::Wait);
         match next {
             Next::Wait => Gate::Wait,
-            Next::Stop(why) => Gate::Stop(why),
+            // The check above was read before the worker's state, and the worker may have recorded its
+            // result and gone idle in between: "tried, not working, no result" is then what a pass for
+            // this very version looks like through the older read. Read the record again before
+            // blocking a run on it.
+            Next::Stop(why) => match self.agent_verification(agent).await {
+                Some(v) if verified_for(&v, &current) || (v.version == current && v.probe >= PROBE && !v.passed) => Gate::Clear,
+                _ => Gate::Stop(why),
+            },
             Next::Start => {
                 self.ensure_auto_verify(agent);
                 Gate::Wait
