@@ -2995,10 +2995,42 @@ mod git_tests {
             known: Default::default(),
             moved: Default::default(),
         };
-        let made = repo(&ws.join("made"), "[core]\n\tpager = x\n");
+        let cutoff = only(rec.clone()).cutoff;
+        // A folder's birth time comes from the kernel's coarse clock, which can lag the fine clock the record was stamped
+        // from by a tick: made at once, the folder can be born at or before the cutoff and is then (rightly) the run's.
+        // Make it again until it is born after, so the test is about the stamp and not about the tick.
+        let mut tries = 0;
+        let made = loop {
+            let made = repo(&ws.join("made"), "[core]\n\tpager = x\n");
+            if hangar_confine::gitguard::created_at(&made).is_some_and(|t| t > cutoff) {
+                break made;
+            }
+            tries += 1;
+            assert!(tries < 60_000, "the disk's clock never passed the record's time");
+            std::fs::remove_dir_all(ws.join("made")).expect("remake");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
         let t = settle(before, "r1", true, Some(only(rec))).await;
         assert_eq!(t.skipped, std::slice::from_ref(&made), "made after the record: not touched ({t:?})");
         assert!(made.exists());
+    }
+
+    /// The tick case behind the flake, pinned without a clock: a folder born at the cutoff or before it is the run's and is
+    /// set aside (the safe side: a planted hook is never left because the clock was coarse), one born after is left alone.
+    #[tokio::test]
+    async fn a_folder_born_at_the_cutoff_is_the_runs_and_one_born_after_it_is_the_owners() {
+        let home = tempfile::tempdir().expect("home");
+        let ws = hangar_core::paths::real(home.path()).join("ws");
+        let before = look(&[&ws]);
+        let made = repo(&ws.join("made"), "[core]\n\tpager = x\n");
+        let born = hangar_confine::gitguard::created_at(&made).expect("born");
+        let only = |cutoff| Resettle { cutoff, at_startup: true, known: Default::default(), moved: Default::default() };
+        let t = settle(before.clone(), "r1", true, Some(only(born))).await;
+        assert!(t.skipped.is_empty() && !made.exists(), "born at the cutoff: the run's, set aside ({t:?})");
+        let made = repo(&ws.join("made"), "[core]\n\tpager = x\n");
+        let born = hangar_confine::gitguard::created_at(&made).expect("born");
+        let t = settle(before, "r1", true, Some(only(born - std::time::Duration::from_millis(1)))).await;
+        assert_eq!(t.skipped, std::slice::from_ref(&made), "born after the cutoff: the owner's ({t:?})");
     }
 
     /// wiring8-1, wiring8-2: the pass of the scheduler applies the record of a run that is not running, and says what it did
