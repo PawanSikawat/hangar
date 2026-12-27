@@ -106,8 +106,9 @@ impl Executor for ScriptedExecutor {
         }
         if let Some(d) = self.delay {
             tokio::select! {
-                () = tokio::time::sleep(d) => {}
+                biased;
                 () = cancel.cancelled() => return Err(ExecError::Cancelled),
+                () = tokio::time::sleep(d) => {}
             }
         }
         if let Some(h) = &self.hold {

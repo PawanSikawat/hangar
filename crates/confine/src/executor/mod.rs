@@ -271,6 +271,8 @@ pub(crate) async fn refuse_linked_out(req: &ExecRequest, tool: &str, cancel: &Ca
         hard_links_out(&refs, SCAN_LIMIT, SCAN_TIME)
     });
     let look = tokio::select! {
+        // The cancel is checked first: a cancelled run never starts, even when the look has also finished.
+        biased;
         () = cancel.cancelled() => return Err(ExecError::Cancelled),
         look = walk => look.map_err(|e| ExecError::Spawn(format!("the look for hard links failed: {e}")))?,
     };
@@ -389,6 +391,8 @@ pub(crate) async fn prepare_git(req: &mut ExecRequest, cancel: &CancellationToke
     let look = req.clone();
     let walk = tokio::task::spawn_blocking(move || scan_git(&look));
     let found = tokio::select! {
+        // The cancel is checked first: a cancelled run never starts, even when the look has also finished.
+        biased;
         () = cancel.cancelled() => return Err(ExecError::Cancelled),
         found = walk => found.map_err(|e| ExecError::Spawn(format!("the look for git folders failed: {e}")))?,
     };
@@ -480,6 +484,21 @@ mod git_tests {
         let mut single = req(&ws, g);
         assert_eq!(prepare_git(&mut single, &CancellationToken::new()).await, Ok(vec![]));
         assert_eq!(single.grants.git, [ws.join("a/.git")], "only the workspace was looked through");
+    }
+
+    /// A cancelled run never starts, even when its look has also finished: the cancel is checked first. Unbiased, a
+    /// finished look won the toss now and then; many tries make that show.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_run_is_refused_even_when_its_look_has_already_finished() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = hangar_core::paths::real(d.path());
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        for _ in 0..2000 {
+            let mut request = req(&ws, Grants::default());
+            assert_eq!(prepare_git(&mut request, &cancelled).await, Err(ExecError::Cancelled));
+            assert_eq!(refuse_linked_out(&request, "codex", &cancelled).await, Err(ExecError::Cancelled));
+        }
     }
 
     /// A subfolder the owner made that cannot be read is skipped with a note (the look after the run covers it); only
