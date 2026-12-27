@@ -1752,7 +1752,10 @@ async fn a_changed_bot_or_channel_closes_the_open_offers_and_a_removed_channel_d
     telegram_on(&h).await;
     slack_on(&h).await;
     let d1 = propose(&h, "reply", "Re: one", "text").await;
-    until(|| h.fake.calls("sendMessage").len() == 1 && h.fake.calls("chat.postMessage").len() == 1).await;
+    // Both offers have their message and the alert's row is settled: a change made while one was still being posted
+    // would close and re-offer it through the new bot (right, but not what this test is about), so a send seen by the
+    // chat is not enough to go on.
+    offers_posted(&h.e, &d1.id, 2).await;
     let old_button = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
 
     // A new bot token for the same chat: the old message cannot be answered through the new bot.
@@ -1780,8 +1783,9 @@ async fn a_changed_bot_or_channel_closes_the_open_offers_and_a_removed_channel_d
     }
     assert!(closed, "the Telegram offer was closed");
     // A new draft is offered through the new bot.
-    propose(&h, "reply", "Re: two", "text").await;
-    until(|| h.fake.calls("sendMessage").len() == 2).await;
+    let d2 = propose(&h, "reply", "Re: two", "text").await;
+    offers_posted(&h.e, &d2.id, 2).await;
+    assert_eq!(h.fake.calls("sendMessage").len(), 2);
 
     // The slack channel id changes: its open message is closed with the bot that posted it.
     let other = "D02ZZZZZZ";
@@ -1803,7 +1807,6 @@ async fn a_changed_bot_or_channel_closes_the_open_offers_and_a_removed_channel_d
     h.e.remove_alert_channel(ChannelKind::Telegram).await.expect("removed");
     until(|| h.fake.calls("editMessageText").len() > before).await;
     assert!(h.fake.calls("editMessageText").last().expect("edit").body["text"].as_str().unwrap_or_default().contains("channel changed"));
-    let d2 = h.e.store().list_drafts(DraftFilter::default()).await.expect("drafts").into_iter().find(|d| d.id != d1.id).expect("second");
     assert!(h.e.remote_view(&d2).await.offered_on.iter().all(|c| *c != ChannelKind::Telegram));
     // Set up again within the day: the old message's button stays dead.
     telegram_on(&h).await;
