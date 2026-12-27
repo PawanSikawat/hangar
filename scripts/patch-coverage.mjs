@@ -73,7 +73,8 @@ const testRanges = (f) => {
   const ranges = [];
   const attr = /^[ \t]*#\[cfg\(test\)\][ \t]*$/gm;
   for (let m; (m = attr.exec(text)); ) {
-    const rest = /^\s*(\s*#\[[^\n]*\]\s*)*((pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{)/.exec(text.slice(attr.lastIndex));
+    // No two whitespace runs side by side, so a long run of blanks cannot make the match backtrack without end.
+    const rest = /^(?:\s*#\[[^\]\n]*\])*\s*(?:pub(?:\([^)\n]*\))?\s+)?mod\s+\w+\s*\{/.exec(text.slice(attr.lastIndex));
     if (!rest) continue;
     const open = attr.lastIndex + rest[0].length - 1;
     const end = closeOf(text, open);
