@@ -86,6 +86,17 @@ mod tests {
         assert_eq!(quiet_end(&Quiet::default(), Utc::now()), None);
     }
 
+    /// A window is cut to the minute, so one built from a later reading than the clock it is meant for starts after it: a
+    /// test on a frozen clock builds it from that clock's own reading, never from the system's.
+    #[test]
+    fn a_window_built_from_the_frozen_clock_holds_it_whatever_the_system_clock_says() {
+        let frozen = utc(2026, 3, 9, 12, 15) + Duration::milliseconds(59_982);
+        let own = window_around(frozen.with_timezone(&Local), Duration::hours(0), Duration::hours(3));
+        assert!(quiet_end(&own, frozen).is_some(), "inside a window built from its own reading");
+        let later = window_around((frozen + Duration::milliseconds(100)).with_timezone(&Local), Duration::hours(0), Duration::hours(3));
+        assert!(quiet_end(&later, frozen).is_none(), "outside one built a moment later: the race a system reading allows");
+    }
+
     /// #50: the same wall-clock rules as schedules across a daylight-saving change, in New York in 2026
     /// (UTC-5, UTC-4 from 2026-03-08 07:00Z to 2026-11-01 06:00Z).
     #[test]

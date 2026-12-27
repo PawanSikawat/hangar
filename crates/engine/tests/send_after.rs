@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{Local, Utc};
+use chrono::Utc;
 use hangar_core::alerts::{ChannelKind, Kind as AlertKind, Secret};
 use hangar_core::analyse::SignalKind;
 use hangar_core::enums::{Closure, DraftStatus, Policy, RunStatus, TriggerKind};
@@ -598,7 +598,7 @@ async fn quiet_hours_and_away_time_do_not_count_and_what_was_left_is_kept() {
     run_for(&h, 20 * 60).await;
     assert_eq!(state(&h, &d).await, "running");
     // Quiet hours begin on this computer: it pauses with what was left (10 minutes), and never sends meanwhile.
-    let around = hangar_engine::quiet::window_around(Local::now(), chrono::Duration::hours(0), chrono::Duration::hours(3));
+    let around = hangar_engine::quiet::window_around(h.clock.local(), chrono::Duration::hours(0), chrono::Duration::hours(3));
     h.e.set_alert_quiet(None, around).await.expect("quiet hours");
     run_for(&h, 30).await;
     let c = row(&h, &d).await;
@@ -607,7 +607,7 @@ async fn quiet_hours_and_away_time_do_not_count_and_what_was_left_is_kept() {
     assert_eq!(logged(&h).await, "");
     // After them (they ended three hours after they began) it counts again from what was left, and sends once that is up.
     // (A quiet window is written in whole minutes, so it ends within a minute of three hours.)
-    run_for(&h, 2400).await;
+    run_for(&h, 3600).await;
     for _ in 0..4 {
         if state(&h, &d).await == "running" {
             break;
@@ -895,7 +895,7 @@ async fn a_countdown_ends_with_its_draft_however_it_was_decided_elsewhere() {
 async fn a_paused_countdown_ends_when_it_is_not_allowed_any_more() {
     let h = harness();
     let d = running(&h, "log", "Digest ready").await;
-    let around = hangar_engine::quiet::window_around(Local::now(), chrono::Duration::hours(0), chrono::Duration::hours(3));
+    let around = hangar_engine::quiet::window_around(h.clock.local(), chrono::Duration::hours(0), chrono::Duration::hours(3));
     h.e.set_alert_quiet(None, around).await.expect("quiet hours");
     run_for(&h, 30).await;
     assert_eq!(state(&h, &d).await, "paused");
@@ -933,7 +933,7 @@ async fn today_shows_the_countdown_and_what_went_because_nobody_stopped_it() {
         ("running", true, "30 min", Some("macos"))
     );
     assert!(view.sends_at.is_some() && view.left_secs.is_some_and(|s| s > 1700));
-    let around = hangar_engine::quiet::window_around(Local::now(), chrono::Duration::hours(0), chrono::Duration::hours(3));
+    let around = hangar_engine::quiet::window_around(h.clock.local(), chrono::Duration::hours(0), chrono::Duration::hours(3));
     h.e.set_alert_quiet(None, around).await.expect("quiet hours");
     run_for(&h, 30).await;
     let p = h.e.countdown_view(&paused).await.expect("view");
@@ -1043,7 +1043,7 @@ async fn only_a_draft_shown_with_a_way_to_stop_it_starts_a_countdown() {
     assert!(matches!(h.e.stop_countdown(&e.id).await, Err(EngineError::Conflict(m)) if m.contains("nothing to stop")));
     // Opening it in quiet hours or away time shows nothing a countdown could be seen in: no start, and no record.
     let h = harness();
-    let around = hangar_engine::quiet::window_around(Local::now(), chrono::Duration::hours(1), chrono::Duration::hours(2));
+    let around = hangar_engine::quiet::window_around(h.clock.local(), chrono::Duration::hours(1), chrono::Duration::hours(2));
     h.e.set_alert_quiet(None, around).await.expect("quiet hours");
     let d = waiting(&h, "log", "Digest ready").await;
     open(&h, &d).await;
@@ -1078,7 +1078,7 @@ async fn an_unreadable_setting_or_any_quiet_window_stops_the_count() {
     )
     .await
     .expect("set up");
-    let around = hangar_engine::quiet::window_around(Local::now(), chrono::Duration::hours(0), chrono::Duration::hours(2));
+    let around = hangar_engine::quiet::window_around(h.clock.local(), chrono::Duration::hours(0), chrono::Duration::hours(2));
     h.e.set_alert_quiet(Some(ChannelKind::Slack), around).await.expect("quiet hours");
     run_for(&h, 30).await;
     let c = row(&h, &d).await;
@@ -1221,7 +1221,7 @@ async fn a_page_names_what_it_drew_and_a_countdown_starts_only_on_what_was_shown
 #[tokio::test]
 async fn a_countdown_told_in_quiet_hours_can_be_stopped_and_stays_stopped() {
     let h = harness();
-    let around = hangar_engine::quiet::window_around(Local::now(), chrono::Duration::hours(0), chrono::Duration::hours(3));
+    let around = hangar_engine::quiet::window_around(h.clock.local(), chrono::Duration::hours(0), chrono::Duration::hours(3));
     h.e.set_alert_quiet(None, around).await.expect("quiet hours");
     let d = waiting(&h, "log", "Digest ready").await;
     let seen = h.e.draft_seen(&draft(&h, &d).await).await;
@@ -1244,7 +1244,7 @@ async fn an_answer_to_an_open_says_why_nothing_started() {
     let named = DeliveryTarget { message_id: Some("m1".into()), to: vec!["dev@example.org".into()], ..Default::default() };
     h.e.store().set_delivery(&d.id, &named).await.expect("saved");
     assert_eq!(open(&h, &d).await.why, Some("checking"), "where it goes is still being read");
-    let around = hangar_engine::quiet::window_around(Local::now(), chrono::Duration::hours(0), chrono::Duration::hours(3));
+    let around = hangar_engine::quiet::window_around(h.clock.local(), chrono::Duration::hours(0), chrono::Duration::hours(3));
     h.e.set_alert_quiet(None, around).await.expect("quiet hours");
     let e = waiting(&h, "log", "Digest ready").await;
     let a = open(&h, &e).await;

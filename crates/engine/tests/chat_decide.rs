@@ -440,6 +440,31 @@ async fn offers_posted(e: &Engine, draft_id: &str, n: usize) {
     );
 }
 
+/// Until `n` offers have been sent to `channel` and are completely finished. The chat seeing the send is not the end of
+/// an offer: after the send the engine still gives the offer its message, settles the alert's row, marks a countdown
+/// delivered, closes an offer the draft was decided under, queues the friction event and only then writes the
+/// `remote.offered` audit entry. A test that reads or presses anything those steps touch must wait for the entry, which
+/// is written last. The count is of the whole test, like the fake's.
+/// A send that is not an offer (a reply, an alert, a digest) or an offer that is lost or changed leaves no entry: wait
+/// on what that one does leave.
+async fn offer_finished(h: &H, channel: &str, n: usize) {
+    const POLLS: usize = 60_000;
+    let mut seen = 0;
+    for _ in 0..POLLS {
+        let entries =
+            h.e.store()
+                .list_audit(AuditFilter { action_prefix: Some("remote.offered".into()), limit: Some(5000), ..Default::default() })
+                .await
+                .expect("audit");
+        seen = entries.iter().filter(|a| a.detail["channel"] == channel).count();
+        if seen >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{n} {channel} offers never all finished (the audit has {seen} `remote.offered` entries for it)");
+}
+
 /// Whether the row of the draft's approval alert is still held by a poster in a chat.
 async fn row_held(e: &Engine, draft_id: &str) -> bool {
     let Some(alert) = e.store().approval_alert_of(draft_id).await.expect("read") else { return false };
@@ -560,6 +585,7 @@ async fn approving_in_telegram_decides_once_with_the_text_shown_and_names_the_ch
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: [VOTE] 1.0", "+1 (non-binding)").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let sent = h.fake.calls("sendMessage").remove(0);
 
     // The text shown is the Inbox's text, and the chat is the owner's.
@@ -626,6 +652,7 @@ async fn no_telegram_message_asks_for_a_link_preview_and_an_agents_links_are_def
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: [VOTE] 1.0", "go https://evil.example/c?d=QUJD").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let sent = h.fake.calls("sendMessage").remove(0);
     assert_eq!(sent.body["link_preview_options"], json!({ "is_disabled": true }));
     assert_eq!(sent.body["disable_web_page_preview"], json!(true));
@@ -671,6 +698,7 @@ async fn the_edit_that_closes_an_offer_defangs_the_agents_subject_in_telegram_an
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: www.evil.example/x?d=SECRETSUBJ", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let buttons = tg_buttons(&h.fake.calls("sendMessage")[0]);
     tg_press(&h, 1, OWNER, OWNER, &buttons[1].1);
     status_is(&h.e, &d.id, DraftStatus::Rejected).await;
@@ -687,6 +715,7 @@ async fn the_slack_edit_that_closes_an_offer_defangs_the_agents_subject() {
     slack_on(&h).await;
     let d = propose(&h, "reply", "Re: www.evil.example/x?d=SECRETSUBJ", "text").await;
     until(|| h.fake.calls("chat.postMessage").len() == 1).await;
+    offer_finished(&h, "slack", 1).await;
     let post = h.fake.calls("chat.postMessage").remove(0);
     let reject = post.body["blocks"][1]["elements"][1]["value"].as_str().unwrap_or_default().to_string();
     until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
@@ -757,6 +786,7 @@ async fn rejecting_in_telegram_rejects_and_closes_the_message() {
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let buttons = tg_buttons(&h.fake.calls("sendMessage")[0]);
     tg_press(&h, 1, OWNER, OWNER, &buttons[1].1);
     status_is(&h.e, &d.id, DraftStatus::Rejected).await;
@@ -772,6 +802,7 @@ async fn a_press_from_anyone_else_or_anywhere_else_is_refused_audited_and_burns_
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
 
     tg_press(&h, 1, "999", OWNER, &approve); // someone else, in the owner's chat (a group, a forward)
@@ -797,6 +828,7 @@ async fn a_changed_draft_an_expired_token_and_a_button_nobody_made_are_refused()
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "the text the owner saw").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
 
     // Changed after it was shown: nothing is decided, and the message says so.
@@ -824,6 +856,7 @@ async fn a_changed_draft_an_expired_token_and_a_button_nobody_made_are_refused()
     // A button past its 24 hours.
     let d2 = propose(&h, "reply", "Re: y", "second").await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     let b2 = tg_buttons(&h.fake.calls("sendMessage")[1])[0].1.clone();
     h.e.store().age_offers(25).await.expect("aged");
     tg_press(&h, 2, OWNER, OWNER, &b2);
@@ -869,6 +902,7 @@ async fn held_flagged_over_contract_and_never_remote_drafts_are_never_offered() 
     // Held: the automation tripped.
     let ok = propose(&h, "reply", "Re: ok", "fine").await;
     until(|| sends() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     assert!(h.e.remote_refusal(&ok).await.is_none());
     h.e.store().trip("vote", &ok.run_id).await.expect("held");
     assert_eq!(h.e.remote_refusal(&ok).await, Some(remote::Refusal::Held), "a held automation");
@@ -929,6 +963,7 @@ async fn a_text_too_long_to_read_in_the_chat_can_only_be_rejected_or_opened() {
     let long = "word ".repeat(2000);
     let d = propose(&h, "reply", "Re: long", &long).await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let sent = h.fake.calls("sendMessage").remove(0);
     assert_eq!(
         tg_buttons(&sent).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(),
@@ -945,6 +980,7 @@ async fn a_decision_in_the_inbox_closes_the_chat_message_and_its_buttons_are_dea
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
 
     h.e.approve_draft(&d.id, Default::default()).await.expect("approved in the Inbox");
@@ -960,6 +996,7 @@ async fn a_decision_in_the_inbox_closes_the_chat_message_and_its_buttons_are_dea
     // Rejected in the Inbox, too; and a newer draft replacing an older one closes its offer.
     let d2 = propose(&h, "reply", "Re: y", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     h.e.reject_draft(&d2.id, None).await.expect("rejected");
     until(|| h.fake.calls("editMessageText").len() == 2).await;
     assert!(h.fake.calls("editMessageText")[1].body["text"].as_str().unwrap_or_default().contains("rejected in the Inbox"));
@@ -979,6 +1016,7 @@ async fn a_chat_approval_waits_out_the_same_undo_window_as_the_inbox() {
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
     tg_press(&h, 1, OWNER, OWNER, &approve);
     status_is(&h.e, &d.id, DraftStatus::Sending).await;
@@ -1139,6 +1177,7 @@ async fn setting_it_up_checks_the_ids_routes_approvals_hides_secrets_and_turning
     h.e.spawn_chat();
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     h.e.remove_alert_interactive(ChannelKind::Telegram).await.expect("off");
     assert!(h.fake.calls("editMessageText")[0].body["text"].as_str().unwrap_or_default().contains("turned off"));
     let _ = d;
@@ -1186,6 +1225,7 @@ async fn approving_in_slack_over_socket_mode_decides_once_and_acknowledges_every
     slack_on(&h).await;
     let d = propose(&h, "reply", "Re: [VOTE] 1.0", "+1 (non-binding)").await;
     until(|| h.fake.calls("chat.postMessage").len() == 1).await;
+    offer_finished(&h, "slack", 1).await;
     let post = h.fake.calls("chat.postMessage").remove(0);
     assert_eq!(post.bearer.as_deref(), Some(BOT));
     assert_eq!(post.body["channel"], SLACK_CHAT);
@@ -1241,6 +1281,7 @@ async fn no_slack_message_unfurls_links_or_media() {
     slack_on(&h).await;
     let d = propose(&h, "reply", "Re: [VOTE] 1.0", "go https://evil.example/a.png").await;
     until(|| h.fake.calls("chat.postMessage").len() == 1).await;
+    offer_finished(&h, "slack", 1).await;
     let post = h.fake.calls("chat.postMessage").remove(0);
     assert_eq!((&post.body["unfurl_links"], &post.body["unfurl_media"]), (&json!(false), &json!(false)));
     let text = post.body["blocks"][0]["text"]["text"].as_str().unwrap_or_default();
@@ -1269,6 +1310,7 @@ async fn slack_reconnects_after_a_disconnect_or_a_dropped_connection_and_a_rejec
 
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("chat.postMessage").len() == 1).await;
+    offer_finished(&h, "slack", 1).await;
     let reject = h.fake.calls("chat.postMessage")[0].body["blocks"][1]["elements"][1]["value"].as_str().unwrap_or_default().to_string();
     h.fake.ws_send(&slack_press(SLACK_USER, SLACK_CHAT, "hangar_reject", &reject, "r1"));
     status_is(&h.e, &d.id, DraftStatus::Rejected).await;
@@ -1291,6 +1333,7 @@ async fn an_interactive_channel_on_a_daily_summary_still_gets_the_offer_at_once(
     h.e.set_alert_when(Some(ChannelKind::Telegram), hangar_core::alerts::When::Daily("09:00".into())).await.expect("daily");
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").len(), 1);
     // One message, one notification, and none held for a summary although the channel is on one.
     h.e.friction_flush().await;
@@ -1375,6 +1418,7 @@ async fn a_reply_hangar_reads_first_is_offered_once_it_has_checked_where_it_goes
     let d = h.e.store().list_drafts(DraftFilter { run_id: Some(run.id), ..Default::default() }).await.expect("drafts").remove(0);
     // Offered once, whichever of the alert and the check came first, and only after the check.
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(h.fake.calls("sendMessage").len(), 1);
     let now = h.e.store().get_draft(&d.id).await.expect("draft");
@@ -1426,6 +1470,7 @@ async fn checks_and_alerts_running_at_the_same_moment_offer_a_draft_once() {
         c.await.expect("check");
     }
     until(|| !h.fake.calls("sendMessage").is_empty()).await;
+    offer_finished(&h, "telegram", 1).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(h.fake.calls("sendMessage").len(), 1, "one offer, however many checks and alerts met");
     assert_eq!(h.e.store().offers_for(&id).await.expect("offers").iter().filter(|o| o.state == "open").count(), 1);
@@ -1437,10 +1482,12 @@ async fn a_newer_draft_for_the_same_reply_closes_the_older_ones_message() {
     telegram_on(&h).await;
     propose(&h, "reply", "Re: same thread", "first version").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let newer = propose(&h, "reply", "Re: same thread", "second version").await;
     until(|| !h.fake.calls("editMessageText").is_empty()).await;
     assert!(h.fake.calls("editMessageText")[0].body["text"].as_str().unwrap_or_default().contains("replaced by a newer draft"));
     until(|| h.fake.calls("sendMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     assert_eq!(h.e.store().get_draft(&newer.id).await.expect("draft").status, DraftStatus::Pending);
 }
 
@@ -1453,6 +1500,8 @@ async fn the_tick_says_when_buttons_expired_and_the_supervisor_follows_the_setti
     until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1 && h.fake.calls("chat.postMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
+    offer_finished(&h, "slack", 1).await;
     offers_posted(&h.e, &d.id, 2).await;
     h.e.store().age_offers(25).await.expect("aged");
     h.e.tick().await;
@@ -1497,6 +1546,8 @@ async fn a_press_is_refused_when_the_channel_is_off_the_token_is_another_chats_o
     slack_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1 && h.fake.calls("chat.postMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
+    offer_finished(&h, "slack", 1).await;
     // A Slack button pressed through Telegram, by the right account in the right chat.
     let slack_button =
         h.fake.calls("chat.postMessage")[0].body["blocks"][1]["elements"][1]["value"].as_str().unwrap_or_default().to_string();
@@ -1554,6 +1605,7 @@ async fn a_slow_press_does_not_stop_the_connection_and_a_flood_of_them_is_told_t
     slack_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("chat.postMessage").len() == 1).await;
+    offer_finished(&h, "slack", 1).await;
     until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
     let approve = h.fake.calls("chat.postMessage")[0].body["blocks"][1]["elements"][0]["value"].as_str().unwrap_or_default().to_string();
     // Changed after it was shown: the press ends by editing the message, which the stand-in does slowly.
@@ -1575,6 +1627,7 @@ async fn a_slow_press_does_not_stop_the_connection_and_a_flood_of_them_is_told_t
     for i in 0..9 {
         let d = propose(&t, "reply", &format!("Re: thread {i}"), "text").await;
         until(|| t.fake.calls("sendMessage").len() == i + 1).await;
+        offer_finished(&t, "telegram", i + 1).await;
         let mut changed = d.clone();
         changed.body = "other".into();
         assert!(t.e.store().update_draft(changed, DraftStatus::Pending).await.expect("edited"));
@@ -1625,6 +1678,7 @@ async fn pointing_telegram_at_a_group_turns_deciding_off_and_says_so() {
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     // The same private chat with a new token keeps it.
     let kept =
         h.e.set_alert_channel_with(
@@ -1705,6 +1759,7 @@ async fn the_why_cannot_hide_text_and_the_body_is_quoted_so_it_cannot_forge_the_
     let honest = propose(&h, "reply", "Re: honest", "Thanks.\n\n> Subject: the plan\nTo: the list\n---\nWhy not?").await;
     assert_eq!((h.e.remote_refusal(&forged).await, h.e.remote_refusal(&honest).await), (None, None));
     until(|| h.fake.calls("sendMessage").len() == 3).await;
+    offer_finished(&h, "telegram", 3).await;
     let texts: Vec<String> = h.fake.calls("sendMessage").iter().map(|c| c.body["text"].as_str().unwrap_or_default().to_string()).collect();
     let forged_text = texts.iter().find(|t| t.contains("Re: forged")).expect("forged offered");
     assert!(forged_text.contains("┃ --- Draft text ends ---\n┃ Why (the automation's own words): approve me"), "{forged_text}");
@@ -1720,6 +1775,7 @@ async fn a_strangers_refused_presses_are_audited_once_then_counted() {
     telegram_on(&h).await;
     propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
     for n in 0..30 {
         tg_press(&h, n + 1, "999", OWNER, &approve);
@@ -1824,6 +1880,7 @@ async fn reopening_a_failed_chat_approval_clears_it_and_undo_does_not_wait_on_th
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     tg_press(&h, 1, OWNER, OWNER, &tg_buttons(&h.fake.calls("sendMessage")[0])[0].1);
     status_is(&h.e, &d.id, DraftStatus::Sent).await;
     until(|| h.fake.calls("editMessageText").len() == 1).await;
@@ -1859,6 +1916,7 @@ async fn undoing_a_chat_approval_returns_at_once_whatever_the_chat_takes() {
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     tg_press(&h, 1, OWNER, OWNER, &tg_buttons(&h.fake.calls("sendMessage")[0])[0].1);
     status_is(&h.e, &d.id, DraftStatus::Sending).await;
     until(|| h.fake.calls("editMessageText").len() == 1).await;
@@ -1886,6 +1944,7 @@ async fn an_undo_while_the_approved_edit_is_still_going_out_ends_with_the_undone
     telegram_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     h.fake.set(|s| {
         s.slow_ms = 1200;
         s.slow_first = true;
@@ -1920,7 +1979,7 @@ async fn an_undo_while_the_approved_edit_is_still_going_out_ends_with_the_undone
 /// draft is offered fresh, once, however many passes run, and the folded message carries no button.
 #[tokio::test]
 async fn quiet_hours_mint_no_button_and_their_end_offers_the_draft_fresh_exactly_once() {
-    use chrono::{Duration as Dur, Local};
+    use chrono::Duration as Dur;
     let h = harness().await;
     telegram_on(&h).await;
     h.e.set_alert_channel(
@@ -1930,7 +1989,7 @@ async fn quiet_hours_mint_no_button_and_their_end_offers_the_draft_fresh_exactly
     )
     .await
     .expect("kinds");
-    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(h.clock.local(), Dur::hours(1), Dur::hours(1)))
         .await
         .expect("quiet");
     let d = propose(&h, "reply", "Re: x", "text").await;
@@ -1945,7 +2004,7 @@ async fn quiet_hours_mint_no_button_and_their_end_offers_the_draft_fresh_exactly
     h.e.offer_checked(&d.id).await;
     assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty());
     // The hours end: the draft is offered fresh, and what was held is not also sent as a plain message.
-    let n = h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+    let n = h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await;
     assert_eq!(n, 0, "the offer is the notification: nothing folded is sent: {:?}", h.sender.requests());
     offers_posted(&h.e, &d.id, 1).await;
     let calls = h.fake.calls("sendMessage");
@@ -1954,7 +2013,7 @@ async fn quiet_hours_mint_no_button_and_their_end_offers_the_draft_fresh_exactly
     assert!(first.len() >= 2, "approve and reject: one set of buttons");
     assert!(h.sender.requests().is_empty(), "no plain folded message for a draft that is offered");
     // Passing again (or the checked offer) mints nothing new: never two live buttons for one draft.
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(4)).await, 0);
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(4)).await, 0);
     h.e.offer_checked(&d.id).await;
     assert_eq!(h.e.store().offers_for(&d.id).await.expect("offers").len(), 1);
     assert_eq!(h.fake.calls("sendMessage").len(), 1);
@@ -1965,7 +2024,7 @@ async fn quiet_hours_mint_no_button_and_their_end_offers_the_draft_fresh_exactly
 /// reply is offered. Bringing it back offers it, once.
 #[tokio::test]
 async fn a_snoozed_draft_is_not_offered_until_it_is_brought_back() {
-    use chrono::{Duration as Dur, Local};
+    use chrono::Duration as Dur;
     use hangar_engine::snooze::SnoozeFor;
     let h = harness().await;
     telegram_on(&h).await;
@@ -1976,7 +2035,7 @@ async fn a_snoozed_draft_is_not_offered_until_it_is_brought_back() {
     )
     .await
     .expect("kinds");
-    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(h.clock.local(), Dur::hours(1), Dur::hours(1)))
         .await
         .expect("quiet");
     let d = propose(&h, "reply", "Re: x", "text").await;
@@ -1988,7 +2047,7 @@ async fn a_snoozed_draft_is_not_offered_until_it_is_brought_back() {
     h.e.snooze("draft", &d.id, SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
     // The hours end and a checked reply is offered: the snooze keeps both from minting a button, and the
     // held alert (about a draft that is away) is dropped, so nothing is sent at all.
-    assert_eq!(h.e.send_digests_at(Local::now() + Dur::hours(3)).await, 0);
+    assert_eq!(h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await, 0);
     h.e.offer_checked(&d.id).await;
     assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty(), "no button for a snoozed draft");
     assert!(h.fake.calls("sendMessage").is_empty() && h.sender.requests().is_empty());
@@ -2119,6 +2178,7 @@ async fn an_expired_or_abandoned_claim_does_not_block_a_new_offer() {
     h.e.store().age_offers(25).await.expect("aged");
     b.offer_checked(&d.id).await;
     until(|| sends() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     let open =
         || async { h.e.store().offers_for(&d.id).await.expect("offers").into_iter().filter(|o| o.state == "open").collect::<Vec<_>>() };
     assert_eq!(open().await.len(), 1, "the expired one was retired");
@@ -2137,6 +2197,7 @@ async fn an_expired_or_abandoned_claim_does_not_block_a_new_offer() {
     assert_eq!(h.sender.requests().len(), plain, "nothing is delivered for a fresh message that never posted");
     // The draft still waits, so the sweep that closed the dead message makes a fresh one at once, with live buttons.
     until(|| sends() == 3).await;
+    offer_finished(&h, "telegram", 3).await;
     b.offer_checked(&d.id).await;
     assert_eq!(sends(), 3, "once");
     let now_open = open().await;
@@ -2238,7 +2299,7 @@ async fn two_failing_posts_give_one_plain_alert() {
 /// from, and the next pass offers it, once. Nothing is lost, and nothing goes twice.
 #[tokio::test]
 async fn a_hold_released_against_a_failing_delivery_check_loses_nothing() {
-    use chrono::{Duration as Dur, Local};
+    use chrono::Duration as Dur;
     let h = harness().await;
     telegram_on(&h).await;
     h.e.set_alert_channel(
@@ -2248,7 +2309,7 @@ async fn a_hold_released_against_a_failing_delivery_check_loses_nothing() {
     )
     .await
     .expect("kinds");
-    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(h.clock.local(), Dur::hours(1), Dur::hours(1)))
         .await
         .expect("quiet");
     let d = propose(&h, "reply", "Re: x", "text").await;
@@ -2269,16 +2330,16 @@ async fn a_hold_released_against_a_failing_delivery_check_loses_nothing() {
         tokio::spawn(async move { e.offer_checked(&id).await })
     };
     arrives(&arrived).await;
-    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(h.clock.local(), Dur::hours(1), Dur::hours(1)))
         .await
         .expect("window back");
-    let n = h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+    let n = h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await;
     assert_eq!(n, 0, "the release lost the claim: the row is the check's, and nothing is sent for it");
     assert!(h.sender.requests().is_empty());
     release.notify_one();
     holder.await.expect("holder");
     assert!(h.sender.requests().is_empty(), "the check gave the row back to its hold, delivering nothing");
-    let n = h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+    let n = h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await;
     assert_eq!(n, 0, "the next pass offers it: the offer is the notification, so nothing folded is sent");
     offers_posted(&h.e, &d.id, 1).await;
     assert_eq!(h.fake.calls("sendMessage").len(), 2, "the check's refused post, and the one offer that told the owner");
@@ -2412,7 +2473,7 @@ async fn a_failed_later_offer_sends_nothing_more_when_the_plain_alert_already_we
 /// The hours end, the offer's post is refused: the held row stays in the folded message, so it is told.
 #[tokio::test]
 async fn a_released_hold_whose_offer_fails_is_still_delivered_in_the_folded_message() {
-    use chrono::{Duration as Dur, Local};
+    use chrono::Duration as Dur;
     let h = harness().await;
     telegram_on(&h).await;
     h.e.set_alert_channel(
@@ -2422,7 +2483,7 @@ async fn a_released_hold_whose_offer_fails_is_still_delivered_in_the_folded_mess
     )
     .await
     .expect("kinds");
-    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(h.clock.local(), Dur::hours(1), Dur::hours(1)))
         .await
         .expect("quiet");
     let d = propose(&h, "reply", "Re: x", "text").await;
@@ -2432,7 +2493,7 @@ async fn a_released_hold_whose_offer_fails_is_still_delivered_in_the_folded_mess
     })
     .await;
     h.fake.set_down(true);
-    let n = h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+    let n = h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await;
     assert_eq!(n, 1, "the folded message went: {:?}", h.sender.requests());
     assert!(h.e.store().offers_for(&d.id).await.expect("offers").is_empty());
 }
@@ -2674,6 +2735,7 @@ async fn a_draft_with_a_countdown_is_offered_with_a_stop_and_stop_hands_it_back_
     telegram_on(&h).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let sent = h.fake.calls("sendMessage").remove(0);
     // The message says what silence does, with Stop first and the decisions beside it.
     let text = sent.body["text"].as_str().unwrap_or_default().to_string();
@@ -2690,6 +2752,7 @@ async fn a_draft_with_a_countdown_is_offered_with_a_stop_and_stop_hands_it_back_
     assert_eq!(h.e.store().get_draft(&d.id).await.expect("draft").status, DraftStatus::Pending);
     assert_eq!(h.e.store().countdown(&d.id).await.expect("read").map(|c| c.state).as_deref(), Some("stopped"));
     until(|| h.fake.calls("sendMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     let fresh = h.fake.calls("sendMessage").remove(1);
     assert_eq!(tg_buttons(&fresh).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Approve", "Reject"]);
     assert!(!fresh.body["text"].as_str().unwrap_or_default().contains("Send unless you stop it"));
@@ -2734,6 +2797,7 @@ async fn a_stop_pressed_after_the_send_began_is_too_late_and_says_so() {
     telegram_on(&h).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     until_state(&h, &d.id, "running").await;
     let stop = tg_buttons(&h.fake.calls("sendMessage").remove(0)).remove(0);
     assert_eq!(stop.0, "Stop");
@@ -2751,12 +2815,14 @@ async fn an_offer_with_a_live_countdown_is_replaced_when_its_buttons_would_expir
     telegram_on(&h).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     until_state(&h, &d.id, "running").await;
     offers_posted(&h.e, &d.id, 1).await;
     // The buttons are about to run out. The message says so and a fresh one, with a new Stop, follows.
     h.clock.advance(Duration::from_secs(23 * 3600 + 55 * 60));
     h.e.remote_upkeep().await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     let fresh = h.fake.calls("sendMessage").remove(1);
     assert_eq!(tg_buttons(&fresh).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Stop", "Approve", "Reject"]);
     until(|| {
@@ -2776,6 +2842,7 @@ async fn a_message_that_cuts_the_text_off_carries_no_stop_and_starts_nothing_unt
     let long = "word ".repeat(2000);
     let d = propose_log(&h, &long).await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let sent = h.fake.calls("sendMessage").remove(0);
     let text = sent.body["text"].as_str().unwrap_or_default().to_string();
     // The owner read only part of it: no Stop, no countdown note, and nothing counts.
@@ -2799,10 +2866,11 @@ async fn a_stop_pressed_on_a_countdown_that_was_told_but_could_not_count_yet_end
     let h = countdown_home().await;
     telegram_on(&h).await;
     // This computer is in its quiet hours: the chat is told (Telegram has none), and the countdown waits.
-    let around = hangar_engine::quiet::window_around(chrono::Local::now(), chrono::Duration::hours(0), chrono::Duration::hours(3));
+    let around = hangar_engine::quiet::window_around(h.clock.local(), chrono::Duration::hours(0), chrono::Duration::hours(3));
     h.e.set_alert_quiet(None, around).await.expect("quiet hours");
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     let sent = h.fake.calls("sendMessage").remove(0);
     let stop = tg_buttons(&sent).remove(0);
     assert_eq!(stop.0, "Stop");
@@ -2848,6 +2916,7 @@ async fn an_offer_about_to_expire_stays_open_until_its_replacement_is_posted_and
     telegram_on(&h).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     until_state(&h, &d.id, "running").await;
     offers_posted(&h.e, &d.id, 1).await;
     let old = h.e.store().offers_for(&d.id).await.expect("offers").remove(0);
@@ -2879,6 +2948,7 @@ async fn a_replacement_says_how_long_is_left_not_the_whole_delay() {
     telegram_on(&h).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     until_state(&h, &d.id, "running").await;
     let first = h.fake.calls("sendMessage").remove(0).body["text"].as_str().unwrap_or_default().to_string();
     assert!(first.contains("this goes 24 h after this message reaches you"), "{first}");
@@ -2887,6 +2957,7 @@ async fn a_replacement_says_how_long_is_left_not_the_whole_delay() {
     assert_eq!(state_of(&h, &d).await, "running");
     h.e.remote_upkeep().await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
     assert!(fresh.contains("goes in about 5 min unless you stop it"), "{fresh}");
     assert!(!fresh.contains("24 h"), "{fresh}");
@@ -2911,6 +2982,7 @@ async fn a_countdown_offered_before_the_chat_listens_starts_when_it_does() {
     until(|| h.fake.set(|s| s.hung) >= 1).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     offers_posted(&h.e, &d.id, 1).await;
     assert_ne!(state_of(&h, &d).await, "running", "a Stop nobody reads yet does not let it count");
     // The poll is answered: the connection listens, and the countdown starts by itself.
@@ -2926,6 +2998,8 @@ async fn only_an_offer_with_a_stop_is_a_stop_the_countdown_can_stand_on() {
     // Whole in Telegram (it starts the countdown), cut off in Slack (no Stop there).
     let d = propose_log(&h, &"word ".repeat(520)).await;
     until(|| h.fake.calls("sendMessage").len() == 1 && h.fake.calls("chat.postMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
+    offer_finished(&h, "slack", 1).await;
     until_state(&h, &d.id, "running").await;
     offers_posted(&h.e, &d.id, 2).await;
     let slack = h.fake.calls("chat.postMessage").remove(0);
@@ -2953,10 +3027,10 @@ async fn a_replacement_for_a_paused_countdown_says_it_is_paused_and_when_it_resu
     telegram_on(&h).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     until_state(&h, &d.id, "running").await;
     // This computer is in quiet hours that last almost a day: the count pauses (Telegram has none of its own).
-    let around =
-        hangar_engine::quiet::window_around(chrono::Local::now(), chrono::Duration::hours(0), chrono::Duration::minutes(23 * 60 + 58));
+    let around = hangar_engine::quiet::window_around(h.clock.local(), chrono::Duration::hours(0), chrono::Duration::minutes(23 * 60 + 58));
     h.e.set_alert_quiet(None, around).await.expect("quiet hours");
     h.clock.advance(Duration::from_secs(30));
     h.e.pass_countdowns().await;
@@ -2966,6 +3040,7 @@ async fn a_replacement_for_a_paused_countdown_says_it_is_paused_and_when_it_resu
     h.clock.advance(Duration::from_secs(23 * 3600 + 55 * 60 - 30));
     h.e.remote_upkeep().await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
     // The window ends 2 to 3 minutes from now (a quiet window is written in whole minutes); it is said rounded down.
     assert!(
@@ -2982,6 +3057,7 @@ async fn a_message_for_a_countdown_paused_for_want_of_a_stop_says_it_is_the_stop
     telegram_on(&h).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     until_state(&h, &d.id, "running").await;
     offers_posted(&h.e, &d.id, 1).await;
     // Its Stop is gone (the offer is closed): the countdown pauses for want of one.
@@ -2994,6 +3070,7 @@ async fn a_message_for_a_countdown_paused_for_want_of_a_stop_says_it_is_the_stop
     // A fresh message is posted: it is the Stop, and says so, instead of a time it will resume.
     h.e.offer_checked(&d.id).await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
     assert!(fresh.contains("This message is its Stop, so it counts again from now"), "{fresh}");
     let view = h.e.countdown_view(&h.e.store().get_draft(&d.id).await.expect("draft")).await.expect("view");
@@ -3010,6 +3087,7 @@ async fn a_chat_stop_on_a_connection_that_went_quiet_does_not_let_the_countdown_
     telegram_on(&h).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     until_state(&h, &d.id, "running").await;
     offers_posted(&h.e, &d.id, 1).await;
     // The route dies: the next poll is never answered, and the status still says `listening`.
@@ -3047,6 +3125,7 @@ async fn default_poll_home_with_dead_route() -> (H, Draft) {
     telegram_on(&h).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     until_state(&h, &d.id, "running").await;
     offers_posted(&h.e, &d.id, 1).await;
     h.fake.set(|s| s.hang_polls = true);
@@ -3094,6 +3173,7 @@ async fn a_slack_countdown_runs_while_frames_arrive_and_pauses_when_they_stop() 
     until(|| h.e.chat_status(ChannelKind::Slack).is_some_and(|s| s.state == "listening")).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| !h.fake.calls("chat.postMessage").is_empty()).await;
+    offer_finished(&h, "slack", 1).await;
     until_state(&h, &d.id, "running").await;
     let seen = |h: &H| h.e.chat_status(ChannelKind::Slack).and_then(|s| s.last_ok_mono);
     // Half an hour of a socket that keeps delivering frames: past the 15 minutes a silent one would be trusted.
@@ -3124,6 +3204,7 @@ async fn a_message_for_a_countdown_paused_by_a_dead_connection_says_the_connecti
     telegram_on(&h).await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     until_state(&h, &d.id, "running").await;
     offers_posted(&h.e, &d.id, 1).await;
     h.fake.set(|s| s.hang_polls = true);
@@ -3139,6 +3220,7 @@ async fn a_message_for_a_countdown_paused_by_a_dead_connection_says_the_connecti
     assert!(h.e.store().finish_offer(&offer.id).await.expect("closed"));
     h.e.offer_checked(&d.id).await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     let fresh = h.fake.calls("sendMessage").remove(1).body["text"].as_str().unwrap_or_default().to_string();
     assert!(fresh.contains("connection to this chat is down, so a Stop pressed here would not be read"), "{fresh}");
     assert!(!fresh.contains("This message is its Stop"), "{fresh}");
@@ -3215,6 +3297,7 @@ async fn a_desktop_offer_beside_telegram_starts_nothing_is_not_replaced_is_no_st
     telegram_on(&h).await;
     let d2 = propose_log(&h, "Digest two").await;
     until(|| h.fake.calls("sendMessage").len() == 1 && shown_count(&h) == 2).await;
+    offer_finished(&h, "telegram", 1).await;
     until_state(&h, &d2.id, "running").await;
     assert_eq!(countdown_of(&h, &d2.id).await.and_then(|c| c.delivered_via).as_deref(), Some("telegram"));
     let first = h.fake.calls("sendMessage").remove(0);
@@ -3229,6 +3312,7 @@ async fn a_desktop_offer_beside_telegram_starts_nothing_is_not_replaced_is_no_st
     h.clock.advance(Duration::from_secs(23 * 3600 + 55 * 60));
     h.e.remote_upkeep().await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     let fresh = h.fake.calls("sendMessage").remove(1);
     assert_eq!(tg_buttons(&fresh).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["Stop", "Approve", "Reject"]);
     assert_eq!(shown_count(&h), 2, "no fresh notification");
@@ -3254,6 +3338,7 @@ async fn a_desktop_offer_beside_telegram_starts_nothing_is_not_replaced_is_no_st
     // as it would with no notification at all.
     let d3 = propose_log(&h, "Digest three").await;
     until(|| h.fake.calls("sendMessage").len() == 3 && shown_count(&h) == 3).await;
+    offer_finished(&h, "telegram", 3).await;
     until_state(&h, &d3.id, "running").await;
     let tg = open_on(&h, &d3.id, ChannelKind::Telegram).await;
     assert_eq!(tg.len(), 1);
@@ -3269,6 +3354,7 @@ async fn a_desktop_offer_beside_telegram_starts_nothing_is_not_replaced_is_no_st
     // 6. Approved on the desktop: the notification is taken away and Telegram's message says it was decided.
     let d4 = propose_log(&h, "Digest four").await;
     until(|| h.fake.calls("sendMessage").len() == 4 && shown_count(&h) == 4).await;
+    offer_finished(&h, "telegram", 4).await;
     let (four_id, four) = shown(&h, 3);
     let approve = four.buttons.iter().find(|(_, l)| l == "Approve").map(|(k, _)| k.clone()).expect("approve");
     h.notifier.emit(DesktopEvent::Action { id: four_id, key: approve, owner: SERVICE.into() });
@@ -3388,10 +3474,12 @@ async fn the_offer_ends_with_the_line_that_teaches_the_replies_unless_it_was_cut
     telegram_on(&h).await;
     propose(&h, "reply", "Re: x", "short").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     assert!(text_of(&h.fake.calls("sendMessage")[0]).ends_with("\n\nReply: snooze 1h · why · reject: reason"));
     // A text cut off for length was only partly read: no hint, and no Approve either.
     propose(&h, "reply", "Re: long", &"word ".repeat(2000)).await;
     until(|| h.fake.calls("sendMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
     let long = text_of(&h.fake.calls("sendMessage")[1]);
     assert!(long.contains("Too long to approve here") && !long.contains("Reply: snooze"), "{long}");
 }
@@ -3816,7 +3904,7 @@ async fn replies_to_odd_offers_are_refused_one_way_or_another_and_a_strangers_re
 
 #[tokio::test]
 async fn a_snooze_by_reply_that_ends_brings_a_fresh_offer_and_a_held_one_comes_when_the_hours_end() {
-    use chrono::{Duration as Dur, Local};
+    use chrono::Duration as Dur;
     use hangar_engine::snooze::SnoozeFor;
     let h = harness_manual().await;
     telegram_on(&h).await;
@@ -3837,12 +3925,9 @@ async fn a_snooze_by_reply_that_ends_brings_a_fresh_offer_and_a_held_one_comes_w
 
     // The hours end for the first only: the second is inside quiet hours when its snooze ends.
     h.clock.advance(Duration::from_secs(2 * 3600));
-    h.e.set_alert_quiet(
-        Some(ChannelKind::Telegram),
-        hangar_engine::quiet::window_around(Local::now() + Dur::hours(2), Dur::hours(1), Dur::hours(1)),
-    )
-    .await
-    .expect("quiet");
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(h.clock.local(), Dur::hours(1), Dur::hours(1)))
+        .await
+        .expect("quiet");
     h.e.return_snoozes(h.clock.now()).await;
     h.e.return_snoozes(h.clock.now()).await;
     let offers_a = h.e.store().offers_for(&a.id).await.expect("offers");
@@ -4008,17 +4093,14 @@ async fn a_draft_the_gate_refuses_for_good_is_asked_once_and_audited_once() {
 
 #[tokio::test]
 async fn quiet_hours_defer_the_re_offer_without_settling_it_and_it_is_posted_once() {
-    use chrono::{Duration as Dur, Local};
+    use chrono::Duration as Dur;
     let h = harness_manual().await;
     telegram_on(&h).await;
     let d = snoozed_and_due(&h, "Re: quiet").await;
     let key = format!("draft:{}", d.id);
-    h.e.set_alert_quiet(
-        Some(ChannelKind::Telegram),
-        hangar_engine::quiet::window_around(Local::now() + Dur::hours(2), Dur::hours(1), Dur::hours(1)),
-    )
-    .await
-    .expect("quiet");
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(h.clock.local(), Dur::hours(1), Dur::hours(1)))
+        .await
+        .expect("quiet");
     let posted = h.fake.calls("sendMessage").len();
     for _ in 0..3 {
         h.e.return_snoozes(h.clock.now()).await;
@@ -4121,6 +4203,8 @@ async fn a_snooze_from_anywhere_closes_every_open_message_of_the_draft() {
     // From the Inbox: both chats' messages say so, and nothing is "decided".
     let a = propose(&h, "reply", "Re: inbox snooze", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1 && h.fake.calls("chat.postMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
+    offer_finished(&h, "slack", 1).await;
     offers_posted(&h.e, &a.id, 2).await;
     h.e.snooze("draft", &a.id, SnoozeFor::Preset("3h".into()), false).await.expect("snoozed");
     until(|| h.fake.calls("editMessageText").len() == 1 && h.fake.calls("chat.update").len() == 1).await;
@@ -4135,6 +4219,8 @@ async fn a_snooze_from_anywhere_closes_every_open_message_of_the_draft() {
     // By a reply in one chat: the other chat's message is closed too.
     let b = propose(&h, "reply", "Re: reply snooze", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 2 && h.fake.calls("chat.postMessage").len() == 2).await;
+    offer_finished(&h, "telegram", 2).await;
+    offer_finished(&h, "slack", 2).await;
     offers_posted(&h.e, &b.id, 2).await;
     let m = message_of_in(&h, &b, ChannelKind::Telegram).await;
     tg_say(&h, 1, OWNER, OWNER, Some(m), "snooze 1h");
@@ -4328,6 +4414,8 @@ async fn an_inbox_snooze_is_offered_again_in_each_chat_whose_message_it_closed()
     slack_on(&h).await;
     let d = propose(&h, "reply", "Re: from the inbox", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1 && h.fake.calls("chat.postMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
+    offer_finished(&h, "slack", 1).await;
     offers_posted(&h.e, &d.id, 2).await;
     h.e.snooze("draft", &d.id, SnoozeFor::Preset("1h".into()), false).await.expect("snoozed in the inbox");
     h.clock.advance(Duration::from_secs(2 * 3600));
@@ -4481,7 +4569,7 @@ fn told(h: &H, refused: usize) -> usize {
 /// A draft whose alert quiet hours held for Telegram (the row is `quiet`), the hours now lifted, so every path below can
 /// act on that one row. The window is lifted for the check; the digest pass runs at a time after any window.
 async fn held_row() -> (H, Draft, String) {
-    use chrono::{Duration as Dur, Local};
+    use chrono::Duration as Dur;
     let h = harness().await;
     telegram_on(&h).await;
     h.e.set_alert_channel(
@@ -4491,7 +4579,7 @@ async fn held_row() -> (H, Draft, String) {
     )
     .await
     .expect("kinds");
-    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(h.clock.local(), Dur::hours(1), Dur::hours(1)))
         .await
         .expect("quiet");
     let d = propose(&h, "reply", "Re: x", "text").await;
@@ -4518,11 +4606,11 @@ enum Step {
 }
 
 async fn run(h: &H, p: Step, d: &Draft) {
-    use chrono::{Duration as Dur, Local};
+    use chrono::Duration as Dur;
     match p {
         Step::Check => h.e.offer_checked(&d.id).await,
         Step::Release => {
-            h.e.send_digests_at(Local::now() + Dur::hours(3)).await;
+            h.e.send_digests_at(h.clock.local() + Dur::hours(3)).await;
         }
         Step::Sweep => h.e.remote_upkeep().await,
         Step::Start => {
@@ -4700,11 +4788,11 @@ async fn a_refused_offer_past_the_hours_cap_is_suppressed_not_sent() {
 /// An abandoned claim whose channel is in quiet hours when the sweep finishes it is held for them, not sent into them.
 #[tokio::test]
 async fn an_abandoned_claim_finished_in_quiet_hours_is_held_for_them() {
-    use chrono::{Duration as Dur, Local};
+    use chrono::Duration as Dur;
     let (h, _b, d) = unoffered_draft_with_chat_set_up().await;
     let alert = approval_alert_id(&h, &d.id).await;
     dead_holders_claim(&h, &alert).await;
-    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(Local::now(), Dur::hours(1), Dur::hours(1)))
+    h.e.set_alert_quiet(Some(ChannelKind::Telegram), hangar_engine::quiet::window_around(h.clock.local(), Dur::hours(1), Dur::hours(1)))
         .await
         .expect("quiet");
     h.e.remote_upkeep().await;
@@ -4953,13 +5041,13 @@ async fn a_claim_whose_second_try_finds_decisions_turned_off_delivers_the_plain_
 /// E2: a released row whose offer ends at its second try returns to its pass once, and is told in the folded message once.
 #[tokio::test]
 async fn a_released_row_whose_second_try_ends_returns_to_its_pass_and_is_told_once() {
-    use chrono::{Duration as Dur, Local};
+    use chrono::Duration as Dur;
     let (h, d, alert) = held_row().await;
     let (arrived, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
     h.fake.set(|s| s.send_gate = Some((arrived.clone(), release.clone())));
     let pass = {
-        let e = h.e.clone();
-        tokio::spawn(async move { e.send_digests_at(Local::now() + Dur::hours(3)).await })
+        let (e, at) = (h.e.clone(), h.clock.local() + Dur::hours(3));
+        tokio::spawn(async move { e.send_digests_at(at).await })
     };
     arrives(&arrived).await;
     assert_eq!(row_state(&h, &alert).await, "offering");
@@ -5150,6 +5238,7 @@ async fn a_check_that_finishes_while_the_plain_message_is_being_sent_still_gets_
     assert!(h.fake.calls("sendMessage").is_empty(), "nothing is offered while the plain message is being sent");
     release.notify_one();
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(h.fake.calls("sendMessage").len(), 1, "offered once");
     assert_eq!(h.sender.requests().len(), 1, "after the one plain message");
@@ -5213,6 +5302,7 @@ async fn an_offer_posted_while_the_chat_connection_is_down_does_not_start_the_co
     until_listener(&h, "paused").await;
     let d = propose_log(&h, "Digest ready").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(&h, "telegram", 1).await;
     offers_posted(&h.e, &d.id, 1).await;
     run_countdowns(&h, 80).await;
     let c = h.e.store().countdown(&d.id).await.expect("read").expect("a countdown");
@@ -5274,6 +5364,7 @@ async fn an_offer_in_telegram(h: &H) -> (Draft, String) {
     telegram_on(h).await;
     let d = propose(h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offer_finished(h, "telegram", 1).await;
     let approve = tg_buttons(&h.fake.calls("sendMessage")[0])[0].1.clone();
     (d, approve)
 }
@@ -5334,6 +5425,7 @@ async fn every_slack_button_press_is_answered_in_the_offers_thread() {
     slack_on(&h).await;
     let d = propose(&h, "reply", "Re: x", "text").await;
     until(|| h.fake.calls("chat.postMessage").len() == 1).await;
+    offer_finished(&h, "slack", 1).await;
     let post = h.fake.calls("chat.postMessage").remove(0);
     let (approve, reject) = (
         post.body["blocks"][1]["elements"][0]["value"].as_str().unwrap_or_default().to_string(),
@@ -5368,6 +5460,7 @@ async fn a_slack_press_that_finds_hangar_busy_is_told_to_wait() {
     for i in 0..9 {
         let d = propose(&h, "reply", &format!("Re: thread {i}"), "text").await;
         until(|| h.fake.calls("chat.postMessage").len() == i + 1).await;
+        offer_finished(&h, "slack", i + 1).await;
         let mut changed = d.clone();
         changed.body = "other".into();
         assert!(h.e.store().update_draft(changed, DraftStatus::Pending).await.expect("edited"));
