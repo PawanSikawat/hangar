@@ -54,6 +54,12 @@ const ownerHome = mkdtempSync(join(repo, "target", "walk-owner-home-"));
 // The XDG folders follow that home too: a runner's own (`XDG_CONFIG_HOME=/home/runner/.config`) would read as folders moved
 // out of it, each denied by its full path ahead of the home's own entries.
 const ownerEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("XDG_")));
+// ci-watch runs at every :00 and :30, and the grants steps need none of its runs during the walk. The scheduler's first
+// tick only notes the time, so a server started just after a slot has half an hour clear: one under three minutes away is
+// waited out first.
+const toSlot = () => { const d = new Date(); return ((30 - (d.getMinutes() % 30)) * 60 - d.getSeconds()) * 1000 - d.getMilliseconds(); };
+const untilSlot = toSlot();
+if (untilSlot < 180_000) await sleep(untilSlot + 5_000);
 const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"], env: { ...ownerEnv, HOME: ownerHome, PATH: `${ghDir}:${process.env.PATH}` } });
 process.on("exit", () => { server.kill(); rmSync(ownerHome, { recursive: true, force: true }); });
 let up = false;
@@ -250,6 +256,37 @@ await step("overview-seen", async () => {
   await expect(() => b.eval("document.querySelector('.today .card:nth-of-type(2) .h .muted')?.textContent.includes('since you were last here, ')"), "this browser's last visit is known now");
   await shoot("overview-seen");
 });
+// Grants its runs never used (#14 slice 11): GitHub only read; jq never ran. Early, before ci-watch's schedule can fire
+// (see the wait before the server starts): one run of it that a runner blocks (its look-up of api.github.com can answer
+// with a local address) and Hangar stops judging its grants.
+await step("automations-grants", async () => {
+  await go("#/automations/ci-watch");
+  // When the suggestion is not there, say what became of it (its status and why), so a rare miss explains itself.
+  const github = async () => (await api("GET", "/suggestions")).filter((x) => x.automation_id === "ci-watch" && x.facet === "capabilities.connectors.github").map((x) => `${x.status}${x.reason ? ` (${x.reason})` : ""}`).join("; ") || "none listed (never made, or snoozed)";
+  try {
+    await expect(() => b.eval("document.getElementById('grants-card')?.textContent.includes('github: read instead of write') && document.getElementById('grants-card').textContent.includes('jq')"), "the lower level, and jq noted");
+  } catch (e) {
+    // Any failed or blocked run of it in 30 days stops Hangar judging its grants: list its runs made during the walk too.
+    const runs = (await api("GET", "/runs?automation=ci-watch&limit=20")).map((r) => `${r.status}/${r.trigger}@${r.created_at}${r.error ? ` (${String(r.error).slice(0, 120)})` : ""}`).join(", ");
+    throw new Error(`${e.message}; the github suggestion: ${await github()}; its runs: ${runs}`);
+  }
+  await b.eval("document.getElementById('grants-card').scrollIntoView()");
+  await shoot("automations-grants");
+});
+await step("inbox-suggestion-grant", async () => {
+  const s = (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "capabilities.connectors.github");
+  await go(`#/inbox/${s.id}`);
+  await expect(() => b.eval("document.body.textContent.includes('Lower github for Lumen CI watch') && document.body.textContent.includes('only lowers')"), "the narrower grant");
+  await shoot("inbox-suggestion-grant");
+  await b.click('[data-q="change"]');
+  await b.until("document.querySelector('.dialog')?.textContent.includes('Lower github for Lumen CI watch?')");
+  await shoot("inbox-suggestion-grant-confirm");
+  await b.click('.dialog [data-act="yes"]');
+  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Now github: read'))"), "changed");
+  if (!readFileSync(join(home, "automations/ci-watch/automation.yaml"), "utf8").includes("connectors: { github: read }")) throw new Error("one value in automation.yaml");
+  await go("#/agents");
+});
+
 // (Early in the walk, then undone so the home is as it was.)
 // Earned autopilot (#44): the digest's week notes were approved ten times
 // without a change, so Hangar offers to send them on their own. Change writes
@@ -3147,35 +3184,6 @@ await step("inbox-proposal-auto-skipped", async () => {
   await api("POST", `/proposals/${q.id}/revert`);
   writeFileSync(file, before);
   rmSync(join(home, "automations/team-note/evals"), { recursive: true, force: true });
-});
-
-// Grants its runs never used (#14 slice 11): GitHub only read; jq never ran.
-await step("automations-grants", async () => {
-  await go("#/automations/ci-watch");
-  // When the suggestion is not there, say what became of it (its status and why), so a rare miss explains itself.
-  const github = async () => (await api("GET", "/suggestions")).filter((x) => x.automation_id === "ci-watch" && x.facet === "capabilities.connectors.github").map((x) => `${x.status}${x.reason ? ` (${x.reason})` : ""}`).join("; ") || "none listed (never made, or snoozed)";
-  try {
-    await expect(() => b.eval("document.getElementById('grants-card')?.textContent.includes('github: read instead of write') && document.getElementById('grants-card').textContent.includes('jq')"), "the lower level, and jq noted");
-  } catch (e) {
-    // Any failed or blocked run of it in 30 days stops Hangar judging its grants: list its runs made during the walk too.
-    const runs = (await api("GET", "/runs?automation=ci-watch&limit=20")).map((r) => `${r.status}/${r.trigger}@${r.created_at}${r.error ? ` (${String(r.error).slice(0, 120)})` : ""}`).join(", ");
-    throw new Error(`${e.message}; the github suggestion: ${await github()}; its runs: ${runs}`);
-  }
-  await b.eval("document.getElementById('grants-card').scrollIntoView()");
-  await shoot("automations-grants");
-});
-await step("inbox-suggestion-grant", async () => {
-  const s = (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "capabilities.connectors.github");
-  await go(`#/inbox/${s.id}`);
-  await expect(() => b.eval("document.body.textContent.includes('Lower github for Lumen CI watch') && document.body.textContent.includes('only lowers')"), "the narrower grant");
-  await shoot("inbox-suggestion-grant");
-  await b.click('[data-q="change"]');
-  await b.until("document.querySelector('.dialog')?.textContent.includes('Lower github for Lumen CI watch?')");
-  await shoot("inbox-suggestion-grant-confirm");
-  await b.click('.dialog [data-act="yes"]');
-  await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Now github: read'))"), "changed");
-  if (!readFileSync(join(home, "automations/ci-watch/automation.yaml"), "utf8").includes("connectors: { github: read }")) throw new Error("one value in automation.yaml");
-  await go("#/agents");
 });
 
 // Soft limits (#25): the review automation's card, and a run over its soft cost limit.
