@@ -1284,21 +1284,29 @@ await step("runs-question-refused", async () => {
   }
 });
 // One press is one action: a held `r` on the automations page starts one run (page.js heldKey).
+// Its own automation, reaching no host: a demo one could be ci-watch, whose run would look up api.github.com, and one
+// blocked run in 30 days stops Hangar judging ci-watch's grants (automations-grants).
 await step("automations-held-run-key", async () => {
-  let pick = null;
-  for (const a of await api("GET", "/automations")) {
-    const d = await api("GET", `/automations/${a.id}`);
-    if (!(d.spec?.inputs || []).length && !d.paused && d.agent) { pick = a.id; break; }
+  const pick = "held-key";
+  const file = join(home, `automations/${pick}/automation.yaml`);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, "name: Held key\ndescription: Started by a held key\ntrigger: { type: manual }\n");
+  try {
+    await api("POST", "/reload");
+    const count = async () => (await api("GET", `/runs?automation=${pick}&limit=200`)).length;
+    await go(`#/automations/${pick}`);
+    await b.eval("document.activeElement?.blur()");
+    await b.hold("r", 6);
+    await sleep(800);
+    const made = await count();
+    if (made !== 1) throw new Error(`a held r started ${made} runs, not one`);
+    await expect(async () => (await api("GET", `/runs?automation=${pick}&limit=1`))[0]?.status === "succeeded", "the run ends");
+  } finally {
+    // Off its page first: a page left open on a removed automation asks for it again on reload, and the 404 is a problem.
+    await go("#/automations");
+    rmSync(dirname(file), { recursive: true, force: true });
+    await api("POST", "/reload");
   }
-  if (!pick) throw new Error("an automation with no inputs is needed");
-  const count = async () => (await api("GET", `/runs?automation=${pick}&limit=200`)).length;
-  const before = await count();
-  await go(`#/automations/${pick}`);
-  await b.eval("document.activeElement?.blur()");
-  await b.hold("r", 6);
-  await sleep(800);
-  const made = (await count()) - before;
-  if (made !== 1) throw new Error(`a held r started ${made} runs, not one`);
 });
 await step("runs-attention", async () => { await go("#/runs?show=open"); await shoot("runs-attention"); });
 
