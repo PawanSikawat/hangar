@@ -201,10 +201,15 @@ mod tests {
 
     /// A helper that leaves its process group (`setsid`), goes to `cwd` and sleeps; `mark` is the
     /// run id put in its environment, or none.
+    /// This test binary, as [`helper`] starts it and [`ready`] looks for it.
+    fn exe() -> String {
+        std::env::current_exe().expect("exe").display().to_string()
+    }
+
     fn helper(cwd: &Path, mark: Option<&str>, clear_env: bool) -> Child {
         // It runs this test binary's `sleeper`: a program of ours, whose environment `ps` shows
         // (macOS hides it for Apple's own programs).
-        let exe = std::env::current_exe().expect("exe").display().to_string();
+        let exe = exe();
         let mut c = Command::new("perl");
         c.args(["-e", "use POSIX; POSIX::setsid(); chdir shift @ARGV; exec @ARGV", &cwd.display().to_string()]);
         c.args([&exe, "survivors::tests::sleeper", "--exact", "--ignored"]);
@@ -221,11 +226,15 @@ mod tests {
     /// Wait until the helper is the `sleeper` (it has done its `setsid` and `chdir`).
     fn ready(child: &Child) {
         let pid = child.id().to_string();
+        let exe = exe();
         // A positive wait, with a hang guard: a loaded machine can take more than a few seconds to start the helper,
-        // and a sweep before it is there finds nothing (seen on a CI runner).
+        // and a sweep before it is there finds nothing (seen on a CI runner). It waits for the sleeper itself, not the
+        // perl that starts it (whose line names the sleeper too): while perl hands over, Linux shows no environment,
+        // and a sweep then finds no mark.
         for _ in 0..60_000 {
             let out = Command::new("ps").args(["-o", "command=", "-p", &pid]).output().expect("ps");
-            if String::from_utf8_lossy(&out.stdout).contains("survivors::tests::sleeper") {
+            let line = String::from_utf8_lossy(&out.stdout);
+            if line.trim_start().starts_with(&exe) && line.contains("survivors::tests::sleeper") {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
