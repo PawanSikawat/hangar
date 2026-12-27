@@ -440,7 +440,13 @@ impl Store {
         let id = draft_id.to_string();
         self.call(move |c| {
             let v: Option<String> = c
-                .query_row("SELECT decided_via FROM remote_offers WHERE draft_id = ?1 AND decided_via IS NOT NULL LIMIT 1", [&id], |r| {
+                // A channel a decision was made in wins over `inbox`: an offer that finished posting after the decision
+                // landed, before it was recorded, is closed as `inbox` for want of better (`close_if_decided_meanwhile`), and
+                // a draft is decided once, so at most one channel is real.
+                .query_row(
+                    "SELECT decided_via FROM remote_offers WHERE draft_id = ?1 AND decided_via IS NOT NULL ORDER BY decided_via = 'inbox' LIMIT 1",
+                    [&id],
+                    |r| {
                     r.get(0)
                 })
                 .optional()?;

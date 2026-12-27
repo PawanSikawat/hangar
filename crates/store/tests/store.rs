@@ -1808,3 +1808,30 @@ async fn the_recipients_of_sent_drafts_are_read_as_distinct_rows() {
         "five drafts to one person are one row; a draft not sent is not read"
     );
 }
+
+/// An offer closed as `inbox` for want of better (it finished posting after the decision landed, before it was recorded)
+/// never hides the channel the decision was made in, whichever row was written first.
+#[tokio::test]
+async fn a_decision_s_channel_wins_over_an_offer_closed_for_want_of_better() {
+    use hangar_core::alerts::ChannelKind;
+    use hangar_core::remote::Via;
+    let s = Store::in_memory().expect("store");
+    for (draft, guess_first) in [("d6", true), ("d7", false)] {
+        let (tg, desk) = (format!("{draft}-tg"), format!("{draft}-desk"));
+        let close = |o: &str, via: Via| {
+            let (s, o, draft) = (&s, o.to_string(), draft.to_string());
+            async move {
+                s.add_offer(offer(&o, &draft, ChannelKind::Telegram, 24), vec![]).await.expect("offer");
+                s.close_offers(&draft, via).await.expect("closes");
+            }
+        };
+        if guess_first {
+            close(&tg, Via::Inbox).await;
+            close(&desk, Via::Desktop).await;
+        } else {
+            close(&desk, Via::Desktop).await;
+            close(&tg, Via::Inbox).await;
+        }
+        assert_eq!(s.decided_via(draft).await.expect("via"), Some(Via::Desktop), "{draft}");
+    }
+}
