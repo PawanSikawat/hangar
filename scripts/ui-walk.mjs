@@ -3149,7 +3149,9 @@ await step("automations-grants", async () => {
   try {
     await expect(() => b.eval("document.getElementById('grants-card')?.textContent.includes('github: read instead of write') && document.getElementById('grants-card').textContent.includes('jq')"), "the lower level, and jq noted");
   } catch (e) {
-    throw new Error(`${e.message}; the github suggestion: ${await github()}`);
+    // Any failed or blocked run of it in 30 days stops Hangar judging its grants: list its runs made during the walk too.
+    const runs = (await api("GET", "/runs?automation=ci-watch&limit=20")).map((r) => `${r.status}/${r.trigger}@${r.created_at}${r.error ? ` (${String(r.error).slice(0, 120)})` : ""}`).join(", ");
+    throw new Error(`${e.message}; the github suggestion: ${await github()}; its runs: ${runs}`);
   }
   await b.eval("document.getElementById('grants-card').scrollIntoView()");
   await shoot("automations-grants");
