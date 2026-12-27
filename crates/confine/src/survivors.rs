@@ -221,13 +221,16 @@ mod tests {
     /// Wait until the helper is the `sleeper` (it has done its `setsid` and `chdir`).
     fn ready(child: &Child) {
         let pid = child.id().to_string();
-        for _ in 0..100 {
+        // A positive wait, with a hang guard: a loaded machine can take more than a few seconds to start the helper,
+        // and a sweep before it is there finds nothing (seen on a CI runner).
+        for _ in 0..60_000 {
             let out = Command::new("ps").args(["-o", "command=", "-p", &pid]).output().expect("ps");
             if String::from_utf8_lossy(&out.stdout).contains("survivors::tests::sleeper") {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(10));
         }
+        panic!("the helper {pid} never started");
     }
 
     /// What [`helper`] runs: it sleeps for a minute, or is stopped first.

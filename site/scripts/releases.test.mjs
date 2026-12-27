@@ -45,16 +45,23 @@ test('group skips drafts and sorts newest first', () => {
   assert.deepEqual(g.map((x) => x.tag), ['v2', 'v1']);
 });
 
-test('a failed fetch yields an error, not a throw', async () => {
-  const out = await loadReleases(async () => ({ ok: false, status: 403 }));
-  assert.equal(out.entries.length, 0);
-  assert.match(out.error, /403/);
-});
-
 const rel = (n) => ({ tag_name: `v0.0.${n}`, name: `v0.0.${n}`, published_at: `2026-01-${String(n).padStart(2, '0')}T00:00:00Z`, html_url: 'https://github.com/o/r', body: '' });
 const page = (from, count) => Array.from({ length: count }, (_, i) => rel(from + i));
 const json = (data) => ({ ok: true, status: 200, json: async () => data });
 const noWait = async () => {};
+
+// Outside a production build (no GITHUB_TOKEN, as on a contributor's machine; CI sets one), and with no real wait.
+test('a failed fetch yields an error, not a throw', async () => {
+  const before = process.env.GITHUB_TOKEN;
+  delete process.env.GITHUB_TOKEN;
+  try {
+    const out = await loadReleases(async () => ({ ok: false, status: 403 }), noWait);
+    assert.equal(out.entries.length, 0);
+    assert.match(out.error, /403/);
+  } finally {
+    if (before !== undefined) process.env.GITHUB_TOKEN = before;
+  }
+});
 
 test('a production build (GITHUB_TOKEN set) fails instead of publishing an empty changelog', async () => {
   const before = process.env.GITHUB_TOKEN;

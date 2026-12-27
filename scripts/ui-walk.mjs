@@ -51,7 +51,10 @@ chmodSync(join(ghDir, "gh"), 0o755);
 // is under the build folder, as what a run may read leaves out the temp folders and Hangar's own home.
 mkdirSync(join(repo, "target"), { recursive: true });
 const ownerHome = mkdtempSync(join(repo, "target", "walk-owner-home-"));
-const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, HOME: ownerHome, PATH: `${ghDir}:${process.env.PATH}` } });
+// The XDG folders follow that home too: a runner's own (`XDG_CONFIG_HOME=/home/runner/.config`) would read as folders moved
+// out of it, each denied by its full path ahead of the home's own entries.
+const ownerEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("XDG_")));
+const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"], env: { ...ownerEnv, HOME: ownerHome, PATH: `${ghDir}:${process.env.PATH}` } });
 process.on("exit", () => { server.kill(); rmSync(ownerHome, { recursive: true, force: true }); });
 let up = false;
 for (let i = 0; i < 300 && !up; i++) { try { await fetch(`${base}/api/meta`); up = true; } catch { await sleep(100); } }
