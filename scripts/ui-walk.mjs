@@ -3144,7 +3144,13 @@ await step("inbox-proposal-auto-skipped", async () => {
 // Grants its runs never used (#14 slice 11): GitHub only read; jq never ran.
 await step("automations-grants", async () => {
   await go("#/automations/ci-watch");
-  await expect(() => b.eval("document.getElementById('grants-card')?.textContent.includes('github: read instead of write') && document.getElementById('grants-card').textContent.includes('jq')"), "the lower level, and jq noted");
+  // When the suggestion is not there, say what became of it (its status and why), so a rare miss explains itself.
+  const github = async () => (await api("GET", "/suggestions")).filter((x) => x.automation_id === "ci-watch" && x.facet === "capabilities.connectors.github").map((x) => `${x.status}${x.reason ? ` (${x.reason})` : ""}`).join("; ") || "none listed (never made, or snoozed)";
+  try {
+    await expect(() => b.eval("document.getElementById('grants-card')?.textContent.includes('github: read instead of write') && document.getElementById('grants-card').textContent.includes('jq')"), "the lower level, and jq noted");
+  } catch (e) {
+    throw new Error(`${e.message}; the github suggestion: ${await github()}`);
+  }
   await b.eval("document.getElementById('grants-card').scrollIntoView()");
   await shoot("automations-grants");
 });
