@@ -191,7 +191,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: shellcheck install.sh scripts/install-test.sh scripts/wait-for-ci.sh scripts/wait-for-ci-test.sh scripts/workflow-check.sh scripts/workflow-check-test.sh scripts/ci-changes.sh scripts/ci-changes-test.sh
+      - run: shellcheck install.sh scripts/install-test.sh scripts/wait-for-ci.sh scripts/wait-for-ci-test.sh scripts/workflow-check.sh scripts/workflow-check-test.sh scripts/ci-changes.sh scripts/ci-changes-test.sh scripts/check-personal-info.sh scripts/check-personal-info-test.sh
       # Under the runner's /bin/sh (dash), with stand-ins for gh and curl (#12).
       - run: sh scripts/install-test.sh
       # Which jobs a change needs, with a stand-in gh and a scratch repository.
@@ -201,6 +201,8 @@ jobs:
       # Pinned actions, no signing token in a job that builds (#40 Z1-F05, Z1-F06).
       - run: sh scripts/workflow-check-test.sh
       - run: sh scripts/workflow-check.sh
+      # The personal-info hook sees staged paths and the author too (#88 T12-F006).
+      - run: bash scripts/check-personal-info-test.sh
 
   site:
     name: Website

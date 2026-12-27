@@ -1,6 +1,6 @@
 //! Keeping knowledge packs fresh.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -75,22 +75,66 @@ pub async fn refresh(k: &Knowledge, writable: &[std::path::PathBuf]) -> Result<S
 /// The most files a folder version looks at (beyond that it is "large").
 const VERSION_FILE_LIMIT: usize = 20_000;
 
+/// The longest a pack's version may take to read: a folder on a stalled mount is "unknown", not a stuck run start.
+const VERSION_SECS: u64 = 5;
+
 /// A pack's version: each path source's (the git commit, or a hash of the
 /// folder's file names, sizes and times), joined. `None` for URL-only packs.
-/// Cheap enough to take at the start of every run.
+/// Cheap enough to take at the start of every run; the files are read off the
+/// runtime's workers, and for a bounded time.
 pub async fn version(k: &Knowledge) -> Option<String> {
-    let mut parts = Vec::new();
-    for s in &k.spec.sources {
-        let Some(p) = s.path() else { continue };
-        let dir = hangar_core::paths::resolve(p, &k.dir);
-        let part = match s {
-            SourceSpec::Git { .. } => git_head(&dir).await.or_else(|| folder_hash(&dir)),
-            _ => folder_hash(&dir),
-        };
-        parts.push(part.unwrap_or_else(|| "missing".into()));
+    version_within(k, std::time::Duration::from_secs(VERSION_SECS)).await
+}
+
+async fn version_within(k: &Knowledge, limit: std::time::Duration) -> Option<String> {
+    version_read(k, limit, |sources| {
+        sources
+            .into_iter()
+            .map(|(git, dir)| {
+                let part = if git { git_head(&dir).or_else(|| folder_hash(&dir)) } else { folder_hash(&dir) };
+                part.unwrap_or_else(|| "missing".into())
+            })
+            .collect()
+    })
+    .await
+}
+
+/// The folders whose version is being read on the blocking pool right now.
+static READING: std::sync::Mutex<std::collections::BTreeSet<Vec<PathBuf>>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// [`version`] with the reading of the files given: it runs on the blocking pool and is given `limit` to finish.
+async fn version_read(
+    k: &Knowledge,
+    limit: std::time::Duration,
+    reader: impl FnOnce(Vec<(bool, PathBuf)>) -> Vec<String> + Send + 'static,
+) -> Option<String> {
+    let sources: Vec<(bool, PathBuf)> = k
+        .spec
+        .sources
+        .iter()
+        .filter_map(|s| Some((matches!(s, SourceSpec::Git { .. }), hangar_core::paths::resolve(s.path()?, &k.dir).to_path_buf())))
+        .collect();
+    if sources.is_empty() {
+        return None;
     }
+    // One read of the same folders at a time: a read that is still stuck (a stalled mount) is not joined by another, so
+    // each run start does not park one more blocking thread on it; meanwhile the version is unknown (#88 review).
+    let key: Vec<PathBuf> = sources.iter().map(|(_, p)| p.clone()).collect();
+    if !READING.lock().map(|mut r| r.insert(key.clone())).unwrap_or(false) {
+        return Some("unknown".to_string());
+    }
+    let read = tokio::task::spawn_blocking(move || {
+        let parts = reader(sources);
+        if let Ok(mut r) = READING.lock() {
+            r.remove(&key);
+        }
+        parts
+    });
+    let mut parts = match tokio::time::timeout(limit, read).await {
+        Ok(Ok(parts)) => parts,
+        _ => vec!["unknown".to_string()],
+    };
     match parts.len() {
-        0 => None,
         1 => parts.pop(),
         _ => Some(fnv(&parts.join("+"))[..12].to_string()),
     }
@@ -98,7 +142,7 @@ pub async fn version(k: &Knowledge) -> Option<String> {
 
 /// The clone's current commit, read from its files: running git here would
 /// run whatever the clone's own config asks for.
-async fn git_head(dir: &Path) -> Option<String> {
+fn git_head(dir: &Path) -> Option<String> {
     let git = dir.join(".git");
     let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
     let head = head.trim();
@@ -207,6 +251,26 @@ fn pull_hint(summary: &str) -> &'static str {
 }
 
 async fn git_pull(dir: &Path, owner: &[hangar_confine::gitguard::Setting]) -> Result<String, String> {
+    let version = looked(tokio::task::spawn_blocking(hangar_confine::gitguard::git_version).await);
+    git_pull_with(dir, owner, &version).await
+}
+
+/// What the look at git's version came to; one that stopped before it answered is a version not known, which refuses.
+fn looked(joined: Result<Result<(u32, u32), String>, tokio::task::JoinError>) -> Result<(u32, u32), String> {
+    joined.unwrap_or_else(|e| Err(format!("the look at its version stopped: {e}")))
+}
+
+/// [`git_pull`] given what git's version was found to be. The pull keeps the owner's environment (their SSH agent, their
+/// proxy): only a git that honours `GIT_CONFIG_GLOBAL` keeps their global config's credential helper from answering for
+/// whatever remote the clone names, so nothing runs unless git was shown to be new enough (#88 low).
+async fn git_pull_with(
+    dir: &Path,
+    owner: &[hangar_confine::gitguard::Setting],
+    version: &Result<(u32, u32), String>,
+) -> Result<String, String> {
+    if let Some(why) = hangar_confine::gitguard::git_too_old(version) {
+        return Err(format!("git pull in {} was not run: {why}.", dir.display()));
+    }
     let spec = process::Spec {
         clear_env: None,
         program: "git".into(),
@@ -263,6 +327,47 @@ mod tests {
         assert_eq!(version(&url).await, None);
     }
     use hangar_core::spec::KnowledgeSpec;
+
+    /// A folder that never answers (a stalled mount) is "unknown" after the limit. The clock is paused and moved by the
+    /// test, so nothing really waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_folder_that_never_answers_is_unknown_after_the_limit() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let k = pack(t.path(), vec![SourceSpec::Dir { path: t.path().display().to_string() }]);
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let asked = tokio::spawn(async move {
+            version_read(&k, Duration::from_secs(VERSION_SECS), move |_| {
+                let _ = stalled.recv();
+                vec!["late".into()]
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(VERSION_SECS + 1)).await;
+        assert_eq!(asked.await.expect("joined").as_deref(), Some("unknown"));
+        // #88 review: while that read is still stuck, another look at the same folder starts no second read.
+        let k2 = pack(t.path(), vec![SourceSpec::Dir { path: t.path().display().to_string() }]);
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = started.clone();
+        let again = version_read(&k2, Duration::from_secs(VERSION_SECS), move |_| {
+            s2.store(true, std::sync::atomic::Ordering::SeqCst);
+            vec!["fresh".into()]
+        })
+        .await;
+        assert_eq!(again.as_deref(), Some("unknown"));
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst), "no second read of a folder whose first is stuck");
+        // Once the stuck read ends, the folder is read again. A positive wait, with a hang guard.
+        drop(release);
+        let mut fresh = None;
+        for _ in 0..60_000 {
+            fresh = version_read(&k2, Duration::from_secs(VERSION_SECS), |_| vec!["fresh".into()]).await;
+            if fresh.as_deref() == Some("fresh") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fresh.as_deref(), Some("fresh"));
+    }
 
     fn pack(dir: &Path, sources: Vec<SourceSpec>) -> Knowledge {
         Knowledge {
@@ -488,6 +593,28 @@ mod tests {
         .await;
     }
 
+    /// #88 low: a git too old, or one whose version could not be read, never pulls: the refusal comes before any git runs.
+    #[tokio::test]
+    async fn a_git_not_shown_to_be_2_32_or_newer_never_pulls() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let clone = t.path().join("clone");
+        // No such clone: a git that ran would fail on it with git's own words, not Hangar's refusal.
+        for (version, says) in [
+            (Ok((2, 31)), "git 2.31 is older than 2.32"),
+            (Err("git did not finish".to_string()), "could not tell whether git is 2.32 or newer"),
+        ] {
+            let why = git_pull_with(&clone, &[], &version).await.expect_err("refused");
+            assert!(why.starts_with(&format!("git pull in {} was not run: ", clone.display())) && why.contains(says), "{why}");
+        }
+        let ran = git_pull_with(&clone, &[], &Ok((2, 45))).await.expect_err("no clone there");
+        assert!(!ran.contains("was not run"), "a new enough git is run: {ran}");
+        // A look at the version that stopped (its task panicked) is a version not known: refused, with the reason.
+        let stopped = looked(tokio::spawn(async { panic!("stopped") }).await);
+        let why = hangar_confine::gitguard::git_too_old(&stopped).expect("refused");
+        assert!(why.contains("could not tell whether git is 2.32 or newer (the look at its version stopped: "), "{why}");
+        assert_eq!(looked(Ok(Ok((2, 45)))), Ok((2, 45)));
+    }
+
     #[tokio::test]
     async fn the_owners_global_git_config_is_not_read_by_the_pull() {
         let t = tempfile::tempdir().expect("tempdir");
@@ -590,11 +717,11 @@ mod tests {
         std::fs::create_dir_all(git.join("refs/heads")).expect("mkdir");
         std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").expect("write");
         std::fs::write(git.join("refs/heads/main"), "0123456789abcdef0123456789abcdef01234567\n").expect("write");
-        assert_eq!(git_head(t.path()).await.as_deref(), Some("0123456789ab"));
+        assert_eq!(git_head(t.path()).as_deref(), Some("0123456789ab"));
         std::fs::remove_file(git.join("refs/heads/main")).expect("rm");
         std::fs::write(git.join("packed-refs"), "# pack-refs\nfedcba9876543210fedcba9876543210fedcba98 refs/heads/main\n").expect("write");
-        assert_eq!(git_head(t.path()).await.as_deref(), Some("fedcba987654"));
+        assert_eq!(git_head(t.path()).as_deref(), Some("fedcba987654"));
         std::fs::write(git.join("HEAD"), "ref: ../../etc/passwd\n").expect("write");
-        assert_eq!(git_head(t.path()).await, None);
+        assert_eq!(git_head(t.path()), None);
     }
 }

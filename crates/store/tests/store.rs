@@ -1766,3 +1766,45 @@ async fn an_item_raised_once_is_inserted_once_until_it_is_resolved() {
     .expect("reopened beside the new one");
     assert!(!s.save_item_once(item("Could not check", Priority::Required, ItemStatus::Open), "blind").await.expect("taken"));
 }
+
+#[tokio::test]
+async fn the_recipients_of_sent_drafts_are_read_as_distinct_rows() {
+    let s = Store::in_memory().expect("store");
+    let r = run("vote", RunStatus::Succeeded);
+    s.save_run(r.clone()).await.expect("run");
+    let draft = |id: &str, status: DraftStatus, target: &str| Draft {
+        id: id.into(),
+        run_id: r.id.clone(),
+        automation_id: "vote".into(),
+        action: "reply".into(),
+        target: Some(target.into()),
+        subject: None,
+        body: "a long body that is never read for this".into(),
+        rationale: None,
+        policy: Policy::Approve,
+        status,
+        outcome: None,
+        created_at: Utc::now(),
+        decided_at: None,
+        send_at: None,
+        nothing_sent: false,
+        changed: vec![],
+        delivery: None,
+        shadow: false,
+    };
+    for i in 0..5 {
+        s.save_draft(draft(&format!("a{i}"), DraftStatus::Sent, "ann@example.org")).await.expect("save");
+    }
+    s.save_draft(draft("b", DraftStatus::Sent, "bob@example.org")).await.expect("save");
+    s.save_draft(draft("c", DraftStatus::Pending, "carol@example.org")).await.expect("save");
+    let mut got: Vec<_> = s.sent_reach().await.expect("reach").into_iter().map(|r| (r.automation_id, r.action, r.target)).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("vote".to_string(), "reply".to_string(), Some("ann@example.org".to_string())),
+            ("vote".to_string(), "reply".to_string(), Some("bob@example.org".to_string()))
+        ],
+        "five drafts to one person are one row; a draft not sent is not read"
+    );
+}

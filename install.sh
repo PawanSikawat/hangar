@@ -33,6 +33,21 @@ case "$(uname -s)/$(uname -m)" in
   Linux/armv[0-9]* | Linux/armhf) fail "32-bit ARM ($(uname -m)) is not supported: Hangar publishes no release binary for it; build from source: cargo install --git https://github.com/$REPO hangar" ;;
   *) fail "no release binary for $(uname -s) $(uname -m); build from source: cargo install --git https://github.com/$REPO hangar" ;;
 esac
+# The Linux builds link the system C library, built on Ubuntu 22.04: glibc 2.35 or newer. Said
+# before anything is downloaded, not by the loader after the install (musl, such as Alpine, has none).
+case "$target" in
+  *-linux-gnu)
+    libc="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    libc="${libc#glibc }"
+    case "$libc" in
+      [0-9]*.[0-9]*) major="${libc%%.*}"; minor="${libc#*.}"; minor="${minor%%[!0-9]*}" ;;
+      *) major=0; minor=0 ;;
+    esac
+    if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 35 ]; }; then
+      fail "the Linux release needs glibc 2.35 or newer (this machine: ${libc:-no glibc, perhaps musl}); build from source: cargo install --git https://github.com/$REPO hangar"
+    fi
+    ;;
+esac
 asset="hangar-$target.tar.gz"
 bundle="$asset.sigstore.json"
 
@@ -50,7 +65,9 @@ if [ "$have_gh" = 1 ] && ! gh attestation verify --help 2>/dev/null | grep -q --
 fi
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+staged=""
+trap 'rm -rf "$tmp"; [ -z "$staged" ] || rm -f "$staged"' EXIT
+trap 'exit 130' INT TERM HUP
 
 signed_in=0
 [ "$have_gh" = 1 ] && gh auth status >/dev/null 2>&1 && signed_in=1
@@ -133,11 +150,18 @@ fi
 tar -xzf "$asset" "hangar-$target/hangar"
 bin="hangar-$target/hangar"
 [ -f "$bin" ] && [ ! -L "$bin" ] || fail "the archive's hangar is not a regular file; nothing was installed"
+# It must run here before it replaces anything: a build the C library cannot load fails now.
+version="$("$bin" --version 2>&1)" \
+  || fail "the downloaded hangar cannot run on this machine ($version); it may need a newer C library (glibc 2.35+); build from source: cargo install --git https://github.com/$REPO hangar. Nothing was installed"
+# Copied beside the old one and moved over it, so a stop half way leaves the working hangar as it was.
 mkdir -p "$DEST"
-install -m 755 "$bin" "$DEST/hangar"
+staged="$DEST/.hangar.new.$$"
+install -m 755 "$bin" "$staged" || fail "could not write $staged (disk full?); the installed hangar, if any, is unchanged"
+mv -f "$staged" "$DEST/hangar" || fail "could not replace $DEST/hangar; the installed hangar, if any, is unchanged"
+staged=""
 [ -x "$DEST/hangar" ] || fail "hangar is not at $DEST/hangar after the install"
 
-echo "Installed $("$DEST/hangar" --version) to $DEST/hangar"
+echo "Installed $version to $DEST/hangar"
 case ":$PATH:" in
   *":$DEST:"*) ;;
   *) echo "Add $DEST to your PATH, e.g.: export PATH=\"$DEST:\$PATH\"" ;;

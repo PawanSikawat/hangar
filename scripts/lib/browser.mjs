@@ -37,6 +37,9 @@ export async function launch({ width = 1440, height = 1000, chrome = CHROME } = 
   proc.stderr.on("data", (d) => { stderr = (stderr + d).slice(-2000); });
   let exited = null;
   proc.once("exit", (code) => { exited = code; });
+  // A walk that dies before it reaches close() (a thrown error, an exit) must not leave its Chrome running: this process's own
+  // child, stopped by its handle, never by name.
+  process.once("exit", () => { if (exited === null) proc.kill(); });
   let wsUrl;
   // A cold start on a CI runner can take well over the usual second.
   for (let i = 0; i < 300 && !wsUrl && exited === null; i++) {

@@ -468,16 +468,28 @@ fn shell_paths(cmd: &str, home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The paths one transcript's calls read, as written (not yet made real or looked for): see the module doc.
+/// The most paths kept from one transcript (the earliest calls' first): a run that names more is cut here, so one
+/// run cannot make every report slow or the cache large. A cut run still shows what it named first.
+pub const MAX_PATHS_PER_RUN: usize = 2000;
+
+/// The paths one transcript's calls read, as written (not yet made real or looked for): see the module doc. At most
+/// [`MAX_PATHS_PER_RUN`].
 pub fn candidate_paths(transcript: &str, home: &Path) -> BTreeSet<PathBuf> {
     let mut out = BTreeSet::new();
     for call in calls(transcript) {
-        if is_shell(&call.name) {
-            if let Some(cmd) = call.input["command"].as_str().or_else(|| call.input["cmd"].as_str()) {
-                out.extend(shell_paths(cmd, home));
-            }
+        let named = if is_shell(&call.name) {
+            call.input["command"].as_str().or_else(|| call.input["cmd"].as_str()).map(|cmd| shell_paths(cmd, home)).unwrap_or_default()
         } else if !is_writer(&call.name) && !call.failed {
-            out.extend(reader_paths(&call.name, &call.input, home));
+            reader_paths(&call.name, &call.input, home)
+        } else {
+            vec![]
+        };
+        // In the order the run named them, so the paths kept are the first it named, not the first in sorted order.
+        for path in named {
+            if out.len() >= MAX_PATHS_PER_RUN {
+                return out;
+            }
+            out.insert(path);
         }
     }
     out
@@ -508,6 +520,18 @@ mod tests {
 
     fn names(t: &str) -> Vec<String> {
         candidate_paths(t, Path::new("/h")).iter().map(|p| p.display().to_string()).collect()
+    }
+
+    #[test]
+    fn a_run_that_names_thousands_of_paths_keeps_a_bounded_number() {
+        let many: Vec<String> = (0..5000).map(|n| format!("/srv/data/file{n}")).collect();
+        let t = tool(Some("1"), "Bash", serde_json::json!({ "command": format!("cat {}", many.join(" ")) }));
+        let t = format!("{t}\n{}", tool(Some("2"), "Bash", serde_json::json!({ "command": "cat /srv/other/x" })));
+        let kept = candidate_paths(&t, Path::new("/h"));
+        assert_eq!(kept.len(), MAX_PATHS_PER_RUN);
+        // The first it named are kept, in the order named (#88 review): file0..file1999, not the alphabetically first.
+        assert!(kept.contains(Path::new("/srv/data/file1999")) && !kept.contains(Path::new("/srv/data/file2000")), "{:?}", kept.last());
+        assert!(!kept.contains(Path::new("/srv/other/x")), "a later call is past the cut");
     }
 
     #[test]

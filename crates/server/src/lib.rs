@@ -35,6 +35,20 @@ const GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 pub async fn serve(engine: Engine, addr: SocketAddr) -> std::io::Result<()> {
     // Registered before the address is bound, not at the first poll.
     let first = signal();
+    serve_until_signal(engine, tokio::net::TcpListener::bind(addr).await?, first).await
+}
+
+/// [`serve`] on a listener the caller already bound, so a start that cannot get its address fails before anything is
+/// started (#88 A08-F005).
+pub async fn serve_bound(engine: Engine, listener: tokio::net::TcpListener) -> std::io::Result<()> {
+    serve_until_signal(engine, listener, signal()).await
+}
+
+async fn serve_until_signal(
+    engine: Engine,
+    listener: tokio::net::TcpListener,
+    first: impl std::future::Future<Output = ()>,
+) -> std::io::Result<()> {
     let stop = async {
         first.await;
         // The stop waits for connections and runs; a second Ctrl+C (or
@@ -47,7 +61,7 @@ pub async fn serve(engine: Engine, addr: SocketAddr) -> std::io::Result<()> {
             std::process::exit(130);
         });
     };
-    serve_until(engine, addr, stop, GRACE).await
+    serve_on(engine, listener, stop, GRACE).await
 }
 
 /// Serve until `stop` completes, then end the live feeds (an open browser tab

@@ -186,7 +186,7 @@ pub struct EvalsView {
     /// The most a set of every valid eval can cost, when the tool has caps.
     pub max_cost_usd: Option<f64>,
     pub cap_usd: f64,
-    /// Whether the tool enforces the per-run cap (Codex does not).
+    /// Whether the tool enforces the per-run cap (only Claude Code does; Codex and Antigravity do not).
     pub capped: bool,
     /// Connector tools an eval run does not get (above `read`).
     pub dropped_tools: Vec<String>,
@@ -712,7 +712,12 @@ impl Engine {
                     _ => None,
                 };
                 let verdict = core::verdict(&control, &candidate, repeat.as_ref());
-                Ok::<EvalResult, EngineError>(EvalResult { control: Some(Box::new(control)), verdict, ..candidate })
+                Ok::<EvalResult, EngineError>(EvalResult {
+                    control: Some(Box::new(control)),
+                    verdict,
+                    repeat: repeat.map(Box::new),
+                    ..candidate
+                })
             }
             .await;
             match outcome {
@@ -779,8 +784,12 @@ impl<S: crate::Scope> Engine<S> {
         f(&mut o);
         let write = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
             let tmp = path.with_extension(format!("tmp-{}", new_id()));
-            std::fs::write(&tmp, serde_json::to_string_pretty(&o).unwrap_or_default())?;
-            std::fs::rename(&tmp, &path)
+            let done =
+                std::fs::write(&tmp, serde_json::to_string_pretty(&o).unwrap_or_default()).and_then(|()| std::fs::rename(&tmp, &path));
+            if done.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            done
         });
         if let Err(e) = write {
             tracing::warn!("could not record eval run {run_id}'s result: {e}");
@@ -898,7 +907,13 @@ impl<S: crate::Scope> Engine<S> {
 }
 
 pub(crate) fn cost(results: &[EvalResult]) -> Option<f64> {
-    let costs: Vec<f64> = results.iter().filter_map(|r| r.observed.cost_usd).collect();
+    // A rule check ran the control and, on a disagreement, a repeat for each result: they were paid for too.
+    let costs: Vec<f64> = results
+        .iter()
+        .flat_map(|r| [Some(r), r.control.as_deref(), r.repeat.as_deref()])
+        .flatten()
+        .filter_map(|r| r.observed.cost_usd)
+        .collect();
     (!costs.is_empty()).then(|| costs.iter().sum())
 }
 

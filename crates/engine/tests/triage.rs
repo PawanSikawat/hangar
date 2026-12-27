@@ -258,3 +258,40 @@ async fn an_item_left_triaging_by_a_stop_is_failed_at_startup() {
     assert!(after.triage.error.is_some_and(|m| m.contains("press Triage")));
     assert_eq!(e.store().get_item(&kept.id).await.expect("item").triage.state, TriageState::Done);
 }
+
+#[tokio::test]
+async fn the_view_counts_resolved_items_however_many_others_there_are() {
+    let h = harness();
+    let e = &h.e;
+    h.exec.push_json(answer("required", "me"));
+    let item = e.capture_item("read the hangar readme").await.expect("captures");
+    triaged(e, &item.id).await;
+    e.patch_item_by_owner(&item.id, priority(Priority::Optional)).await.expect("corrected");
+    let done = ItemPatch { status: Some(hangar_core::enums::ItemStatus::Done), ..Default::default() };
+    e.patch_item_by_owner(&item.id, done).await.expect("resolved");
+    // More unresolved items than the list's default cap sort ahead of it.
+    for n in 0..520 {
+        e.create_item(NewItem { title: format!("later {n}"), ..Default::default() }).await.expect("creates");
+    }
+    let v = e.triage_view().await.expect("view");
+    assert_eq!((v.triaged, v.kept, v.corrections.len()), (1, 0, 1));
+    assert_eq!(v.corrections[0].items[0].1, "read the hangar readme", "not (deleted)");
+}
+
+/// A tag that landed after the page drew the item stays when the owner adds another (#88 R12-F005).
+#[tokio::test]
+async fn adding_a_tag_keeps_the_tags_that_landed_meanwhile() {
+    let h = harness();
+    let e = &h.e;
+    let item =
+        e.create_item(NewItem { title: "ask the rm".into(), tags: vec!["brief".into()], ..NewItem::default() }).await.expect("created");
+    // The page drew the item with ["brief"]; triage then adds a tag.
+    e.patch_item(&item.id, serde_json::from_value(json!({ "tags": ["brief", "triaged"] })).expect("patch")).await.expect("landed");
+    let add = |tags: serde_json::Value| -> ItemPatch { serde_json::from_value(json!({ "add_tags": tags })).expect("patch") };
+    let after = e.patch_item_by_owner(&item.id, add(json!(["Mine"]))).await.expect("added");
+    assert_eq!(after.tags, ["brief", "triaged", "mine"]);
+    // The same checks as a whole list: a tag only Hangar puts on items is refused.
+    assert!(matches!(e.patch_item_by_owner(&item.id, add(json!(["tripwire"]))).await, Err(EngineError::Invalid(_))));
+    assert!(matches!(e.patch_item_by_owner(&item.id, add(json!(["a\u{0}"]))).await, Err(EngineError::Invalid(_))));
+    assert_eq!(e.store().get_item(&item.id).await.expect("item").tags, ["brief", "triaged", "mine"]);
+}

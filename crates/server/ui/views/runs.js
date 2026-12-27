@@ -8,7 +8,7 @@ import {
 } from "../components.js";
 import { layout, load, patch, hashFor, ago, at, toast, dialog, heldWhileEditing } from "../page.js";
 import { onChange } from "../live.js";
-import { serialDraw, stamp } from "../redraw.js";
+import { serialDraw, stamp, latestAsk } from "../redraw.js";
 import { setCrumbs } from "../shell.js";
 import { fmtDuration, usd } from "../utils.js";
 import { md } from "../md.js";
@@ -134,11 +134,15 @@ export async function renderRuns(host, params) {
   const top = list.querySelector(".list-top");
   const rowsEl = list.querySelector(".rows");
 
+  const asked = latestAsk();
   async function refresh() {
+    const fresh = asked();
     const q = new URLSearchParams(filter()[2]);
     if (p.query.get("automation")) q.set("automation", p.query.get("automation"));
     q.set("limit", "300");
-    runs = await api(`/runs?${q}`);
+    const answer = await api(`/runs?${q}`);
+    if (!fresh()) return;
+    runs = answer;
     patch(top, tabs(FILTERS.map(([l, key]) => [l, null, key]), filter()[1], "", { hrefFor: (key) => hashFor("#/runs", { show: key, automation: p.query.get("automation") || "" }) }));
     if (!runs.length) {
       patch(rowsEl, empty("No runs here.", "Start one from an automation's page.", { icon: "runs" }));

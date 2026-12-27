@@ -498,6 +498,21 @@ async fn a_proposed_rule_is_checked_without_and_with_it_and_nothing_is_written()
 }
 
 #[tokio::test]
+async fn a_rule_checks_cost_counts_the_control_and_the_repeat_runs() {
+    let h = harness(|r| write(r, "automations/vote/evals/a.yaml", "inputs: {}\nexpect: { summary: { includes: [ok] } }\n"));
+    let e = &h.engine;
+    let pid = proposal(e, RULE).await;
+    let priced = |summary: &str, usd: f64| {
+        Ok(ExecOutput { structured: Some(json!({ "summary": summary })), cost_usd: Some(usd), ..ExecOutput::default() })
+    };
+    // The control passes (0.1), the candidate fails (0.2), and its repeat fails again (0.4).
+    h.exec.push(priced("ok", 0.1)).push(priced("nope", 0.2)).push(priced("nope", 0.4));
+    let set = finished(e, &e.check_proposal(&pid, "me").await.expect("starts").id).await;
+    assert!(set.results[0].repeat.is_some(), "the repeat is kept for the card");
+    assert!(set.cost_usd.is_some_and(|c| (c - 0.7).abs() < 1e-9), "all three runs: {:?}", set.cost_usd);
+}
+
+#[tokio::test]
 async fn a_check_is_refused_when_an_accept_would_be_and_stops_when_the_rule_changes() {
     let h = harness(|r| write(r, "automations/vote/evals/a.yaml", "inputs: {}\n"));
     let e = &h.engine;

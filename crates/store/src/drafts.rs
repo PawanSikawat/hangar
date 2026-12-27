@@ -41,6 +41,15 @@ pub struct ActionCount {
     pub last_refused: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Where a sent draft went (see [`Store::sent_reach`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentReach {
+    pub automation_id: String,
+    pub action: String,
+    pub target: Option<String>,
+    pub delivery: Option<hangar_core::model::DeliveryTarget>,
+}
+
 const COLUMNS: &str = "id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at, send_at, nothing_sent, changed, delivery, shadow";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
@@ -258,6 +267,24 @@ impl Store {
                     refused: r.get::<_, i64>(3)?.try_into().unwrap_or(0),
                     last_refused_run: last_refused.and_then(|s| s.rsplit_once('|').map(|(_, id)| id.to_string())),
                     last_refused: r.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// Who the drafts that went out reached, without their bodies: one row per distinct (automation, action,
+    /// target, delivery), so what it costs follows the people written to and not every draft ever sent.
+    pub async fn sent_reach(&self) -> Result<Vec<SentReach>> {
+        self.call(move |c| {
+            let mut stmt = c.prepare("SELECT DISTINCT automation_id, action, target, delivery FROM drafts WHERE status = ?1")?;
+            let rows = stmt.query_map(params![DraftStatus::Sent.as_str()], |r| {
+                Ok(SentReach {
+                    automation_id: r.get(0)?,
+                    action: r.get(1)?,
+                    target: r.get(2)?,
+                    delivery: r.get::<_, Option<String>>(3)?.and_then(|s| serde_json::from_str(&s).ok()),
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

@@ -104,6 +104,12 @@ pub fn check_value(key: &str, value: &str, ty: ValueType) -> Result<(), String> 
     {
         return Err(format!("`{key}` has a line break or a hidden character"));
     }
+    // A value is read into prompts and run records: a link that carries a credential does not belong in one (#88 R07-F005).
+    if let Some(why) = value.split_whitespace().find_map(crate::kindex::credential_in_link) {
+        return Err(format!(
+            "`{key}` has a link with {why}, which can carry a credential. A profile is read into prompts; use a link that needs none"
+        ));
+    }
     let ok = match ty {
         ValueType::Text => true,
         ValueType::Email => crate::names::parse_address(value).is_some_and(|a| a == value.trim().to_ascii_lowercase()),
@@ -659,5 +665,20 @@ mod tests {
         let reg = crate::registry::Registry::load(r);
         assert_eq!(reg.problems.iter().filter(|p| p.kind == Some("profile")).count(), 1, "{:#?}", reg.problems);
         std::fs::create_dir_all(r.join("profile.yaml.d")).expect("dir");
+    }
+
+    #[test]
+    fn a_value_with_a_link_that_carries_a_credential_is_refused() {
+        // A profile value is read into prompts and run records (#88 R07-F005).
+        for (ty, v) in [
+            (ValueType::Url, "https://cal.example/feed.ics?token=abc123"),
+            (ValueType::Url, "https://cal.example/feed.ics?x=1&api_key=abc"),
+            (ValueType::Text, "my feed is https://cal.example/feed.ics?sig=abc123 today"),
+            (ValueType::Text, "clone https://bot:pw@git.example.com/wiki"),
+        ] {
+            assert!(check_value("feed", v, ty).is_err_and(|e| e.contains("credential")), "{v}");
+        }
+        assert!(check_value("feed", "https://cal.example/feed.ics?month=12", ValueType::Url).is_ok());
+        assert!(check_value("feed", "see https://cal.example/docs for mail me@example.org", ValueType::Text).is_ok());
     }
 }

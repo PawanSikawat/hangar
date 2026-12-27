@@ -978,6 +978,23 @@ async fn a_start_settles_only_what_is_older_than_the_grace_so_another_process_is
 }
 
 #[tokio::test]
+async fn the_scheduler_settles_a_fix_the_start_skipped_for_its_grace() {
+    let h = harness();
+    let r = h.home.path();
+    let before = read(r, GUIDE);
+    let after = before.replace("name: Guide: a pack", "name: \"Guide: a pack\"");
+    write(r, GUIDE, &after);
+    // A restart a moment after a crash saw this row too young; it is old enough by the next pass of the scheduler.
+    let old = BatchFix {
+        applied_at: Utc::now() - chrono::Duration::minutes(3),
+        ..pending_row("old", "definition", GUIDE, &before, &after, vec![])
+    };
+    h.e.store().add_batch_fix(old.clone()).await.expect("journal");
+    h.e.tick().await;
+    assert_eq!(h.e.store().batch_fix(&old.id).await.expect("read").expect("kept").state, "applied");
+}
+
+#[tokio::test]
 async fn a_fix_that_leaves_a_problem_one_that_is_gone_and_a_pack_that_cannot_be_indexed_are_named_and_refused() {
     let h = harness();
     let r = h.home.path();

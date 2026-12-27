@@ -1058,7 +1058,7 @@ async fn a_run_that_tripped_shows_why_and_the_owner_decides_through_the_api() {
     assert_eq!(a.get("/api/automations/vote").await["state"]["tripped_by"], Value::Null);
     let (s, _) = a.send("POST", &format!("/api/runs/{id}/not-an-attack"), None).await;
     assert_eq!(s, StatusCode::CONFLICT, "once");
-    assert_eq!(a.get("/api/drafts").await.as_array().map(|d| d.iter().all(|d| d["flagged"] == false)), Some(true));
+    assert_eq!(a.get("/api/drafts").await.as_array().map(|d| d.iter().all(|d| d["flagged"] == false && d["never"] == false)), Some(true));
     assert_eq!(a.get("/api/runs").await[0]["possible_injection"], false, "decided");
 
     // A run on a case that only flags: its draft and the run list say so.
@@ -1815,6 +1815,8 @@ async fn reads_granted_is_reported_offered_undone_and_switched_through_the_api()
     let (s, p) = a.send("POST", "/api/settings/reads", Some(json!({ "to": "granted", "dry_run": true }))).await;
     assert_eq!(s, StatusCode::OK, "{p}");
     assert_eq!(p["would_lose"][0]["id"], "vote");
+    assert!(p["named_once"].is_array(), "the paths one run named come apart from what would be lost: {p}");
+    assert!(p["would_lose"][0]["named_once"].is_array(), "{p}");
     assert_eq!(
         a.send_seen("POST", "/api/settings/reads", Some(json!({ "to": "granted" })), None).await.0,
         StatusCode::UNPROCESSABLE_ENTITY
@@ -2168,7 +2170,7 @@ async fn deciding_from_a_chat_is_set_up_through_the_api_and_the_inbox_says_where
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     let secret = json!({ "secret": { "type": "telegram", "token": token, "chat": "5123456789" }, "kinds": ["run_failed"] });
     assert_eq!(a.send("PUT", "/api/alerts/channels/telegram", Some(secret)).await.0, StatusCode::OK);
-    let (s, _) = a.send("PUT", "/api/alerts/channels/telegram/interactive", Some(json!({ "owner": "@pawan" }))).await;
+    let (s, _) = a.send("PUT", "/api/alerts/channels/telegram/interactive", Some(json!({ "owner": "@sam" }))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     let (s, v) = a.send("PUT", "/api/alerts/channels/telegram/interactive", Some(json!({ "owner": "5123456789" }))).await;
     assert_eq!(s, StatusCode::OK, "{v}");

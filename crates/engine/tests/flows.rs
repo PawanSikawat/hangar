@@ -190,7 +190,7 @@ async fn failing_preflight_blocks_the_run_with_fix_items() {
     assert!(h.exec.requests().is_empty(), "nothing executes when preflight fails");
     let items = h.engine.store().list_items(ItemFilter { run_id: Some(run.id), ..Default::default() }).await.expect("items");
     assert_eq!(items[0].priority, Priority::Required);
-    assert_eq!(items[0].how.as_deref(), Some("brew install definitely-not-installed-xyz"));
+    assert_eq!(items[0].how.as_deref(), Some(hangar_engine::oswords::program_remedy_here("definitely-not-installed-xyz").as_str()));
 }
 
 /// #40 RUN-F01: an AI tool that answers without Hangar's result format (plain
@@ -911,6 +911,66 @@ async fn the_ai_tool_is_changed_in_the_files_and_refused_when_it_cannot_confine(
     assert_eq!(engine.registry().settings.agent(Agent::Codex).model.as_deref(), Some("gpt-y"));
     engine.set_agent_defaults(Agent::Codex, None, None).await.expect("cleared");
     assert!(!read("hangar.yaml").contains("agents:"));
+}
+
+/// A tool's default model changes only that tool's keys in the text now on disk, not a block rebuilt from the registry
+/// (#88 A03-F005): a hand edit made since the last reload, the other tools' lines and the comments all stay.
+#[tokio::test]
+async fn an_agent_default_edit_changes_only_its_own_keys_in_the_text_on_disk() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "hangar.yaml", "agents:\n  codex: { binary: old-codex }\n");
+    let engine = Engine::builder(r).store(Store::in_memory().expect("store")).build().expect("engine");
+    let read = || std::fs::read_to_string(r.join("hangar.yaml")).expect("read");
+    // The owner edits the file by hand; the registry has not reloaded.
+    write(
+        r,
+        "hangar.yaml",
+        "agents:\n  # my codex\n  codex: { binary: new-codex, auto_verify: false }  # pinned\n  antigravity:\n    binary: agy2 # mine\n    model: gemini-x\n",
+    );
+    let saved = engine.set_agent_defaults(Agent::Claude, Some("opus".into()), Some("high".into())).await.expect("claude");
+    assert_eq!(saved.model.as_deref(), Some("opus"));
+    assert_eq!(
+        read(),
+        "agents:\n  # my codex\n  codex: { binary: new-codex, auto_verify: false }  # pinned\n  antigravity:\n    binary: agy2 # mine\n    model: gemini-x\n  claude:\n    model: opus\n    effort: high\n"
+    );
+    // Changing one key of a tool written in flow or block form leaves its other keys and comments.
+    engine.set_agent_defaults(Agent::Codex, Some("gpt-x".into()), None).await.expect("codex");
+    engine.set_agent_defaults(Agent::Antigravity, None, Some("low".into())).await.expect("agy");
+    assert_eq!(
+        read(),
+        "agents:\n  # my codex\n  codex: { binary: new-codex, auto_verify: false, model: gpt-x }  # pinned\n  antigravity:\n    binary: agy2 # mine\n    effort: low\n  claude:\n    model: opus\n    effort: high\n"
+    );
+    engine.set_agent_defaults(Agent::Codex, None, None).await.expect("unset");
+    assert!(read().contains("codex: { binary: new-codex, auto_verify: false }  # pinned"), "{}", read());
+    // A block that cannot be edited in place is rebuilt from the text on disk, never from the registry.
+    write(r, "hangar.yaml", "agents: { codex: { binary: c2 } }\n");
+    engine.set_agent_defaults(Agent::Claude, Some("opus".into()), None).await.expect("flow agents");
+    assert_eq!(read(), "agents:\n  claude: { model: opus }\n  codex: { binary: c2 }\n");
+    // Nothing left: the entry goes.
+    write(r, "hangar.yaml", "agents:\n  claude:\n    model: opus\nlisten: 127.0.0.1:7878\n");
+    engine.set_agent_defaults(Agent::Claude, None, None).await.expect("cleared");
+    assert_eq!(read(), "listen: 127.0.0.1:7878\n");
+}
+
+/// The switch of an automation's AI tool reads the cap and the comments from the text on disk (#88 A03-F005).
+#[tokio::test]
+async fn an_automation_tool_switch_reads_the_file_not_the_registry() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let r = home.path();
+    write(r, "automations/a/automation.yaml", "name: A\nexecutor: { type: claude }\nsteps: []\n");
+    let engine = Engine::builder(r).store(Store::in_memory().expect("store")).build().expect("engine");
+    let read = || std::fs::read_to_string(r.join("automations/a/automation.yaml")).expect("read");
+    // A cap and a comment written since the last reload.
+    write(r, "automations/a/automation.yaml", "name: A\nexecutor: { type: claude, max_budget_usd: 3 }  # my cap\nsteps: []\n");
+    let err = engine.set_automation_agent("a", Agent::Codex, None, None).await.expect_err("the cap would be lost");
+    assert!(err.to_string().contains("max_budget_usd: 3"), "{err}");
+    engine.set_automation_agent("a", Agent::Claude, Some("opus".into()), None).await.expect("kept");
+    assert_eq!(read(), "name: A\nexecutor: { type: claude, model: opus, max_budget_usd: 3 }  # my cap\nsteps: []\n");
+    // No cap: the switch is made and the comment stays.
+    write(r, "automations/a/automation.yaml", "name: A\nexecutor: { type: claude }  # mine\nsteps: []\n");
+    engine.set_automation_agent("a", Agent::Codex, None, None).await.expect("codex");
+    assert_eq!(read(), "name: A\nexecutor: { type: codex }  # mine\nsteps: []\n");
 }
 
 /// An event automation with a lifecycle: `ev` is its event file.

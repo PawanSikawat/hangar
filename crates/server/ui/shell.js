@@ -13,6 +13,7 @@ import { setPausedAll } from "./pause.js";
 import { copyText, pref } from "./utils.js";
 import { awayBanner, whenText } from "./away.js";
 import { wireAway } from "./away-actions.js";
+import { findKey, loadOs, saveKey } from "./oswords.js";
 
 // [group, [[key, icon, label, hash, badge?]]]
 export const NAV = [
@@ -46,7 +47,7 @@ function renderSide() {
   const side = document.getElementById("side");
   side.innerHTML = v(html`
     <a class="ws" href="#/overview" title="Hangar">${LOGO}<div><b>Hangar</b><span id="home-path">local</span></div></a>
-    <button type="button" class="find" id="find">${ic("search")}<span>Go to…</span><kbd>⌘K</kbd></button>
+    <button type="button" class="find" id="find">${ic("search")}<span>Go to…</span><kbd>${findKey()}</kbd></button>
     ${groups}
     <div class="foot"><span id="conn"><span class="dot"></span><span class="lbl">live</span></span><button type="button" class="btn sm" id="capture-btn" title="Capture an action item (c)">${ic("plus")}<span class="lbl">Capture</span><kbd>c</kbd></button></div>`);
   side.querySelector("#find").onclick = () => openPalette();
@@ -190,9 +191,10 @@ export async function refreshBadges() {
 
 /** Quick capture: free text becomes an action item that the AI tool triages. */
 export async function capture(prefill = "") {
+  const os = await loadOs();
   const r = await dialog(
     "Capture an action item",
-    html`<div class="capture"><textarea name="text" placeholder="Tell Sam the brief is ready, by Friday" spellcheck="true">${prefill}</textarea></div><div class="muted">The first line is the title; anything after is detail. Your AI tool suggests the owner, priority, tags and steps. <kbd>⌘↵</kbd> to save.</div>`,
+    html`<div class="capture"><textarea name="text" placeholder="Tell Sam the brief is ready, by Friday" spellcheck="true">${prefill}</textarea></div><div class="muted">The first line is the title; anything after is detail. Your AI tool suggests the owner, priority, tags and steps. <kbd>${saveKey(os)}</kbd> to save.</div>`,
     html`<button type="button" class="btn quiet" data-act="cancel">Cancel</button><button type="button" class="btn primary" data-act="save">Capture</button>`,
     {
       icon: "plus",
@@ -249,10 +251,15 @@ export async function installShell() {
   globalKeys({
     c: () => capture(),
     g: () => openPalette(),
-    "?": () => toast("j/k move · ↵ open · c capture · ⌘K go to · on items: d done, s status, 1–3 priority, x drop, t triage", "info"),
+    "?": async () => toast(`j/k move · ↵ open · c capture · ${findKey(await loadOs())} go to · on items: d done, s status, 1–3 priority, x drop, t triage`, "info"),
   });
   try {
     const meta = await api("/meta");
+    if (typeof meta.os === "string") {
+      await loadOs(async () => meta);
+      const key = document.querySelector("#find kbd");
+      if (key) key.textContent = findKey(meta.os);
+    }
     // Without a session the answer is only the version (#40 Y4-F06).
     if (meta.home) document.getElementById("home-path").textContent = meta.home.replace(/^\/Users\/[^/]+/, "~");
     document.getElementById("status").innerHTML = v(html`${meta.home ? html`<span>${meta.home}</span>` : ""}<span>v${meta.version}</span>`);

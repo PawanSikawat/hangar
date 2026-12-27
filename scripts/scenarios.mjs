@@ -964,7 +964,7 @@ await scenario(29, "Approve where you are: a draft decided from Telegram once, o
   // Not offered before it is on; then set up by its owner.
   const up = await s.api("PUT", "/alerts/channels/telegram", { secret: { type: "telegram", token: "123456789:AAEabcdefghijklmnopqrstuvwxyz0123", chat: OWNER }, kinds: ["run_failed"] });
   check(up.status === 200, "Telegram is set up", JSON.stringify(up.json).slice(0, 150));
-  check((await s.api("PUT", "/alerts/channels/telegram/interactive", { owner: "@pawan" })).status === 422, "a @name is not an owner id");
+  check((await s.api("PUT", "/alerts/channels/telegram/interactive", { owner: "@sam" })).status === 422, "a @name is not an owner id");
   check((await s.api("PUT", "/alerts/channels/telegram/interactive", { owner: OWNER })).status === 200, "approving from Telegram is on");
   check(JSON.stringify(await s.get("/alerts/settings")).includes("AAEabcdef") === false, "the token is never served");
 

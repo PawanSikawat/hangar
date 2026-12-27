@@ -19,6 +19,7 @@ Rules for any AI tool or person changing the website. The repository-wide rules 
 - The `site-dev` code is built in its own job with no permissions and no token. Production files come only
   from `main`'s build, and the preview is copied only into `dev/`, with symlinks rejected. The preview's
   changelog uses the anonymous GitHub API and may show the "could not be loaded" line when it is rate-limited.
+  The production build (token set) fails instead, so a GitHub outage never replaces the live changelog with an empty one.
 
 ## Base-aware paths (always)
 

@@ -308,6 +308,11 @@ impl<S: crate::Scope> Engine<S> {
         if self.seen_differs(&origin, &current, DraftStatus::Pending).await {
             return Err(self.seen_refusal(id, "changed").await);
         }
+        // The owner switched the action to never after this draft was proposed: no decision of any kind sends it (the
+        // Inbox, a batch, a chat, a notification and the countdown all end here).
+        if reg.policy_now_of(&current.automation_id, &current.action) == Some(hangar_core::enums::Policy::Never) {
+            return Err(EngineError::Conflict(format!("{} is set to never now: reject this draft", current.action)));
+        }
         // A countdown nobody stopped is Hangar's send, never the owner's decision (#75).
         let countdown = origin.via == hangar_core::remote::Via::Countdown;
         let by = if countdown { "hangar" } else { "me" };

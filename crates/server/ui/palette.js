@@ -5,6 +5,7 @@ import { api } from "./api.js";
 import { html, ic, v, esc, label } from "./components.js";
 import { fmtAge } from "./utils.js";
 import { navigate } from "./router.js";
+import { mark, queryTerms } from "./mark.js";
 
 let pages = [];
 let actions = [];
@@ -53,7 +54,7 @@ function score(item, terms) {
 
 const ORDER = ["Pages", "Automations", "Action items", "Runs", "Skills", "Knowledge", "Guidelines", "Actions"];
 function filter(all, q) {
-  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const terms = queryTerms(q);
   const base = [...pages, ...actions];
   let list;
   if (!terms.length) list = [...base, ...all.filter((i) => i.group === "Action items").slice(0, 5)];
@@ -66,35 +67,6 @@ function filter(all, q) {
   return list.sort((a, b) => ORDER.indexOf(a.group) - ORDER.indexOf(b.group));
 }
 
-/** The title with every match of a term marked. Matches are found in the raw
- *  title as index ranges (overlaps merged) and each piece is escaped on its
- *  own, so a term never lands inside a tag or an entity (#40 WEB-F11). */
-export function mark(title, terms) {
-  // Lowercased letter by letter, keeping a letter whose lowercase is longer
-  // (`İ`), so every index in `low` is the same place in `title`.
-  const low = Array.from(title, (c) => { const l = c.toLowerCase(); return l.length === c.length ? l : c; }).join("");
-  const ranges = [];
-  for (const t of terms) {
-    if (!t) continue;
-    const needle = t.toLowerCase();
-    for (let at = low.indexOf(needle); at >= 0; at = low.indexOf(needle, at + needle.length)) ranges.push([at, at + needle.length]);
-  }
-  ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const merged = [];
-  for (const r of ranges) {
-    const last = merged[merged.length - 1];
-    if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
-    else merged.push([...r]);
-  }
-  let out = "";
-  let pos = 0;
-  for (const [s, e] of merged) {
-    out += esc(title.slice(pos, s)) + `<mark>${esc(title.slice(s, e))}</mark>`;
-    pos = e;
-  }
-  return out + esc(title.slice(pos));
-}
-
 function render(list, el, q) {
   items = list;
   if (sel >= items.length) sel = Math.max(0, items.length - 1);
@@ -102,7 +74,7 @@ function render(list, el, q) {
     el.innerHTML = v(html`<div class="empty"><b>Nothing matches.</b><span>Try an automation, an item or a page name.</span></div>`);
     return;
   }
-  const terms = q.toLowerCase().split(/\s+/).filter(Boolean).map((t) => esc(t));
+  const terms = queryTerms(q);
   let last = "";
   el.innerHTML = items.map((it, i) => {
     const g = it.group !== last ? `<div class="pg">${esc(it.group)}</div>` : "";

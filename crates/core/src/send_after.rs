@@ -224,6 +224,9 @@ pub fn set_delay(src: &str, action: &str, secs: u64) -> Result<String, String> {
     while end < lines.len() && (lines[end].starts_with(' ') || lines[end].starts_with('\t') || lines[end].trim().is_empty()) {
         end += 1;
     }
+    if let Some(why) = crate::autopilot::indent_problem(&lines, start, end, "send_after") {
+        return Err(why);
+    }
     let head = format!("  {action}:");
     let at = (start + 1..end).find(|&i| lines[i].starts_with(&head)).ok_or_else(|| format!("`send_after:` has no entry for `{action}`"))?;
     let rest = lines[at][head.len()..].trim_start();
@@ -437,5 +440,13 @@ mod tests {
         assert!(set_delay("name: D\nsend_after:\n  note:\n  other: {}\n", "note", 600).is_err(), "keys not under the entry");
         assert!(set_delay("name: D\nsend_after:\n  note:\n", "note", 600).is_err(), "an entry with no keys");
         assert!(set_delay("name: D\nsend_after:\n  note: 5\n", "note", 600).is_err(), "a scalar");
+    }
+
+    #[test]
+    fn a_send_after_block_indented_other_than_two_spaces_is_refused_not_broken() {
+        let wide = "name: D\nsend_after:\n    other:\n        delay: 30m\n";
+        assert!(add_entry(wide, "note", &spec()).is_err_and(|e| e.contains("indented") && e.contains("by hand")));
+        assert!(remove_entry(wide, "other").is_err_and(|e| e.contains("indented")));
+        assert!(set_delay(wide, "other", 600).is_err_and(|e| e.contains("indented")));
     }
 }

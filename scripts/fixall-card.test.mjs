@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 const ui = resolve(import.meta.dirname, "../crates/server/ui");
 const dir = mkdtempSync(join(tmpdir(), "hangar-fixall-card-"));
 mkdirSync(join(dir, "views"));
-for (const f of ["components.js", "countdown.js"]) copyFileSync(join(ui, f), join(dir, f));
+for (const f of ["components.js", "countdown.js", "oswords.js"]) copyFileSync(join(ui, f), join(dir, f));
 copyFileSync(join(ui, "views/friction.js"), join(dir, "views/friction.js"));
 writeFileSync(join(dir, "api.js"), "export const api = async () => ({}), post = api, put = api, del = api;\n");
 writeFileSync(join(dir, "page.js"), "export const layout = () => ({}), load = async () => null, toast = () => {}, dialog = async () => null, confirmAction = async () => false;\n");

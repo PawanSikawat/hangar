@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::definitions::GrantKind;
-use crate::health::INTERPRETERS;
+use crate::health::is_interpreter;
 use crate::tripwire::clean_line;
 use crate::{Engine, Result};
 
@@ -248,7 +248,7 @@ fn describe(cause: &Cause) -> (String, String, Option<Fix>) {
             Some(Fix {
                 kind: GrantKind::Tool,
                 value: p.clone(),
-                warning: if INTERPRETERS.contains(&p.as_str()) {
+                warning: if is_interpreter(p) {
                     format!("{p} can start any program, so the list of programs stops being a limit; writes and hosts stay confined.")
                 } else {
                     String::new()

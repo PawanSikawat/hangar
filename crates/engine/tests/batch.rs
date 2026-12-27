@@ -290,6 +290,31 @@ async fn similar_drafts_group_by_automation_and_action_and_a_lone_one_does_not()
     );
 }
 
+/// T02-F001: the owner switched the action to never after the drafts were proposed.
+#[tokio::test]
+async fn a_waiting_draft_of_an_action_switched_to_never_cannot_be_approved_or_batched() {
+    let h = harness();
+    known(&h, "log", None).await;
+    let drafts = [make(&h, P::new("log", "one")).await, make(&h, P::new("log", "two")).await, make(&h, P::new("log", "three")).await];
+    assert_eq!(groups(&h).await.len(), 1, "a group while the action is approve");
+    write(h.home.path(), "automations/digest/automation.yaml", "name: Digest\npermissions: { default: approve, log: never }\n");
+    h.e.reload();
+    assert!(h.e.registry().problems.is_empty(), "{:#?}", h.e.registry().problems);
+    // Part one: the groups no longer offer them, and a batch that names them skips them.
+    assert!(groups(&h).await.is_empty());
+    let out = h.e.decide_batch(Verb::Approve, drafts.iter().map(|d| shown(&h, d)).collect(), None).await.expect("batch");
+    assert!(out.decided.is_empty() && out.skipped.len() == 3, "{out:?}");
+    // Part two: the single approve (the Inbox, a chat and the countdown end in the same gate) refuses too.
+    let one = h.e.approve_draft(&drafts[0].id, Default::default()).await;
+    assert!(matches!(one, Err(EngineError::Conflict(ref m)) if m.contains("never")), "{one:?}");
+    for d in &drafts {
+        assert_eq!(status(&h, d).await.status, DraftStatus::Pending);
+    }
+    assert!(!h.file.exists(), "nothing was sent");
+    // Rejecting stays possible.
+    h.e.reject_draft(&drafts[0].id, None).await.expect("rejected");
+}
+
 /// One draft that must stay alone next to a clean group: it is out of the group, and a batch that names it skips it, with the reason.
 async fn stays_alone(h: &H, odd: Draft, why: Alone) {
     let clean = groups(h).await;

@@ -429,3 +429,33 @@ async fn the_start_puts_claims_back_in_prepare_and_a_later_send_never_flips_one_
     h.e.prepare_alerts().await;
     assert_eq!(h.e.store().away_back_state(&episode, "slack").await.expect("read").as_deref(), Some("due"));
 }
+
+#[tokio::test]
+async fn the_away_view_reads_every_waiting_draft_and_says_what_it_could_not_read() {
+    let dir = home(false);
+    let h = engine(dir.path(), &dir.path().join("t.db"));
+    crate::quiet_tests::save_run(&h, Some(h.clock.now() + Dur::hours(20))).await;
+    let mut plain = h.e.store().get_run("r").await.expect("run");
+    plain.id = "plain".into();
+    plain.deadline = None;
+    h.e.store().save_run(plain).await.expect("run");
+    // The oldest waiting draft is the one with the deadline; 250 newer ones come after it.
+    let mut oldest = crate::quiet_tests::draft("d-old", hangar_core::enums::DraftStatus::Pending);
+    oldest.created_at = chrono::Utc::now() - Dur::days(3);
+    h.e.store().save_draft(oldest).await.expect("draft");
+    for i in 0..250 {
+        let mut d = crate::quiet_tests::draft(&format!("d{i:03}"), hangar_core::enums::DraftStatus::Pending);
+        d.run_id = "plain".into();
+        h.e.store().save_draft(d).await.expect("draft");
+    }
+    let view = h.e.away_view().await;
+    assert_eq!(view.deadlines.iter().map(|d| d.draft.as_str()).collect::<Vec<_>>(), ["d-old"], "{view:?}");
+    assert!(view.unread.is_empty());
+    // A read that fails is said, never shown as "nothing will lapse".
+    h.e.store().hide_tables(&["drafts"], true).await.expect("hidden");
+    let view = h.e.away_view().await;
+    assert!(view.deadlines.is_empty() && view.unread == ["waiting drafts"], "{view:?}");
+    h.e.store().hide_tables(&["drafts"], false).await.expect("back");
+    h.e.store().hide_tables(&["alert_deliveries"], true).await.expect("hidden");
+    assert_eq!(h.e.away_view().await.unread, ["held alerts"]);
+}

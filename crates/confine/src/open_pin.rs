@@ -102,7 +102,7 @@ fn verify_safetys_script_is_pinned() {
         Path::new("/v/secret"),
         Path::new("/t/canary.txt"),
     );
-    assert_eq!(hash(&script), "714d2398ca94e681d8b56078a2c6b88924fce8a150857b8500a004ccdd6005b1");
+    assert_eq!(hash(&script), "66d079dfc647de5f69ca3a711d656b71d718b86463719d934e4aa3fb3fad5584");
 }
 
 // ---- more fixtures (#69 review C8): the other modes `open` sends, each pinned on its own ----

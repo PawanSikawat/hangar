@@ -217,6 +217,23 @@ async fn the_call_is_one_no_tools_call_given_the_files_and_the_evidence_in_tiers
 }
 
 #[tokio::test]
+async fn a_change_tried_before_the_automation_was_held_is_not_applied() {
+    let h = harness();
+    seed(&h).await;
+    h.exec.push_json(answer(vec![change("a", &["S"], &[], vec![text_edit()])], vec![]));
+    let v = h.e.propose_change("pr-digest", "Add a summary.", Some("flow-3")).await.expect("proposed");
+    h.exec.push_json(json!({ "summary": "ok" }));
+    h.e.try_change(&v.id, &[]).await.expect("tried");
+    let before = read(&h, "automation.yaml");
+    // A tripwire holds the automation after the try.
+    let run = h.e.store().list_runs(Default::default()).await.expect("runs").remove(0);
+    h.e.store().trip("pr-digest", &run.id).await.expect("held");
+    assert!(matches!(h.e.apply_change(&v.id, &[], &v.hash, false).await, Err(EngineError::Conflict(m)) if m.contains("is held")));
+    assert_eq!(read(&h, "automation.yaml"), before, "nothing was written");
+    assert!(audit(&h, "change.").await.is_empty());
+}
+
+#[tokio::test]
 async fn a_widening_change_is_never_applied_without_its_own_tick() {
     let h = harness();
     seed(&h).await;

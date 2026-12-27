@@ -15,7 +15,7 @@
 //! This is text splitting, never a gate: a declaration word inside a
 //! multi-line string can start a section, and nothing depends on it.
 
-use crate::kindex::{MAX_KEY, MAX_SECTIONS, Section, hash};
+use crate::kindex::{MAX_SECTIONS, Section};
 
 /// A file from its nodes in order (the inverse of [`code_sections`]): an
 /// empty preamble (a file that starts with a symbol) adds no line.
@@ -237,23 +237,11 @@ pub fn code_sections(doc_key: &str, text: &str, lang: Lang) -> Option<Vec<Sectio
     }
     let file = doc_key.rsplit('/').next().unwrap_or(doc_key).to_string();
     let mut out = vec![Section { key: doc_key.to_string(), kind: "document", title: file, text: lines[..starts[0].0].join("\n") }];
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (n, (first, decl, part)) in starts.iter().enumerate() {
         let end = starts.get(n + 1).map_or(lines.len(), |s| s.0);
         let t = if *part == Part::Code { "(top-level code)".to_string() } else { title(lines[*decl]) };
-        let mut key = format!("{doc_key}#{}", crate::kindex::key_part(&t));
-        let count = seen.entry(key.clone()).or_insert(0);
-        *count += 1;
-        if *count > 1 {
-            key = format!("{key}~{count}");
-        }
-        if key.len() > MAX_KEY {
-            let mut cut = MAX_KEY - 17;
-            while !key.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            key = format!("{}~{}", &key[..cut], &hash(&key)[..16]);
-        }
+        let key = crate::kindex::unique_key(&mut seen, format!("{doc_key}#{}", crate::kindex::key_part(&t)));
         out.push(Section { key, kind: "section", title: t, text: lines[*first..end].join("\n") });
     }
     Some(out)
@@ -262,6 +250,7 @@ pub fn code_sections(doc_key: &str, text: &str, lang: Lang) -> Option<Vec<Sectio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kindex::MAX_KEY;
 
     fn titles(s: &[Section]) -> Vec<&str> {
         s.iter().map(|x| x.title.as_str()).collect()
@@ -382,5 +371,19 @@ mod tests {
         let long_key = format!("0/{}.rs", "d".repeat(500));
         let s = code_sections(&long_key, "fn a() {}\nfn b() {}\n", Lang::Rust).expect("split");
         assert!(s.iter().all(|x| x.key.len() <= MAX_KEY));
+    }
+
+    #[test]
+    fn a_title_that_looks_like_a_numbered_repeat_never_takes_another_sections_key() {
+        let text = "fn x\nbody one\nfn x\nbody two\nfn x~2\nbody three\n";
+        let s = code_sections("0/a.rs", text, Lang::Rust).expect("split");
+        let keys: std::collections::HashSet<&str> = s.iter().map(|x| x.key.as_str()).collect();
+        assert_eq!(keys.len(), s.len(), "every section has its own key: {s:?}");
+        assert_eq!(s.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join("\n").matches("body").count(), 3);
+        // A key cut to the cap is recorded as cut, so two long repeats stay apart too.
+        let long = format!("fn {}() {{}}\nfn {}() {{}}\nfn b() {{}}\n", "y".repeat(600), "y".repeat(600));
+        let s = code_sections("0/a.rs", &long, Lang::Rust).expect("split");
+        let keys: std::collections::HashSet<&str> = s.iter().map(|x| x.key.as_str()).collect();
+        assert_eq!(keys.len(), s.len());
     }
 }

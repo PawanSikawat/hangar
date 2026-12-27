@@ -246,7 +246,7 @@ async fn the_switch_shows_who_loses_what_writes_one_line_and_open_puts_the_file_
     assert_eq!(h.e.registry().settings.reads, Reads::Granted);
     // Going back is not a widening of strictness: no one loses anything, and the file is what it was.
     let back = h.e.reads_switch_preview(Reads::Open).await.expect("preview");
-    assert!(back.would_lose.is_empty() && back.blocked_tools.is_empty());
+    assert!(back.would_lose.is_empty() && back.blocked_tools.is_empty() && back.named_once.is_empty());
     h.e.set_reads(Reads::Open, Some(&back.seen)).await.expect("back");
     assert_eq!(std::fs::read_to_string(&settings).expect("read"), before);
 }
@@ -388,4 +388,54 @@ async fn a_run_whose_transcript_cannot_be_read_is_counted_apart() {
     run(&h, vec![]).await;
     let a = h.e.reads_report().await.expect("report").automations.remove(0);
     assert_eq!((a.runs_looked_at, a.unreadable), (1, 1), "{a:?}");
+}
+
+/// A name in a run's commands can come from text the run read: a path in the owner's own folders is offered only once
+/// two runs named it, and shown apart until then.
+#[tokio::test]
+async fn a_path_in_the_owners_own_folders_that_one_run_named_is_not_offered() {
+    let h = harness("");
+    let reg = h.e.registry();
+    let r = reg.resolve("digest").expect("digest");
+    let owner = Path::new("/Users/fakeowner");
+    let run = |paths: &[&str]| Arc::new(paths.iter().map(PathBuf::from).collect::<std::collections::BTreeSet<_>>());
+    let runs = [
+        run(&["/Users/fakeowner/Documents/taxes", "/Users/fakeowner/code/tool", "/Users/fakeowner/Downloads/a.pdf"]),
+        run(&["/Users/fakeowner/code/tool", "/Users/fakeowner/Downloads/a.pdf"]),
+        run(&["/Users/fakeowner/Desktop/once.txt"]),
+    ];
+    let a = hangar_engine::reads::outside_of(&reg, &r, &runs, owner, std::ffi::OsStr::new(""), &|_| true);
+    let offered: Vec<&str> = a.outside.iter().map(|o| o.path.as_str()).collect();
+    assert_eq!(offered, ["~/Downloads/a.pdf", "~/code/tool"], "named by two runs: offered");
+    let once: Vec<&str> = a.named_once.iter().map(|o| o.path.as_str()).collect();
+    assert_eq!(once, ["~/Desktop/once.txt", "~/Documents/taxes"], "named by one run: shown apart, never offered");
+    // It cannot be granted through the call either: only what the report offers can be.
+    let e = h.e.add_read_grants("digest", &["~/Documents/taxes".to_string()], true, None).await.expect_err("not offered");
+    assert!(matches!(e, EngineError::Invalid(_)));
+}
+
+/// #88: the switch lists the paths one run named apart from what would be lost, and only for the move to granted; an
+/// automation whose only reads are such paths loses nothing, yet is listed.
+#[test]
+fn the_switch_lists_paths_named_in_one_run_apart_from_what_would_be_lost() {
+    use hangar_engine::reads::{AutomationReads, OutsideRead};
+    let read = |path: &str, runs| OutsideRead { path: path.into(), folder: false, runs };
+    let one = |id: &str, outside: Vec<OutsideRead>, named_once: Vec<OutsideRead>| AutomationReads {
+        id: id.into(),
+        name: id.into(),
+        runs_looked_at: 3,
+        unreadable: 0,
+        outside,
+        more: 0,
+        stays_denied: vec![],
+        named_once,
+    };
+    let all = [
+        one("grants-only", vec![read("~/code/tool", 2)], vec![]),
+        one("both", vec![read("~/work/shared", 2)], vec![read("~/Downloads/notes.md", 1)]),
+        one("once-only", vec![], vec![read("~/Desktop/a.txt", 1), read("~/Documents/b", 1)]),
+    ];
+    let listed = hangar_engine::reads::with_named_once(&all);
+    let ids: Vec<&str> = listed.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["both", "once-only"], "an automation with nothing named once is not listed");
 }

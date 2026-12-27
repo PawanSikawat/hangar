@@ -1694,6 +1694,20 @@ impl<S: crate::Scope> Engine<S> {
 
     // ---- the connections --------------------------------------------------------------
 
+    /// One countdown pass now, as the scheduler's tick makes (and not while everything is paused, as it does not): what a
+    /// chat that has just begun listening lets start or resume. The store decides each row once, so a pass beside the
+    /// scheduler's is safe.
+    fn countdowns_on_listening(&self) {
+        let e = self.clone();
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                if !e.inner.store.paused_all().await.unwrap_or(false) {
+                    e.pass_countdowns().await;
+                }
+            });
+        }
+    }
+
     fn set_status(&self, channel: ChannelKind, state: &'static str, error: Option<String>, retry: Option<Duration>) {
         if let Ok(mut s) = self.inner.chat_state.status.lock() {
             let keep = s.get(&channel).and_then(|o| o.last_press);
@@ -1709,6 +1723,9 @@ impl<S: crate::Scope> Engine<S> {
                 Some(o) if o.state == state => o.since,
                 _ => self.now(),
             };
+            // A connection that has just begun to read presses: countdowns offered there while it was not (before its
+            // first poll, or while it was down) can count now, not a scheduler tick later (#88 low).
+            let came_up = state == "listening" && s.get(&channel).is_none_or(|o| o.state != "listening");
             s.insert(
                 channel,
                 ListenerStatus {
@@ -1725,6 +1742,9 @@ impl<S: crate::Scope> Engine<S> {
             );
             drop(s);
             self.inner.bus.publish("alert", None);
+            if came_up {
+                self.countdowns_on_listening();
+            }
         }
     }
 }

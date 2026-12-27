@@ -112,6 +112,17 @@ pub fn install_skills(dir: &Path, force: bool) -> Result<Vec<(&'static str, bool
 mod tests {
     use super::*;
 
+    /// `hangar docs --help` names every topic the command knows (R12-F006).
+    #[test]
+    fn docs_help_names_every_topic() {
+        use clap::CommandFactory;
+        let mut cmd = crate::Cli::command();
+        let help = cmd.find_subcommand_mut("docs").expect("docs").render_long_help().to_string();
+        for (topic, ..) in TOPICS {
+            assert!(help.contains(topic), "`hangar docs --help` omits `{topic}`:\n{help}");
+        }
+    }
+
     /// A skill that tells an agent to try what it wrote never says to run it for real unasked, and
     /// the knowledge skill never sends a `url` source through a network grant (R13-F002, R13-F005).
     #[test]

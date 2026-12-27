@@ -95,6 +95,9 @@ pub struct DraftShown {
     pub can_draft: bool,
     pub can_search: bool,
     pub undo_secs: Option<u64>,
+    /// The action's policy is `never` now, though the draft was proposed under another: an approval would be refused,
+    /// so the page says so first and offers no Approve (#88).
+    pub never: bool,
 }
 
 impl DraftShown {
@@ -140,6 +143,10 @@ impl DraftShown {
             can_draft,
             can_search,
             undo_secs,
+            never: reg
+                .automations
+                .get(&d.automation_id)
+                .is_some_and(|a| a.spec.permissions.policy_for(&d.action) == crate::enums::Policy::Never),
         }
     }
 }
@@ -372,6 +379,7 @@ mod tests {
             shown(|x| x.can_draft = true),
             shown(|x| x.can_search = true),
             shown(|x| x.undo_secs = Some(30)),
+            shown(|x| x.never = true),
         ] {
             hashes.push(h);
         }

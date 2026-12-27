@@ -772,3 +772,58 @@ async fn a_row_that_cannot_be_read_is_listed_to_be_discarded_and_a_huge_answer_i
     let err = h.e.talk_draft_now(&v.id).await.expect_err("too large");
     assert!(matches!(err, EngineError::Invalid(m) if m.contains("too large")));
 }
+
+#[tokio::test]
+async fn a_request_that_goes_away_mid_call_still_settles_and_counts_its_turn() {
+    let exec = ScriptedExecutor::holding();
+    let h = harness(CLAUDE, "claude", exec.clone());
+    exec.push_json(rough_turn());
+    exec.release();
+    let v = h.e.talk_start("a daily report", false, None).await.expect("started");
+    // An answer: the client leaves while the model is working.
+    exec.push_json(rough_turn());
+    let (e, id) = (h.e.clone(), v.id.clone());
+    let gone = tokio::spawn(async move { e.talk_reply(&id, answers(&["a", "b"])).await });
+    while exec.requests().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    gone.abort();
+    let _ = gone.await;
+    exec.release();
+    let mut turns = 0;
+    for _ in 0..10_000 {
+        turns = h.e.talk_get(&v.id).await.expect("kept").cap.turns;
+        if turns == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(turns, 2, "the call's turn was counted although nobody waited for it");
+    exec.push_json(rough_turn());
+    exec.release();
+    h.e.talk_reply(&v.id, answers(&["a", "b"])).await.expect("not busy: free again at once");
+    // The draft: the same.
+    exec.push_json(rough_turn());
+    exec.release();
+    let w = h.e.talk_start("another report", false, None).await.expect("started");
+    exec.push_json(digest_answer());
+    let (e, id) = (h.e.clone(), w.id.clone());
+    let calls = exec.requests().len();
+    let gone = tokio::spawn(async move { e.talk_draft_now(&id).await });
+    while exec.requests().len() <= calls {
+        tokio::task::yield_now().await;
+    }
+    gone.abort();
+    let _ = gone.await;
+    exec.release();
+    let mut drafted = false;
+    for _ in 0..10_000 {
+        drafted = h.e.talk_get(&w.id).await.expect("kept").draft.is_some();
+        if drafted {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(drafted, "the draft was kept although nobody waited for it");
+    h.e.talk_draft_now(&w.id).await.expect("not busy");
+}

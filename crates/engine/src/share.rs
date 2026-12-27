@@ -1626,7 +1626,11 @@ impl Engine {
             self.inner.bus.publish("suggestion", Some(&s.id));
             return Err(e);
         }
-        self.inner.store.transition_suggestion(&s.id, SuggestionStatus::Applying, SuggestionStatus::Applied, None).await?;
+        // The files are written and the change is journalled: a failure here is not a failed merge. The row is
+        // settled from the journal at the next start.
+        if let Err(e) = self.inner.store.transition_suggestion(&s.id, SuggestionStatus::Applying, SuggestionStatus::Applied, None).await {
+            tracing::warn!("merge {} was written, but its suggestion could not be marked applied: {e}", s.id);
+        }
         self.friction_suggestion(Kind::SuggestionAccepted, &s.facet);
         self.inner.bus.publish("suggestion", Some(&s.id));
         Ok((self.inner.store.get_suggestion(&s.id).await?, Self::preview_of(&plan)))

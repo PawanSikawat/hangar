@@ -60,7 +60,7 @@ fn key_for(address: &str) -> String {
 
 /// The text of one entry, as Hangar writes it.
 fn entry(key: &str, value: &str, ty: ValueType, description: &str) -> String {
-    let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    let q = hangar_core::yaml::quote;
     let mut parts = vec![format!("value: {}", q(value)), format!("type: {ty}")];
     if !description.trim().is_empty() {
         parts.push(format!("description: {}", q(description.trim())));
@@ -110,7 +110,7 @@ impl Engine {
         let current = reg.profile.values.get(key);
         match (create, current) {
             (true, Some(_)) => return Err(EngineError::Conflict(format!("`{key}` is already in {PROFILE_FILE}"))),
-            (false, None) => return Err(EngineError::NotFound(format!("`{key}` is not in {PROFILE_FILE}"))),
+            (false, None) => return Err(EngineError::NotFound(format!("profile value `{key}`"))),
             _ => {}
         }
         let ty = ty.or(current.map(|c| c.ty)).unwrap_or(ValueType::Text);
@@ -133,7 +133,7 @@ impl Engine {
     pub async fn remove_profile_value(&self, key: &str) -> Result<ProfileView> {
         let reg = self.registry();
         if !reg.profile.values.contains_key(key) {
-            return Err(EngineError::NotFound(format!("`{key}` is not in {PROFILE_FILE}")));
+            return Err(EngineError::NotFound(format!("profile value `{key}`")));
         }
         if let Some(uses) = reg.profile_uses.get(key).filter(|u| !u.is_empty()) {
             let mut who: Vec<String> =
@@ -261,5 +261,19 @@ mod tests {
             super::entry("email", "you@example.org", hangar_core::profile::ValueType::Email, " Mine "),
             r#"email: { value: "you@example.org", type: email, description: "Mine" }"#
         );
+    }
+
+    #[test]
+    fn a_description_or_value_with_a_yaml_line_break_is_read_back_as_typed() {
+        // U+0085 is folded to a space by a YAML reader inside a quoted scalar; every character that is, or reads as, a break is written escaped (#88 A05-F003).
+        let (v, d) = ("a\u{2028}b\u{85}c", "d\u{85}e\u{2029}f\u{7f}g");
+        let text = super::entry("k", v, hangar_core::profile::ValueType::Text, d);
+        let (profile, problems) = hangar_core::profile::Profile::parse(&text);
+        assert!(problems.iter().all(|p| p.contains("line break")), "{problems:?}");
+        let back: std::collections::BTreeMap<String, hangar_core::yaml::Value> = hangar_core::yaml::from_str(&text).expect("reads");
+        let entry = &back["k"];
+        assert_eq!(entry["value"].as_str(), Some(v), "{text}");
+        assert_eq!(entry["description"].as_str(), Some(d), "{text}");
+        let _ = profile;
     }
 }

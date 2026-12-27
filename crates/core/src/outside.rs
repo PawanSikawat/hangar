@@ -155,7 +155,16 @@ pub struct HostName(String);
 impl HostName {
     pub fn parse(v: &str) -> Result<Self, String> {
         let v = v.trim();
-        if crate::names::is_host_name(v) { Ok(Self(v.to_string())) } else { Err(format!("`{v}` is not a host name")) }
+        if crate::names::is_grantable_host(v) {
+            Ok(Self(v.to_string()))
+        } else if crate::names::is_host_name(v) {
+            // Well formed but not public: say why it is refused, not that it is malformed (#88 review).
+            Err(format!(
+                "`{v}` is not a public host name (an address, a loopback name, or a name whose last part does not start with a letter): a run is only ever granted a host like `example.org`"
+            ))
+        } else {
+            Err(format!("`{v}` is not a host name"))
+        }
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -249,6 +258,12 @@ mod tests {
         for bad in ["*", "*.com", "localhost", "a.org,b.org", "-x.org"] {
             assert!(HostName::parse(bad).is_err(), "{bad}");
         }
+        // #88 review: an address is refused for what it is, not as a malformed name.
+        for addr in ["127.0.0.1", "169.254.169.254", "a.localhost", "files.2go"] {
+            let why = HostName::parse(addr).expect_err(addr);
+            assert!(why.contains("is not a public host name (an address, a loopback name") && why.contains("example.org"), "{addr}: {why}");
+        }
+        assert_eq!(HostName::parse("a,b").expect_err("bad"), "`a,b` is not a host name");
         assert_eq!(ModelName::parse(Some(" sonnet ")).map(|m| m.map(ModelName::into_string)), Ok(Some("sonnet".into())));
         assert_eq!(ModelName::parse(Some("  ")), Ok(None));
         assert_eq!(ModelName::parse(None), Ok(None));

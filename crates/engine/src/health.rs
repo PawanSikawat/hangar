@@ -7,7 +7,7 @@
 //! |---|---|
 //! | `executor` (command) | the program can be found (AI tools: see `crate::agents`) |
 //! | `trigger` (event) | the event source program can be found |
-//! | `capabilities.tools` | each program is on `PATH` (remedy: `brew install`) |
+//! | `capabilities.tools` | each program is on `PATH` (remedy: `brew install` on macOS, the package manager elsewhere) |
 //! | `capabilities.paths` | each path exists (and is writable when granted `write`) |
 //! | `capabilities.connectors` | the connector's own `check` passes; its `hosts` are granted; a `read` grant holds no generic client that can write (`gh api`, `curl`) |
 //! | `knowledge` | sources exist and are fresh enough |
@@ -75,7 +75,53 @@ pub const INTERPRETERS: &[&str] = &[
     "pnpm",
     "yarn",
     "go",
+    // Run a command named in their arguments (#88 T13-F002): `tar --checkpoint-action=exec=…`, `rsync -e`,
+    // `scp -S`, `less`/`vim` `!cmd`, and the launchers and wrappers that take a program to start.
+    "tar",
+    "rsync",
+    "scp",
+    "sftp",
+    "less",
+    "more",
+    "man",
+    "vim",
+    "vi",
+    "ed",
+    "ex",
+    "flock",
+    "setsid",
+    "stdbuf",
+    "script",
+    "parallel",
+    "time",
+    "sudo",
+    "su",
+    "doas",
+    "chroot",
+    "unshare",
+    "nsenter",
+    "systemd-run",
+    "strace",
+    "ltrace",
+    "gdb",
+    "ionice",
+    "taskset",
+    // Shells and runtimes the macOS-first list above missed.
+    "dash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "busybox",
+    "pwsh",
+    "pypy",
+    "pypy3",
 ];
+
+/// Whether granting `program` lets an automation start any program: a name in [`INTERPRETERS`], or one of them with a
+/// version after it (`python3.12`, `ruby3.3`, `node22`).
+pub fn is_interpreter(program: &str) -> bool {
+    INTERPRETERS.contains(&program) || INTERPRETERS.contains(&program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+}
 
 /// Generic clients that take the HTTP method as a flag. In a `read` level they
 /// still write: `Bash(gh api -X GET *)` matches `gh api -X GET … -X POST`.
@@ -196,6 +242,14 @@ fn program_check(id: String, category: &str, label: String, program: &str, base:
     }
 }
 
+/// The warning for an automation that lists an interpreter, with the system's own name for its keychain (#88 T13-F009).
+fn any_program_detail(os: &str, names: &str) -> String {
+    format!(
+        "{names} can start any program, so the list of programs is not a limit for this automation; writes, network and the secret folders stay confined by the sandbox, but on Claude Code it could read {} through a credential helper",
+        crate::oswords::keychain_phrase(os)
+    )
+}
+
 /// Every check for one automation.
 pub async fn automation(reg: &Registry, store: &Store, id: &str, now: chrono::DateTime<Utc>) -> HealthReport {
     let subject = format!("automation:{id}");
@@ -261,17 +315,14 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str, now: chrono::Da
     // automation "only listed programs run" no longer holds; the sandbox
     // (writes, hosts) still does. Say so rather than imply otherwise.
     let open: Vec<&str> =
-        spec.capabilities.tools.iter().filter(|t| t.hangar().is_none()).map(|t| t.name()).filter(|n| INTERPRETERS.contains(n)).collect();
+        spec.capabilities.tools.iter().filter(|t| t.hangar().is_none()).map(|t| t.name()).filter(|n| is_interpreter(n)).collect();
     if !open.is_empty() {
         checks.push(result(
             "programs".into(),
             "capabilities",
             "Programs",
             CheckStatus::Warn,
-            format!(
-                "{} can start any program, so the list of programs is not a limit for this automation; writes, network and the secret folders stay confined by the sandbox, but on Claude Code it could read the macOS keychain through a credential helper",
-                open.join(", ")
-            ),
+            any_program_detail(std::env::consts::OS, &open.join(", ")),
             Some("Keep its network hosts and write folders tight; drop the interpreter if the job does not need it".into()),
         ));
     }
@@ -354,7 +405,14 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str, now: chrono::Da
 
     for tool in &spec.capabilities.tools {
         let name = tool.name();
-        checks.push(program_check(format!("tool:{name}"), "tool", name.to_string(), name, &a.dir, format!("brew install {name}")));
+        checks.push(program_check(
+            format!("tool:{name}"),
+            "tool",
+            name.to_string(),
+            name,
+            &a.dir,
+            crate::oswords::program_remedy_here(name),
+        ));
     }
 
     for (raw, access) in &spec.capabilities.paths {
@@ -770,6 +828,16 @@ fn can_use(p: &Path, m: &std::fs::Metadata, access: PathAccess) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_interpreter_warning_names_the_systems_keychain() {
+        let mac = super::any_program_detail("macos", "sh");
+        assert!(mac.starts_with("sh can start any program"), "{mac}");
+        assert!(mac.ends_with("it could read the system keychain (macOS keychain) through a credential helper"), "{mac}");
+        let linux = super::any_program_detail("linux", "python3, sh");
+        assert!(linux.starts_with("python3, sh can start any program"), "{linux}");
+        assert!(linux.ends_with("it could read the system keychain (GNOME Keyring or KWallet) through a credential helper"), "{linux}");
+    }
+
     use super::*;
 
     #[cfg(unix)]
@@ -933,6 +1001,31 @@ mod tests {
         assert_eq!(parse_df_available_kb("garbage"), None);
     }
 
+    /// A program that runs commands from its own arguments lifts the program list like a shell does (#88 T13-F002),
+    /// a versioned interpreter included.
+    #[tokio::test]
+    async fn programs_that_run_their_arguments_lift_the_program_list() {
+        let t = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(t.path().join("automations/a")).expect("mkdir");
+        fs::write(
+            t.path().join("automations/a/automation.yaml"),
+            "name: A\nexecutor: { type: command, command: [sh, -c, 'true'] }\ncapabilities:\n  tools: [tar, rsync, flock, python3.12, ls, cat]\n",
+        )
+        .expect("write");
+        let reg = Registry::load(t.path());
+        assert!(reg.problems.is_empty(), "{:#?}", reg.problems);
+        let store = Store::in_memory().expect("store");
+        let report = automation(&reg, &store, "a", chrono::Utc::now()).await;
+        let programs = report.checks.iter().find(|c| c.id == "programs").expect("a warning");
+        assert!(programs.detail.starts_with("tar, rsync, flock, python3.12 can start any program"), "{}", programs.detail);
+        for name in ["sudo", "dash", "pypy3", "ruby3.3", "node22", "pwsh", "systemd-run", "busybox", "less", "script"] {
+            assert!(is_interpreter(name), "{name}");
+        }
+        for name in ["ls", "cat", "grep", "jq", "curl", "gh", "python-foo", "tarball", ""] {
+            assert!(!is_interpreter(name), "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn declared_capabilities_become_checks() {
         let t = tempfile::tempdir().expect("tempdir");
@@ -979,7 +1072,7 @@ mod tests {
         assert!(programs.detail.starts_with("sh can start any program"), "{}", programs.detail);
         assert_eq!(report.status, CheckStatus::Fail);
         let tool = report.checks.iter().find(|c| c.id == "tool:no-such-tool-xyz").expect("present");
-        assert_eq!(tool.remedy.as_deref(), Some("brew install no-such-tool-xyz"));
+        assert_eq!(tool.remedy.as_deref(), Some(crate::oswords::program_remedy_here("no-such-tool-xyz").as_str()));
     }
 
     /// R12-F001: a write grant to a folder this user cannot write fails, though some other class has the write bit.

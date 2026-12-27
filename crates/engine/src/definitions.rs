@@ -16,7 +16,9 @@ use hangar_core::registry::{Automation, Registry};
 use hangar_core::spec::Doc;
 use hangar_core::spec::automation::ExecutorSpec;
 use hangar_core::spec::settings::AgentSettings;
-use hangar_core::tag_edit::{add_capability, clean_tags, line_diff, set_front_matter_tags, set_top_entry, set_yaml_tags};
+use hangar_core::tag_edit::{
+    add_capability, clean_tags, line_diff, set_front_matter_tags, set_nested_key, set_top_entry, set_yaml_tags, top_entry, unset_nested_key,
+};
 use serde_json::json;
 
 use crate::{Engine, EngineError, Result};
@@ -301,7 +303,7 @@ fn scalar(v: &str) -> String {
     if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '~')) {
         v.to_string()
     } else {
-        serde_json::to_string(v).unwrap_or_default()
+        hangar_core::yaml::quote(v)
     }
 }
 
@@ -346,6 +348,60 @@ fn agents_entry(agents: &BTreeMap<Agent, AgentSettings>) -> Option<String> {
         })
         .collect();
     (!lines.is_empty()).then(|| format!("agents:\n{}", lines.join("\n")))
+}
+
+/// `hangar.yaml`'s text with one tool's default `model` and `effort` set (or, with `None`, removed), changing only
+/// those keys: the other tools' lines, the tool's other keys and every comment stay as written. A block that cannot be
+/// edited in place (written as one flow mapping, or with anchors) is rebuilt from `text`'s own `agents:` entry, never
+/// from the registry, which may be older than the file (#88 A03-F005).
+fn agent_defaults_text(text: &str, agent: Agent, model: Option<&str>, effort: Option<&str>) -> Result<String> {
+    let id = agent.as_str();
+    let in_place = [("model", model), ("effort", effort)].into_iter().try_fold(text.to_string(), |t, (key, v)| match v {
+        Some(v) => set_nested_key(&t, "agents", id, key, &scalar(v)),
+        None => unset_nested_key(&t, "agents", id, key),
+    });
+    let edited = match in_place {
+        Ok(t) => t,
+        Err(_) => {
+            #[derive(serde::Deserialize)]
+            struct Doc {
+                #[serde(default)]
+                agents: BTreeMap<Agent, AgentSettings>,
+            }
+            let mut agents = match top_entry(text, "agents") {
+                Some(entry) => {
+                    hangar_core::yaml::from_str::<Doc>(&entry)
+                        .map_err(|e| EngineError::Invalid(format!("hangar.yaml: `agents:` cannot be read: {e}")))?
+                        .agents
+                }
+                None => BTreeMap::new(),
+            };
+            let entry = agents.entry(agent).or_default();
+            entry.model = model.map(String::from);
+            entry.effort = effort.map(String::from);
+            set_top_entry(text, "agents", agents_entry(&agents).as_deref(), &[])
+        }
+    };
+    // Nothing left in it: the entry goes, as it did before the first default was set.
+    Ok(if top_entry(&edited, "agents").as_deref() == Some("agents:") { set_top_entry(&edited, "agents", None, &[]) } else { edited })
+}
+
+/// The executor an automation's own text sets: `None` when it has no `executor:` entry or it cannot be read.
+fn executor_in(text: &str) -> Option<ExecutorSpec> {
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        executor: Option<ExecutorSpec>,
+    }
+    hangar_core::yaml::from_str::<Doc>(&top_entry(text, "executor")?).ok()?.executor
+}
+
+/// `entry` in place of the `executor:` entry's first line, with that line's trailing comment kept when both are one line.
+fn keep_comment(text: &str, entry: String) -> String {
+    let Some(old) = top_entry(text, "executor").filter(|o| !o.contains('\n')) else { return entry };
+    match old.find(" #") {
+        Some(at) => format!("{entry}{}", &old[old[..at].trim_end().len()..]),
+        None => entry,
+    }
 }
 
 /// A definition's text with `\n` line endings and no byte-order mark, and
@@ -474,27 +530,35 @@ impl Engine {
         {
             return Err(EngineError::Invalid(format!("{} cannot run this automation: it {why}", agent.name())));
         }
-        // The cap is Claude-only; the switch would delete the owner's hand-written limit
-        // from the file and going back would not restore it, so it is refused (#40 EDIT-F05).
-        if let (ExecutorSpec::Claude { max_budget_usd: Some(cap), .. }, false) = (&current, agent == Agent::Claude) {
-            return Err(EngineError::Invalid(format!(
-                "this automation has `max_budget_usd: {cap}`, which only Claude Code enforces; {} would run without that cap. Remove it from automation.yaml first if that is what you want",
-                agent.name()
-            )));
-        }
-        let mut spec = ExecutorSpec::for_agent(agent, clean_model(model)?, clean_effort(agent, effort)?);
-        if let (ExecutorSpec::Claude { max_budget_usd: keep, .. }, ExecutorSpec::Claude { max_budget_usd, .. }) = (&current, &mut spec) {
-            *max_budget_usd = *keep;
-        }
-        let entry = executor_entry(&spec);
+        let (model, effort) = (clean_model(model)?, clean_effort(agent, effort)?);
         let path = a.dir.join(layout::AUTOMATION_FILE);
+        let mut switched = None;
         let rel = self
             .edit_definition(
                 &path,
-                |t| Ok(set_top_entry(t, "executor", Some(&entry), &["trigger", "tags", "description", "name"])),
+                |t| {
+                    // What the file says now, not what the registry loaded: a cap or a comment written since is kept.
+                    let now = executor_in(t).unwrap_or_else(|| current.clone());
+                    let mut spec = ExecutorSpec::for_agent(agent, model, effort);
+                    if let (ExecutorSpec::Claude { max_budget_usd: keep, .. }, ExecutorSpec::Claude { max_budget_usd, .. }) = (&now, &mut spec) {
+                        *max_budget_usd = *keep;
+                    }
+                    // The cap is Claude-only; the switch would delete the owner's hand-written limit
+                    // from the file and going back would not restore it, so it is refused (#40 EDIT-F05).
+                    if let (ExecutorSpec::Claude { max_budget_usd: Some(cap), .. }, false) = (&now, agent == Agent::Claude) {
+                        return Err(EngineError::Invalid(format!(
+                            "this automation has `max_budget_usd: {cap}`, which only Claude Code enforces; {} would run without that cap. Remove it from automation.yaml first if that is what you want",
+                            agent.name()
+                        )));
+                    }
+                    let entry = keep_comment(t, executor_entry(&spec));
+                    switched = Some(spec);
+                    Ok(set_top_entry(t, "executor", Some(&entry), &["trigger", "tags", "description", "name"]))
+                },
                 "this AI tool",
             )
             .await?;
+        let spec = switched.unwrap_or_else(|| ExecutorSpec::for_agent(agent, None, None));
         self.audit(
             "me",
             "definition.agent_changed",
@@ -535,15 +599,15 @@ impl Engine {
 
     /// A tool's default model and effort (used where an automation sets none).
     pub async fn set_agent_defaults(&self, agent: Agent, model: Option<String>, effort: Option<String>) -> Result<AgentSettings> {
-        let mut agents = self.registry().settings.agents.clone();
-        let entry = agents.entry(agent).or_default();
-        entry.model = clean_model(model)?;
-        entry.effort = clean_effort(agent, effort)?;
-        let saved = entry.clone();
-        let text = agents_entry(&agents);
+        let (model, effort) = (clean_model(model)?, clean_effort(agent, effort)?);
         let rel = self
-            .edit_definition(&self.layout().settings(), |t| Ok(set_top_entry(t, "agents", text.as_deref(), &[])), "these defaults")
+            .edit_definition(
+                &self.layout().settings(),
+                |t| agent_defaults_text(t, agent, model.as_deref(), effort.as_deref()),
+                "these defaults",
+            )
             .await?;
+        let saved = self.registry().settings.agent(agent);
         self.audit(
             "me",
             "settings.agent_defaults",

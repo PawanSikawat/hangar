@@ -77,8 +77,22 @@ export function deadlineList(deadlines, critical) {
   return html`<div class="away-deadlines">${head}<ul>${deadlines.map((d) => html`<li class="${d.inside ? "inside" : ""}"><span class="when">${d.when}</span> ${d.subject}${d.automation ? html` <span class="muted">· ${d.automation}</span>` : ""}${d.inside ? html` <span class="away-flag">while you are away</span>` : ""}</li>`)}</ul></div>`;
 }
 
+/** What the server could not read ("waiting drafts", "held alerts"), as the Away form says it (#88): the lists are then
+ *  incomplete, which is not the same as empty, so a warning stands where the empty line would. */
+export const unreadText = (unread) => `Could not read the ${unread.join(" or the ")}; some deadlines may be missing.`;
+
+/** The line under "Critical alerts" for the deadlines: a warning when part of what waits could not be read, else the empty
+ *  state when nothing has a deadline. Nothing when deadlines are listed and all was read. */
+export function deadlineNotes(deadlines, unread) {
+  const unreadAny = !!unread && unread.length > 0;
+  if (unreadAny) {
+    return html`<div class="away-unread" role="status">${ic("alert")}<span>${unreadText(unread)}${deadlines.length ? "" : " Nothing is listed below, which does not mean nothing will lapse."}</span></div>`;
+  }
+  return deadlines.length ? "" : html`<div class="snz-note away-none">No waiting draft has a deadline, so nothing will lapse while you are away.</div>`;
+}
+
 /** The form: when you are back, whether critical alerts break through, and the deadlines it names. */
-export function awayForm({ preset = "tomorrow", at = "", critical = true, deadlines = [], error = "", episode = "", words = desktopWords("macos") } = {}) {
+export function awayForm({ preset = "tomorrow", at = "", critical = true, deadlines = [], unread = null, error = "", episode = "", words = desktopWords("macos") } = {}) {
   return html`<div class="away-form">
     <input type="hidden" name="episode" value="${episode || ""}">
     <p class="away-lede">${GOES_ON} ${held(words)}</p>
@@ -86,6 +100,7 @@ export function awayForm({ preset = "tomorrow", at = "", critical = true, deadli
     ${field("At", html`<input type="datetime-local" name="at" value="${at}" aria-label="Pick a time">`, { help: "Only for “At a time I pick”." })}
     <div class="away-error help bad" data-away-error role="alert">${error}</div>
     <div class="away-opt">${check("Critical alerts still break through", critical, { name: "critical_through" })}<div class="snz-note">On unless you clear it. A critical alert is a held automation, a full disk or a deadline that is near. Clear it and they wait with the rest, for this period only.</div></div>
+    ${deadlineNotes(deadlines, unread)}
     ${deadlineList(deadlines, critical)}
     <div class="snz-note">${DECIDES}</div>
   </div>`;

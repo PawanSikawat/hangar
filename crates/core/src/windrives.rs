@@ -1,9 +1,10 @@
-//! The Windows drives under WSL and the secret paths of the user profiles on them (#81).
+//! The Windows drives and the secret paths of the user profiles on them (#81).
 //!
 //! WSL mounts the Windows drives (`C:` as `/mnt/c` by default). Every run is denied the secret folders of every Windows
 //! user profile found there, plus what `capabilities.secrets` may lift. Finding the drives reads
-//! `/proc/self/mountinfo` (file system `drvfs`, or `9p` with the `aname=drvfs` option) and falls back to
-//! `/mnt/<letter>`. A folder that cannot be listed is never "nothing to deny": it is named (Health shows it) and denied
+//! `/proc/self/mountinfo` (file system `drvfs`, or `9p` with the `aname=drvfs` option) and, on WSL, adds
+//! `/mnt/<letter>`. The mounts are the evidence, not the detection of WSL: a Windows partition mounted on any Linux
+//! (`ntfs`, `ntfs3`, `fuseblk`) is scanned too, and one with a `Users` folder gets the same denials (#88 R08-F003). A folder that cannot be listed is never "nothing to deny": it is named (Health shows it) and denied
 //! as a whole. The drive file system ignores letter case, which a deny rule matched on text may not: the denials are best
 //! effort until checked per tool on a real machine (docs/roadmap.md, #81).
 
@@ -48,7 +49,11 @@ fn unescape(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The mount points of Windows drives in a `/proc/self/mountinfo` text: file system `drvfs`, or `9p` with `aname=drvfs`.
+/// File systems a Windows partition is mounted with on a Linux that is not WSL.
+const NTFS: [&str; 5] = ["ntfs", "ntfs3", "ntfs-3g", "fuse.ntfs-3g", "fuseblk"];
+
+/// The mount points of Windows drives in a `/proc/self/mountinfo` text: file system `drvfs`, or `9p` with `aname=drvfs`,
+/// or an NTFS partition (a mount without a `Users` folder is skipped by [`scan`]).
 pub fn mounts_in(mountinfo: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = mountinfo
         .lines()
@@ -56,7 +61,7 @@ pub fn mounts_in(mountinfo: &str) -> Vec<PathBuf> {
             let (before, after) = line.split_once(" - ")?;
             let mount = before.split(' ').nth(4)?;
             let fstype = after.split(' ').next()?;
-            let drvfs = fstype == "drvfs" || (fstype == "9p" && after.contains("aname=drvfs"));
+            let drvfs = fstype == "drvfs" || (fstype == "9p" && after.contains("aname=drvfs")) || NTFS.contains(&fstype);
             drvfs.then(|| PathBuf::from(unescape(mount)))
         })
         .collect();
@@ -65,7 +70,7 @@ pub fn mounts_in(mountinfo: &str) -> Vec<PathBuf> {
     out
 }
 
-/// `/mnt/<letter>` (either case) folders under `mnt`: where the drives are when mountinfo names none.
+/// `/mnt/<letter>` (either case) folders under `mnt`: where WSL puts the drives, whatever mountinfo calls them.
 pub fn lettered_mounts(mnt: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(mnt)
         .into_iter()
@@ -82,10 +87,14 @@ pub fn lettered_mounts(mnt: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The drives: those mountinfo names, else the lettered folders under `mnt`.
+/// The drives on WSL: those mountinfo names and the lettered folders under `mnt`, each once. Both, never one instead of
+/// the other: an NTFS disk mounted elsewhere must not hide a `/mnt/c` that mountinfo names some other way (#88 review).
 pub fn drives(mountinfo: Option<&str>, mnt: &Path) -> Vec<PathBuf> {
-    let named = mountinfo.map(mounts_in).unwrap_or_default();
-    if named.is_empty() { lettered_mounts(mnt) } else { named }
+    let mut out = mountinfo.map(mounts_in).unwrap_or_default();
+    out.extend(lettered_mounts(mnt));
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Look at each drive's `Users` folder. A drive with none is not a system drive. A folder that cannot be listed
@@ -125,13 +134,16 @@ pub fn scan(drives: &[PathBuf]) -> Scan {
     s
 }
 
-/// [`scan`] of this machine's drives; empty unless this is WSL.
+/// [`scan`] of this machine's drives: on WSL those mountinfo names and the lettered folders under `/mnt`; elsewhere
+/// the Windows partitions mountinfo names (none on a machine without `/proc`, macOS included).
 pub fn scan_real(wsl: Wsl) -> Scan {
-    if !wsl.is_wsl() {
-        return Scan::default();
-    }
     let info = std::fs::read_to_string("/proc/self/mountinfo").ok();
-    scan(&drives(info.as_deref(), Path::new("/mnt")))
+    scan_of(wsl, info.as_deref(), Path::new("/mnt"))
+}
+
+/// [`scan_real`] over a mountinfo text and a `/mnt` folder that are given.
+pub fn scan_of(wsl: Wsl, mountinfo: Option<&str>, mnt: &Path) -> Scan {
+    if wsl.is_wsl() { scan(&drives(mountinfo, mnt)) } else { scan(&mountinfo.map(mounts_in).unwrap_or_default()) }
 }
 
 /// The Windows command interpreter on a drive (`Windows/System32/cmd.exe`): what Verify safety tries to start. The first
@@ -164,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn without_a_named_drive_the_lettered_folders_under_mnt_are_the_fallback() {
+    fn the_lettered_folders_under_mnt_count_beside_the_named_drives() {
         let t = tempfile::tempdir().expect("tempdir");
         for d in ["c", "D", "wsl", "cc", "1"] {
             std::fs::create_dir_all(t.path().join(d)).expect("mkdir");
@@ -174,7 +186,18 @@ mod tests {
         assert_eq!(lettered_mounts(t.path()), fallback, "an uppercase letter counts; a file, a word and a digit do not");
         assert_eq!(drives(None, t.path()), fallback);
         assert_eq!(drives(Some("22 1 8:1 / / rw - ext4 /dev/sdc rw\n"), t.path()), fallback);
-        assert_eq!(drives(Some(INFO), t.path()).len(), 3, "mountinfo first");
+        let mut both = mounts_in(INFO);
+        both.extend(fallback.clone());
+        both.sort();
+        assert_eq!(drives(Some(INFO), t.path()), both, "the named drives and the lettered folders, each once");
+        // #88 review: an NTFS disk mounted elsewhere does not hide the lettered drives that mountinfo names some other way.
+        let usb = "70 22 8:3 / /media/usb rw - fuseblk /dev/sdb1 rw\n";
+        let mut with_usb = vec![t.path().join("D"), t.path().join("c"), PathBuf::from("/media/usb")];
+        with_usb.sort();
+        assert_eq!(drives(Some(usb), t.path()), with_usb);
+        // A drive that is both named and lettered is listed once.
+        let named_c = format!("60 22 0:50 / {} rw - drvfs C: rw\n", t.path().join("c").display());
+        assert_eq!(drives(Some(&named_c), t.path()), fallback);
         assert!(lettered_mounts(&t.path().join("nothing")).is_empty());
     }
 
@@ -221,8 +244,38 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_scanned_off_wsl_and_cmd_exe_is_found_on_the_first_drive_that_has_it() {
-        assert_eq!(scan_real(Wsl::No), Scan::default());
+    fn without_a_wsl_kernel_the_mounts_are_still_the_evidence() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let win = t.path().join("media/sam/Windows");
+        std::fs::create_dir_all(win.join("Users/sam")).expect("mkdir");
+        std::fs::create_dir_all(t.path().join("media/sam/Data")).expect("mkdir");
+        std::fs::create_dir_all(t.path().join("mnt/c/Users/lee")).expect("mkdir");
+        let info = format!(
+            "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n70 22 8:3 / {} rw - ntfs3 /dev/sda3 rw\n71 22 8:4 / {} rw - fuseblk /dev/sda4 rw\n",
+            win.display(),
+            t.path().join("media/sam/Data").display()
+        );
+        // On WSL `/mnt/c` counts beside the NTFS partition, which does not hide it (#88 review): two profiles there.
+        for (wsl, profiles) in [(Wsl::No, 1), (Wsl::V2, 2)] {
+            let s = scan_of(wsl, Some(&info), &t.path().join("mnt"));
+            assert_eq!(s.profiles, profiles, "{wsl:?}: the NTFS partition with a Users folder is scanned");
+            assert_eq!(s.paths.contains(&t.path().join("mnt/c/Users/lee/.ssh")), wsl.is_wsl(), "{wsl:?}: /mnt/c on WSL only");
+            assert!(s.paths.contains(&win.join("Users/sam/.ssh")), "{wsl:?}: {:?}", s.paths);
+            assert!(s.paths.contains(&win.join("Users/sam/AppData/Local/Google/Chrome/User Data")), "{wsl:?}");
+            assert!(!s.paths.iter().any(|p| p.starts_with(t.path().join("media/sam/Data"))), "no Users folder: nothing to deny");
+        }
+        // The `/mnt/<letter>` fallback is WSL's only: a folder called `c` on another Linux is not a Windows drive.
+        assert!(scan_of(Wsl::No, None, &t.path().join("mnt")).paths.is_empty());
+        assert!(scan_of(Wsl::No, Some("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"), &t.path().join("mnt")).drives.is_empty());
+        assert_eq!(scan_of(Wsl::V2, None, &t.path().join("mnt")).profiles, 1, "WSL keeps the fallback");
+        assert_eq!(
+            mounts_in("5 1 0:9 / /m rw - ntfs-3g x rw\n6 1 0:9 / /n rw - fuse.ntfs-3g x rw\n7 1 0:9 / /o rw - ntfs y rw\n").len(),
+            3
+        );
+    }
+
+    #[test]
+    fn cmd_exe_is_found_on_the_first_drive_that_has_it() {
         let t = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(t.path().join("d/Windows/System32")).expect("mkdir");
         std::fs::create_dir_all(t.path().join("c/Windows/System32")).expect("mkdir");

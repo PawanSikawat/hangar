@@ -16,7 +16,7 @@ const KEYS = html`<div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><sp
 /** Whether the user is typing in the detail pane (a live reload must not redraw it then). */
 const busy = (detail) => !!document.activeElement && detail.contains(document.activeElement);
 import { onChange } from "../live.js";
-import { serialDraw, slotFor } from "../redraw.js";
+import { serialDraw, slotFor, latestAsk } from "../redraw.js";
 import { setCrumbs, libCrumbs } from "../shell.js";
 import { md } from "../md.js";
 import { descLine } from "../describe.js";
@@ -44,8 +44,12 @@ export async function renderDocs(host, params, kind) {
   const topEl = list.querySelector(".list-top");
   const rowsEl = list.querySelector(".rows");
 
+  const asked = latestAsk();
   async function refresh() {
-    docs = await api(`/${plural}`);
+    const fresh = asked();
+    const answer = await api(`/${plural}`);
+    if (!fresh()) return;
+    docs = answer;
     const f = tagQuery(p.query);
     renderFilterBar(topEl, docs, f);
     if (!docs.length) {
@@ -238,8 +242,12 @@ export async function renderKnowledge(host, params) {
   const topEl = list.querySelector(".list-top");
   const rowsEl = list.querySelector(".rows");
 
+  const asked = latestAsk();
   async function refresh() {
-    packs = await api("/knowledge");
+    const fresh = asked();
+    const answer = await api("/knowledge");
+    if (!fresh()) return;
+    packs = answer;
     const f = tagQuery(p.query);
     renderFilterBar(topEl, packs, f);
     if (!packs.length) {

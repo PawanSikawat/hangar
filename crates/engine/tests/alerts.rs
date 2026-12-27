@@ -224,6 +224,22 @@ async fn a_failing_channel_is_retried_and_told_about_once() {
 }
 
 #[tokio::test]
+async fn a_retry_waits_when_the_settings_cannot_be_read_between_attempts() {
+    let h = harness_clock("notifications: false\nclaude_binary: sh\n", hangar_engine::Clock::manual());
+    *h.sender.code.lock().expect("lock") = 500;
+    h.e.set_alert_channel(ChannelKind::Slack, Some(Secret::Slack { url: SLACK.into() }), vec![Kind::RunFailed]).await.expect("set up");
+    fail(&h, "boom").await;
+    until(|| h.sender.requests().len() == 1).await;
+    h.clock.until_timers(1).await;
+    // The owner is mid-edit: the file does not parse when the retry is due.
+    let file = h.home.path().join("state/alerts.json");
+    std::fs::write(&file, "{ not json").expect("break");
+    h.clock.advance(Duration::from_millis(5000));
+    until(|| h.sender.requests().len() == 2).await;
+    assert_eq!(h.e.store().pending_deliveries().await.expect("pending").len(), 1, "still waiting, not dropped");
+}
+
+#[tokio::test]
 async fn channels_are_checked_kept_private_and_removed() {
     let h = harness();
     let e = &h.e;

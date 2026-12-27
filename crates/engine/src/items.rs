@@ -161,6 +161,7 @@ impl<S: crate::Scope> Engine<S> {
         let (patch, now) = (patch.clone(), self.now());
         // Tags the owner types are checked here, at the boundary (#40 Y4-F08).
         let wanted = patch.tags.clone();
+        let added = patch.add_tags.clone();
         let decides = patch.priority.is_some() || patch.owner.is_some() || patch.title.is_some();
         self.inner
             .store
@@ -170,6 +171,9 @@ impl<S: crate::Scope> Engine<S> {
                     item.triage.state = TriageState::None;
                 }
                 if let Some(t) = &wanted {
+                    owner_tags(t.clone(), &item.tags)?;
+                }
+                if let Some(t) = &added {
                     owner_tags(t.clone(), &item.tags)?;
                 }
                 patch.apply(item, now)

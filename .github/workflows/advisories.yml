@@ -1,0 +1,26 @@
+# A weekly RustSec advisory audit of the locked dependencies, so an advisory
+# published between pushes is reported without waiting for the next change
+# (CI runs the same audit on every push and pull request). Also by hand.
+name: Advisories
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}-v1
+      # A known vulnerability fails the run; "unmaintained" notices are only listed.
+      - run: command -v cargo-audit || cargo install --locked cargo-audit
+      - run: cargo audit

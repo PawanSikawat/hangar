@@ -7,6 +7,23 @@
 pub use serde_norway::Error;
 pub use serde_norway::Value;
 
+/// `s` as a double-quoted YAML scalar on one line. JSON string quoting is valid YAML, and escapes the characters below
+/// U+0020; the others a YAML reader treats as a break or cannot hold raw (U+007F, U+0080 to U+009F including U+0085,
+/// U+2028, U+2029, U+FFFE, U+FFFF) are written as `\uXXXX` too, so what is read back is what was written (#88 A05-F003).
+pub fn quote(s: &str) -> String {
+    serde_json::to_string(s)
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{FFFE}' | '\u{FFFF}') {
+                format!("\\u{:04X}", c as u32)
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 /// Parse a YAML document into `T`.
 pub fn from_str<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Error> {
     serde_norway::from_str(text)
@@ -20,4 +37,27 @@ pub fn to_string<T: serde::Serialize>(value: &T) -> Result<String, Error> {
 /// Convert an already-parsed YAML value into `T`.
 pub fn from_value<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
     serde_norway::from_value(value)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_quoted_string_reads_back_as_written_whatever_it_holds() {
+        for s in [
+            "plain",
+            "a: b # c",
+            "line\nbreak\ttab",
+            "a\u{85}b",
+            "a\u{2028}b\u{2029}c",
+            "x\u{7f}\u{80}\u{9f}y",
+            "\u{fffe}\u{ffff}",
+            "q\"uote\\",
+            "é日本",
+            "",
+        ] {
+            let q = super::quote(s);
+            assert!(!q.chars().any(|c| c.is_control()), "{q:?}");
+            assert_eq!(super::from_str::<String>(&q).as_deref().ok(), Some(s), "{q}");
+        }
+    }
 }

@@ -57,7 +57,7 @@ pub use conversations::ConversationRow;
 pub use delivery::{CLAIM_LEASE_MINUTES, CLAIMED, Notification, Slot};
 pub use derived::{Derived, DerivedStore};
 pub use descriptions::DescRecord;
-pub use drafts::{ActionCount, DraftFilter};
+pub use drafts::{ActionCount, DraftFilter, SentReach};
 pub use friction::Light as FrictionLight;
 pub use items::{ItemFilter, TriageCorrection};
 pub use kgap::{GapMark, GapRow};
@@ -192,6 +192,24 @@ impl Store {
                         ))?;
                     }
                 }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Tests only: make a write that sets a suggestion's status to `status` fail as on a full disk (`true`), or stop
+    /// doing so (`false`); every other write to suggestions goes through.
+    #[cfg(feature = "test-support")]
+    pub async fn fail_suggestion_status(&self, status: &str, fail: bool) -> Result<()> {
+        let status = status.to_string();
+        self.call(move |c| {
+            c.execute_batch("DROP TRIGGER IF EXISTS temp.full_suggestion_status")?;
+            if fail {
+                c.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER full_suggestion_status BEFORE UPDATE ON main.suggestions WHEN NEW.status = '{status}'
+                     BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
+                ))?;
             }
             Ok(())
         })

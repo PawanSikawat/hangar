@@ -11,8 +11,16 @@ use std::path::{Path, PathBuf};
 use crate::registry::Registry;
 use crate::spec::automation::{EventSourceSpec, ExecutorSpec, TriggerSpec};
 
-/// Programs Hangar starts by name through `PATH` for its own work (it stops processes by system call, so no `kill`; #88 R08-F001).
-const HELPERS: &[&str] = if cfg!(target_os = "macos") { &["ps", "lsof", "osascript"] } else { &["ps", "lsof"] };
+/// Programs Hangar starts by name through `PATH` for its own work (it stops processes by system call, so no `kill`; #88 R08-F001):
+/// the browser opener (`open`, `xdg-open`; it is handed the one-time sign-in page), and on WSL the programs that open a
+/// page in the Windows browser (#88 T13-F006).
+fn helpers(wsl: bool) -> Vec<&'static str> {
+    let mut v = if cfg!(target_os = "macos") { vec!["ps", "lsof", "osascript", "open"] } else { vec!["ps", "lsof", "xdg-open"] };
+    if wsl {
+        v.extend(["wslview", "wslpath", "explorer.exe", "setsid"]);
+    }
+    v
+}
 
 /// The folder a program is run from that `grant` (a folder a run may write)
 /// covers, if any: the program's own path when it has a `/`, else the
@@ -87,7 +95,7 @@ fn is_executable(p: &Path) -> bool {
 
 /// Every program the home has Hangar start outside a sandbox, with the
 /// folder its relative path is read from: the AI tools, command actions,
-/// executors, event sources, checks, and `git` / `gh` for knowledge sources.
+/// executors, event sources, checks, `git` / `gh` / `curl` for knowledge sources, and the browser opener.
 pub fn programs(reg: &Registry) -> Vec<(String, PathBuf)> {
     use crate::enums::Agent;
     let root = reg.layout.root().to_path_buf();
@@ -98,7 +106,7 @@ pub fn programs(reg: &Registry) -> Vec<(String, PathBuf)> {
     if let Some(me) = std::env::current_exe().ok().and_then(|p| p.to_str().map(str::to_string)) {
         out.push((me, root.clone()));
     }
-    out.extend(HELPERS.iter().map(|h| ((*h).to_string(), root.clone())));
+    out.extend(helpers(crate::wsl::detect().is_wsl()).into_iter().map(|h| (h.to_string(), root.clone())));
     fn add(out: &mut Vec<(String, PathBuf)>, c: &[String], base: &Path) {
         if let Some(first) = c.first() {
             out.push((first.clone(), base.to_path_buf()));
@@ -136,6 +144,8 @@ pub fn programs(reg: &Registry) -> Vec<(String, PathBuf)> {
             match s {
                 crate::spec::knowledge::SourceSpec::Git { .. } => out.push(("git".into(), root.clone())),
                 crate::spec::knowledge::SourceSpec::Github { .. } => out.push(("gh".into(), root.clone())),
+                // A URL source is fetched with the configured `curl`.
+                crate::spec::knowledge::SourceSpec::Url { .. } => out.push((reg.settings.curl_binary.clone(), root.clone())),
                 _ => {}
             }
         }
@@ -238,6 +248,15 @@ mod tests {
         ] {
             std::fs::write(bin.join("s"), format!("{line}\n")).expect("script");
             assert_eq!(interpreter_of(&bin.join("s")).as_deref(), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_browser_opener_is_listed_and_the_windows_ones_on_wsl() {
+        assert!(helpers(false).contains(if cfg!(target_os = "macos") { &"open" } else { &"xdg-open" }));
+        assert!(!helpers(false).contains(&"wslview"));
+        for p in ["wslview", "wslpath", "explorer.exe", "setsid"] {
+            assert!(helpers(true).contains(&p), "{p}");
         }
     }
 }

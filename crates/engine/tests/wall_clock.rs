@@ -11,8 +11,8 @@ const PATTERNS: &[&str] = &["Utc::now", "Local::now", "Instant::now", "SystemTim
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "agents.rs",
-        3,
-        "the process-wide cache of failed `--version` looks, keyed by a binary's path and modified time: no engine owns it; and the age of a leftover canary folder on disk (a file's own modified time against now, not a decision Hangar makes at a moment)",
+        4,
+        "the process-wide cache of failed `--version` looks, keyed by a binary's path and modified time: no engine owns it; the age of a leftover canary folder on disk (a file's own modified time against now, not a decision Hangar makes at a moment); and the deadline of the DNS lookup of Verify safety's loopback name, which runs on a real thread: real I/O",
     ),
     ("alerts.rs", 1, "the DNS lookup of an alert's host runs on a real thread: its deadline is real I/O"),
     ("alerts.rs", 1, "the age of a scratch file is the filesystem's modified time"),
@@ -32,7 +32,13 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     ("kindex.rs", 1, "the index walk compares a file's modified time with the filesystem's clock (the racy-timestamp rule)"),
     ("kindex.rs", 2, "the knowledge lookup server runs in its own process, with no engine and no clock"),
+    (
+        "knowledge.rs",
+        1,
+        "the limit on reading a pack folder's version on the blocking pool: a stalled mount is real I/O, and the test moves a paused tokio clock",
+    ),
     ("kremote.rs", 1, "the DNS lookup of a remote source's host runs on a real thread: its deadline is real I/O"),
+    ("netcheck.rs", 1, "the DNS lookup of a granted host before a run runs on a real thread: its deadline is real I/O"),
     ("manifest.rs", 2, "the racy-timestamp rule compares against the filesystem's clock, and the retry waits for a real file to settle"),
     ("remote.rs", 1, "the silence deadline of a real chat socket"),
     ("windows.rs", 1, "the deadline of Hangar's own start of `cmd.exe` for Verify safety's Windows line: a real program's I/O"),

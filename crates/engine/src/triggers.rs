@@ -260,6 +260,10 @@ impl Engine {
         if stale_due.unwrap_or(false) {
             // What a run that is no longer running left to put back in an owner's repository is put back (#88 review, wiring8-2).
             self.settle_pending_git().await;
+            // A fix a stop cut short, which the start skipped because it was too young to tell from another process's: it
+            // is old enough now (the same grace, so a row another process is writing is still left alone).
+            self.settle_pending_batch_fixes().await;
+            self.settle_applying_suggestions().await;
             self.check_stale_cases().await;
             self.check_deadlines().await;
             self.check_suggestions().await;

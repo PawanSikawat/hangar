@@ -187,7 +187,17 @@ async fn a_tick_leaves_a_run_a_foreground_process_is_working_on() {
     assert_eq!(e.sweep_orphaned_runs().await, 0);
     assert_eq!(e.store().get_run(&run.id).await.expect("run").status, RunStatus::Running, "its process lives");
     drop(working);
-    assert_eq!(e.sweep_orphaned_runs().await, 1, "gone once the lock is free");
+    // Free once no process holds a copy of the lock: another test's child holds one for a moment between its fork and its
+    // exec, and the sweep then waits for its next tick, as `serve`'s would. A positive wait, with a hang guard.
+    let mut swept = 0;
+    for _ in 0..60_000 {
+        swept = e.sweep_orphaned_runs().await;
+        if swept != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(swept, 1, "gone once the lock is free");
     assert_eq!(e.sweep_orphaned_runs().await, 0, "and only once");
 }
 

@@ -4,6 +4,7 @@
 import { api, post } from "./api.js";
 import { html, btn, card, tbl, pill, diff, alert } from "./components.js";
 import { dialog, toast } from "./page.js";
+import { ONCE_NOTE, hasOnce, onceList, onceSwitch } from "./reads-once.js";
 
 const TOOL_WHY = (t) => (t.verified ? pill("verified") : html`<span class="warn">not yet</span> <span class="muted">${t.why || ""}</span>`);
 
@@ -26,8 +27,8 @@ export function readsCard(report) {
       html`<b>${a.id}</b><div class="sub2">${none ? "no runs to look at" : `${a.runs_looked_at} recent run${a.runs_looked_at === 1 ? "" : "s"} looked at`}${gone}</div>`,
       none
         ? html`<span class="muted">${a.unreadable ? "No run could be read" : "No runs yet"}: nothing is known about what it reads.</span>`
-        : a.outside.length || a.stays_denied.length
-          ? html`<div class="rd-list">${a.outside.map((o) => html`<div><span class="mono">${o.path}</span> <span class="muted">${o.folder ? "folder" : "file"} · ${o.runs} of ${a.runs_looked_at} runs</span></div>`)}${a.more ? html`<div class="muted">and ${a.more} more, offered once these are granted</div>` : ""}${a.stays_denied.length ? html`<div class="muted">Also tried ${a.stays_denied.map((d) => html`<span class="mono">${d}</span> `)}: refused whatever is granted (secrets, Hangar's state).</div>` : ""}</div>`
+        : a.outside.length || a.stays_denied.length || (a.named_once || []).length
+          ? html`<div class="rd-list">${a.outside.map((o) => html`<div><span class="mono">${o.path}</span> <span class="muted">${o.folder ? "folder" : "file"} · ${o.runs} of ${a.runs_looked_at} runs</span></div>`)}${a.more ? html`<div class="muted">and ${a.more} more, offered once these are granted</div>` : ""}${a.stays_denied.length ? html`<div class="muted">Also tried ${a.stays_denied.map((d) => html`<span class="mono">${d}</span> `)}: refused whatever is granted (secrets, Hangar's state).</div>` : ""}${(a.named_once || []).length ? onceList(a.named_once) : ""}</div>`
           : html`<span class="muted">nothing outside its grants</span>`,
       a.outside.length ? btn("Add these read grants…", { cls: "sm", icon: "plus", data: { "read-grants": a.id } }) : "",
     ];
@@ -39,7 +40,7 @@ export function readsCard(report) {
     body: html`<div class="pad">${granted
       ? html`<b>Granted:</b> a run reads only its workspace, its grants, the knowledge it links, its automation folder and what its tool needs. The autopilot print covers what a run is given; the contents of writable grants, the programs and the AI tool's own process are left out on purpose.`
       : html`<b>Open:</b> a run reads anything Hangar does not deny, so a file no grant names can change what it does without changing the autopilot print. <b>Granted</b> closes that.`}</div>
-      ${rows.length ? tbl(["Automation", granted ? "Read recently, now refused" : "Read recently, outside its grants", ""], rows) : ""}${tools}`,
+      ${rows.length ? tbl(["Automation", granted ? "Read recently, now refused" : "Read recently, outside its grants", ""], rows) : ""}${hasOnce(report.automations) ? html`<div class="pad muted rd-once-note">${ONCE_NOTE}</div>` : ""}${tools}`,
     note: report.caveat,
   });
 }
@@ -98,13 +99,14 @@ export async function switchReads(to, refresh) {
   const unknown = (p.no_runs || []).length
     ? alert(`${p.no_runs.join(", ")} ${p.no_runs.length === 1 ? "has" : "have"} not run yet:`, "nothing is known about what they read, so this cannot say what they would lose.", "warn")
     : "";
-  const clean = !p.would_lose.length && !p.blocked_tools.length && !(p.no_runs || []).length;
+  const once = onceSwitch(p.named_once);
+  const clean = !p.would_lose.length && !p.blocked_tools.length && !(p.no_runs || []).length && !(p.named_once || []).length;
   const note = to === "granted"
     ? (p.would_lose.length ? html`<span class="muted">Grant them first (Add these read grants), or accept that their next runs are refused these files. Reads Hangar cannot see (what a program opens itself) are not in this list.</span>`
       : clean ? html`<div class="sub2 ok">No recent run read anything outside its grants, and every AI tool in use passed Verify safety's reads line.</div><span class="muted">Reads Hangar cannot see (what a program opens itself) are not in this check.</span>`
         : html`<span class="muted">No automation with runs loses a read Hangar can see. Reads Hangar cannot see (what a program opens itself) are not in this check.</span>`)
     : html`<span class="muted">Runs read anything not denied again, as before.</span>`;
-  const ok = await dialog(to === "granted" ? "Switch this home to reads: granted?" : "Switch this home back to reads: open?", html`<div class="stack"><span>This changes <span class="mono">${p.file}</span>:</span>${diff(diffLines(p.diff))}${lose}${blocked}${unknown}${note}</div>`,
+  const ok = await dialog(to === "granted" ? "Switch this home to reads: granted?" : "Switch this home back to reads: open?", html`<div class="stack"><span>This changes <span class="mono">${p.file}</span>:</span>${diff(diffLines(p.diff))}${lose}${blocked}${unknown}${once}${note}</div>`,
     html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn(to === "granted" ? "Switch to granted" : "Switch to open", { kind: "primary", icon: "shield", data: { act: "yes" } })}`, { icon: "shield", wide: true });
   if (!ok || ok.act !== "yes") return false;
   try {

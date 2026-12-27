@@ -148,8 +148,13 @@ async fn a_quiet_schedule_is_suggested_once_and_changed_only_by_the_owner() {
     assert_eq!(file(&h, "ci"), CI);
     assert!(matches!(e.apply_suggestion(&id, None, false).await, Err(EngineError::Conflict(_))), "no hash");
     assert!(matches!(e.apply_suggestion(&id, Some("0"), false).await, Err(EngineError::Conflict(_))), "another hash");
+    // The file is written, then the row cannot be marked (a full disk): still a success, settled from the file later.
+    e.store().fail_suggestion_status("applied", true).await.expect("disk full");
     let done = e.apply_suggestion(&id, Some(&dry.hash), false).await.expect("changed");
-    assert_eq!(done.suggestion.status, SuggestionStatus::Applied);
+    assert_eq!(done.suggestion.status, SuggestionStatus::Applying);
+    e.store().fail_suggestion_status("applied", false).await.expect("space again");
+    assert_eq!(e.settle_applying_suggestions_older_than(Duration::ZERO).await, 1);
+    assert_eq!(e.store().get_suggestion(&id).await.expect("row").status, SuggestionStatus::Applied);
     let text = file(&h, "ci");
     assert_eq!(text, CI.replace("'*/30 * * * *'", "'0 * * * *'"), "only the cron, comments kept");
     assert!(

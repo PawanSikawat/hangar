@@ -629,6 +629,18 @@ impl Engine {
 }
 
 impl RunEngine {
+    /// Why the hosts `run` may reach keep it from starting: one leads to this computer ([`crate::netcheck`]). Only a run of an
+    /// AI tool: a command automation runs outside any sandbox, so its network list confines nothing and is not looked up.
+    async fn granted_host_leading_here(&self, reg: &hangar_core::registry::Registry, run: &Run) -> Option<String> {
+        run.agent?;
+        let r = reg.resolve(&run.automation_id)?;
+        let hosts = match crate::confinement::grants(&r, &reg.settings.baseline_tools).network {
+            crate::confinement::Network::Hosts(h) => h,
+            _ => return None,
+        };
+        crate::netcheck::refusal(hosts, &self.inner.resolver).await
+    }
+
     /// A run that has its slot and is Running, executing from this scope's snapshot (see `execute`).
     async fn execute_started(
         &self,
@@ -684,6 +696,18 @@ impl RunEngine {
             return self.finish(run, Some(slot)).await;
         }
 
+        // A host it may reach that leads back to this computer (a public name such as `127.0.0.1.nip.io`): the run does
+        // not start, as a run that could reach Hangar's own API could approve its own drafts (#88 FIX-F001).
+        if let Some(why) = self.granted_host_leading_here(&run_reg, &run).await {
+            return self
+                .block_before_start(
+                    run,
+                    why,
+                    "Remove that host from the automation's `capabilities.network` (or the knowledge page it comes from), then Retry the run.",
+                    Some(slot),
+                )
+                .await;
+        }
         self.record_knowledge(&mut run).await;
         let config_before = self.config_before(&run).await;
         let links_before = self.links_before(&run, self.inner.layout.live_dir_in(slot.index(), &run.id)).await;

@@ -30,6 +30,7 @@ export function awayModel(view, os = "macos") {
     held: view.held ? `${view.held} alert${view.held === 1 ? " is" : "s are"}` : "",
     error: view.error || "",
     deadlines: marked(awayBody({ until: "tomorrow" })),
+    unread: view.unread || [],
     preset: "tomorrow",
     words: desktopWords(os),
   };
@@ -95,7 +96,7 @@ export async function openAway({ change = false } = {}) {
   const [view, meta] = await Promise.all([api("/away"), api("/meta")]);
   const m = awayModel(view, meta.os);
   const running = change && m.on ? view.away : null;
-  const form = awayForm({ preset: running ? "pick" : "tomorrow", at: running ? localInput(running.until) : "", critical: m.critical, deadlines: m.deadlines, episode: m.episode, words: m.words });
+  const form = awayForm({ preset: running ? "pick" : "tomorrow", at: running ? localInput(running.until) : "", critical: m.critical, deadlines: m.deadlines, unread: m.unread, episode: m.episode, words: m.words });
   const r = await dialog(change ? "Change when you are back" : "Away until…", form,
     html`${btn("Cancel", { kind: "quiet", data: { act: "no" } })}${btn(change ? "Change" : "Away until…", { kind: "primary", icon: "clock", data: { act: "yes" } })}`,
     {

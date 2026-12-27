@@ -1194,6 +1194,8 @@ impl Engine {
             };
             return Err(refuse("stale", true, why));
         }
+        // Held since the try: a held automation gets no new text, as in Share and Fix all.
+        self.refuse_if_held(&k.automation_id).await?;
         let (sel, view) = Self::selection_view(&k, &set);
         let new = core::verify(&k.proposal, &k.files, &sel)
             .map_err(|e| refuse(if e.load { "no_load" } else { "verify" }, false, format!("{e}. Nothing was written.")))?;

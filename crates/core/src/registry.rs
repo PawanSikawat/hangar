@@ -837,7 +837,7 @@ mod tests {
         let r = t.path();
         let work = tempfile::tempdir().expect("work");
         let w = work.path().display();
-        write(r, "hangar.yaml", &format!("claude_binary: {w}/ai/claude\n"));
+        write(r, "hangar.yaml", &format!("claude_binary: {w}/ai/claude\ncurl_binary: my-curl\n"));
         write(r, "actions.yaml", &format!("tell:\n  name: Tell\n  type: command\n  command: ['{w}/tools/bin/notify']\n"));
         write(
             r,
@@ -860,12 +860,12 @@ mod tests {
         write(
             r,
             "knowledge/repo/knowledge.yaml",
-            "name: Repo\naccess: lookup\nsources: [{ type: git, path: /nowhere/clone }, { type: github, repo: a/b }]\n",
+            "name: Repo\naccess: lookup\nsources: [{ type: git, path: /nowhere/clone }, { type: github, repo: a/b }, { type: url, url: 'https://example.org/docs' }]\n",
         );
         let again = Registry::load(r);
         assert!(again.knowledge.contains_key("repo"), "{:?}", again.problems);
         let programs: Vec<String> = crate::exposed::programs(&again).into_iter().map(|p| p.0).collect();
-        for want in ["gh", "git", "codex", "agy"] {
+        for want in ["gh", "git", "codex", "agy", "my-curl"] {
             assert!(programs.iter().any(|p| p == want), "{want}: {programs:?}");
         }
         for dir in ["src", "chk", "exe"] {
@@ -894,7 +894,8 @@ mod tests {
         assert!(own.iter().any(|m| m.contains(&format!("starts `{name}` outside any sandbox"))), "{own:#?}");
         assert!(msgs_of(&reg, "look").is_empty(), "read-only is fine");
         let programs: Vec<String> = crate::exposed::programs(&reg).into_iter().map(|p| p.0).collect();
-        for want in if cfg!(target_os = "macos") { &["ps", "lsof", "osascript"][..] } else { &["ps", "lsof"][..] } {
+        // The browser opener is started by name too (#88 T13-F006).
+        for want in if cfg!(target_os = "macos") { &["ps", "lsof", "osascript", "open"][..] } else { &["ps", "lsof", "xdg-open"][..] } {
             assert!(programs.iter().any(|p| p == want), "{want}: {programs:?}");
         }
     }

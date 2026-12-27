@@ -69,6 +69,9 @@ pub struct AwayView {
     pub held: usize,
     /// The state file is there and cannot be read: nothing is held for being away until it is fixed or removed.
     pub error: Option<String>,
+    /// What the store could not be read for ("waiting drafts", "held alerts"): the lists above are then incomplete,
+    /// not empty.
+    pub unread: Vec<&'static str>,
 }
 
 impl<S: crate::Scope> Engine<S> {
@@ -200,17 +203,28 @@ impl<S: crate::Scope> Engine<S> {
         let on = away.as_ref().is_some_and(|a| a.is_on(now));
         let over_at = away.as_ref().filter(|a| !a.is_on(now)).map(Away::over_at);
         let mut deadlines = Vec::new();
-        let waiting = DraftFilter { statuses: vec![DraftStatus::Pending], limit: Some(200), ..Default::default() };
-        for d in self.inner.store.list_drafts(waiting).await.unwrap_or_default() {
-            if let Some(at) = self.draft_deadline(&d).await.filter(|at| *at > now) {
-                deadlines.push(DeadlineBrief { draft: d.id, automation: d.automation_id, subject: d.subject, at });
+        let mut unread = Vec::new();
+        // Every waiting draft the Inbox counts: the oldest, whose deadlines come first, are not the ones to cut.
+        let waiting =
+            DraftFilter { statuses: vec![DraftStatus::Pending], limit: Some(crate::overview::INBOX_DRAFTS), ..Default::default() };
+        match self.inner.store.list_drafts(waiting).await {
+            Ok(drafts) => {
+                for d in drafts {
+                    if let Some(at) = self.draft_deadline(&d).await.filter(|at| *at > now) {
+                        deadlines.push(DeadlineBrief { draft: d.id, automation: d.automation_id, subject: d.subject, at });
+                    }
+                }
             }
+            Err(_) => unread.push("waiting drafts"),
         }
         deadlines.sort_by_key(|d| d.at);
         deadlines.truncate(20);
         // Distinct alerts, not deliveries: one alert held for two channels and this Mac is one alert.
-        let held = self.inner.store.held_alert_count().await.unwrap_or(0);
-        AwayView { on, away, over_at, deadlines, held, error }
+        let held = self.inner.store.held_alert_count().await.unwrap_or_else(|_| {
+            unread.push("held alerts");
+            0
+        });
+        AwayView { on, away, over_at, deadlines, held, error, unread }
     }
 
     /// The period whose return still has to be said at `now`: over, not older than [`BACK_WINDOW_DAYS`].

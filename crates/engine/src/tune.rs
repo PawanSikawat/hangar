@@ -885,7 +885,10 @@ impl Engine {
             self.inner.bus.publish("suggestion", Some(id));
             return Err(e);
         }
-        self.inner.store.transition_suggestion(id, SuggestionStatus::Applying, SuggestionStatus::Applied, None).await?;
+        // The file is written: a failure to mark the row is not a failed change. Startup settles it from the file.
+        if let Err(e) = self.inner.store.transition_suggestion(id, SuggestionStatus::Applying, SuggestionStatus::Applied, None).await {
+            tracing::warn!("suggestion {id} was written, but could not be marked applied: {e}");
+        }
         self.audit(
             "me",
             "definition.tuned",

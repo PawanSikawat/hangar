@@ -22,6 +22,11 @@ pub const SLACK_LIMIT: usize = 2800;
 
 /// The longest "why" a message carries.
 const WHY_CHARS: usize = 300;
+/// The most characters of a recipient line (To, Cc) and of a target or subject line a chat message keeps when the head
+/// would not leave room for the text, and the least room the text itself is given otherwise.
+const HEAD_RECIPIENT_CHARS: usize = 400;
+const HEAD_LINE_CHARS: usize = 200;
+const MIN_BODY_CHARS: usize = 200;
 
 str_enum! {
     /// What a button decides. Edit is not offered here: Open goes to the Inbox.
@@ -405,25 +410,46 @@ pub enum CountdownNote<'a> {
 
 /// [`message`] for a draft with a countdown (#75): the message says what silence does, so the one who reads it knows.
 pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, countdown: Option<CountdownNote<'_>>) -> Message {
-    let mut head = format!("Hangar: approval needed\n{} proposes: {}\n", d.automation_id, action_name);
-    if let Some(r) = d.delivery.as_ref().and_then(|x| x.resolved.as_ref()) {
-        head.push_str(&format!("Replies to: {} from {}\n", clip(&shown_line(&r.subject), 100).0, clip(&shown_line(&r.sender), 100).0));
-    }
-    // To and Cc on lines of their own, as the Inbox shows them.
-    if let Some(x) = &d.delivery {
-        if !x.to.is_empty() {
-            head.push_str(&format!("To: {}\n", shown_line(&x.to.join(", "))));
+    build_message(d, action_name, base, limit, countdown, true)
+}
+
+/// [`message_with`]; `hard` when `limit` is a cap the chat enforces (a desktop notice has none: a crowded head there only
+/// makes it not approvable, see [`notice`]).
+fn build_message(d: &Draft, action_name: &str, base: &str, limit: usize, countdown: Option<CountdownNote<'_>>, hard: bool) -> Message {
+    // The head, whole when it leaves room for the rest; otherwise its recipient, target and subject lines are cut (and
+    // the draft is then not approvable here, since the owner has not seen what they say) so the text fits the chat.
+    let head_with = |cap: bool| {
+        let line = |label: &str, text: &str, max: usize| {
+            let shown = shown_line(text);
+            let (shown, cut) = if cap { clip(&shown, max) } else { (shown, false) };
+            (format!("{label}: {shown}\n"), cut)
+        };
+        let mut head = format!("Hangar: approval needed\n{} proposes: {}\n", d.automation_id, action_name);
+        let mut cut = false;
+        let mut add = |(text, was_cut): (String, bool)| {
+            head.push_str(&text);
+            cut |= was_cut;
+        };
+        if let Some(r) = d.delivery.as_ref().and_then(|x| x.resolved.as_ref()) {
+            add((format!("Replies to: {} from {}\n", clip(&shown_line(&r.subject), 100).0, clip(&shown_line(&r.sender), 100).0), false));
         }
-        if !x.cc.is_empty() {
-            head.push_str(&format!("Cc: {}\n", shown_line(&x.cc.join(", "))));
+        // To and Cc on lines of their own, as the Inbox shows them.
+        if let Some(x) = &d.delivery {
+            if !x.to.is_empty() {
+                add(line("To", &x.to.join(", "), HEAD_RECIPIENT_CHARS));
+            }
+            if !x.cc.is_empty() {
+                add(line("Cc", &x.cc.join(", "), HEAD_RECIPIENT_CHARS));
+            }
         }
-    }
-    if let Some(t) = d.target.as_deref().filter(|t| !t.trim().is_empty()) {
-        head.push_str(&format!("Target: {}\n", shown_line(t)));
-    }
-    if let Some(s) = d.subject.as_deref().filter(|s| !s.trim().is_empty()) {
-        head.push_str(&format!("Subject: {}\n", shown_line(s)));
-    }
+        if let Some(t) = d.target.as_deref().filter(|t| !t.trim().is_empty()) {
+            add(line("Target", t, HEAD_LINE_CHARS));
+        }
+        if let Some(s) = d.subject.as_deref().filter(|s| !s.trim().is_empty()) {
+            add(line("Subject", s, HEAD_LINE_CHARS));
+        }
+        (head, cut)
+    };
     let mut tail = String::new();
     let why = d.rationale.as_deref().map(clean_why).unwrap_or_default();
     if !why.is_empty() {
@@ -451,8 +477,14 @@ pub fn message_with(d: &Draft, action_name: &str, base: &str, limit: usize, coun
             format!("\n\nSend unless you stop it: it is counting, and goes in about {left} unless you stop it. Press Stop to keep it waiting.")
         }
     });
-    let room = limit.saturating_sub(head.chars().count() + tail.chars().count() + note.chars().count() + link.len() + 120);
-    let (body, truncated) = clip(&quoted(&defanged(&d.body)), room.max(200));
+    let rest = tail.chars().count() + note.chars().count() + link.len() + 120;
+    let (mut head, mut head_cut) = head_with(false);
+    if hard && head.chars().count() + rest + MIN_BODY_CHARS > limit {
+        (head, head_cut) = head_with(true);
+    }
+    let room = limit.saturating_sub(head.chars().count() + rest);
+    let (body, body_cut) = clip(&quoted(&defanged(&d.body)), if head_cut { room } else { room.max(MIN_BODY_CHARS) });
+    let truncated = body_cut || head_cut;
     let more = if truncated { "\n\nToo long to approve here: open it for the rest." } else { "" };
     Message { text: format!("{head}\n{DRAFT_START}\n{body}\n{DRAFT_END}{more}{tail}{note}\n\nOpen in Hangar: {link}"), truncated }
 }
@@ -487,7 +519,7 @@ pub struct Notice {
 /// line as the summary and the rest as the body. A body that needs a character dropped to be shown as
 /// plain text is not the text the owner would decide on, so it cannot be approved there.
 pub fn notice(d: &Draft, action_name: &str, base: &str) -> Notice {
-    let m = message(d, action_name, base, DESKTOP_LIMIT);
+    let m = build_message(d, action_name, base, DESKTOP_LIMIT, None, false);
     let (summary, rest) = m.text.split_once('\n').unwrap_or((m.text.as_str(), ""));
     let mut body = crate::kindex::strip_hidden(rest);
     let short = d.body.chars().count() <= DESKTOP_TEXT_CHARS && line_count(&d.body) <= DESKTOP_TEXT_LINES;
@@ -937,5 +969,51 @@ mod tests {
         let down = say(CountdownNote::ConnectionDown("30 min"));
         assert!(down.contains("connection to this chat is down, so a Stop pressed here would not be read"), "{down}");
         assert!(!down.contains("This message is its Stop") && !down.contains("Press Stop"), "{down}");
+    }
+
+    #[test]
+    fn a_long_head_never_makes_a_message_longer_than_the_chat_takes() {
+        // 40 recipients of 80 characters, and a long subject and target: the head alone is past the limit (#88 A02-F001).
+        let mut d = draft();
+        d.body = "short".into();
+        let addr = |i: usize| format!("{}{i}@example.org", "a".repeat(70));
+        d.subject = Some("s".repeat(900));
+        d.target = Some("t".repeat(900));
+        d.delivery = Some(DeliveryTarget { to: (0..40).map(addr).collect(), cc: (40..50).map(addr).collect(), ..Default::default() });
+        for limit in [SLACK_LIMIT, TELEGRAM_LIMIT] {
+            let m = message(&d, "Reply", "http://127.0.0.1:7878", limit);
+            assert!(m.text.chars().count() <= limit, "{limit}: {}", m.text.chars().count());
+            assert!(m.truncated, "the owner has not seen every recipient, so Approve is not offered");
+            assert!(m.text.contains("Open in Hangar: http://127.0.0.1:7878/#/inbox/d1"), "{}", m.text);
+            for line in m.text.lines().filter(|l| ["To:", "Cc:", "Target:", "Subject:"].iter().any(|p| l.starts_with(p))) {
+                assert!(line.ends_with('…'), "a cut line says so: {line}");
+            }
+        }
+        // A head that fits is shown whole and stays approvable.
+        let mut ok = draft();
+        ok.delivery = Some(DeliveryTarget { to: (0..10).map(addr).collect(), ..Default::default() });
+        let m = message(&ok, "Reply", "http://h", SLACK_LIMIT);
+        assert!(!m.truncated && m.text.contains(&addr(9).replace('.', "[.]").replace('@', "[at]")), "{}", m.text);
+    }
+
+    #[test]
+    fn the_subject_and_sender_of_the_mail_replied_to_cannot_become_links_in_a_chat() {
+        use crate::model::ResolvedMessage;
+        let mut d = draft();
+        d.delivery = Some(DeliveryTarget {
+            to: vec!["dev@example.org".into()],
+            resolved: Some(ResolvedMessage {
+                subject: "Re: contract https://evil.example/login".into(),
+                sender: "Pay <pay@evil.example> evil.example/pay".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        for m in [message(&d, "Reply", "http://h", TELEGRAM_LIMIT), message(&d, "Reply", "http://h", SLACK_LIMIT)] {
+            let line = m.text.lines().find(|l| l.starts_with("Replies to:")).expect("line");
+            assert!(!line.contains("https://") && !line.contains("evil.example") && !line.contains('@'), "{line}");
+            assert!(line.contains("evil[.]example"), "defanged, not dropped: {line}");
+        }
+        assert!(!notice(&d, "Reply", "http://h").body.contains("evil.example/"), "the desktop notice shares the line");
     }
 }

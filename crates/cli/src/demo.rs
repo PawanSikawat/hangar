@@ -76,7 +76,7 @@ fn sh_quote(s: &str) -> String {
 /// A path as a YAML scalar: JSON string quoting is valid YAML, so a comma, a
 /// colon-space or a brace in the folder name cannot end the value early.
 fn yaml_path(p: PathBuf) -> Result<String> {
-    Ok(serde_json::to_string(&p.display().to_string())?)
+    Ok(hangar_core::yaml::quote(&p.display().to_string()))
 }
 
 fn write_file(dir: &Path, rel: &str, text: &str) -> Result<()> {

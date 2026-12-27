@@ -366,27 +366,27 @@ impl Engine {
     }
 }
 
-/// The one proposal in flight: cleared when dropped, so a call that is
-/// cancelled or panics (a request that goes away mid-way) never leaves it set.
-pub(crate) struct Analysing<'a>(&'a std::sync::Mutex<Option<String>>);
+/// One automation's proposal in flight: cleared when dropped, so a call that
+/// is cancelled or panics (a request that goes away mid-way) never leaves it set.
+pub(crate) struct Analysing<'a>(&'a std::sync::Mutex<std::collections::BTreeSet<String>>, String);
 
 impl Drop for Analysing<'_> {
     fn drop(&mut self) {
         if let Ok(mut busy) = self.0.lock() {
-            *busy = None;
+            busy.remove(&self.1);
         }
     }
 }
 
 impl<S: crate::Scope> Engine<S> {
-    /// Take the one proposal slot, or `None` when it is taken.
+    /// Take the proposal slot of one automation, or `None` when it is taken:
+    /// another automation's analysis never makes this one's wait for nothing.
     pub(crate) fn begin_analysing(&self, automation_id: &str) -> Option<Analysing<'_>> {
         let mut busy = self.inner.analysing.lock().ok()?;
-        if busy.is_some() {
+        if !busy.insert(automation_id.to_string()) {
             return None;
         }
-        *busy = Some(automation_id.to_string());
-        Some(Analysing(&self.inner.analysing))
+        Some(Analysing(&self.inner.analysing, automation_id.to_string()))
     }
 }
 
@@ -1046,8 +1046,10 @@ mod tests {
         std::fs::write(home.path().join("hangar.yaml"), "notifications: false\nclaude_binary: sh\n").expect("settings");
         let e = Engine::builder(home.path()).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
         let first = e.begin_analysing("a").expect("free");
-        assert!(e.begin_analysing("b").is_none(), "taken");
+        assert!(e.begin_analysing("a").is_none(), "taken");
+        let other = e.begin_analysing("b").expect("another automation has its own slot");
         drop(first);
-        assert!(e.begin_analysing("b").is_some(), "free again");
+        assert!(e.begin_analysing("a").is_some(), "free again");
+        drop(other);
     }
 }

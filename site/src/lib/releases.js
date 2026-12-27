@@ -83,20 +83,36 @@ export function group(releases) {
     }));
 }
 
-export async function loadReleases(fetcher = fetch) {
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// A production build (GITHUB_TOKEN set, as in site.yml) throws when GitHub cannot be read, so the
+// deploy is skipped and the last good site stays; a dev preview shows what it could read and a note.
+// Each page is tried twice, and pages already read are kept.
+export async function loadReleases(fetcher = fetch, wait = pause) {
+  const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'hangar-site' };
+  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  const all = [];
+  let error = null;
   try {
-    const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'hangar-site' };
-    if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-    const all = [];
     for (let page = 1; page <= 10; page++) {
-      const r = await fetcher(`${API}&page=${page}`, { headers });
+      let r;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt) await wait(2000);
+        try {
+          r = await fetcher(`${API}&page=${page}`, { headers });
+        } catch (e) {
+          r = { ok: false, status: String(e.message || e) };
+        }
+        if (r.ok) break;
+      }
       if (!r.ok) throw new Error(`GitHub releases: HTTP ${r.status}`);
       const batch = await r.json();
       all.push(...batch);
       if (batch.length < 100) break;
     }
-    return { entries: group(all), error: null };
   } catch (e) {
-    return { entries: [], error: String(e.message || e) };
+    error = String(e.message || e);
   }
+  if (error && process.env.GITHUB_TOKEN) throw new Error(error);
+  return { entries: group(all), error };
 }

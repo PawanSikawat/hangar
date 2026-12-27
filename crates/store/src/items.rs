@@ -335,6 +335,35 @@ impl Store {
         .await
     }
 
+    /// Items with no run and no automation whose triage finished, however many items there are.
+    pub async fn triaged_hand_items(&self) -> Result<Vec<ActionItem>> {
+        self.call(|c| {
+            let mut st = c.prepare(&format!(
+                "SELECT {COLUMNS} FROM action_items WHERE run_id IS NULL AND automation_id IS NULL
+                 AND json_extract(triage, '$.state') = 'done'"
+            ))?;
+            Ok(st.query_map([], from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// The titles of the items with these ids (an id with no item has no entry).
+    pub async fn item_titles(&self, ids: &[String]) -> Result<std::collections::HashMap<String, String>> {
+        let ids = ids.to_vec();
+        self.call(move |c| {
+            let mut out = std::collections::HashMap::new();
+            for chunk in ids.chunks(500) {
+                let mut st = c.prepare(&format!("SELECT id, title FROM action_items WHERE id IN ({})", placeholders(chunk.len())))?;
+                for row in st.query_map(params_from_iter(chunk.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                    let (id, title) = row?;
+                    out.insert(id, title);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Items made by hand (no run) created in `[from, to]`, oldest first.
     pub async fn hand_items(&self, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> Result<Vec<ActionItem>> {
         self.call(move |c| {

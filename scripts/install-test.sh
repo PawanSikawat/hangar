@@ -39,7 +39,7 @@ echo '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}' > "$rel_arm
 # ---- the PATH: the real tools install.sh uses, plus stand-ins ----
 tools="$work/tools"
 mkdir -p "$tools"
-for t in sh mktemp rm mkdir install tar gzip cat cp grep shasum sha256sum perl; do
+for t in sh mktemp rm mkdir install tar gzip cat cp grep shasum sha256sum perl ls wc head dirname mv tr; do
   p="$(command -v "$t" 2>/dev/null || true)"
   [ -n "$p" ] && ln -s "$p" "$tools/$t"
 done
@@ -91,7 +91,14 @@ case "$1 $2" in
   *) exit 2 ;;
 esac
 STUB
-chmod +x "$tools/uname" "$tools/curl" "$tools/gh.stub"
+# getconf: the C library, glibc 2.35 unless STUB_GLIBC says otherwise (`none`: musl, which has no such answer).
+# shellcheck disable=SC2016 # the stand-in's own variables, expanded when it runs
+printf '#!/bin/sh\n[ "${STUB_GLIBC:-2.35}" != none ] || exit 1\necho "glibc ${STUB_GLIBC:-2.35}"\n' > "$tools/getconf"
+# install: STUB_INSTALL_FAIL=1 writes half the file and fails, as a full disk or a kill does.
+mv "$tools/install" "$tools/install.real"
+# shellcheck disable=SC2016 # the stand-in's own variables, expanded when it runs
+printf '#!/bin/sh\nif [ "${STUB_INSTALL_FAIL:-0}" = 1 ]; then for last; do :; done; head -c 5 "$3" > "$last"; exit 1; fi\nexec "$(dirname "$0")/install.real" "$@"\n' > "$tools/install"
+chmod +x "$tools/uname" "$tools/curl" "$tools/gh.stub" "$tools/getconf" "$tools/install"
 
 # run NAME EXPECTED_EXIT [VAR=value ...]: install.sh with that environment.
 # `gh=1` puts the stand-in gh on the PATH.
@@ -103,6 +110,10 @@ run() {
   rm -f "$case_dir/path/gh.stub"
   for kv in "$@"; do if [ "$kv" = gh=1 ]; then ln -s "$tools/gh.stub" "$case_dir/path/gh"; fi; done
   : > "$case_dir/log"
+  # STUB_PREINSTALL=1: an earlier working hangar is already there.
+  for kv in "$@"; do
+    if [ "$kv" = STUB_PREINSTALL=1 ]; then printf '#!/bin/sh\necho "hangar 0.0.1"\n' > "$case_dir/bin/hangar"; chmod +x "$case_dir/bin/hangar"; fi
+  done
   set +e
   env -i PATH="$case_dir/path" HOME="$case_dir/home" RELEASE="$rel" STUB_LOG="$case_dir/log" \
     HANGAR_INSTALL_DIR="$case_dir/bin" "$@" sh "$here/install.sh" > "$case_dir/out" 2> "$case_dir/err"
@@ -213,6 +224,45 @@ printf x >> "$rel_arm/$L"
 run linux-arm-tampered 1 gh=1 RELEASE="$rel_arm" STUB_OS=Linux STUB_ARCH=aarch64
 ok "a changed ARM archive fails its checksum" "! installed && says 'checksum mismatch'"
 cp "$work/good-arm.tar.gz" "$rel_arm/$L"
+
+# The C library (T13-F004): the Linux builds need glibc 2.35+, said before anything is downloaded.
+for libc in none 2.31 2.34 1.9; do
+  run "libc-refused-$libc" 1 gh=1 STUB_GH_AUTHED=1 RELEASE="$rel_arm" STUB_OS=Linux STUB_ARCH=aarch64 STUB_GLIBC=$libc
+  ok "nothing installed" "! installed"
+  ok "says glibc 2.35 and a source build" "says 'glibc 2.35' && says 'build from source: cargo install'"
+  # shellcheck disable=SC2016 # expanded by ok's eval
+  ok "downloads nothing" '[ ! -s "$case_dir/log" ]'
+done
+for libc in 2.35 2.36 2.100 3.0; do
+  run "libc-ok-$libc" 0 gh=1 STUB_GH_AUTHED=1 RELEASE="$rel_arm" STUB_OS=Linux STUB_ARCH=aarch64 STUB_GLIBC=$libc
+  ok "glibc $libc installs" installed
+done
+# macOS never asks for a C library.
+run libc-mac 0 gh=1 STUB_GH_AUTHED=1 STUB_GLIBC=none
+ok "installed on a Mac" installed
+
+# A build that cannot run here is found before it replaces anything (T13-F004), and a copy that stops
+# half way never replaces the working one (T06-F008).
+mkdir -p "$work/release-bad/hangar-aarch64-apple-darwin"
+printf '#!/bin/sh\necho "loader: GLIBC_2.38 not found" >&2\nexit 1\n' > "$work/release-bad/hangar-aarch64-apple-darwin/hangar"
+chmod +x "$work/release-bad/hangar-aarch64-apple-darwin/hangar"
+(cd "$work/release-bad" && tar -czf "$T" hangar-aarch64-apple-darwin && $sum "$T" > "$T.sha256")
+echo '{}' > "$work/release-bad/$T.sigstore.json"
+run unrunnable 1 gh=1 STUB_GH_AUTHED=1 RELEASE="$work/release-bad" STUB_PREINSTALL=1
+ok "says it cannot run here, naming the C library, and that nothing was installed" "says 'cannot run on this machine' && says 'Nothing was installed'"
+# shellcheck disable=SC2016 # expanded by ok's eval
+ok "the earlier hangar is untouched" '"$case_dir/bin/hangar" --version | grep -q 0.0.1'
+run unrunnable-fresh 1 gh=1 STUB_GH_AUTHED=1 RELEASE="$work/release-bad"
+ok "nothing installed" "! installed"
+
+run interrupted 1 gh=1 STUB_GH_AUTHED=1 STUB_PREINSTALL=1 STUB_INSTALL_FAIL=1
+# shellcheck disable=SC2016 # expanded by ok's eval
+ok "the earlier hangar still runs" '"$case_dir/bin/hangar" --version | grep -q 0.0.1'
+# shellcheck disable=SC2016 # expanded by ok's eval
+ok "no half-written file is left beside it" '[ "$(ls -A "$case_dir/bin" | wc -l | tr -d " ")" = 1 ]'
+run upgrade 0 gh=1 STUB_GH_AUTHED=1 STUB_PREINSTALL=1
+# shellcheck disable=SC2016 # expanded by ok's eval
+ok "an upgrade replaces it, leaving nothing else" '"$case_dir/bin/hangar" --version | grep -q 9.9.9 && [ "$(ls -A "$case_dir/bin" | wc -l | tr -d " ")" = 1 ]'
 
 run odd-tag 1 gh=1 'STUB_LATEST=v1;rm'
 ok "nothing installed" "! installed"

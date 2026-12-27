@@ -311,7 +311,7 @@ pub fn set_policy(src: &str, action: &str, policy: Policy) -> Result<String, Str
 }
 
 fn list(items: &[String]) -> String {
-    format!("[{}]", items.iter().map(|i| serde_json::to_string(i).unwrap_or_default()).collect::<Vec<_>>().join(", "))
+    format!("[{}]", items.iter().map(|i| crate::yaml::quote(i)).collect::<Vec<_>>().join(", "))
 }
 
 /// The entry's lines, indented as a child of `autopilot:`.
@@ -374,6 +374,16 @@ fn block(lines: &[String], key: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// Why the entries of the block at `start..end` cannot be edited: its first key is not indented by two spaces, which is
+/// where Hangar writes and looks for an entry (a block written deeper, with a tab or flush left would get a line at the
+/// wrong depth, and no longer read). The owner writes those by hand (#88 T04-F003).
+pub(crate) fn indent_problem(lines: &[String], start: usize, end: usize, key: &str) -> Option<String> {
+    let first = lines[start + 1..end].iter().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))?;
+    let spaces = first.len() - first.trim_start_matches(' ').len();
+    (spaces != 2 || first[spaces..].starts_with('\t'))
+        .then(|| format!("`{key}:` is indented in a way Hangar does not edit (its entries start two spaces in): write the entry by hand"))
+}
+
 fn join(lines: &[String], had_newline: bool) -> String {
     let mut out = lines.join("\n");
     if had_newline {
@@ -400,6 +410,9 @@ pub(crate) fn add_lines(src: &str, key: &str, action: &str, new: Vec<String>, af
     if !lines[start][key.len() + 1..].split(" #").next().unwrap_or_default().trim().is_empty() {
         return Err(format!("`{key}:` is not written in block form, which Hangar does not edit"));
     }
+    if let Some(why) = indent_problem(&lines, start, end, key) {
+        return Err(why);
+    }
     if lines[start + 1..end].iter().any(|l| l.starts_with(&format!("  {action}:"))) {
         return Err(format!("`{key}:` has an entry for `{action}` already"));
     }
@@ -416,6 +429,9 @@ pub fn remove_entry(src: &str, action: &str) -> Result<String, String> {
 pub(crate) fn remove_lines(src: &str, key: &str, action: &str) -> Result<String, String> {
     let mut lines: Vec<String> = src.lines().map(String::from).collect();
     let (start, end) = block(&lines, key).ok_or_else(|| format!("there is no `{key}:` entry"))?;
+    if let Some(why) = indent_problem(&lines, start, end, key) {
+        return Err(why);
+    }
     let at = (start + 1..end)
         .find(|&i| lines[i].starts_with(&format!("  {action}:")))
         .ok_or_else(|| format!("`{key}:` has no entry for `{action}`"))?;
@@ -683,5 +699,23 @@ mod tests {
         // `replies` stays off, so the drafts that replied would not pass: no offer at all.
         let why = offer(&Streak { rows, ended_by: None }, 10).expect_err("a mixed record is not offered");
         assert!(why.contains("would not let draft"), "{why}");
+    }
+
+    #[test]
+    fn a_block_indented_other_than_two_spaces_is_refused_not_broken() {
+        // A new entry written at two spaces inside a four-space block would not parse (#88 T04-F003).
+        let wide = "name: D\nautopilot:\n    other:\n        undo_secs: 60\n";
+        for r in [add_entry(wide, "reply", &spec()), remove_entry(wide, "other")] {
+            assert!(r.is_err_and(|e| e.contains("indented") && e.contains("by hand")));
+        }
+        let tab = "name: D\nautopilot:\n\tother:\n\t\tundo_secs: 60\n";
+        assert!(add_entry(tab, "reply", &spec()).is_err());
+        let one = "name: D\nautopilot:\n other:\n  undo_secs: 60\n";
+        assert!(add_entry(one, "reply", &spec()).is_err());
+        // Two spaces, comments and an empty block are edited as before.
+        let two = "name: D\nautopilot:\n  # mine\n  other:\n    undo_secs: 60\n";
+        let added = add_entry(two, "reply", &spec()).expect("added");
+        assert!(crate::yaml::from_str::<crate::spec::automation::AutomationSpec>(&added).is_ok(), "{added}");
+        assert!(add_entry("name: D\nautopilot:\n", "reply", &spec()).is_ok());
     }
 }

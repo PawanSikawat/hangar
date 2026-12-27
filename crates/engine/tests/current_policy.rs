@@ -125,6 +125,26 @@ async fn an_action_switched_to_never_while_the_run_went_on_is_refused() {
     assert_ne!(d[0].status, DraftStatus::Sent);
 }
 
+/// #88: the page says a waiting draft's action is now never, so Approve is not offered for what would be refused.
+#[tokio::test]
+async fn a_waiting_draft_whose_action_is_now_never_is_shown_as_never() {
+    let h = harness(LOG, "name: Vote\npermissions: { default: approve }\n", |_| {});
+    let log = h.home.path().join("sent.log");
+    let id = run_held(&h, &log).await;
+    h.exec.release();
+    settle(&h.engine, &id).await;
+    let d = drafts(&h).await.remove(0);
+    assert_eq!(d.status, DraftStatus::Pending);
+    let before = h.engine.draft_shown(&d).await;
+    assert!(!before.never, "approve: nothing to say");
+    write(h.home.path(), "automations/vote/automation.yaml", "name: Vote\npermissions: { default: approve, log: never }\n");
+    h.engine.reload();
+    let after = h.engine.draft_shown(&d).await;
+    assert!(after.never, "its action is never now");
+    assert_ne!(h.engine.draft_seen(&d).await, hangar_core::seen::draft(&d, &before), "a page drawn before the change is stale");
+    assert!(serde_json::to_value(&after).expect("json")["never"].as_bool().unwrap_or(false), "the view carries it");
+}
+
 #[tokio::test]
 async fn a_contract_tightened_while_the_run_went_on_blocks_the_draft_that_breaks_it() {
     let h = harness(LOG, AUTOMATION, |_| {});

@@ -7,6 +7,7 @@ import { html, v, head, card, kv, grid, btn, toggle, skelDetail, tbl, lnk, selec
 import { layout, load, toast, dialog, confirmAction } from "../page.js";
 import { setCrumbs } from "../shell.js";
 import { resumeFriction } from "../friction.js";
+import { findKey, loadOs, withFindKey } from "../oswords.js";
 
 /** A duration in milliseconds as `38 s`, `4m 10s`, `1h 12m` or `2d 3h`. */
 export function fmtMs(ms) {
@@ -25,9 +26,9 @@ const value = (m, x) => (x == null ? "–" : m.unit === "ms" ? fmtMs(x) : String
 const pct = (n, of) => `${Math.round((n / of) * 100)}%`;
 const day = (iso) => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 
-function measureRows(measures) {
+function measureRows(measures, os) {
   return measures.map((m) => [
-    html`${m.label}<div class="sub2">${m.area}</div>`, html`<b>${value(m, m.p50)}</b>`, value(m, m.p90), String(m.n),
+    html`${withFindKey(m.label, os)}<div class="sub2">${m.area}</div>`, html`<b>${value(m, m.p50)}</b>`, value(m, m.p90), String(m.n),
     spark(m.weekly.filter((x) => x != null), "var(--text-2)", 96, 24),
   ]);
 }
@@ -70,7 +71,7 @@ export function fixAllCard(s, days) {
   return card({ icon: "clock", title: "Fix all safe", aside: `last ${days} days`, body: tbl(["Measure", ["Value", "num"], "Detail"], rows), note: "Counts only: kinds, ids and numbers, never a file name or text." });
 }
 
-function numbers(f) {
+function numbers(f, os) {
   const s = f.summary;
   const by = Object.fromEntries(s.measures.map((m) => [m.key, m]));
   const dead = s.tallies.find((t) => t.key === "nav.dead_ends");
@@ -87,7 +88,7 @@ function numbers(f) {
     ? tbl(["Automation", ["p50", "num"], ["p90", "num"], ["Decisions", "num"], "Approved · edited · rejected"], s.automations.map((a) => [html`${a.automation ? lnk(a.automation, `#/automations/${a.automation}`) : "–"}<div class="sub2 mono">${a.action || "–"}</div>`, html`<b>${fmtMs(a.p50)}</b>`, fmtMs(a.p90), String(a.n), a.n ? `${pct(a.approved, a.n)} · ${pct(a.edited, a.n)} · ${pct(a.rejected, a.n)}` : ""]))
     : html`<div class="empty-line">No decisions yet.</div>`;
   return html`${headline}
-    ${card({ icon: "pulse", title: "Measures", aside: `p50 and p90, last ${f.retention_days} days; the line is each week's p50`, body: tbl(["Measure", ["p50", "num"], ["p90", "num"], ["Samples", "num"], "Weekly trend"], measureRows(s.measures)),
+    ${card({ icon: "pulse", title: "Measures", aside: `p50 and p90, last ${f.retention_days} days; the line is each week's p50`, body: tbl(["Measure", ["p50", "num"], ["p90", "num"], ["Samples", "num"], "Weekly trend"], measureRows(s.measures, os)),
       note: "Durations are measured with a monotonic clock in your browser or in Hangar; the wall clock only groups them by week. A draft's age from ready to seen spans restarts, so it uses the saved times." })}
     ${card({ icon: "layers", title: "Rates and counts", body: tbl(["What", ["Value", "num"], "Detail"], tallyRows(s.tallies)) })}
     ${changeCard(s, f.retention_days)}
@@ -102,7 +103,7 @@ function recorded() {
     note: html`Kept ${180} days, at most 200,000 events (the oldest go first). Every field is listed in <span class="mono">docs/definitions.md</span>.` });
 }
 
-function page(f, meta) {
+export function page(f, os) {
   const none = f.events === 0;
   const controls = card({ icon: "settings", title: "Recording", id: "friction-controls",
     aside: f.enabled ? `${f.events.toLocaleString("en")} events${f.since ? ` since ${day(f.since)}` : ""}` : "off: nothing new is recorded",
@@ -112,7 +113,7 @@ function page(f, meta) {
     ${head("Friction log", ["this machine only", none ? "nothing recorded yet" : `${f.events.toLocaleString("en")} events`, `kept ${f.retention_days} days`], "How much effort Hangar asks of you: time, clicks, keys and waits behind every decision, interruption and setup step. Numbers to improve it by, never content.")}
     ${f.enabled ? "" : alert("Recording is off.", `Nothing new is recorded. What was recorded stays until you delete it or it is ${f.retention_days} days old.`, "warn")}
     ${controls}
-    ${none ? card({ icon: "pulse", title: "Measures", body: empty("Nothing recorded yet.", "Use Hangar as usual: decide a draft, open a page, press ⌘K. The numbers appear here as they come in. Nothing is guessed.", { icon: "pulse" }) }) : numbers(f)}
+    ${none ? card({ icon: "pulse", title: "Measures", body: empty("Nothing recorded yet.", `Use Hangar as usual: decide a draft, open a page, press ${findKey(os)}. The numbers appear here as they come in. Nothing is guessed.`, { icon: "pulse" }) }) : numbers(f, os)}
     ${recorded()}`;
 }
 
@@ -120,8 +121,8 @@ export async function renderFriction(host) {
   const { detail } = layout(host, "canvas");
   setCrumbs(["App", { label: "Settings", href: "#/settings" }, "Friction"]);
   const draw = async () => {
-    const f = await api("/friction");
-    detail.innerHTML = v(page(f));
+    const [f, os] = await Promise.all([api("/friction"), loadOs()]);
+    detail.innerHTML = v(page(f, os));
     detail.querySelector('input[name="friction"]').onchange = async (e) => {
       try {
         await put("/friction/setting", { on: e.target.checked });

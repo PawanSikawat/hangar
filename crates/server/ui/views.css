@@ -315,6 +315,9 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .away-deadlines li { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
 .away-deadlines .when { min-width: 4.5rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .away-deadlines li.inside .when { color: var(--warn); }
+/* #88 Away form: part of what waits could not be read. A muted line with a warn mark, never the colour of an error. */
+.away-unread { display: flex; gap: 8px; align-items: flex-start; padding: 6px 10px; border-left: 3px solid var(--warn); color: var(--muted); font-size: var(--fs-sm); }
+.away-unread svg.i { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--warn); }
 .away-flag { color: var(--warn); font-size: var(--fs-sm); }
 .away-on { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
 .away-return { border-top: 1px solid var(--line-soft); display: grid; gap: 8px; }
@@ -412,3 +415,16 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 /* #69 reads: granted: the Health card */
 .rd-list { display: grid; gap: 4px; overflow-wrap: anywhere; }
 .rd-list .muted { font-size: var(--fs-sm); }
+
+/* T03-F006 #88 A secret is typed masked, with its own Show / Hide toggle inside the field. */
+.input.secret { padding-right: 4px; }
+.input.secret input { text-overflow: ellipsis; }
+.secret-toggle { flex: none; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: var(--fs-sm); padding: 2px 8px; border-radius: var(--r-sm); cursor: pointer; }
+.secret-toggle:hover { color: var(--text); background: var(--panel-2); }
+.secret-toggle[aria-pressed="true"] { color: var(--text-2); }
+
+/* #88 reads: paths named in one run only: apart from the grantable list, muted, no button. */
+.rd-once { display: grid; gap: 4px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line-strong); color: var(--muted); overflow-wrap: anywhere; }
+.rd-once .mono { color: var(--text-2); }
+.rd-once-note { font-size: var(--fs-sm); padding-top: 0; }
+.rd-list > .rd-once:first-child { margin-top: 0; padding-top: 0; border-top: 0; }

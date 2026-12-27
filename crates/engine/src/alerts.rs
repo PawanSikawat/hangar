@@ -628,10 +628,10 @@ impl<S: crate::Scope> Engine<S> {
         let mut code = 0u16;
         let mut gone = false;
         while d.attempts < ATTEMPTS {
-            // A channel removed or replaced meanwhile gets nothing more.
-            if d.attempts > 0
-                && self.alert_settings().ok().and_then(|s| s.channels.get(&d.channel).map(|c| c.secret.clone())).as_ref() != Some(secret)
-            {
+            // A channel removed or replaced meanwhile gets nothing more. A
+            // settings file that cannot be read says nothing about the
+            // channels: the retry goes on with the secret it has (#40 Y3-F10).
+            if d.attempts > 0 && self.alert_settings().is_ok_and(|s| s.channels.get(&d.channel).map(|c| &c.secret) != Some(secret)) {
                 gone = true;
                 break;
             }

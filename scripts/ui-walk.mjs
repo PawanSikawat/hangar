@@ -14,7 +14,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,8 +47,12 @@ case "$1" in
 esac
 `);
 chmodSync(join(ghDir, "gh"), 0o755);
-const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, PATH: `${ghDir}:${process.env.PATH}` } });
-process.on("exit", () => server.kill());
+// The owner's home as the served Hangar sees it: a throwaway folder, so the reads steps' files are never in a real one. It
+// is under the build folder, as what a run may read leaves out the temp folders and Hangar's own home.
+mkdirSync(join(repo, "target"), { recursive: true });
+const ownerHome = mkdtempSync(join(repo, "target", "walk-owner-home-"));
+const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, HOME: ownerHome, PATH: `${ghDir}:${process.env.PATH}` } });
+process.on("exit", () => { server.kill(); rmSync(ownerHome, { recursive: true, force: true }); });
 let up = false;
 for (let i = 0; i < 300 && !up; i++) { try { await fetch(`${base}/api/meta`); up = true; } catch { await sleep(100); } }
 if (!up) throw new Error("`hangar test` did not start serving within 30 s");
@@ -167,6 +171,27 @@ async function step(name, fn, { expected = null } = {}) {
     await b.key("Escape").catch(() => {});
   }
 }
+
+/**
+ * Run `fn` with a script that runs first in every page it loads (a full load: a new query string, not just a new hash).
+ * The server the walk starts is the machine's own; this is how a screen is drawn as another machine's server would have
+ * it, by changing what one of its answers says. Removed afterwards, so the next page is the real one.
+ */
+async function withPageScript(source, fn) {
+  const added = await b.send("Page.addScriptToEvaluateOnNewDocument", { source });
+  try { await fn(); } finally { await b.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: added.result.identifier }); }
+}
+/** A script that changes the JSON of the GET `path` answer with `edit` (source of a function of the parsed answer). */
+const answerChanged = (path, edit) => `(() => { const real = window.fetch.bind(window); window.fetch = async (u, o) => {
+  const r = await real(u, o);
+  if (!String(u).split("?")[0].endsWith(${JSON.stringify(path)}) || (o?.method && o.method !== "GET")) return r;
+  const j = await r.clone().json().catch(() => null);
+  if (!j) return r;
+  (${edit})(j);
+  return new Response(JSON.stringify(j), { status: r.status, headers: r.headers });
+}; })()`;
+/** The page told by `GET /api/meta` that the server runs on `os` ("linux"): the words that depend on it. */
+const withOs = (os, fn) => withPageScript(answerChanged("/api/meta", `(j) => { if (j.os) j.os = ${JSON.stringify(os)}; }`), fn);
 
 await b.scheme("dark");
 // Before signing in (#10): every /api call but /meta is refused, and the page
@@ -682,6 +707,31 @@ await step("shell-capture", async () => {
   await b.until("document.querySelector('.toast')");
   await shoot("shell-toasts");
 });
+// The words by OS (T13-F009): the shortcut hints say Ctrl on a server that is not a Mac. The server here is the machine's own,
+// so its meta answer is changed for these pages (withOs); on a Mac the steps above are the real thing.
+await step("shell-linux", async () => {
+  await withOs("linux", async () => {
+    await b.open(`${base}/?os-linux#/overview`);
+    await expect(() => b.eval("document.querySelector('#find kbd')?.textContent === 'Ctrl K'"), "the sidebar's Go to… says Ctrl K");
+    await b.key("k", 2);
+    await b.until("document.querySelector('.pal .pi')");
+    await shoot("shell-palette-linux");
+    await b.key("Escape");
+    await b.key("?");
+    await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('c capture · Ctrl K go to') && !t.textContent.includes('⌘'))"), "the keyboard help says Ctrl K");
+    await shoot("shell-help-linux");
+    await b.key("c");
+    await b.until("document.querySelector('.capture textarea')");
+    await expect(() => b.eval("document.querySelector('.dialog .muted kbd')?.textContent === 'Ctrl ↵'"), "Capture says Ctrl ↵ saves");
+    await b.type("Tell the author the NOTICE fix is merged, by Friday", ".capture textarea");
+    await shoot("shell-capture-linux");
+    await b.key("Escape");
+  });
+  // And the real server, on this machine: the Mac's keys on a Mac.
+  await b.open(`${base}/?os-real#/overview`);
+  const mac = (await api("GET", "/meta")).os === "macos";
+  await expect(() => b.eval(`document.querySelector('#find kbd')?.textContent === ${JSON.stringify(mac ? "⌘K" : "Ctrl K")}`), "this machine's own key");
+});
 
 await step("items-mine", async () => { await go("#/items"); await shoot("items-mine"); });
 await step("items-kb", async () => { await b.key("j"); await b.key("j"); await shoot("items-kb"); });
@@ -927,6 +977,53 @@ await step("inbox-edit-kept", async () => {
   const after = await b.eval("document.querySelector('textarea.draft-body')?.value");
   if (after !== before || !after.includes("EDITED-BY-OWNER")) throw new Error(`the refresh wiped the edit: ${after}`);
   await shoot("inbox-edit-kept");
+});
+// An action switched to Never after its draft was proposed (#88): the page says so before the click, Approve is not
+// offered and the key does nothing, Reject stays. The automation's file is changed for one screen, then put back.
+async function withActionNever(automation, action, fn) {
+  const file = join(home, `automations/${automation}/automation.yaml`);
+  const original = readFileSync(file, "utf8");
+  const line = original.match(/^permissions: \{.*$/m)?.[0];
+  if (!line) throw new Error(`${automation} has no permissions line to change`);
+  try {
+    writeFileSync(file, original.replace(line, `permissions: { default: never, ${action}: never }`));
+    await api("POST", "/reload");
+    await fn();
+  } finally {
+    writeFileSync(file, original);
+    await api("POST", "/reload");
+  }
+}
+const neverPage = async (re, what) => {
+  const draft = await draftId(re);
+  const shown = (await api("GET", "/drafts?limit=1000")).find((d) => d.id === draft);
+  if (shown.status !== "pending") throw new Error(`the draft for ${what} is ${shown.status}, not waiting`);
+  const create = shown.action_kind === "agent" && shown.can_send && shown.can_draft;
+  await go(`#/inbox/${draft}`);
+  await expect(() => b.eval("document.body.textContent.includes('Its action is now set to Never: approving it will be refused.')"), `${what}: the note`);
+  await expect(() => b.eval("document.body.textContent.includes('was changed to Never after') && !!document.querySelector('#view a[href=\"#/actions\"]')"), `${what}: what changed, with the way to the policy`);
+  await expect(() => b.eval("!!document.querySelector('[data-reject]') && !document.querySelector('[data-reject]').disabled"), `${what}: Reject stays`);
+  await expect(() => b.eval(`(() => { const off = [...document.querySelectorAll('.dhead .btn.primary, .dhead button.primary')].filter((x) => x.disabled && x.title === 'Not available: its action is set to Never'); return off.length === 1 && !document.querySelector('[data-approve], [data-mkdraft]') && ${create ? "[...document.querySelectorAll('.dhead button')].some((x) => x.disabled && /^Create draft in/.test(x.textContent))" : "true"}; })()`), `${what}: Approve is drawn unavailable, with the reason`);
+  await expect(() => b.eval("document.body.textContent.includes('never · changed since this draft was proposed')"), `${what}: the Decision card says never`);
+  await expect(() => b.eval(`[...document.querySelectorAll('.list .row')].some((r) => r.textContent.includes('action now never') && r.textContent.includes(${JSON.stringify(what)}))`), `${what}: the list row says so`);
+  await b.key("a");
+  await b.key("d");
+  await sleep(600);
+  const now = (await api("GET", "/drafts?limit=1000")).find((d) => d.id === draft);
+  if (now.status !== "pending") throw new Error(`a key approved a draft whose action is never: ${now.status}`);
+};
+await step("inbox-never-agent", () => withActionNever("discussions", "list-reply", async () => {
+  await neverPage(/^Re: \[DISCUSS\] Deprecate/, "Deprecate the legacy plugin");
+  await shoot("inbox-never-agent");
+}));
+await step("inbox-never-command", () => withActionNever("discussions", "github-comment", async () => {
+  await neverPage(/^Comment on example\/lumen/, "Comment on example/lumen");
+  await shoot("inbox-never-command");
+}));
+await step("inbox-never-back", async () => {
+  const draft = await draftId(/^Re: \[DISCUSS\] Deprecate/);
+  await go(`#/inbox/${draft}`);
+  await expect(() => b.eval("!document.body.textContent.includes('Its action is now set to Never') && !document.querySelector('[title=\"Not available: its action is set to Never\"]') && !document.querySelector('.list .row')?.textContent.includes('action now never') && !!document.querySelector('[data-reject]')"), "the policy put back: no note, nothing drawn unavailable for it");
 });
 await step("inbox-command", async () => { await go(`#/inbox/${await draftId(/^Comment on example\/lumen/)}`); await shoot("inbox-command"); });
 await step("inbox-approve-fails", async () => { await b.key("a"); await b.until("document.querySelector('.toast.bad')", 10000); await shoot("inbox-approve-fails"); });
@@ -2246,7 +2343,7 @@ await step("settings-default", async () => {
 });
 // What a run may read (#69). Seeds its own automation, run and file; leaves nothing behind, and never leaves the home on granted.
 await step("health-reads", async () => {
-  const dir = join(homedir(), `.hangar-reads-walk-${process.pid}`); // in the owner's home: the report offers neither a temp folder nor Hangar's home
+  const dir = join(ownerHome, "reads-walk"); // in the owner's home as the server sees it: the report offers neither a temp folder nor Hangar's home
   const notes = join(dir, "notes.txt");
   const auto = join(home, "automations/reads-walk");
   const hangarYaml = readFileSync(join(home, "hangar.yaml"), "utf8");
@@ -2262,7 +2359,7 @@ await step("health-reads", async () => {
     for (let i = 0; i < 150 && !ended; i++) { ended = !["queued", "running"].includes((await api("GET", `/runs/${started.id}`)).status); if (!ended) await sleep(200); }
     if (!ended) throw new Error("the run for the reads step did not end within 30 s");
     const real = realpathSync(notes);
-    const homeReal = realpathSync(homedir());
+    const homeReal = realpathSync(ownerHome);
     const name = real.startsWith(`${homeReal}/`) ? `~/${real.slice(homeReal.length + 1)}` : real;
     appendFileSync(join(home, "runs", started.id, "transcript.jsonl"), `${JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "walk-reads", name: "Bash", input: { command: `cat ${real}` } }] } })}\n`);
     await go("#/health");
@@ -2296,6 +2393,60 @@ await step("health-reads", async () => {
     writeFileSync(join(home, "hangar.yaml"), hangarYaml);
     rmSync(auto, { recursive: true, force: true });
     rmSync(dir, { recursive: true, force: true });
+    await api("POST", "/reload");
+  }
+});
+// Paths only one run named (#88): listed apart from what can be granted, muted, with no Add button, and not counted as lost
+// by the switch. A name in one run's commands may come from text the run read; only the owner's own folders are held back
+// like this, so the files are in the throwaway home the server was given.
+await step("health-reads-named-once", async () => {
+  const onceDir = join(ownerHome, "Music", "once");
+  const grantDir = join(ownerHome, "grant");
+  const names = ["reads-once", "reads-once-only"];
+  const hangarYaml = readFileSync(join(home, "hangar.yaml"), "utf8");
+  const nameOf = (file) => { const real = realpathSync(file); const h = realpathSync(ownerHome); return real.startsWith(`${h}/`) ? `~/${real.slice(h.length + 1)}` : real; };
+  /** One run of `id` that ends, whose transcript then names each file in `files` in a command. */
+  const readIn = async (id, files) => {
+    const started = await api("POST", `/automations/${id}/runs`, { inputs: {} });
+    let ended = false;
+    for (let i = 0; i < 150 && !ended; i++) { ended = !["queued", "running"].includes((await api("GET", `/runs/${started.id}`)).status); if (!ended) await sleep(200); }
+    if (!ended) throw new Error(`the run of ${id} did not end within 30 s`);
+    files.forEach((f, i) => appendFileSync(join(home, "runs", started.id, "transcript.jsonl"), `${JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: `walk-once-${i}`, name: "Bash", input: { command: `cat ${realpathSync(f)}` } }] } })}\n`));
+  };
+  try {
+    mkdirSync(onceDir, { recursive: true });
+    mkdirSync(grantDir, { recursive: true });
+    const [a, once, only] = [join(grantDir, "notes.txt"), join(onceDir, "once.txt"), join(onceDir, "only.txt")];
+    for (const f of [a, once, only]) writeFileSync(f, "x\n");
+    for (const id of names) {
+      mkdirSync(join(home, "automations", id), { recursive: true });
+      writeFileSync(join(home, "automations", id, "automation.yaml"), `name: ${id}\ncapabilities:\n  tools: [cat]\nlifecycle: single\n`);
+    }
+    await api("POST", "/reload");
+    // Only a path one run named: nothing to grant, and the card says why there is no button.
+    await readIn("reads-once-only", [only]);
+    await go("#/health");
+    await expect(() => b.eval(`(() => { const c = document.getElementById('reads-card'); return c.textContent.includes(${JSON.stringify(nameOf(only))}) && c.textContent.includes('Named in one run only') && !c.querySelector('[data-read-grants="reads-once-only"]') && c.textContent.includes('may have been steered by text it read'); })()`), "a path named in one run: listed, no Add button, with the reason");
+    await shoot("health-reads-named-once-only");
+    // Grants to add, and apart from them what only one run named.
+    await readIn("reads-once", [a, once]);
+    await readIn("reads-once", [a]);
+    await go("#/health");
+    await expect(() => b.eval(`(() => { const c = document.getElementById('reads-card'); const row = c.querySelector('[data-read-grants="reads-once"]')?.closest('tr'); return !!row && row.textContent.includes(${JSON.stringify(nameOf(a))}) && row.querySelector('.rd-once')?.textContent.includes(${JSON.stringify(nameOf(once))}) && !row.querySelector('.rd-once')?.textContent.includes(${JSON.stringify(nameOf(a))}) && !row.textContent.includes('· named in one run only') && !c.querySelector('[data-read-grants="reads-once-only"]'); })()`), "the grantable path above, the one-run path apart below it, and no per-row label");
+    await shoot("health-reads-named-once");
+    // The switch: what would be lost is one list, the one-run names another, not counted in the first.
+    await b.click('[data-reads-switch="granted"]');
+    await b.until("document.querySelector('.dialog')?.textContent.includes('would lose access')");
+    await expect(() => b.eval(`(() => { const d = document.querySelector('.dialog'); const lost = d.querySelector('.alert')?.textContent || ''; const once = d.querySelector('.rd-once')?.textContent || ''; return lost.includes('reads-once') && lost.includes(${JSON.stringify(nameOf(a))}) && !lost.includes(${JSON.stringify(nameOf(once))}) && once.includes('Also named in one run only, not counted above:') && once.includes('reads-once-only') && once.includes(${JSON.stringify(nameOf(only))}) && once.includes(${JSON.stringify(nameOf(once))}); })()`), "the one-run paths are listed apart and are not among those lost");
+    await shoot("health-reads-switch-named-once");
+    await b.click('.dialog [data-act="no"]');
+    if (readFileSync(join(home, "hangar.yaml"), "utf8") !== hangarYaml) throw new Error("the preview wrote the file");
+  } finally {
+    await b.key("Escape").catch(() => {});
+    writeFileSync(join(home, "hangar.yaml"), hangarYaml);
+    for (const id of names) rmSync(join(home, "automations", id), { recursive: true, force: true });
+    rmSync(onceDir, { recursive: true, force: true });
+    rmSync(grantDir, { recursive: true, force: true });
     await api("POST", "/reload");
   }
 });
@@ -2410,7 +2561,8 @@ await step("agents-default", async () => {
   const agyBlocked = agents.find((a) => a.id === "antigravity")?.user_settings_problem;
   const want = (a) => (a.id === "antigravity" && agyBlocked ? "blocked" : "ready");
   await expect(async () => agents.length === 3 && agents.every((a) => a.status === want(a)), `each AI tool as expected: ${JSON.stringify(agents.map((a) => [a.id, a.status]))}`);
-  await expect(() => b.eval("document.body.textContent.includes('Secret folders cannot be read') && document.body.textContent.includes('The macOS keychain')"), "the read and keychain rows");
+  const store = (await api("GET", "/meta")).os === "macos" ? "macOS keychain" : "GNOME Keyring or KWallet";
+  await expect(() => b.eval(`document.body.textContent.includes('Secret folders cannot be read') && document.body.textContent.includes('The system keychain') && document.body.textContent.includes(${JSON.stringify(`${store}: the sandbox always allows it`)}) && !document.body.textContent.includes('The macOS keychain')`), "the read row and the system keychain row, naming this system's store");
   await shoot("agents-default");
 });
 // A tool that is not installed: the demo's agy pointed at nothing for one screen, then put back.
@@ -2425,6 +2577,29 @@ await step("agents-not-installed", async () => {
     await go("#/agents");
     await expect(() => b.eval("document.body.textContent.includes('not installed')"), "the page says so");
     await shoot("agents-not-installed");
+  } finally {
+    writeFileSync(conf, before);
+    await api("POST", "/reload");
+  }
+});
+// Codex not installed (T13-F009): its install line is Homebrew on a Mac and npm elsewhere. Said for this machine, then as a
+// server that is not a Mac would say it (its meta answer changed for the page); Claude Code's and Antigravity's lines do not change.
+await step("agents-not-installed-codex", async () => {
+  const conf = join(home, "hangar.yaml");
+  const before = readFileSync(conf, "utf8");
+  try {
+    writeFileSync(conf, before.replace(/(codex: \{ binary: "?)([^ }"]+)/, "$1$2-not-installed"));
+    await api("POST", "/reload");
+    await expect(async () => (await api("GET", "/agents?fresh=true")).find((a) => a.id === "codex")?.status === "missing", "Codex reads as not installed");
+    const mac = (await api("GET", "/meta")).os === "macos";
+    await go("#/agents");
+    await expect(() => b.eval(`document.body.textContent.includes('Codex is not installed.') && document.body.textContent.includes(${JSON.stringify(mac ? "brew install codex" : "npm install -g @openai/codex")})`), "the install line for this machine");
+    await shoot("agents-not-installed-codex");
+    await withOs("linux", async () => {
+      await b.open(`${base}/?os-linux#/agents`);
+      await expect(() => b.eval("document.body.textContent.includes('Codex is not installed.') && document.body.textContent.includes('npm install -g @openai/codex') && !document.body.textContent.includes('brew')"), "the Linux line, and no brew anywhere on the page");
+      await shoot("agents-not-installed-linux");
+    });
   } finally {
     writeFileSync(conf, before);
     await api("POST", "/reload");
@@ -2729,7 +2904,11 @@ await step("automations-model-result", async () => {
   await shoot("automations-model-result");
 });
 await step("inbox-suggestion-model", async () => {
-  const sid = (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "executor.model")?.id;
+  // The check's results read "suggest" as soon as its last eval is in; the suggestion itself is made as the check ends.
+  const pending = async () => (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "executor.model")?.id;
+  let sid;
+  for (let i = 0; i < 300 && !(sid = await pending()); i++) await sleep(200);
+  if (!sid) throw new Error("the model check made no suggestion within 60 s");
   await go(`#/inbox/${sid}`);
   await expect(() => b.eval("document.body.textContent.includes('Use sonnet for Lumen pull-request review') && document.querySelector('.ev-diff .add')?.textContent.includes('model: sonnet')"), "the one-line change and the evals");
   await shoot("inbox-suggestion-model");
@@ -3445,6 +3624,40 @@ await step("alerts-desktop-decide", async () => {
   await b.until("document.getElementById('channel-macos')", 8000);
   await expect(async () => !(await api("GET", "/alerts/settings")).desktop_decide.on, "nothing was stored");
 });
+// Secrets are typed masked, each with its own Show / Hide (T03-F006, #88); an id stays plain text.
+await step("alerts-setup-secrets", async () => {
+  const typeOf = (sel) => b.eval(`document.querySelector(${JSON.stringify(sel)}).type`);
+  const toggle = '.dialog .field:has(input[name=token]) .secret-toggle';
+  await b.click('[data-setup="telegram"]');
+  await b.until("document.querySelector('.dialog input[name=token]')");
+  await b.type("123456:example-not-a-real-token", ".dialog input[name=token]");
+  await b.type("-100123456", ".dialog input[name=chat]");
+  await expect(async () => (await typeOf(".dialog input[name=token]")) === "password" && (await typeOf(".dialog input[name=chat]")) === "text", "the bot token is masked, the chat id is plain");
+  await expect(() => b.eval(`document.querySelector(${JSON.stringify(toggle)}).textContent === 'Show' && document.querySelector('.dialog input[name=token]').autocomplete === 'off'`), "a Show button, autocomplete off");
+  await shoot("alerts-setup-telegram");
+  await b.click(toggle);
+  await expect(() => b.eval(`document.querySelector('.dialog input[name=token]').type === 'text' && document.querySelector(${JSON.stringify(toggle)}).textContent === 'Hide' && document.querySelector(${JSON.stringify(toggle)}).getAttribute('aria-label').startsWith('Hide ') && document.querySelector('.dialog input[name=token]').value === '123456:example-not-a-real-token'`), "Show reveals what was typed");
+  await shoot("alerts-setup-telegram-reveal");
+  await b.click(toggle);
+  await expect(async () => (await typeOf(".dialog input[name=token]")) === "password", "Hide masks it again");
+  await b.click('.dialog [data-act="no"]');
+  // A webhook address and a Slack webhook are secrets too; the address of a webhook says why.
+  for (const ch of ["slack", "webhook"]) {
+    await b.click(`[data-setup="${ch}"]`);
+    await b.until("document.querySelector('.dialog input[name=url]')");
+    await expect(async () => (await typeOf(".dialog input[name=url]")) === "password", `${ch}: the address is masked`);
+    if (ch === "webhook") await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('The address can carry a secret (a topic name or a key), so it is shown masked.')"), "the webhook says why");
+    if (ch === "slack") {
+      await b.type("https://hooks.slack.com/services/T0EXAMPLE/B0EXAMPLE/abcdEXAMPLEtoken", ".dialog input[name=url]");
+      await b.click(".dialog .secret-toggle");
+      await expect(() => b.eval("document.querySelector('.dialog input[name=url]').type === 'text'"), "revealed with Show");
+      await shoot("alerts-setup-slack-reveal");
+    }
+    await b.click('.dialog [data-act="no"]');
+  }
+  // A value typed into a masked field still reaches the server as typed: the Teams step below saves one and checks it is stored.
+});
+
 await step("alerts-setup-webhook", async () => {
   await b.click('[data-setup="webhook"]');
   await b.until("document.querySelector('.dialog input[name=url]')");
@@ -3612,7 +3825,7 @@ await step("alerts-chat-bad-owner", async () => {
   await b.until("document.querySelector('.dialog input[name=owner]')");
   await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Never offered in chat') && document.querySelector('.dialog').textContent.includes('never_remote: true')"), "what is never offered, in the dialog");
   await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('need no extra step')"), "the dialog says replies need no extra step");
-  await b.type("@pawan", ".dialog input[name=owner]");
+  await b.type("@sam", ".dialog input[name=owner]");
   await shoot("alerts-chat-setup-telegram");
   await b.click('.dialog [data-act="yes"]');
   await expect(() => b.eval("[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('not a @name'))"), "a @name is refused");
@@ -3793,7 +4006,7 @@ await step("web-pure-helpers", async () => {
     const res = runs.describe({ type: "user", message: { content: [{ type: "tool_result", content: [null, { text: "x" }] }] } });
     if (JSON.stringify(res) !== JSON.stringify([["result", "res", "x", true]])) out.push("tool result: " + JSON.stringify(res));
     // WEB-F11: highlighting never splits markup or entities.
-    const { mark } = await import("/palette.js");
+    const { mark } = await import("/mark.js");
     const cases = [["Mail archive", ["m", "a"], "<mark>Ma</mark>il <mark>a</mark>rchive"], ["A & B", ["amp", "lt"], "A &amp; B"], ["a <b> mark", ["a", "mark", "lt"], "<mark>a</mark> &lt;b&gt; <mark>mark</mark>"], ["Tom & Jerry", ["&"], "Tom <mark>&amp;</mark> Jerry"], ["İstanbul a", ["a"], "İst<mark>a</mark>nbul <mark>a</mark>"]];
     for (const [t, terms, want] of cases) { const got = mark(t, terms); if (got !== want) out.push("mark(" + t + ") = " + got + ", wanted " + want); }
     // WEB-F14: the next waiting entry is counted among the waiting ones.
@@ -3903,6 +4116,12 @@ await step("friction-default", async () => {
   }
   rmSync(exported.path);
   await shoot("friction-default");
+  // The measure the server words with ⌘K is written the way the system writes it.
+  await withOs("linux", async () => {
+    await b.open(`${base}/?os-linux#/settings/friction`);
+    await expect(() => b.eval("document.body.textContent.includes('Time to find with Go to… (Ctrl K)') && !document.body.textContent.includes('⌘K')"), "the measure says Ctrl K on a server that is not a Mac");
+    await shoot("friction-default-linux");
+  });
 });
 await step("change-friction", async () => {
   await go("#/settings/friction");
@@ -4176,6 +4395,44 @@ await step("runs-retry-gave-way", async () => {
 });
 
 // Away mode (#71): the switch on Settings and Today, the banner on every page, and the one list on return.
+// The Away form says when part of what waits could not be read (#88), and the empty state only when all was read. The store
+// of the walk's home reads fine, so the answer is changed for these pages: what the server sends when a read fails.
+const awayAs = (deadlines, unread) => answerChanged("/api/away", `(j) => { j.deadlines = ${JSON.stringify(deadlines)}.map((d) => ({ ...d, at: new Date(Date.now() + 2 * 86400000).toISOString() })); j.unread = ${JSON.stringify(unread)}; }`);
+const ONE_DEADLINE = [{ draft: "walk-d1", automation: "pr-review", subject: "Reply to the security report" }];
+await step("settings-away-no-deadlines", async () => {
+  await withPageScript(awayAs([], []), async () => {
+    await b.open(`${base}/?away-none#/settings`);
+    await b.until("document.getElementById('away-card')", 8000);
+    await expect(() => b.eval("document.getElementById('away-card').textContent.includes('No waiting draft has a deadline, so nothing will lapse while you are away.') && !document.getElementById('away-card').textContent.includes('Could not read')"), "the true empty state says nothing lapses");
+    await shoot("settings-away-no-deadlines");
+  });
+});
+await step("settings-away-unread-empty", async () => {
+  await withPageScript(awayAs([], ["waiting drafts", "held alerts"]), async () => {
+    await b.open(`${base}/?away-unread#/settings`);
+    await b.until("document.getElementById('away-card')", 8000);
+    await expect(() => b.eval("document.querySelector('#away-card .away-unread')?.textContent.includes('Could not read the waiting drafts or the held alerts; some deadlines may be missing. Nothing is listed below, which does not mean nothing will lapse.')"), "the warning names what could not be read");
+    await expect(() => b.eval("!document.getElementById('away-card').textContent.includes('nothing will lapse while you are away')"), "and the empty state is not drawn beside it");
+    await shoot("settings-away-unread-empty");
+    // The same in the dialog the Away… button on Overview opens (the one on this card starts it from the form above).
+    await b.open(`${base}/?away-unread-dialog#/overview`);
+    await b.until("document.querySelector('#view [data-away=\"start\"]')", 8000);
+    await b.click('#view [data-away="start"]');
+    await b.until("document.querySelector('.dialog .away-unread')");
+    await expect(() => b.eval("document.querySelector('.dialog .away-unread').textContent.includes('Could not read the waiting drafts or the held alerts')"), "the dialog says it too");
+    await b.click('.dialog [data-act="no"]');
+    await expect(async () => (await api("GET", "/away")).on === false, "looking switched nothing on");
+  });
+});
+await step("settings-away-unread-deadlines", async () => {
+  await withPageScript(awayAs(ONE_DEADLINE, ["waiting drafts"]), async () => {
+    await b.open(`${base}/?away-unread-listed#/settings`);
+    await b.until("document.getElementById('away-card')", 8000);
+    await expect(() => b.eval("document.querySelector('#away-card .away-unread')?.textContent.trim() === 'Could not read the waiting drafts; some deadlines may be missing.' && document.getElementById('away-card').textContent.includes('Reply to the security report')"), "the list, and a note that more may be missing");
+    await shoot("settings-away-unread-deadlines");
+  });
+  await expect(async () => (await api("GET", "/away")).on === false, "nothing was switched on by looking");
+});
 await step("settings-away", async () => {
   await go("#/settings");
   await b.until("document.getElementById('away-card')", 8000);
@@ -4559,8 +4816,13 @@ await step("alerts-slack-dm-only", async () => {
     await b.click('[data-chat="slack"]');
     await b.until("document.querySelector('.dialog input[name=channel]')");
     await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('It must be a direct message with the Hangar app: an id starting with D.') && !document.querySelector('.dialog').textContent.includes('is best')"), "the help says must, not best");
+    // The two tokens are masked, each with its own Show; the owner and the channel are ids, in plain text.
+    await expect(() => b.eval("['bot_token', 'app_token'].every((n) => document.querySelector(`.dialog input[name=${n}]`).type === 'password') && ['owner', 'channel'].every((n) => document.querySelector(`.dialog input[name=${n}]`).type === 'text')"), "tokens masked, ids plain");
     await b.type("U02ABCD8Q", ".dialog input[name=owner]");
     await b.type(["xoxb", "1234567890-abcdefghijkl"].join("-"), ".dialog input[name=bot_token]");
+    await b.click(".dialog .field:has(input[name=bot_token]) .secret-toggle");
+    await expect(() => b.eval("document.querySelector('.dialog input[name=bot_token]').type === 'text' && document.querySelector('.dialog input[name=app_token]').type === 'password'"), "Show on the bot token leaves the app-level token masked");
+    await shoot("alerts-chat-setup-slack-reveal");
     await b.type(["xapp", "1-A0123-4567890-abcdef"].join("-"), ".dialog input[name=app_token]");
     await b.type("C02ABCD8Q", ".dialog input[name=channel]");
     await b.click('.dialog [data-act="yes"]');

@@ -139,7 +139,7 @@ enum Command {
     },
     /// Print the reference for a kind of definition (`hangar docs` lists the topics).
     Docs {
-        /// automation, connectors, actions, knowledge, skills, guidelines, tags, settings, home, or `all`.
+        /// home, automation, connectors, actions, knowledge, skills, guidelines, descriptions, tags, profile, settings, or `all`.
         topic: Option<String>,
     },
     /// The agent skills for writing Hangar definitions, for Claude Code, Codex and Antigravity.
@@ -442,6 +442,8 @@ async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<
     if !addr.ip().is_loopback() {
         bail!("Hangar only listens on a loopback address (got {addr})");
     }
+    // Nor one another process holds: the address is taken before any run is recovered or alert sent (#88 A08-F005).
+    let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("cannot listen on {addr}"))?;
     // Before anything runs: runs left "running" by the last shutdown are over.
     let recovered = engine.recover().await?;
     drop(recovering);
@@ -458,17 +460,25 @@ async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<
     if recovered > 0 {
         tracing::warn!("{recovered} run(s) were interrupted by the last shutdown and are marked failed");
     }
-    start(engine, addr, open).await
+    start_bound(engine, listener, open).await
 }
 
 /// Start the scheduler and health checks, and serve until stopped.
 async fn start(engine: Engine, addr: SocketAddr, open: bool) -> Result<()> {
-    // Every served Hangar (the demo too) records what it starts (#21).
-    engine.record_children();
-    let reg = engine.registry();
     if !addr.ip().is_loopback() {
         bail!("Hangar only listens on a loopback address (got {addr})");
     }
+    // The address is taken before anything starts: a start that cannot have it has begun no run and no chat (#88 A08-F005).
+    let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("cannot listen on {addr}"))?;
+    start_bound(engine, listener, open).await
+}
+
+/// [`start`] on an address already taken.
+async fn start_bound(engine: Engine, listener: tokio::net::TcpListener, open: bool) -> Result<()> {
+    // Every served Hangar (the demo too) records what it starts (#21).
+    engine.record_children();
+    let reg = engine.registry();
+    let addr = listener.local_addr().context("the address Hangar listens on")?;
     for p in &reg.problems {
         tracing::warn!("{}: {}", p.file, p.message);
     }
@@ -499,14 +509,14 @@ async fn start(engine: Engine, addr: SocketAddr, open: bool) -> Result<()> {
             }
         });
     }
-    let served = hangar_server::serve(engine.clone(), addr).await;
+    let served = hangar_server::serve_bound(engine.clone(), listener).await;
     hangar_engine::authority::stopped(engine.layout().root());
-    served?;
-    // Stopped by Ctrl+C or SIGTERM: runs end `cancelled` here, not as crashes.
+    // Stopped by Ctrl+C or SIGTERM: runs end `cancelled` here, not as crashes; a server that failed leaves none behind either.
     let stopped = engine.stop_all_runs(Duration::from_secs(10)).await;
     if stopped > 0 {
         tracing::info!("stopped {stopped} running run(s)");
     }
+    served?;
     Ok(())
 }
 
@@ -868,7 +878,7 @@ async fn eval(home: PathBuf, automation: &str, names: &[String], accept: bool, l
     let stop = hangar_server::signal();
     // Registered for as long as it works, so `serve` does not recover it away (#40 Y4-F02).
     let _working = hangar_engine::authority::hold_foreground(&home).await?;
-    let engine = Engine::builder(&home).build()?;
+    let engine = Engine::builder(&home).watch_disk(true).build()?;
     // Its runs start the AI tool: recorded, so a restart stops what a killed eval leaves (#88 T10-F012).
     engine.begin_foreground().await;
     let view = engine.evals_view(automation).await?;

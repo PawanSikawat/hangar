@@ -8,7 +8,7 @@ steps:
   - { title: Report new failures, instructions: A finding per failing job that passed on the run before. }
 capabilities:
   network: [api.github.com]
-  connectors: { github: write }
+  connectors: { github: write }   # deliberately wider than it needs (its runs only read): the Learning card suggests lowering it to read. A copy should use read.
   tools: [jq]
-permissions: { default: never }   # it only reports: no action is offered to it
+permissions: { default: never }   # no action is offered to it, so its drafts and actions cannot go out
 lifecycle: single

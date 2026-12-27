@@ -1,7 +1,7 @@
 // The review's findings on away mode's words and form (#71): `node --test scripts/`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { awayBanner, awayCard, awayForm, backMessages, localInput, whenText } from "../crates/server/ui/away.js";
+import { awayBanner, awayCard, awayForm, backMessages, localInput, unreadText, whenText } from "../crates/server/ui/away.js";
 import { desktopWords } from "../crates/server/ui/desktop.js";
 import { v } from "../crates/server/ui/components.js";
 
@@ -44,4 +44,30 @@ test("the desktop target is called what the platform calls it", () => {
   assert.ok(!card.includes("This Mac") && !card.includes("this Mac"), "nothing on the card says Mac off macOS");
   const onCard = v(awayCard({ on: true, until_when: "Friday 18:00", started_when: "today 08:00", critical_through: true, held: "", episode: "e-1", words: desktopWords("linux") }));
   assert.match(onCard, /data-episode="e-1"/);
+});
+
+test("part of what waits could not be read: a warning names it, and an empty list is not read as nothing lapses (#88)", () => {
+  const read = (m) => v(awayForm(m));
+  // Nothing found and everything read: the true empty state.
+  const none = read({ deadlines: [], unread: [] });
+  assert.match(none, /No waiting draft has a deadline, so nothing will lapse while you are away\./);
+  assert.ok(!none.includes("Could not read"));
+  // Part of it unread, nothing listed: the warning, in the server's words with no counts, and no empty state.
+  const both = read({ deadlines: [], unread: ["waiting drafts", "held alerts"] });
+  assert.match(both, /Could not read the waiting drafts or the held alerts; some deadlines may be missing\. Nothing is listed below, which does not mean nothing will lapse\./);
+  assert.match(both, /class="away-unread" role="status"/);
+  assert.ok(!both.includes("nothing will lapse while you are away"), "the empty line is not drawn beside the warning");
+  // Part unread, some listed: the warning alone.
+  const some = read({ deadlines: [{ when: "Friday 08:00", subject: "Reply", automation: "pr-review", inside: true }], unread: ["waiting drafts"] });
+  assert.match(some, /Could not read the waiting drafts; some deadlines may be missing\./);
+  assert.ok(!some.includes("Nothing is listed below"));
+  assert.ok(!some.includes("nothing will lapse"));
+  // All read, some listed: no note at all. A server that sends no `unread` is read as all read.
+  const listed = read({ deadlines: [{ when: "Friday 08:00", subject: "Reply", automation: "pr-review", inside: true }] });
+  assert.ok(!listed.includes("away-unread") && !listed.includes("away-none"));
+});
+
+test("the unread labels are the server's own words, escaped", () => {
+  assert.equal(unreadText(["held alerts"]), "Could not read the held alerts; some deadlines may be missing.");
+  assert.ok(!v(awayForm({ unread: ["<b>x</b>"] })).includes("<b>x</b>"));
 });

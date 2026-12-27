@@ -2199,13 +2199,18 @@ mod git_tests {
     }
 
     /// Drive `fut` to its end on the engine's manual clock: every wait it makes on the clock is advanced at once, so
-    /// no test waits on real time (#88 review, r10-5).
+    /// no test waits on real time (#88 review, r10-5). It moves on by [`GATE_EVERY`], the shortest pause `fut` makes: the
+    /// git gate's lock is busy for a moment whenever another test's child process holds a copy of it between its fork
+    /// and exec, and each retry (a pause on the clock too) must cost what it would for real, not a second each, or a
+    /// wait bounded in seconds runs past its bound (#88 low, the hold flake).
     async fn driven<T>(e: &Engine, fut: impl std::future::Future<Output = T>) -> T {
         tokio::pin!(fut);
         loop {
             tokio::select! {
+                // `fut` first: a timer that came due on the last advance counts as asleep until its task runs again.
+                biased;
                 out = &mut fut => return out,
-                () = e.clock().until_timers(1) => e.clock().advance(std::time::Duration::from_secs(1)),
+                () = e.clock().until_timers(1) => e.clock().advance(GATE_EVERY),
             }
             // The sleeper that was just woken takes its turn before the next look at the timers.
             tokio::task::yield_now().await;

@@ -47,3 +47,16 @@ export function slotFor(host, id) {
   const slot = host.querySelector("#index-slot");
   return slot && slot.dataset.pack === id ? slot : null;
 }
+
+/**
+ * A list refresh that may be asked for again before it is answered (every keystroke of a search, a filter tab):
+ * `const fresh = asked();` at the start, `if (!fresh()) return;` after each `await`. Only the latest ask draws, so
+ * a slow answer to an older query never replaces the answer to the one in the box (#88 A07-F008).
+ */
+export function latestAsk() {
+  let n = 0;
+  return () => {
+    const mine = ++n;
+    return () => mine === n;
+  };
+}

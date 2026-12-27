@@ -3,7 +3,7 @@
 The marketing and docs site for [Hangar](https://github.com/PawanSikawat/hangar), at
 https://pawansikawat.github.io/hangar/ (staging preview: `/hangar/dev/`).
 
-Astro 5, fully static, with `@astrojs/sitemap`. Geist and Geist Mono are self-hosted (`public/fonts`, with their licence).
+Astro 7, fully static, with `@astrojs/sitemap`. Geist and Geist Mono are self-hosted (`public/fonts`, with their licence).
 
 ## Develop
 

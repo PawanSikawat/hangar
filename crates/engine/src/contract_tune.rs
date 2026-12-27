@@ -56,7 +56,7 @@ pub fn words(facet: &str, value: &str) -> String {
 
 /// The quoted item a phrase is written as.
 fn item(phrase: &str) -> String {
-    serde_json::to_string(phrase).unwrap_or_default()
+    hangar_core::yaml::quote(phrase)
 }
 
 /// The value a key holds in `actions.yaml` for this suggestion: the raw

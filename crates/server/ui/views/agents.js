@@ -8,6 +8,7 @@ import { html, v, head, card, kv, grid, btn, pill, lnk, select, alert, code, che
 import { layout, load, toast, ago } from "../page.js";
 import { onChange } from "../live.js";
 import { setCrumbs } from "../shell.js";
+import { installHint, loadOs } from "../oswords.js";
 
 const STATUS = {
   ready: ["ready", "ok"],
@@ -16,7 +17,6 @@ const STATUS = {
   missing: ["not installed", ""],
   signed_out: ["not signed in", "warn"],
 };
-const INSTALL = { claude: "npm install -g @anthropic-ai/claude-code", codex: "brew install codex", antigravity: "curl -fsSL https://antigravity.google/install.sh | sh" };
 const LOGIN = { claude: "claude auth login", codex: "codex login", antigravity: "agy" };
 
 const checkRow = (status, label, detail) => html`<div class="check-row">${checkRing(status)}<span class="lab">${label}</span><span class="det">${detail}</span></div>`;
@@ -32,7 +32,7 @@ function lastVerified(a) {
   return ok ? html`${when}${by} · ${enforced} of ${a.enforce.length} enforced` : html`<span class="bad">failed</span> ${when}${by}`;
 }
 
-function agentCard(a) {
+function agentCard(a, os) {
   const [word, tone] = STATUS[a.status] || [a.status, ""];
   const missing = a.status === "missing";
   const signedOut = a.status === "signed_out";
@@ -54,7 +54,7 @@ function agentCard(a) {
     right,
     id: `agent-${a.id}`,
     body: missing
-      ? html`<div class="pad stack">${alert(`${a.name} is not installed.`, html`${a.unrunnable ? html`${a.problem.replaceAll("`", "")}. Install the build for this machine, then press Check again: ` : "Install it, then press Check again: "}${code(INSTALL[a.id], { lang: "text" })}<span class="muted">Hangar looks for <span class="mono">${a.binary}</span>; set <span class="mono">agents.${a.id}.binary</span> in hangar.yaml if it lives elsewhere.</span>`)}</div>`
+      ? html`<div class="pad stack">${alert(`${a.name} is not installed.`, html`${a.unrunnable ? html`${a.problem.replaceAll("`", "")}. Install the build for this machine, then press Check again: ` : "Install it, then press Check again: "}${code(installHint(os, a.id), { lang: "text" })}<span class="muted">Hangar looks for <span class="mono">${a.binary}</span>; set <span class="mono">agents.${a.id}.binary</span> in hangar.yaml if it lives elsewhere.</span>`)}</div>`
       : html`
         ${signedOut ? html`<div class="pad">${alert("Not signed in.", html`Sign in once in a terminal, then press Check again: <code>${LOGIN[a.id]}</code>`, "warn")}</div>` : ""}
         ${a.unchecked?.length ? html`<div class="pad">${alert(`Verify safety has ${a.unchecked.length} ${a.unchecked.length === 1 ? "check" : "checks"} this version has not run.`, html`Added since it was last verified: ${a.unchecked.join("; ")}. Its runs are not blocked; press Verify safety to run them.`, "warn")}</div>` : ""}
@@ -85,12 +85,12 @@ export async function renderAgents(host) {
   let busy = false;
 
   const draw = async (fresh = false) => {
-    const agents = await api(`/agents${fresh ? "?fresh=true" : ""}`);
+    const [agents, os] = await Promise.all([api(`/agents${fresh ? "?fresh=true" : ""}`), loadOs()]);
     const ready = agents.filter((a) => a.status === "ready").length;
     const def = agents.find((a) => a.default);
     detail.innerHTML = v(html`
       ${head("AI tools", [`${ready} of ${agents.length} ready`, html`default: <b>${def ? def.name : "none"}</b>`], "Each automation runs on one AI tool; a single run can use another. Hangar only starts a run where the tool can enforce what the automation is allowed to do, and says what it cannot.")}
-      ${agents.map(agentCard)}`);
+      ${agents.map((a) => agentCard(a, os))}`);
     wire();
   };
 

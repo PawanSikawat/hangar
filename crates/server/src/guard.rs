@@ -76,12 +76,21 @@ fn locked() -> Response {
 pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
 connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+/// The Host header must be exactly a loopback name, with at most a numeric port.
 fn host_is_local(host: &str) -> bool {
-    let name = match host.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().map(|h| format!("[{h}]")).unwrap_or_default(),
-        None => host.split(':').next().unwrap_or_default().to_string(),
+    let split = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').and_then(|(h, after)| match after.strip_prefix(':') {
+            Some(port) => Some((format!("[{h}]"), Some(port))),
+            None => after.is_empty().then(|| (format!("[{h}]"), None)),
+        }),
+        None => Some(match host.split_once(':') {
+            Some((h, port)) => (h.to_string(), Some(port)),
+            None => (host.to_string(), None),
+        }),
     };
-    matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+    let Some((name, port)) = split else { return false };
+    let port_ok = port.is_none_or(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+    port_ok && matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
 pub async fn local_only(State(e): State<hangar_engine::Engine>, req: Request, next: Next) -> Response {
@@ -137,7 +146,21 @@ mod tests {
         for ok in ["localhost", "localhost:7878", "127.0.0.1:7878", "[::1]:7878", "[::1]"] {
             assert!(host_is_local(ok), "{ok}");
         }
-        for bad in ["", "evil.com", "127.0.0.1.evil.com:80", "localhost.evil.com", "[::2]:1"] {
+        for bad in [
+            "",
+            "evil.com",
+            "127.0.0.1.evil.com:80",
+            "localhost.evil.com",
+            "[::2]:1",
+            "localhost:1@evil.com",
+            "127.0.0.1:80.evil.com",
+            "[::1]evil.com",
+            "localhost:",
+            "localhost:12a",
+            "[::1]:",
+            "[::1",
+            "localhost:1:2",
+        ] {
             assert!(!host_is_local(bad), "{bad}");
         }
     }

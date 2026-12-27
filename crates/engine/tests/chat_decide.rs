@@ -1076,7 +1076,7 @@ async fn setting_it_up_checks_the_ids_routes_approvals_hides_secrets_and_turning
     h.e.set_alert_channel(ChannelKind::Telegram, Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }), vec![Kind::Budget])
         .await
         .expect("channel");
-    for bad in ["@pawan", "", "12 3"] {
+    for bad in ["@sam", "", "12 3"] {
         assert!(h.e.set_alert_interactive(ChannelKind::Telegram, bad.into(), None, None, None).await.is_err(), "{bad}");
     }
     h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("on");
@@ -2893,6 +2893,28 @@ async fn state_of(h: &H, d: &Draft) -> String {
     h.e.store().countdown(&d.id).await.expect("read").map(|c| c.state).unwrap_or_default()
 }
 
+/// #88 low: a countdown offered before the chat's first poll was answered (or while it was down) starts as soon as the
+/// connection listens, not on a later scheduler tick: nothing here runs a pass or moves the clock.
+#[tokio::test]
+async fn a_countdown_offered_before_the_chat_listens_starts_when_it_does() {
+    let h = countdown_home().await;
+    // The first poll hangs: the connection has not begun to read presses when the draft is offered.
+    h.fake.set(|s| s.hang_polls = true);
+    h.e.set_alert_channel(ChannelKind::Telegram, Some(Secret::Telegram { token: TOKEN.into(), chat: OWNER.into() }), vec![Kind::RunFailed])
+        .await
+        .expect("channel");
+    h.e.set_alert_interactive(ChannelKind::Telegram, OWNER.into(), None, None, None).await.expect("interactive");
+    h.e.spawn_chat();
+    until(|| h.fake.set(|s| s.hung) >= 1).await;
+    let d = propose_log(&h, "Digest ready").await;
+    until(|| h.fake.calls("sendMessage").len() == 1).await;
+    offers_posted(&h.e, &d.id, 1).await;
+    assert_ne!(state_of(&h, &d).await, "running", "a Stop nobody reads yet does not let it count");
+    // The poll is answered: the connection listens, and the countdown starts by itself.
+    h.fake.set(|s| s.hang_polls = false);
+    until_state(&h, &d.id, "running").await;
+}
+
 #[tokio::test]
 async fn only_an_offer_with_a_stop_is_a_stop_the_countdown_can_stand_on() {
     let h = countdown_home().await;
@@ -3050,6 +3072,9 @@ async fn a_connection_counts_for_exactly_three_default_polls_after_its_last_good
 async fn a_wall_clock_stepped_back_does_not_keep_a_dead_connection_live() {
     let (h, d) = default_poll_home_with_dead_route().await;
     h.clock.advance_mono_only(Duration::from_secs(3600));
+    // The first pass after the jump sees a scheduler that stalled (a pass ran when the connection began listening) and
+    // counts from now; the next, a tick later, finds the Stop dead by the monotonic clock, whatever the wall clock says.
+    h.e.pass_countdowns().await;
     h.e.pass_countdowns().await;
     let c = h.e.store().countdown(&d.id).await.expect("read").expect("row");
     assert_eq!((c.state.as_str(), c.paused_for.as_deref()), ("paused", Some("stop_gone")), "{c:?}");

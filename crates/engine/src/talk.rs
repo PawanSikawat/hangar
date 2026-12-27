@@ -638,8 +638,24 @@ impl<S: crate::Scope> Engine<S> {
         Ok((c, claimed))
     }
 
+    /// Run one claimed step to its end on its own task: a caller that goes away (a closed tab drops the request's
+    /// future) must not leave the conversation busy or its call uncounted.
+    async fn talk_detached<T, F, Fut>(&self, step: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Self) -> Fut,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        tokio::spawn(step(self.clone())).await.map_err(|e| EngineError::Io(format!("the step did not finish: {e}")))?
+    }
+
     /// The owner's answers for the next turn.
     pub async fn talk_reply(&self, id: &str, reply: TalkReply) -> Result<TalkView> {
+        let id = id.to_string();
+        self.talk_detached(move |e| async move { e.talk_reply_step(&id, reply).await }).await
+    }
+
+    async fn talk_reply_step(&self, id: &str, reply: TalkReply) -> Result<TalkView> {
         let (c, claimed) = self.claim(id).await?;
         if reply.decline_extends {
             let mut c = c;
@@ -707,6 +723,11 @@ impl<S: crate::Scope> Engine<S> {
     /// "Draft it now": a draft from what is known, with the open parts listed. Made once after a turn, and once more
     /// after a failed one; otherwise the draft there is, shown again as the home composes it now. Allowed whatever the cap.
     pub async fn talk_draft_now(&self, id: &str) -> Result<TalkView> {
+        let id = id.to_string();
+        self.talk_detached(move |e| async move { e.talk_draft_step(&id).await }).await
+    }
+
+    async fn talk_draft_step(&self, id: &str) -> Result<TalkView> {
         let (mut c, claimed) = self.claim(id).await?;
         if c.answer.is_some() {
             let asked = self.asked_from(c.answer.clone().unwrap_or_default(), None);

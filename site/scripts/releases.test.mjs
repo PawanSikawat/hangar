@@ -50,3 +50,35 @@ test('a failed fetch yields an error, not a throw', async () => {
   assert.equal(out.entries.length, 0);
   assert.match(out.error, /403/);
 });
+
+const rel = (n) => ({ tag_name: `v0.0.${n}`, name: `v0.0.${n}`, published_at: `2026-01-${String(n).padStart(2, '0')}T00:00:00Z`, html_url: 'https://github.com/o/r', body: '' });
+const page = (from, count) => Array.from({ length: count }, (_, i) => rel(from + i));
+const json = (data) => ({ ok: true, status: 200, json: async () => data });
+const noWait = async () => {};
+
+test('a production build (GITHUB_TOKEN set) fails instead of publishing an empty changelog', async () => {
+  const before = process.env.GITHUB_TOKEN;
+  process.env.GITHUB_TOKEN = 'x';
+  try {
+    await assert.rejects(loadReleases(async () => ({ ok: false, status: 502 }), noWait), /502/);
+  } finally {
+    if (before === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = before;
+  }
+});
+
+test('one transient failure is retried before giving up', async () => {
+  delete process.env.GITHUB_TOKEN;
+  let calls = 0;
+  const out = await loadReleases(async () => (++calls === 1 ? { ok: false, status: 502 } : json(page(1, 3))), noWait);
+  assert.equal(calls, 2);
+  assert.equal(out.error, null);
+  assert.equal(out.entries.length, 3);
+});
+
+test('pages read before a failure are kept', async () => {
+  delete process.env.GITHUB_TOKEN;
+  const out = await loadReleases(async (url) => (url.endsWith('page=1') ? json(page(1, 100)) : { ok: false, status: 502 }), noWait);
+  assert.equal(out.entries.length, 100);
+  assert.match(out.error, /502/);
+});

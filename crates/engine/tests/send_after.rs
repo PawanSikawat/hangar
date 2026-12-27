@@ -1499,3 +1499,35 @@ async fn an_earlier_change_can_be_undone_after_the_later_one_was_and_no_row_mean
     assert_eq!(go(Delay(600)).await, None);
     h.e.store().fail_writes(&["audit"], false).await.expect("heals");
 }
+
+#[tokio::test]
+async fn a_draft_whose_run_cannot_be_read_is_drawn_flagged() {
+    let h = harness();
+    let d = waiting(&h, "log", "Digest ready").await;
+    assert!(!h.e.draft_flagged(&draft(&h, &d).await).await, "a readable, unflagged case is not flagged");
+    // The run cannot be read.
+    let mut gone = draft(&h, &d).await;
+    gone.run_id = "no-such-run".into();
+    assert!(h.e.draft_flagged(&gone).await, "an unreadable run fails closed");
+    // A flagged case is still flagged.
+    let case = hangar_core::model::Case {
+        id: "case-9".into(),
+        automation_id: "digest".into(),
+        key: "k9".into(),
+        title: "A thread".into(),
+        url: None,
+        status: hangar_core::enums::CaseStatus::Active,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        closed: None,
+        deadline: None,
+        flag: None,
+    };
+    h.e.store().save_case(case).await.expect("case");
+    let mut run = h.e.store().get_run(&d.run_id).await.expect("run");
+    run.case_id = Some("case-9".into());
+    h.e.store().save_run(run).await.expect("run");
+    assert!(!h.e.draft_flagged(&draft(&h, &d).await).await);
+    h.e.store().set_case_flag("case-9", Some("tripped".into())).await.expect("flag");
+    assert!(h.e.draft_flagged(&draft(&h, &d).await).await);
+}

@@ -57,11 +57,12 @@ impl<S: crate::Scope> Engine<S> {
         self.policy_now().draft_view(d, self.draft_flagged(d).await)
     }
 
-    /// Whether the draft's case is flagged for possible prompt injection (#2).
+    /// Whether the draft's case is flagged for possible prompt injection (#2). A run or case that cannot be read
+    /// is taken as flagged: it fails closed, like `held` (#40 RUN-F10).
     pub async fn draft_flagged(&self, d: &Draft) -> bool {
-        let run = self.inner.store.get_run(&d.run_id).await.ok();
-        match run.as_ref().and_then(|r| r.case_id.as_deref()) {
-            Some(c) => self.inner.store.get_case(c).await.is_ok_and(|c| c.flag.is_some()),
+        let Ok(run) = self.inner.store.get_run(&d.run_id).await else { return true };
+        match run.case_id.as_deref() {
+            Some(c) => self.inner.store.get_case(c).await.map(|c| c.flag.is_some()).unwrap_or(true),
             None => false,
         }
     }

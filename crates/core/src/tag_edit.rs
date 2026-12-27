@@ -285,7 +285,7 @@ pub fn scalar_entry(key: &str, value: &str) -> String {
         && !v.contains(" #")
         && !v.ends_with(':')
         && !matches!(v.to_ascii_lowercase().as_str(), "true" | "false" | "null" | "yes" | "no" | "~");
-    if plain { format!("{key}: {v}") } else { format!("{key}: {}", serde_json::to_string(&v).unwrap_or_default()) }
+    if plain { format!("{key}: {v}") } else { format!("{key}: {}", crate::yaml::quote(&v)) }
 }
 
 /// Rewrite a top-level one-line flow mapping (`entry: { a: x, b: y }  # note`)
@@ -463,6 +463,46 @@ pub fn remove_nested_key(src: &str, entry: &str, block: &str, key: &str) -> Resu
     Ok(e.replace(&(inner.join("\n") + "\n")))
 }
 
+/// [`remove_nested_key`] that also takes `block:` written as one line (`block: { a: x, b: y }`), and that leaves the
+/// text as it is when the key (or the block) is not there: the key is "unset", not required to exist. A flow block
+/// left without keys is removed.
+pub fn unset_nested_key(src: &str, entry: &str, block: &str, key: &str) -> Result<String, String> {
+    let e = Entry::of(src, entry)?;
+    let Some(at) = e.inner.iter().position(|l| is_top_key(l, block)) else { return Ok(src.to_string()) };
+    let rest = e.inner[at][block.len() + 1..].to_string();
+    let (code, comment) = match rest.find(" #") {
+        Some(c) => (rest[..c].trim().to_string(), rest[rest[..c].trim_end().len()..].to_string()),
+        None => (rest.trim().to_string(), String::new()),
+    };
+    if code.is_empty() {
+        return if nested_value(src, entry, block, key).is_some() {
+            remove_nested_key(src, entry, block, key)
+        } else {
+            Ok(src.to_string())
+        };
+    }
+    let inner =
+        code.strip_prefix('{').and_then(|c| c.strip_suffix('}')).ok_or_else(|| format!("`{block}:` is not a mapping Hangar edits"))?;
+    if inner.contains(['\'', '"']) && quoted_comma(inner) {
+        return Err(format!("`{block}:` has a quoted value with a comma, which Hangar does not edit"));
+    }
+    if inner.contains(['{', '[']) {
+        return Err(format!("`{block}:` has nested values Hangar does not edit"));
+    }
+    let parts: Vec<&str> = inner.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let kept: Vec<&str> = parts.iter().copied().filter(|p| p.split(':').next().is_none_or(|k| k.trim() != key)).collect();
+    if kept.len() == parts.len() {
+        return Ok(src.to_string());
+    }
+    let mut lines = e.inner.clone();
+    if kept.is_empty() {
+        lines.remove(at);
+    } else {
+        lines[at] = format!("{block}: {{ {} }}{comment}", kept.join(", "));
+    }
+    Ok(e.replace(&(lines.join("\n") + "\n")))
+}
+
 /// A top-level entry in block form, its lines dedented.
 struct Entry<'a> {
     lines: Vec<&'a str>,
@@ -526,7 +566,10 @@ impl<'a> Entry<'a> {
     /// The source with this entry's body replaced by `inner` (dedented).
     fn replace(&self, inner: &str) -> String {
         let mut out: Vec<String> = self.lines[..=self.start].iter().map(|l| (*l).to_string()).collect();
-        out.extend(inner.lines().map(|l| if l.is_empty() { String::new() } else { format!("{}{l}", self.pad) }));
+        // A body with nothing left adds no blank line.
+        if !inner.trim().is_empty() {
+            out.extend(inner.lines().map(|l| if l.is_empty() { String::new() } else { format!("{}{l}", self.pad) }));
+        }
         out.extend(self.lines[self.end..].iter().map(|l| (*l).to_string()));
         let mut text = out.join("\n");
         if self.had_newline {
@@ -631,6 +674,29 @@ mod tests {
         assert!(flow_to_block("a: { b: 'x, y' }\n", "a").is_err(), "a quoted comma");
         assert!(flow_to_block("a: { b: { c: 1 } }\n", "a").is_err(), "nested");
         assert!(flow_to_block("a: { b }\n", "a").is_err(), "a key without a value");
+    }
+
+    #[test]
+    fn a_nested_key_is_unset_in_block_or_flow_form_and_left_alone_when_absent() {
+        let flow = "agents:\n  # c\n  claude: { binary: x, model: m }  # why\n  codex: { model: only }\n";
+        assert_eq!(
+            unset_nested_key(flow, "agents", "claude", "model").expect("flow"),
+            "agents:\n  # c\n  claude: { binary: x }  # why\n  codex: { model: only }\n"
+        );
+        assert_eq!(
+            unset_nested_key(flow, "agents", "codex", "model").expect("last key"),
+            "agents:\n  # c\n  claude: { binary: x, model: m }  # why\n"
+        );
+        assert_eq!(unset_nested_key(flow, "agents", "claude", "effort").expect("absent key"), flow);
+        assert_eq!(unset_nested_key(flow, "agents", "nope", "model").expect("absent block"), flow);
+        let block = "agents:\n  claude:\n    binary: x\n    model: m\n";
+        assert_eq!(unset_nested_key(block, "agents", "claude", "model").expect("block"), "agents:\n  claude:\n    binary: x\n");
+        assert_eq!(unset_nested_key(block, "agents", "claude", "effort").expect("absent in block"), block);
+        assert_eq!(unset_nested_key("agents:\n  claude:\n    model: m\n", "agents", "claude", "model").expect("empty"), "agents:\n");
+        assert!(unset_nested_key("agents: {}\n", "agents", "claude", "model").is_err(), "not block form");
+        assert!(unset_nested_key("agents:\n  claude: m\n", "agents", "claude", "model").is_err(), "not a mapping");
+        assert!(unset_nested_key("agents:\n  claude: { a: \"x, y\", model: m }\n", "agents", "claude", "model").is_err(), "quoted comma");
+        assert!(unset_nested_key("agents:\n  claude: { a: [1], model: m }\n", "agents", "claude", "model").is_err(), "nested");
     }
 
     #[test]

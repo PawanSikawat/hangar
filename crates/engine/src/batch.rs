@@ -88,14 +88,12 @@ pub(crate) type Known = HashMap<(String, String), HashSet<String>>;
 
 impl<S: crate::Scope> Engine<S> {
     pub(crate) async fn known_recipients(&self) -> Result<Known> {
-        let sent = self
-            .inner
-            .store
-            .list_drafts(hangar_store::DraftFilter { statuses: vec![DraftStatus::Sent], uncapped: true, ..Default::default() })
-            .await?;
+        let sent = self.inner.store.sent_reach().await?;
         let mut out: Known = HashMap::new();
-        for d in &sent {
-            out.entry((d.automation_id.clone(), d.action.clone())).or_default().extend(batch::reaches(d));
+        for r in &sent {
+            out.entry((r.automation_id.clone(), r.action.clone()))
+                .or_default()
+                .extend(batch::reaches_of(r.target.as_deref(), r.delivery.as_ref()));
         }
         Ok(out)
     }
@@ -137,6 +135,7 @@ impl<S: crate::Scope> Engine<S> {
             connector,
             held,
             flagged,
+            policy_now: reg.policy_now_of(&d.automation_id, &d.action),
             contract_broken: !crate::drafts::contract_violations(reg, d).is_empty(),
             contract_edited: edited,
             known,

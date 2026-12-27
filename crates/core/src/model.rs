@@ -330,6 +330,8 @@ pub struct ItemPatch {
     pub owner: Option<Owner>,
     pub status: Option<ItemStatus>,
     pub tags: Option<Vec<String>>,
+    /// Tags to add to the ones the item has when this applies, so a tag that landed after the page drew it stays.
+    pub add_tags: Option<Vec<String>>,
     #[serde(default, with = "double_option")]
     pub due: Option<Option<chrono::NaiveDate>>,
     #[serde(default, with = "double_option")]
@@ -364,6 +366,11 @@ impl ItemPatch {
         }
         if let Some(t) = self.tags {
             item.tags = normalize_tags(t);
+        }
+        if let Some(add) = self.add_tags {
+            let mut all = std::mem::take(&mut item.tags);
+            all.extend(add);
+            item.tags = normalize_tags(all);
         }
         if let Some(d) = self.due {
             item.due = d;
@@ -759,6 +766,14 @@ mod tests {
     fn patches_reject_unknown_fields_and_empty_titles() {
         assert!(serde_json::from_str::<ItemPatch>(r#"{"stauts":"done"}"#).is_err());
         assert!(patch(r#"{"title":"  "}"#).apply(&mut item(), Utc::now()).is_err());
+    }
+
+    #[test]
+    fn added_tags_join_the_ones_the_item_has_now() {
+        let mut i = item();
+        i.tags = vec!["brief".into(), "hangar".into()];
+        patch(r#"{"add_tags":["Mine","brief"]}"#).apply(&mut i, Utc::now()).expect("applies");
+        assert_eq!(i.tags, ["brief", "hangar", "mine"]);
     }
 
     #[test]

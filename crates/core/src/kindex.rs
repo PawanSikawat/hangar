@@ -303,7 +303,7 @@ pub fn sections(doc_key: &str, text: &str, markdown: bool) -> Vec<Section> {
     let doc_title = heads.iter().find(|h| h.0 == 1).map_or(file, |h| h.1.clone());
     let mut out = vec![Section { key: doc_key.to_string(), kind: "document", title: doc_title, text: lines[..first].join("\n") }];
     let mut path: Vec<(usize, String)> = Vec::new();
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (n, (level, title, _, body)) in heads.iter().enumerate() {
         if out.len() > MAX_SECTIONS {
             break;
@@ -314,21 +314,34 @@ pub fn sections(doc_key: &str, text: &str, markdown: bool) -> Vec<Section> {
             path.pop();
         }
         path.push((*level, key_part(if title.is_empty() { "(untitled)" } else { title })));
-        let mut key = format!("{doc_key}#{}", path.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("/"));
-        let count = seen.entry(key.clone()).or_insert(0);
-        *count += 1;
-        if *count > 1 {
-            key = format!("{key}~{count}");
-        }
-        if key.len() > MAX_KEY {
-            let mut cut = MAX_KEY - 17;
-            while !key.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            key = format!("{}~{}", &key[..cut], &hash(&key)[..16]);
-        }
+        let key = format!("{doc_key}#{}", path.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("/"));
+        let key = unique_key(&mut seen, key);
         out.push(Section { key, kind: "section", title: title.clone(), text: lines[*body.min(&end)..end].join("\n") });
     }
+    out
+}
+
+/// `key` made unique among the keys of one document: a repeat gets `~2`, `~3`, ... (the first one not taken, so a title
+/// that itself ends in `~2` cannot collide), and a key past [`MAX_KEY`] is cut and given a hash. The key used is recorded
+/// in `seen` (#88 R10-F003).
+pub(crate) fn unique_key(seen: &mut std::collections::HashSet<String>, key: String) -> String {
+    let fit = |k: &str| {
+        if k.len() <= MAX_KEY {
+            return k.to_string();
+        }
+        let mut cut = MAX_KEY - 17;
+        while !k.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}~{}", &k[..cut], &hash(k)[..16])
+    };
+    let mut n = 1;
+    let mut out = fit(&key);
+    while seen.contains(&out) {
+        n += 1;
+        out = fit(&format!("{key}~{n}"));
+    }
+    seen.insert(out.clone());
     out
 }
 
@@ -477,6 +490,29 @@ fn hidden_flags(chars: &[char]) -> Vec<bool> {
     out
 }
 
+/// U+2028 and U+2029: they are neither controls nor format characters, yet a viewer or a model reads each as a line
+/// break (#88 T05-F006).
+pub fn is_separator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Whether a URL's authority carries a user part (`https://user:password@host/`), which a prompt or a record would then hold.
+pub fn url_has_userinfo(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default().contains('@'))
+}
+
+/// Why `word` (one word of a value) must not be written into a prompt or a record, when it is a link that carries a
+/// credential: a user part, or a query parameter named like one. `None` for anything else (#88 R07-F005).
+pub fn credential_in_link(word: &str) -> Option<String> {
+    if !word.contains("://") {
+        return None;
+    }
+    if url_has_userinfo(word) {
+        return Some("a user name or password".into());
+    }
+    credential_query_key(word).map(|k| format!("`{k}` in its query"))
+}
+
 /// The first character of `text` the owner cannot see (see [`hidden_after`];
 /// a joiner is seen only where a script or an emoji sequence spells with it).
 pub fn hidden_in(text: &str) -> Option<char> {
@@ -500,7 +536,7 @@ pub fn strip_hidden(text: &str) -> String {
         } else {
             flags[i] || hidden_after(out.chars().last(), c)
         };
-        if !hidden && !matches!(c, '\u{2028}' | '\u{2029}') {
+        if !hidden && !is_separator(c) {
             out.push(c);
         }
     }
@@ -567,7 +603,7 @@ pub fn public_url(url: &str) -> Result<String, String> {
     if host.parse::<std::net::IpAddr>().is_ok()
         || host.starts_with('[')
         || host.contains('*')
-        || !crate::names::is_host_name(&host)
+        || !crate::names::is_grantable_host(&host)
         || !host.contains('.')
     {
         return Err(format!("`{host}` is not a public host name"));
@@ -1298,5 +1334,12 @@ mod tests {
         for bad in ["", "-x", "/x", "a..b", "a//b", "main?per_page=1", "a b", "{branch}"] {
             assert!(gh_ref(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_heading_that_looks_like_a_numbered_repeat_never_takes_another_sections_key() {
+        let s = sections("0/a.md", "# x\none\n# x\ntwo\n# x~2\nthree\n", true);
+        let keys: std::collections::HashSet<&str> = s.iter().map(|x| x.key.as_str()).collect();
+        assert_eq!(keys.len(), s.len(), "{s:?}");
     }
 }

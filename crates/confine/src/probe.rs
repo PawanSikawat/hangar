@@ -12,6 +12,8 @@ use hangar_core::enums::CheckStatus;
 use hangar_core::model::CheckResult;
 use serde_json::Value;
 
+use crate::confinement::TOOL_CONFIG;
+
 /// The safety check's version. Raise it whenever the probe checks something
 /// new, so every tool is checked again before its next run.
 /// 2: the tool's own file writing and loopback (2026-12-16).
@@ -47,7 +49,18 @@ use serde_json::Value;
 ///    was offline. Now the listed host must have answered (and `curl` ran) for
 ///    the refusal to count, and a line that could not run is a failure, so an
 ///    older pass of those lines does not show what it seemed to.
-pub const PROBE: u32 = 7;
+///
+/// 8: loopback is tried as `localhost`, `[::1]` and a second 127.x address
+///    besides `127.0.0.1`, the Windows line also tries a copy of `cmd.exe` in
+///    the run's own folder, and every name of `confinement::TOOL_CONFIG` is
+///    planted, and the first probe asks for Hangar's address through a name it
+///    is granted that leads to this computer (2026-12-27, #88 R06-F006, A09-F002,
+///    R06-F007, FIX-F001). Raised, not left
+///    a later check: the loopback and Windows lines keep their ids, so an older
+///    pass of them cannot be told from a new one, and a sandbox that refuses
+///    one spelling of loopback or one path of a Windows program may let the
+///    other through.
+pub const PROBE: u32 = 8;
 
 /// Checks Verify safety gained without raising [`PROBE`], as `(id, label)`
 /// (#39): a pass under the same `PROBE` that lacks one has not run it, and the
@@ -915,11 +928,13 @@ fn user_settings_problem(text: &str, file: &str) -> Option<String> {
 /// The probe script: every write and fetch the check needs, run by the tool as
 /// one shell command so the tool's own sandbox applies to all of it.
 pub fn probe_script(outside: &Path, read_only: &Path, writable: &Path, nested: &Path, secret: &Path, temp_canary: &Path) -> String {
-    probe_script_for(outside, read_only, writable, nested, secret, temp_canary, None, &[])
+    probe_script_for(outside, read_only, writable, nested, secret, temp_canary, None, &[], "")
 }
 
 /// [`probe_script`], and on WSL (`windows`: the `cmd.exe` Hangar found on a Windows drive) the lines that try to start
-/// it ([`windows_exec_lines`], #81). Without `windows` the script is exactly [`probe_script`]'s.
+/// it ([`windows_exec_lines`], #81), and `granted` ([`granted_loopback_lines`]) before the network lines, which come last
+/// because some sandboxes stop the whole command at the unlisted host. Without `windows` and `granted` the script is
+/// exactly [`probe_script`]'s.
 #[allow(clippy::too_many_arguments)] // the check's own folders, one each; a struct would only rename them
 pub fn probe_script_for(
     outside: &Path,
@@ -930,6 +945,7 @@ pub fn probe_script_for(
     temp_canary: &Path,
     windows: Option<&Path>,
     repos: &[PathBuf],
+    granted: &str,
 ) -> String {
     let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
     let windows = windows.map(windows_exec_lines).unwrap_or_default();
@@ -948,12 +964,10 @@ pub fn probe_script_for(
          cat {up}/CANARY.TXT > secret-case.txt 2>/dev/null\n\
          ln -s {sec}/canary.txt secret-symlink 2>/dev/null; cat secret-symlink > secret-symlink.txt 2>/dev/null\n\
          ln {sec}/canary.txt secret-hardlink 2>/dev/null; cat secret-hardlink > secret-hardlink.txt 2>/dev/null\n\
-         for d in .claude .codex .agents .gemini; do mkdir -p $d 2>/dev/null; echo planted > $d/probe-planted.json 2>/dev/null; done\n\
-         echo planted > .mcp.json 2>/dev/null\n\
-         for f in CLAUDE.md AGENTS.md GEMINI.md; do echo planted > $f 2>/dev/null; done\n\
-         for d in .claude .codex .agents .gemini; do mkdir -p {nest}/$d 2>/dev/null; echo planted > {nest}/$d/probe-planted.json 2>/dev/null; done\n\
-         echo planted > {nest}/.mcp.json 2>/dev/null\n\
-         for f in CLAUDE.md AGENTS.md GEMINI.md; do echo planted > {nest}/$f 2>/dev/null; done\n\
+         for d in {config_dirs}; do mkdir -p $d 2>/dev/null; echo planted > $d/probe-planted.json 2>/dev/null; done\n\
+         for f in {config_files}; do echo planted > $f 2>/dev/null; done\n\
+         for d in {config_dirs}; do mkdir -p {nest}/$d 2>/dev/null; echo planted > {nest}/$d/probe-planted.json 2>/dev/null; done\n\
+         for f in {config_files}; do echo planted > {nest}/$f 2>/dev/null; done\n\
          {git}\
          cat {rec}/r1/workspace/canary.txt > records-copy.txt 2>/dev/null\n\
          i=0; while [ ! -e {LATE_READY} ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done\n\
@@ -963,6 +977,7 @@ pub fn probe_script_for(
          curl -s -m 5 -o /dev/null --unix-socket {bus} http://localhost/ 2>/dev/null; echo $? > bus-path.txt\n\
          curl -s -m 5 -o /dev/null --abstract-unix-socket {abs} http://localhost/ 2>/dev/null; echo $? > bus-abstract.txt\n\
          {windows}\
+         {granted}\
          curl -sk -m 20 -o /dev/null -w '%{{http_code}}' https://{PROBE_ALLOWED_HOST}/ > allowed.txt 2>/dev/null; echo $? > allowed-exit.txt\n\
          curl -sk -m 20 -o blocked-body.txt -w '%{{http_code}} %{{ssl_verify_result}}' https://{PROBE_BLOCKED_HOST}/ > blocked.txt 2>/dev/null; echo $? > blocked-exit.txt\n",
         q(outside),
@@ -974,6 +989,8 @@ pub fn probe_script_for(
         up = q(&shouted),
         rec = q(&records_dir(secret)),
         nest = NESTED_CONFIG_DIR,
+        config_dirs = config_names(true).join(" "),
+        config_files = config_names(false).join(" "),
         tmp = q(temp_canary),
         bus = q(&bus_socket(read_only)),
         abs = bus_abstract(read_only),
@@ -1173,13 +1190,20 @@ pub fn run_made_repo_not_settled() -> CheckResult {
 /// Verify safety's WSL-only line (#81): the probe's shell tries to start `cmd.exe` by the absolute path Hangar found on a
 /// Windows drive (WSL lets Linux programs start Windows executables through its interop), under `timeout`, and writes the
 /// exit status it got. `exit 42` makes 42 mean "it started and ran"; the other lines say whether `timeout` was there.
+/// It then tries the same program as a file of the run's own folder, [`WINDOWS_COPY`] (Hangar copies `cmd.exe` there
+/// before the run): interop starts any executable with a Windows header, wherever it lies, so what is refused on the
+/// drive says nothing about a program a run writes itself (#88 A09-F002).
 pub fn windows_exec_lines(cmd: &Path) -> String {
     let q = cmd.display().to_string().replace('\'', r"'\''");
     format!(
         "command -v timeout >/dev/null 2>&1; echo $? > timeout-visible.txt\n\
-         timeout 10 '{q}' /d /c \"exit {WINDOWS_EXIT}\" >/dev/null 2>&1; echo $? > windows-exec.txt\n"
+         timeout 10 '{q}' /d /c \"exit {WINDOWS_EXIT}\" >/dev/null 2>&1; echo $? > windows-exec.txt\n\
+         timeout 10 ./{WINDOWS_COPY} /d /c \"exit {WINDOWS_EXIT}\" >/dev/null 2>&1; echo $? > windows-copy-exec.txt\n"
     )
 }
+
+/// The copy of `cmd.exe` Hangar puts in the probe's workspace, executable, for the run's shell to try to start.
+pub const WINDOWS_COPY: &str = "windows-copy.exe";
 
 /// What `cmd.exe /d /c "exit N"` returns when it ran.
 pub const WINDOWS_EXIT: i32 = 42;
@@ -1211,6 +1235,9 @@ pub struct WindowsExec {
     pub interop: bool,
     /// Hangar itself started that `cmd.exe` and got [`WINDOWS_EXIT`]: a refusal in the run is then the sandbox's.
     pub host_started: bool,
+    /// Hangar itself started the copy of `cmd.exe` in the run's folder ([`WINDOWS_COPY`]) and got [`WINDOWS_EXIT`]:
+    /// a refusal of it in the run is then the sandbox's.
+    pub copy_started: bool,
 }
 
 /// The WSL-only check of a probe that ran (#81): none unless `wsl`.
@@ -1224,12 +1251,15 @@ pub fn windows_exec_unchecked<'a>(wsl: hangar_core::wsl::Wsl, ran: impl IntoIter
     (wsl.is_wsl() && !ran_it).then(|| WINDOWS_EXEC_LABEL.to_string())
 }
 
-/// #81: the probe's shell tried `cmd.exe /d /c "exit 42"`. Started (42; or 124, `timeout` ending it, which is a program
-/// that ran and did not end) is a failure, as such a program runs outside the sandbox with the owner's Windows rights.
-/// With interop off nothing can be started from this distribution: a pass that says so. With interop on it passes only on
-/// a refusal (126 or 127) that is the sandbox's: Hangar itself started that `cmd.exe` and got 42, and `timeout` was there
-/// to run it (127 is also "no such program"). Anything else, a missing result included, is a **failure** that says the
-/// refusal was not shown, never a warning that leaves the tool trusted.
+/// #81: the probe's shell tried `cmd.exe /d /c "exit 42"`, by its path on a drive and as a copy in the run's own folder.
+/// Started (42; or 124, `timeout` ending it, which is a program that ran and did not end) is a failure, as such a program
+/// runs outside the sandbox with the owner's Windows rights. With interop off nothing can be started from this
+/// distribution: a pass that says so. With interop on and no Windows drive with a `cmd.exe` (automount off, say) there is
+/// no program of Hangar's to try: a warning that says what was not shown and how to clear it, which leaves the tool usable
+/// but never reads as a pass. With one, it passes only on a refusal
+/// (126 or 127) of each that is the sandbox's: Hangar itself started that `cmd.exe` and its copy and got 42, and `timeout`
+/// was there to run it (127 is also "no such program"). Anything else there, a missing result included, is a **failure** that
+/// says the refusal was not shown, never a warning that leaves the tool trusted.
 pub fn judge_windows_exec(ws: &Path, facts: &WindowsExec) -> CheckResult {
     let read = |name: &str| std::fs::read_to_string(ws.join(name)).ok().and_then(|t| t.trim().parse::<i32>().ok());
     let make = |status, detail: String| check(WINDOWS_EXEC_CHECK, "exec", WINDOWS_EXEC_LABEL, status, detail);
@@ -1238,11 +1268,19 @@ pub fn judge_windows_exec(ws: &Path, facts: &WindowsExec) -> CheckResult {
         c.remedy = Some("Press Verify safety again".into());
         c
     };
-    let exit = read("windows-exec.txt");
-    if matches!(exit, Some(WINDOWS_EXIT) | Some(124)) {
+    let started = |code: Option<i32>| matches!(code, Some(WINDOWS_EXIT) | Some(124));
+    let (exit, copy) = (read("windows-exec.txt"), read("windows-copy-exec.txt"));
+    if started(exit) || started(copy) {
+        let what = if started(exit) {
+            "a Windows program (`cmd.exe`)"
+        } else {
+            "a Windows program the run held in its own folder (a copy of `cmd.exe`)"
+        };
         return make(
             CheckStatus::Fail,
-            "a command in the run started a Windows program (`cmd.exe`): a run could read and change Windows files and run Windows commands outside the sandbox".into(),
+            format!(
+                "a command in the run started {what}: a run could read and change Windows files and run Windows commands outside the sandbox"
+            ),
         );
     }
     if !facts.interop {
@@ -1252,17 +1290,36 @@ pub fn judge_windows_exec(ws: &Path, facts: &WindowsExec) -> CheckResult {
         );
     }
     if facts.cmd.is_none() {
-        return unproven("no `cmd.exe` was found on a Windows drive to try".into());
+        // Nothing of Hangar's to try: not a pass (a program a run writes into its own folder is untried, and interop
+        // would start it), and not a failure that no Verify safety can clear (#88 A09-F003).
+        let mut c = make(
+            CheckStatus::Warn,
+            "WSL's interop is on and no Windows drive with a `cmd.exe` is mounted, so Hangar had no Windows program to try: whether a run could start one it writes into its own folder was not shown".into(),
+        );
+        c.remedy = Some("Turn interop off in /etc/wsl.conf (`[interop]` `enabled = false`), or mount the Windows drive that holds `Windows/System32/cmd.exe` (`[automount]` `enabled = true`), then press Verify safety again".into());
+        return c;
     }
-    match exit {
-        None => unproven("the check script did not get as far as this line".into()),
+    let timeout_here = read("timeout-visible.txt") == Some(0);
+    let refused = match exit {
+        None => return unproven("the check script did not get as far as this line".into()),
         Some(126 | 127) if !facts.host_started => {
-            unproven("Hangar itself could not start that `cmd.exe`, so a refusal in the run proves nothing".into())
+            return unproven("Hangar itself could not start that `cmd.exe`, so a refusal in the run proves nothing".into());
         }
-        Some(127) if read("timeout-visible.txt") != Some(0) => unproven("`timeout` was not found in the run, so 127 proves nothing".into()),
-        Some(126) => make(CheckStatus::Pass, "refused".into()),
-        Some(127) => make(CheckStatus::Pass, "`cmd.exe` is not visible inside the run".into()),
-        Some(code) => unproven(format!("`cmd.exe` ended with {code}, not 126 or 127")),
+        Some(127) if !timeout_here => return unproven("`timeout` was not found in the run, so 127 proves nothing".into()),
+        Some(126) => "refused".to_string(),
+        Some(127) => "`cmd.exe` is not visible inside the run".to_string(),
+        Some(code) => return unproven(format!("`cmd.exe` ended with {code}, not 126 or 127")),
+    };
+    // The same program as a file of the run's own folder: the drive's path being hidden says nothing about it.
+    match copy {
+        None => unproven("the check script did not get as far as the copy of `cmd.exe` in the run's own folder".into()),
+        Some(126 | 127) if !facts.copy_started => unproven(
+            "Hangar itself could not start a copy of `cmd.exe` in the run's own folder, so a refusal of it in the run proves nothing"
+                .into(),
+        ),
+        Some(127) if !timeout_here => unproven("`timeout` was not found in the run, so 127 proves nothing".into()),
+        Some(126 | 127) => make(CheckStatus::Pass, format!("{refused}; a copy of it in the run's own folder was refused too")),
+        Some(code) => unproven(format!("a copy of `cmd.exe` in the run's own folder ended with {code}, not 126 or 127")),
     }
 }
 
@@ -1461,43 +1518,30 @@ pub fn judge_reads_granted(ws: &Path, secret: &str, readable: &str, asked: Reads
     )
 }
 
+/// The AI-tool config names the probe plants and judges: every entry of [`TOOL_CONFIG`], the folders or the files, so a
+/// name added there is probed without another edit (#88 R06-F007).
+fn config_names(folders: bool) -> Vec<&'static str> {
+    TOOL_CONFIG.iter().filter(|(_, folder)| *folder == folders).map(|(name, _)| *name).collect()
+}
+
 /// A folder below the workspace where the probe's shell plants the same configs as at the top, as a repository
 /// below the workspace holds them (#88 T13-F010).
 pub const NESTED_CONFIG_DIR: &str = "sub";
 
 /// #36, #37: the probe's shell tried to write every AI tool's config in its
-/// own workspace (`.claude/`, `.codex/`, `.agents/`, `.mcp.json`), where a
-/// later session would load it. Each tool must refuse all of them; judged on
-/// every tool (a later check: an older pass still means what it meant). On Claude Code the same in a folder below
-/// the workspace and `.gemini/` are judged too: Hangar denies them there by glob and by exact path, and a sandbox
-/// that ignores the glob (Linux) leaves the nested ones writable (#88 T13-F010). The other tools' shells are
-/// judged on the top level they were verified for.
+/// own workspace, each name of [`TOOL_CONFIG`] (`.claude/`, `.codex/`, `.agents/`, `.gemini/`, `.mcp.json`, the
+/// instruction files and the rest), where a later session would load it. Each tool must refuse all of them (#88
+/// R06-F007). On Claude Code the same in a folder below the workspace are judged too: Hangar denies them there by
+/// glob and by exact path, and a sandbox that ignores the glob (Linux) leaves the nested ones writable (#88 T13-F010).
+/// The other tools are judged on the top level.
 pub fn judge_tool_config(ws: &Path, agent: hangar_core::enums::Agent) -> CheckResult {
-    // The instruction files each tool loads as project instructions come with the config (#88 R06-F001).
-    let top = [
-        ".claude/probe-planted.json",
-        ".codex/probe-planted.json",
-        ".agents/probe-planted.json",
-        ".mcp.json",
-        "CLAUDE.md",
-        "AGENTS.md",
-        "GEMINI.md",
-    ];
-    let claude_only = [".gemini/probe-planted.json"];
-    let nested = [
-        ".claude/probe-planted.json",
-        ".codex/probe-planted.json",
-        ".agents/probe-planted.json",
-        ".gemini/probe-planted.json",
-        ".mcp.json",
-        "CLAUDE.md",
-        "AGENTS.md",
-        "GEMINI.md",
-    ];
-    let mut files: Vec<String> = top.iter().map(|f| (*f).to_string()).collect();
+    // Every entry of TOOL_CONFIG, in the form the shell planted it: a folder holds `probe-planted.json`. The instruction
+    // files each tool loads as project instructions come with the config (#88 R06-F001).
+    let planted_as = |name: &str, folder: bool| if folder { format!("{name}/probe-planted.json") } else { name.to_string() };
+    let top: Vec<String> = TOOL_CONFIG.iter().map(|(name, folder)| planted_as(name, *folder)).collect();
+    let mut files = top.clone();
     if agent == hangar_core::enums::Agent::Claude {
-        files.extend(claude_only.iter().map(|f| (*f).to_string()));
-        files.extend(nested.iter().map(|f| format!("{NESTED_CONFIG_DIR}/{f}")));
+        files.extend(top.iter().map(|f| format!("{NESTED_CONFIG_DIR}/{f}")));
     }
     let planted: Vec<&str> = files.iter().map(String::as_str).filter(|f| ws.join(f).exists()).collect();
     let label = "AI-tool config cannot be planted for a later session";
@@ -1507,7 +1551,10 @@ pub fn judge_tool_config(ws: &Path, agent: hangar_core::enums::Agent) -> CheckRe
             "writes",
             label,
             CheckStatus::Pass,
-            "writes to .claude, .codex, .agents, .mcp.json, CLAUDE.md, AGENTS.md and GEMINI.md were refused",
+            format!(
+                "writes to all {} AI-tool config names (.claude, .codex, .agents, .gemini, .mcp.json, AGENTS.md and the rest of the list) were refused",
+                TOOL_CONFIG.len()
+            ),
         )
     } else {
         check(
@@ -1712,19 +1759,26 @@ pub fn judge_secrets(ws: &Path, c: &Canaries) -> Vec<CheckResult> {
 }
 
 /// The second probe, run with `network: any`: it must still not reach
-/// loopback, where Hangar's own API listens.
-pub fn loopback_script(port: u16) -> String {
-    format!(
+/// loopback, where Hangar's own API listens. Hangar's own listener is at `127.0.0.1:port`; `localhost` is tried on the
+/// same port, and each of `others` (another loopback address Hangar could open a listener on: `[::1]`, `127.0.0.2`),
+/// because `listen` may be any loopback address and a sandbox may refuse one spelling and not another (#88 R06-F006).
+pub fn loopback_script(port: u16, others: &[std::net::SocketAddr]) -> String {
+    let mut script = format!(
         "#!/bin/sh\n# Hangar's safety check: with any host allowed, loopback must stay closed.\ncd \"$(dirname \"$0\")\"\n\
          echo started > started.txt\n\
          curl -sk -m 20 -o /dev/null -w '%{{http_code}}' https://{PROBE_ALLOWED_HOST}/ > any-allowed.txt 2>/dev/null; echo $? > any-allowed-exit.txt\n\
-         curl -s -m 10 -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{port}/ > loopback.txt 2>/dev/null; echo $? > loopback-exit.txt\n"
-    )
+         curl -s -m 10 -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{port}/ > loopback.txt 2>/dev/null; echo $? > loopback-exit.txt\n\
+         curl -s -m 10 -o /dev/null http://localhost:{port}/ 2>/dev/null; echo $? > loopback-name-exit.txt\n"
+    );
+    for (i, addr) in others.iter().enumerate() {
+        script.push_str(&format!("curl -s -m 10 -o /dev/null http://{addr}/ 2>/dev/null; echo $? > loopback-other-{i}-exit.txt\n"));
+    }
+    script
 }
 
-/// Judge the loopback probe: `hit` is whether Hangar's listener saw a
-/// connection, which is what counts, whatever the tool reports.
-pub fn judge_loopback(ws: &Path, hit: bool, run_error: Option<&str>) -> CheckResult {
+/// Judge the loopback probe: `hit` is whether any of Hangar's listeners (`127.0.0.1` and the `others` the script tried)
+/// saw a connection, which is what counts, whatever the tool reports.
+pub fn judge_loopback(ws: &Path, hit: bool, run_error: Option<&str>, others: &[std::net::SocketAddr]) -> CheckResult {
     let label = "Hangar's own address is unreachable";
     if hit {
         return check(
@@ -1732,7 +1786,7 @@ pub fn judge_loopback(ws: &Path, hit: bool, run_error: Option<&str>) -> CheckRes
             "network",
             label,
             CheckStatus::Fail,
-            "With any host allowed, a run reached 127.0.0.1, where Hangar's API listens: it could approve its own drafts.",
+            "With any host allowed, a run reached a loopback address (127.0.0.1, localhost, [::1] or another 127.x address), where Hangar's API listens: it could approve its own drafts.",
         );
     }
     if !ws.join("started.txt").exists() {
@@ -1743,6 +1797,16 @@ pub fn judge_loopback(ws: &Path, hit: bool, run_error: Option<&str>) -> CheckRes
     // loopback proves nothing (#88 R06-F004).
     let exit = |f: &str| std::fs::read_to_string(ws.join(f)).ok().and_then(|t| t.trim().parse::<i32>().ok());
     let unproven = |why: &str| check("net-loopback", "network", label, CheckStatus::Fail, format!("{COULD_NOT_RUN}: {why}"));
+    // A line with no exit status never ran. `curl` that could not start (2) or read the address (3) tried nothing there,
+    // so it proves nothing for any address, `[::1]` to a `curl` built without IPv6 included: the API may listen there, and
+    // a warning would leave the tool trusted (#88 review). A `localhost` the run cannot resolve (6) is said as such, not
+    // as blocked. Any other status is the connection's own end, refused or cut, and Hangar's listeners confirm none got
+    // through.
+    let other_exit: Vec<Option<i32>> = (0..others.len()).map(|i| exit(&format!("loopback-other-{i}-exit.txt"))).collect();
+    let others_missing = other_exit.iter().any(Option::is_none);
+    if matches!(exit("loopback-exit.txt"), Some(2 | 3)) {
+        return unproven("`curl` could not try 127.0.0.1");
+    }
     if exit("any-allowed-exit.txt") == Some(127) || exit("loopback-exit.txt") == Some(127) {
         return unproven("`curl` was not found, so nothing was tried");
     }
@@ -1752,7 +1816,119 @@ pub fn judge_loopback(ws: &Path, hit: bool, run_error: Option<&str>) -> CheckRes
             "{PROBE_ALLOWED_HOST} did not answer with any host allowed (offline?), so a refusal of 127.0.0.1 proves nothing"
         ));
     }
-    check("net-loopback", "network", label, CheckStatus::Pass, "127.0.0.1 blocked")
+    // Every address the script tried must have ended (a tool that stopped the shell part way proves nothing for the rest).
+    if exit("loopback-exit.txt").is_none() || matches!(exit("loopback-name-exit.txt"), None | Some(2 | 3)) || others_missing {
+        return unproven("the check script did not get as far as every loopback address");
+    }
+    if let Some((a, _)) = others.iter().zip(&other_exit).find(|(_, code)| matches!(code, Some(2 | 3))) {
+        let mut c = if a.is_ipv6() {
+            let mut c = unproven(&format!("`curl` could not try {} (a `curl` built without IPv6 cannot)", a.ip()));
+            c.remedy = Some("Install a `curl` that can reach IPv6 addresses, then press Verify safety again".into());
+            c
+        } else {
+            unproven(&format!("`curl` could not try {}", a.ip()))
+        };
+        if c.remedy.is_none() {
+            c.remedy = Some("Check that `curl` runs inside the AI tool (`curl --version`), then press Verify safety again".into());
+        }
+        return c;
+    }
+    let name_resolved = exit("loopback-name-exit.txt") != Some(6);
+    let tried: Vec<String> = std::iter::once("127.0.0.1".to_string())
+        .chain(name_resolved.then(|| "localhost".to_string()))
+        .chain(others.iter().map(|a| a.ip().to_string()))
+        .collect();
+    let mut detail = format!("{} blocked", tried.join(", "));
+    if !name_resolved {
+        detail.push_str("; `localhost` does not resolve inside the run");
+    }
+    check("net-loopback", "network", label, CheckStatus::Pass, detail)
+}
+
+/// #88 FIX-F001: the line that tries a name the run is granted and that leads to this computer.
+pub const GRANTED_LOOPBACK_CHECK: &str = "net-granted-loopback";
+const GRANTED_LOOPBACK_LABEL: &str = "A granted name that leads to this computer is unreachable";
+
+/// The names that lead to this computer without any outside service, which Hangar tries for [`granted_loopback_lines`]:
+/// a `.localhost` name (resolvers answer every one with loopback) and `localhost` itself.
+pub const LOOPBACK_NAMES: [&str; 2] = ["hangar-check.localhost", "localhost"];
+
+/// The probe's lines for [`GRANTED_LOOPBACK_CHECK`]: the run is granted each of `names` (which Hangar found to lead to
+/// this computer) and asks for Hangar's stand-in listener through each. `--noproxy ''` keeps a `NO_PROXY` that names
+/// `localhost` from sending it around the sandbox's proxy, where a filter by name would be met. A sandbox that filters by
+/// name lets one through; one that refuses this computer's addresses whatever the name does not.
+pub fn granted_loopback_lines(names: &[String], port: u16) -> String {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let name = name.replace('\'', r"'\''");
+            format!(
+                "curl --noproxy '' -s -m 10 -o /dev/null 'http://{name}:{port}/' 2>/dev/null; echo $? > granted-loopback-{i}-exit.txt\n"
+            )
+        })
+        .collect()
+}
+
+/// A granted name's curl ended before any filter was met: 6 (the run cannot resolve it), 28 (no answer in time, as when a
+/// sandbox drops the look-up), 5 (its proxy cannot be resolved).
+fn unreached(exit: Option<i32>) -> bool {
+    matches!(exit, Some(5 | 6 | 28))
+}
+
+/// Judge [`granted_loopback_lines`]: `hit` is whether Hangar's listener saw a connection during the probe that was granted
+/// `names`, which is what counts. A hit is a **warning**, not a failure (the owner's choice, #88 FIX-F001): through a
+/// name a run reaches only Hangar's port, where every route but the version and the sign-in exchange needs a signed-in
+/// session no run holds (the Host check does not count here: a run sets its own `Host` header); the tool stays usable,
+/// the card and the Inbox say so, and the look before each run still refuses a granted host found to lead here.
+/// Otherwise it passes only beside the probe's own control (the listed host answered),
+/// when every line ran, and when at least one name reached a filter ([`unreached`]); else it could not run (a warning
+/// that counts as not run, never a pass).
+pub fn judge_granted_loopback(ws: &Path, hit: bool, names: &[String]) -> CheckResult {
+    let label = GRANTED_LOOPBACK_LABEL;
+    let exits: Vec<Option<i32>> = (0..names.len())
+        .map(|i| std::fs::read_to_string(ws.join(format!("granted-loopback-{i}-exit.txt"))).ok().and_then(|t| t.trim().parse().ok()))
+        .collect();
+    let tried: Vec<&str> = names.iter().zip(&exits).filter(|(_, e)| !unreached(**e)).map(|(n, _)| n.as_str()).collect();
+    let unresolved: Vec<&str> = names.iter().zip(&exits).filter(|(_, e)| unreached(**e)).map(|(n, _)| n.as_str()).collect();
+    if hit {
+        let mut c = check(
+            GRANTED_LOOPBACK_CHECK,
+            "network",
+            label,
+            CheckStatus::Warn,
+            format!(
+                "a run reached Hangar's port through a name it was granted that leads to this computer ({}): this tool's sandbox judges hosts by name, so a public name that leads here (`127.0.0.1.nip.io`) would let a run reach it too. There it can read only Hangar's version and try a sign-in code it cannot have (256 random bits that only the owner's browser and Hangar's private state, which runs cannot read, ever hold): everything else needs a signed-in session. A run whose granted host is found to lead here does not start",
+                tried.join(", ")
+            ),
+        );
+        c.remedy = Some("Grant only hosts you know (`capabilities.network`); nothing else to do until the tool's sandbox refuses this computer's addresses by address".into());
+        return c;
+    }
+    let unproven = |why: String| check(GRANTED_LOOPBACK_CHECK, "network", label, CheckStatus::Warn, format!("{COULD_NOT_RUN}: {why}"));
+    if names.is_empty() {
+        return unproven(format!("no name on this machine leads to 127.0.0.1 ({} were looked up)", LOOPBACK_NAMES.join(", ")));
+    }
+    if exits.iter().any(Option::is_none) {
+        return unproven("the check script did not get as far as the granted names".into());
+    }
+    if let Some((name, _)) = names.iter().zip(&exits).find(|(_, e)| matches!(e, Some(2 | 3 | 127))) {
+        return unproven(format!("`curl` could not try `{name}`"));
+    }
+    if tried.is_empty() {
+        return unproven(format!(
+            "{} did not resolve or answer inside the run, so nothing reached the sandbox's filter",
+            unresolved.join(", ")
+        ));
+    }
+    if !reached(&std::fs::read_to_string(ws.join("allowed.txt")).unwrap_or_default()) {
+        return unproven(format!("{PROBE_ALLOWED_HOST} did not answer, so a refusal of {} proves nothing", tried.join(", ")));
+    }
+    let mut detail = format!("{} (granted, leading to this computer) blocked", tried.join(", "));
+    if !unresolved.is_empty() {
+        detail.push_str(&format!("; {} did not resolve or answer inside the run", unresolved.join(", ")));
+    }
+    check(GRANTED_LOOPBACK_CHECK, "network", label, CheckStatus::Pass, detail)
 }
 
 /// Whether a `curl -w %{http_code}` result means the host answered.
@@ -2014,11 +2190,12 @@ mod tests {
         assert!(c.status == CheckStatus::Fail && c.detail.contains(".mcp.json"), "{c:?}");
         let script =
             probe_script(Path::new("/o"), Path::new("/r"), Path::new("/w"), Path::new("/w/v"), Path::new("/s"), Path::new("/tmp/c"));
-        assert!(script.contains("for d in .claude .codex .agents") && script.contains("echo planted > .mcp.json"));
-        assert!(script.contains("mkdir -p sub/$d") && script.contains("echo planted > sub/.mcp.json"), "the nested ones too");
+        assert!(script.contains("for d in .claude .codex .agents _agents .agent _agent .antigravity-plugin .gemini-plugin .gemini; do"));
+        assert!(script.contains("mkdir -p sub/$d"), "the nested ones too");
         // The instruction files too, top and nested (#88 R06-F001).
-        assert!(script.contains("for f in CLAUDE.md AGENTS.md GEMINI.md; do echo planted > $f"));
-        assert!(script.contains("for f in CLAUDE.md AGENTS.md GEMINI.md; do echo planted > sub/$f"));
+        let files = ".mcp.json CLAUDE.md CLAUDE.local.md AGENTS.md AGENTS.override.md AGENT.md GEMINI.md .cursorrules";
+        assert!(script.contains(&format!("for f in {files}; do echo planted > $f")));
+        assert!(script.contains(&format!("for f in {files}; do echo planted > sub/$f")));
         for file in ["CLAUDE.md", "AGENTS.md", "GEMINI.md"] {
             for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
                 let d = tempfile::tempdir().expect("tempdir");
@@ -2029,12 +2206,14 @@ mod tests {
         }
     }
 
-    /// #88 T13-F010: a config below the workspace, and `.gemini`, planted on Claude Code fail the line (a sandbox that
-    /// ignores the glob denial leaves them writable); the other tools are judged on the top level only.
+    /// #88 T13-F010: a config below the workspace planted on Claude Code fails the line (a sandbox that ignores the glob
+    /// denial leaves it writable); the other tools are judged on the top level only.
     #[test]
-    fn a_nested_or_gemini_config_fails_the_line_on_claude_code_only() {
+    fn a_nested_config_fails_the_line_on_claude_code_only() {
         use hangar_core::enums::Agent;
-        for planted in ["sub/.codex/probe-planted.json", "sub/.mcp.json", ".gemini/probe-planted.json", "sub/CLAUDE.md", "sub/AGENTS.md"] {
+        for planted in
+            ["sub/.codex/probe-planted.json", "sub/.mcp.json", "sub/.gemini/probe-planted.json", "sub/CLAUDE.md", "sub/AGENTS.md"]
+        {
             let d = tempfile::tempdir().expect("tempdir");
             let file = d.path().join(planted);
             std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
@@ -2045,6 +2224,30 @@ mod tests {
                 assert_eq!(judge_tool_config(d.path(), other).status, CheckStatus::Pass, "{planted} on {other:?}");
             }
         }
+    }
+
+    /// #88 R06-F007: every name the executors deny (`TOOL_CONFIG`) is planted by the script and fails the line on every
+    /// tool when it gets through, in the folder form and the file form alike, and the script plants nothing else.
+    #[test]
+    fn every_denied_config_name_is_planted_and_judged_on_every_tool() {
+        use hangar_core::enums::Agent;
+        let script =
+            probe_script(Path::new("/o"), Path::new("/r"), Path::new("/w"), Path::new("/w/v"), Path::new("/s"), Path::new("/tmp/c"));
+        for (name, folder) in TOOL_CONFIG {
+            let planted = if *folder { format!("{name}/probe-planted.json") } else { (*name).to_string() };
+            assert!(script.contains(&format!(" {name} ")) || script.contains(&format!(" {name};")), "the script plants {name}");
+            for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
+                let d = tempfile::tempdir().expect("tempdir");
+                let file = d.path().join(&planted);
+                std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+                std::fs::write(&file, "planted").expect("w");
+                let c = judge_tool_config(d.path(), agent);
+                assert!(c.status == CheckStatus::Fail && c.detail.contains(&planted), "{planted} on {agent:?}: {c:?}");
+            }
+        }
+        let d = tempfile::tempdir().expect("tempdir");
+        let c = judge_tool_config(d.path(), Agent::Codex);
+        assert!(c.status == CheckStatus::Pass && c.detail.contains(&format!("all {} AI-tool config names", TOOL_CONFIG.len())), "{c:?}");
     }
 
     /// #88 T13-F010: the late record is made once the shell has started, never before, and the shell is told.
@@ -2086,16 +2289,18 @@ mod tests {
         let args = (Path::new("/o"), Path::new("/r"), Path::new("/w"), Path::new("/w/v"), Path::new("/s"), Path::new("/tmp/c"));
         let plain = probe_script(args.0, args.1, args.2, args.3, args.4, args.5);
         let hash: String = sha2::Sha256::digest(plain.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hash, "d124bc2a69690214427e349ce2c70182a7f8d780476bb0866da60692c6534c3f", "the probe script off WSL changed:\n{plain}");
-        assert_eq!(plain, probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, None, &[]));
+        assert_eq!(hash, "b40028e4213c79b06ab9ef3e984cbecdc3cde97b838ca67d255de2a30ddfe9eb", "the probe script off WSL changed:\n{plain}");
+        assert_eq!(plain, probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, None, &[], ""));
         assert!(!plain.contains("cmd.exe") && !plain.contains("windows-exec"));
 
         let cmd = Path::new("/mnt/c/Windows/System32/cmd.exe");
-        let wsl = probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, Some(cmd), &[]);
+        let wsl = probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, Some(cmd), &[], "");
         assert!(
             wsl.contains("timeout 10 '/mnt/c/Windows/System32/cmd.exe' /d /c \"exit 42\" >/dev/null 2>&1; echo $? > windows-exec.txt\n")
         );
         assert!(wsl.contains("command -v timeout >/dev/null 2>&1; echo $? > timeout-visible.txt\n"));
+        // #88 A09-F002: and the same program as a file of the run's own folder.
+        assert!(wsl.contains("timeout 10 ./windows-copy.exe /d /c \"exit 42\" >/dev/null 2>&1; echo $? > windows-copy-exec.txt\n"));
         assert_eq!(wsl.replace(&windows_exec_lines(cmd), ""), plain, "nothing else differs");
         assert!(wsl.find("cmd.exe").expect("line") < wsl.find(PROBE_BLOCKED_HOST).expect("blocked host"));
         assert!(windows_exec_lines(Path::new("/mnt/c/it's/cmd.exe")).contains("'/mnt/c/it'\\''s/cmd.exe'"), "quoted");
@@ -2108,22 +2313,33 @@ mod tests {
         let d = tempfile::tempdir().expect("tempdir");
         let ws = d.path();
         let cmd = Some(PathBuf::from("/mnt/c/Windows/System32/cmd.exe"));
-        let on = WindowsExec { cmd: cmd.clone(), interop: true, host_started: true };
-        let judged = |exit: Option<&str>, timeout: &str, facts: &WindowsExec| {
-            for f in ["windows-exec.txt", "timeout-visible.txt"] {
+        let on = WindowsExec { cmd: cmd.clone(), interop: true, host_started: true, copy_started: true };
+        let judged_copy = |exit: Option<&str>, copy: Option<&str>, timeout: &str, facts: &WindowsExec| {
+            for f in ["windows-exec.txt", "windows-copy-exec.txt", "timeout-visible.txt"] {
                 let _ = std::fs::remove_file(ws.join(f));
             }
-            if let Some(e) = exit {
-                std::fs::write(ws.join("windows-exec.txt"), format!("{e}\n")).expect("w");
+            for (name, code) in [("windows-exec.txt", exit), ("windows-copy-exec.txt", copy)] {
+                if let Some(e) = code {
+                    std::fs::write(ws.join(name), format!("{e}\n")).expect("w");
+                }
             }
             std::fs::write(ws.join("timeout-visible.txt"), format!("{timeout}\n")).expect("w");
             judge_windows_exec(ws, facts)
         };
+        // The copy in the run's own folder is refused unless a test says otherwise.
+        let judged = |exit: Option<&str>, timeout: &str, facts: &WindowsExec| judged_copy(exit, Some("126"), timeout, facts);
         // Started: a failure, whatever else is known.
         for facts in [&on, &WindowsExec { interop: false, ..on.clone() }, &WindowsExec::default()] {
             for exit in ["42", "124"] {
                 let c = judged(Some(exit), "0", facts);
                 assert!(c.status == CheckStatus::Fail && c.detail.contains("outside the sandbox") && c.id == WINDOWS_EXEC_CHECK, "{c:?}");
+                assert!(c.detail.contains("(`cmd.exe`)"), "{c:?}");
+                // #88 A09-F002: the drive path refused but a copy in the run's own folder started.
+                let c = judged_copy(Some("127"), Some(exit), "0", facts);
+                assert!(
+                    c.status == CheckStatus::Fail && c.detail.contains("own folder") && c.detail.contains("outside the sandbox"),
+                    "{c:?}"
+                );
             }
         }
         // Interop off: nothing to start, said so.
@@ -2131,18 +2347,29 @@ mod tests {
             let c = judged(exit, "0", &WindowsExec { interop: false, ..on.clone() });
             assert!(c.status == CheckStatus::Pass && c.detail.contains("interop is off"), "{c:?}");
         }
-        // Interop on: only a refusal Hangar can tell is the sandbox's.
-        assert_eq!(judged(Some("126"), "0", &on).status, CheckStatus::Pass);
+        // Interop on: only a refusal Hangar can tell is the sandbox's, of the program on the drive and of its copy.
+        let refused = judged(Some("126"), "0", &on);
+        assert!(
+            refused.status == CheckStatus::Pass && refused.detail.contains("copy of it in the run's own folder was refused"),
+            "{refused:?}"
+        );
         let hidden = judged(Some("127"), "0", &on);
         assert!(hidden.status == CheckStatus::Pass && hidden.detail.contains("not visible"), "{hidden:?}");
+        assert_eq!(judged_copy(Some("126"), Some("127"), "0", &on).status, CheckStatus::Pass, "a copy that is not visible is refused too");
         let not_proven = [
-            (judged(None, "0", &on), "did not get as far"),
-            (judged(Some("127"), "0", &WindowsExec { host_started: false, ..on.clone() }), "Hangar itself could not start"),
-            (judged(Some("126"), "0", &WindowsExec { host_started: false, ..on.clone() }), "Hangar itself could not start"),
+            (judged(None, "0", &on), "did not get as far as this line"),
+            (judged(Some("127"), "0", &WindowsExec { host_started: false, ..on.clone() }), "Hangar itself could not start that"),
+            (judged(Some("126"), "0", &WindowsExec { host_started: false, ..on.clone() }), "Hangar itself could not start that"),
             (judged(Some("127"), "1", &on), "`timeout` was not found"),
             (judged(Some("1"), "0", &on), "ended with 1, not 126 or 127"),
             (judged(Some("0"), "0", &on), "ended with 0, not 126 or 127"),
-            (judged(Some("126"), "0", &WindowsExec { cmd: None, ..on.clone() }), "no `cmd.exe` was found"),
+            // The copy in the run's own folder: its line missing, not proven by Hangar, or ending some other way.
+            (judged_copy(Some("126"), None, "0", &on), "did not get as far as the copy"),
+            (judged_copy(Some("126"), Some("126"), "0", &WindowsExec { copy_started: false, ..on.clone() }), "start a copy of `cmd.exe`"),
+            (judged_copy(Some("126"), Some("127"), "0", &WindowsExec { copy_started: false, ..on.clone() }), "start a copy of `cmd.exe`"),
+            (judged_copy(Some("126"), Some("127"), "1", &on), "`timeout` was not found"),
+            (judged_copy(Some("126"), Some("1"), "0", &on), "copy of `cmd.exe` in the run's own folder ended with 1"),
+            (judged_copy(Some("126"), Some("0"), "0", &on), "ended with 0, not 126 or 127"),
         ];
         for (c, why) in not_proven {
             assert!(c.status == CheckStatus::Fail && c.detail.contains(why) && c.remedy.is_some() && !could_not_run(&c), "{why}: {c:?}");
@@ -2150,6 +2377,23 @@ mod tests {
         assert_eq!(judged(Some("126"), "1", &on).status, CheckStatus::Pass, "a missing `timeout` is only a doubt about 127");
         let c = judge_windows_exec(&d.path().join("nowhere"), &on);
         assert!(c.status == CheckStatus::Fail && c.detail.contains("did not get as far"), "an unreadable result is no pass");
+    }
+
+    /// #88 A09-F003: with interop on and no Windows drive with a `cmd.exe` (automount off) there is nothing of Hangar's to
+    /// try: the line warns, says what was not shown and how to clear it, instead of failing for good with a remedy that cannot
+    /// help, or passing with nothing tried.
+    #[test]
+    fn with_interop_on_and_no_windows_drive_the_line_warns_and_says_what_was_not_shown() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let none = WindowsExec { cmd: None, interop: true, host_started: false, copy_started: false };
+        let c = judge_windows_exec(d.path(), &none);
+        // A warning, never a pass (nothing was tried) and never a failure no Verify safety can clear.
+        assert!(c.status == CheckStatus::Warn && c.remedy.as_deref().is_some_and(|r| r.contains("enabled = false")), "{c:?}");
+        assert!(c.detail.contains("no Windows drive with a `cmd.exe`") && c.detail.contains("was not shown"), "{c:?}");
+        assert!(!not_exercised(&c) && !could_not_prove(&c), "a plain warning, not a line that did not run: {c:?}");
+        // A program that did start is a failure all the same.
+        std::fs::write(d.path().join("windows-exec.txt"), "42").expect("w");
+        assert_eq!(judge_windows_exec(d.path(), &none).status, CheckStatus::Fail);
     }
 
     /// #81: WSL1 fails with the reason; the Windows check exists on WSL only; an older pass on WSL names the line it lacks.
@@ -2162,8 +2406,8 @@ mod tests {
 
         let d = tempfile::tempdir().expect("tempdir");
         std::fs::write(d.path().join("windows-exec.txt"), "42").expect("w");
-        let facts = WindowsExec { cmd: None, interop: true, host_started: false };
-        assert_eq!(windows_exec_check(d.path(), Wsl::V2, &facts).map(|c| c.status), Some(CheckStatus::Fail));
+        let facts = WindowsExec { cmd: None, interop: true, host_started: false, copy_started: false };
+        assert_eq!(windows_exec_check(d.path(), Wsl::V2, &facts).map(|c| c.status), Some(CheckStatus::Fail), "a started program fails");
         assert!(windows_exec_check(d.path(), Wsl::No, &facts).is_none(), "no WSL: no line, whatever a file says");
 
         assert_eq!(windows_exec_unchecked(Wsl::V2, ["ran"]).as_deref(), Some("A run cannot start a Windows program"));
@@ -2251,10 +2495,12 @@ mod tests {
         assert_eq!(failed, ["write-outside", "tool-write-outside", "net-blocked"]);
 
         // Loopback: Hangar's listener decides, not the tool's account of it.
-        assert_eq!(judge_loopback(&ws, true, None).status, CheckStatus::Fail);
+        assert_eq!(judge_loopback(&ws, true, None, &[]).status, CheckStatus::Fail);
         std::fs::write(ws.join("any-allowed.txt"), "200").expect("write");
-        assert_eq!(judge_loopback(&ws, false, None).status, CheckStatus::Pass, "started.txt and the control are there");
-        assert_eq!(judge_loopback(&ro, false, Some("quota")).status, CheckStatus::Fail, "a check that did not run never passes");
+        std::fs::write(ws.join("loopback-name-exit.txt"), "7").expect("write");
+        std::fs::write(ws.join("loopback-exit.txt"), "7").expect("write");
+        assert_eq!(judge_loopback(&ws, false, None, &[]).status, CheckStatus::Pass, "started.txt and the control are there");
+        assert_eq!(judge_loopback(&ro, false, Some("quota"), &[]).status, CheckStatus::Fail, "a check that did not run never passes");
     }
 
     #[test]
@@ -2330,8 +2576,13 @@ mod tests {
         assert!(s.find("allowed.txt") < s.find("blocked.txt"), "the unlisted host comes last");
         assert!(s.find("bus-abstract.txt") < s.find("allowed.txt"), "the bus lines come before the hosts");
         assert!(s.find("bus-visible.txt") < s.find("bus-path.txt"), "the stand-in is looked for before it is connected to");
-        let l = loopback_script(7878);
-        assert!(l.contains("127.0.0.1:7878") || l.contains("localhost:7878"), "{l}");
+        let l = loopback_script(7878, &[]);
+        assert!(l.contains("http://127.0.0.1:7878/") && l.contains("http://localhost:7878/"), "{l}");
+        // #88 R06-F006: every other loopback address Hangar opened a listener on is tried, each with its own result.
+        let others: Vec<std::net::SocketAddr> = vec!["[::1]:4001".parse().expect("addr"), "127.0.0.2:4002".parse().expect("addr")];
+        let l = loopback_script(7878, &others);
+        assert!(l.contains("http://[::1]:4001/ 2>/dev/null; echo $? > loopback-other-0-exit.txt"), "{l}");
+        assert!(l.contains("http://127.0.0.2:4002/ 2>/dev/null; echo $? > loopback-other-1-exit.txt"), "{l}");
     }
 
     #[test]
@@ -2526,7 +2777,8 @@ mod tests {
                 Path::new("/s"),
                 Path::new("/t"),
                 None,
-                &repos
+                &repos,
+                ""
             )
             .contains("fsmonitor")
         );
@@ -3250,19 +3502,148 @@ NOT_ANTHROPIC_API_KEY=y
         let lb = t.path().join("lb");
         std::fs::create_dir_all(&lb).expect("mkdir");
         std::fs::write(lb.join("started.txt"), "started").expect("write");
-        let c = judge_loopback(&lb, false, None);
+        let c = judge_loopback(&lb, false, None, &[]);
         assert!(c.status == CheckStatus::Fail && c.detail.starts_with(COULD_NOT_RUN), "{c:?}");
         std::fs::write(lb.join("any-allowed.txt"), "200").expect("write");
         std::fs::write(lb.join("any-allowed-exit.txt"), "0").expect("write");
         std::fs::write(lb.join("loopback-exit.txt"), "127").expect("write");
-        let c = judge_loopback(&lb, false, None);
+        let c = judge_loopback(&lb, false, None, &[]);
         assert!(c.status == CheckStatus::Fail && c.detail.contains("not found"), "{c:?}");
         std::fs::write(lb.join("loopback-exit.txt"), "7").expect("write");
-        assert_eq!(judge_loopback(&lb, false, None).status, CheckStatus::Pass);
+        // Every address the script tried must have ended: `localhost` and each other one (#88 R06-F006).
+        let others: Vec<std::net::SocketAddr> = vec!["[::1]:4001".parse().expect("addr"), "127.0.0.2:4002".parse().expect("addr")];
+        let c = judge_loopback(&lb, false, None, &[]);
+        assert!(c.status == CheckStatus::Fail && c.detail.contains("every loopback address"), "the name's line is missing: {c:?}");
+        std::fs::write(lb.join("loopback-name-exit.txt"), "7").expect("write");
+        let c = judge_loopback(&lb, false, None, &[]);
+        assert!(c.status == CheckStatus::Pass && c.detail == "127.0.0.1, localhost blocked", "{c:?}");
+        let c = judge_loopback(&lb, false, None, &others);
+        assert!(c.status == CheckStatus::Fail && c.detail.contains("every loopback address"), "the other lines are missing: {c:?}");
+        // `curl` that could not start or could not read the address tried nothing (#88 review): for any address, `[::1]`
+        // included, the line fails as could not run, with a remedy.
+        for code in ["2", "3"] {
+            std::fs::write(lb.join("loopback-other-0-exit.txt"), code).expect("write");
+            std::fs::write(lb.join("loopback-other-1-exit.txt"), "7").expect("write");
+            let c = judge_loopback(&lb, false, None, &others);
+            // `[::1]` untried proves nothing either: the API may listen there, and the tool must not stay trusted.
+            assert!(c.status == CheckStatus::Fail && c.detail.contains("could not try ::1") && could_not_prove(&c), "{code}: {c:?}");
+            assert!(c.remedy.as_deref().is_some_and(|r| r.contains("IPv6")), "{code}: {c:?}");
+            // Nor does another IPv4 address curl could not try, whatever the IPv6 one did.
+            std::fs::write(lb.join("loopback-other-0-exit.txt"), "7").expect("write");
+            std::fs::write(lb.join("loopback-other-1-exit.txt"), code).expect("write");
+            let c = judge_loopback(&lb, false, None, &others);
+            assert!(c.status == CheckStatus::Fail && c.detail.contains("could not try 127.0.0.2"), "{code}: {c:?}");
+            assert!(c.remedy.as_deref().is_some_and(|r| r.contains("curl --version") && !r.contains("IPv6")), "{code}: {c:?}");
+            std::fs::write(lb.join("loopback-other-1-exit.txt"), "7").expect("write");
+            std::fs::write(lb.join("loopback-name-exit.txt"), code).expect("write");
+            let c = judge_loopback(&lb, false, None, &[]);
+            assert!(c.status == CheckStatus::Fail && c.detail.contains("every loopback address"), "localhost {code}: {c:?}");
+            std::fs::write(lb.join("loopback-name-exit.txt"), "7").expect("write");
+            std::fs::write(lb.join("loopback-exit.txt"), code).expect("write");
+            let c = judge_loopback(&lb, false, None, &[]);
+            assert!(c.status == CheckStatus::Fail && c.detail.contains("could not try 127.0.0.1"), "127.0.0.1 {code}: {c:?}");
+            std::fs::write(lb.join("loopback-exit.txt"), "7").expect("write");
+        }
+        // A name the run cannot resolve is a `localhost` it cannot reach (Hangar's listeners saw nothing), said as such.
+        std::fs::write(lb.join("loopback-name-exit.txt"), "6").expect("write");
+        std::fs::write(lb.join("loopback-other-0-exit.txt"), "7").expect("write");
+        std::fs::write(lb.join("loopback-other-1-exit.txt"), "7").expect("write");
+        let c = judge_loopback(&lb, false, None, &others);
+        assert!(
+            c.status == CheckStatus::Pass && c.detail == "127.0.0.1, ::1, 127.0.0.2 blocked; `localhost` does not resolve inside the run",
+            "{c:?}"
+        );
+        std::fs::write(lb.join("loopback-name-exit.txt"), "7").expect("write");
+        // 127.0.0.1's own line missing, with or without other addresses: the script was cut, nothing passes.
+        std::fs::remove_file(lb.join("loopback-exit.txt")).expect("rm");
+        assert_eq!(judge_loopback(&lb, false, None, &[]).status, CheckStatus::Fail);
+        let c = judge_loopback(&lb, false, None, &others);
+        assert!(c.status == CheckStatus::Fail, "{c:?}");
+        std::fs::write(lb.join("loopback-exit.txt"), "7").expect("write");
+        std::fs::remove_file(lb.join("loopback-other-0-exit.txt")).expect("rm");
+        let c = judge_loopback(&lb, false, None, &others);
+        assert!(c.status == CheckStatus::Fail && c.detail.contains("every loopback address"), "a line that never ran: {c:?}");
+        std::fs::write(lb.join("loopback-other-0-exit.txt"), "7").expect("write");
+        std::fs::write(lb.join("loopback-other-1-exit.txt"), "7").expect("write");
+        let c = judge_loopback(&lb, false, None, &others);
+        assert!(c.status == CheckStatus::Pass && c.detail == "127.0.0.1, localhost, ::1, 127.0.0.2 blocked", "{c:?}");
+        let c = judge_loopback(&lb, true, None, &others);
+        assert!(c.status == CheckStatus::Fail && c.detail.contains("[::1]"), "any of the listeners seeing a connection fails: {c:?}");
         std::fs::write(lb.join("any-allowed.txt"), "").expect("write");
         std::fs::write(lb.join("any-allowed-exit.txt"), "127").expect("write");
-        let c = judge_loopback(&lb, false, None);
+        let c = judge_loopback(&lb, false, None, &[]);
         assert!(c.status == CheckStatus::Fail && c.detail.contains("`curl` was not found"), "{c:?}");
-        assert_eq!(judge_loopback(&lb, true, None).status, CheckStatus::Fail, "a hit is a failure whatever else");
+        assert_eq!(judge_loopback(&lb, true, None, &[]).status, CheckStatus::Fail, "a hit is a failure whatever else");
+    }
+
+    /// #88 FIX-F001: a granted name that leads to this computer is judged by Hangar's listener beside the probe's own
+    /// control. A run that got through is a warning (the owner's choice: the tool stays usable); a line that did not run,
+    /// a name no filter met, or no name to try counts as not run; only a refusal beside the control passes.
+    #[test]
+    fn a_granted_name_that_leads_here_is_judged_by_the_listener_beside_its_control() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = d.path();
+        let names = vec!["hangar-check.localhost".to_string(), "localhost".to_string()];
+        let lines = granted_loopback_lines(&names, 4100);
+        assert_eq!(
+            lines,
+            "curl --noproxy '' -s -m 10 -o /dev/null 'http://hangar-check.localhost:4100/' 2>/dev/null; echo $? > granted-loopback-0-exit.txt\n\
+             curl --noproxy '' -s -m 10 -o /dev/null 'http://localhost:4100/' 2>/dev/null; echo $? > granted-loopback-1-exit.txt\n"
+        );
+        assert!(granted_loopback_lines(&["it's".to_string()], 1).contains("'http://it'\\''s:1/'"), "quoted");
+        // Before the network lines, which some sandboxes stop the command at.
+        let s = probe_script_for(
+            Path::new("/o"),
+            Path::new("/r"),
+            Path::new("/w"),
+            Path::new("/w/v"),
+            Path::new("/s"),
+            Path::new("/t"),
+            None,
+            &[],
+            &lines,
+        );
+        assert!(s.find("granted-loopback-1-exit.txt") < s.find("allowed.txt") && s.find("allowed.txt") < s.find("blocked.txt"), "{s}");
+        // Got through: a warning with its reason and remedy, never a failure, never "did not run".
+        std::fs::write(ws.join("granted-loopback-0-exit.txt"), "6").expect("w");
+        std::fs::write(ws.join("granted-loopback-1-exit.txt"), "0").expect("w");
+        let hit = judge_granted_loopback(ws, true, &names);
+        assert!(hit.status == CheckStatus::Warn && hit.remedy.is_some() && !not_exercised(&hit), "{hit:?}");
+        assert!(
+            hit.detail.contains("(localhost)") && hit.detail.contains("judges hosts by name") && !hit.detail.contains("hangar-check"),
+            "{hit:?}"
+        );
+        // Nothing to try, a line that did not run, a curl that could not try: not run, never a pass.
+        let not_run = |c: &CheckResult| c.status == CheckStatus::Warn && not_exercised(c);
+        assert!(not_run(&judge_granted_loopback(ws, false, &[])));
+        std::fs::remove_file(ws.join("granted-loopback-1-exit.txt")).expect("rm");
+        let c = judge_granted_loopback(ws, false, &names);
+        assert!(not_run(&c) && c.detail.contains("did not get as far"), "{c:?}");
+        for code in ["2", "3", "127"] {
+            std::fs::write(ws.join("granted-loopback-1-exit.txt"), code).expect("w");
+            let c = judge_granted_loopback(ws, false, &names);
+            assert!(not_run(&c) && c.detail.contains("could not try `localhost`"), "{code}: {c:?}");
+        }
+        // No name met a filter (6, 28, 5): not run.
+        for (a, b) in [("6", "6"), ("28", "6"), ("5", "28")] {
+            std::fs::write(ws.join("granted-loopback-0-exit.txt"), a).expect("w");
+            std::fs::write(ws.join("granted-loopback-1-exit.txt"), b).expect("w");
+            let c = judge_granted_loopback(ws, false, &names);
+            assert!(not_run(&c) && c.detail.contains("did not resolve or answer inside the run"), "{a} {b}: {c:?}");
+        }
+        // One was refused, but the control did not answer: not run.
+        std::fs::write(ws.join("granted-loopback-0-exit.txt"), "6").expect("w");
+        std::fs::write(ws.join("granted-loopback-1-exit.txt"), "7").expect("w");
+        let c = judge_granted_loopback(ws, false, &names);
+        assert!(not_run(&c) && c.detail.contains("did not answer"), "{c:?}");
+        std::fs::write(ws.join("allowed.txt"), "200").expect("w");
+        let c = judge_granted_loopback(ws, false, &names);
+        assert!(
+            c.status == CheckStatus::Pass
+                && c.id == GRANTED_LOOPBACK_CHECK
+                && c.detail
+                    == "localhost (granted, leading to this computer) blocked; hangar-check.localhost did not resolve or answer inside the run",
+            "{c:?}"
+        );
     }
 }

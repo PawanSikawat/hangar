@@ -14,6 +14,7 @@ import { applyGrant } from "../grants.js";
 import { fixProblem } from "../fix.js";
 import { loadOffers, offersBlock, wireOffers } from "../skipoffer.js";
 import { showHistory } from "../history.js";
+import { latestAsk } from "../redraw.js";
 import { openChangeBox, restoreChangeBox, lastChangeCard, wireUndo } from "../change.js";
 import { showShare, isShare, shareRow } from "../share.js";
 import { showScope } from "../scope.js";
@@ -604,8 +605,12 @@ export async function renderAutomations(host, params) {
   const rowsEl = list.querySelector(".rows");
   let tagEditor = null;
 
+  const asked = latestAsk();
   async function refresh() {
-    autos = await api("/automations");
+    const fresh = asked();
+    const answer = await api("/automations");
+    if (!fresh()) return;
+    autos = answer;
     const f = tagQuery(p.query);
     renderFilterBar(topEl, autos, f);
     if (!autos.length) {

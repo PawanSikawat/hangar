@@ -734,9 +734,9 @@ impl CapabilitiesSpec {
         for host in self.network.hosts() {
             // `*`, `*.com` or `a.org,b.org` would widen it past what it reads:
             // all hosts are written `network: any`.
-            if !crate::names::is_host_name(host) {
+            if !crate::names::is_grantable_host(host) {
                 p.push(format!(
-                    "capabilities.network: `{host}` should be a host name like `example.org` (or `*.example.org`); for every host write `network: any`"
+                    "capabilities.network: `{host}` should be a host name like `example.org` (or `*.example.org`), not an address or `localhost`; for every host write `network: any`"
                 ));
             }
         }
@@ -1021,6 +1021,13 @@ inputs: [{ name: a }, { name: a }]
             ("{ network: ['*'] }", "network"),
             ("{ network: ['*.com'] }", "network"),
             ("{ network: ['a.org,b.org'] }", "network"),
+            // #88 R06-F002: an address is never a host to grant: loopback and the metadata address stay closed.
+            ("{ network: ['127.0.0.1'] }", "network"),
+            ("{ network: ['169.254.169.254'] }", "network"),
+            ("{ network: ['*.127.0.0.1'] }", "network"),
+            ("{ network: ['127.1'] }", "network"),
+            ("{ network: ['localhost.localdomain'] }", "network"),
+            ("{ network: ['*.localhost'] }", "network"),
             ("{ tools: ['*'] }", "tools"),
             ("{ tools: [{ name: gh, allow: ['*'] }] }", "subcommand"),
             ("{ tools: [{ name: gh, allow: [''] }] }", "subcommand"),

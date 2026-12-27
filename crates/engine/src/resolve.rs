@@ -18,6 +18,7 @@
 use std::time::Duration;
 
 use hangar_core::enums::{Agent, DraftStatus};
+use hangar_core::kindex::strip_hidden;
 use hangar_core::model::{DeliveryTarget, Draft, ResolvedMessage};
 use hangar_core::names::address_matches;
 use hangar_core::spec::action::ActionKind;
@@ -85,12 +86,22 @@ pub fn judge(mut t: DeliveryTarget, message_id: &str, read: (String, ResolvedMes
         t.thread_id = msg.thread_id.clone();
     }
     t.resolved = Some(msg);
+    // Matched as written, so an address with hidden characters equals no clean one...
     let on: Vec<String> = t.participants();
+    // ...and shown without them, the same text the chat offer shows (#88 T02-F002).
+    if let Some(r) = t.resolved.as_mut() {
+        r.subject = strip_hidden(&r.subject);
+        r.sender = strip_hidden(&r.sender);
+        r.to.iter_mut().chain(r.cc.iter_mut()).for_each(|a| *a = strip_hidden(a));
+    }
     let outside: Vec<String> =
         t.to.iter().chain(&t.cc).filter(|a| !on.contains(a) && !contract_to.iter().any(|p| address_matches(a, p))).cloned().collect();
     if !outside.is_empty() {
         let who = outside.join(", ");
-        return Checked::Refused(t, format!("it would go to {who}, who is not on the message it replies to ({})", on.join(", ")));
+        return Checked::Refused(
+            t,
+            format!("it would go to {who}, who is not on the message it replies to ({})", strip_hidden(&on.join(", "))),
+        );
     }
     Checked::Fine(t)
 }
@@ -283,5 +294,19 @@ mod tests {
         other_thread.thread_id = Some("t9".into());
         assert!(matches!(judge(other_thread, "m1", read, &[], "Gmail"), Checked::Refused(_, w) if w.contains("in thread t1")));
         assert!(parse_message("not json").is_none());
+    }
+
+    #[test]
+    fn what_the_owner_is_shown_of_the_message_has_no_hidden_characters() {
+        let answer = r#"{"id":"m1","subject":"Re: Q3\u202e plan\u200b","sender":"Alice\u202e <a@example.org>","toRecipients":["dev\u200b@lumen.example.org"]}"#;
+        let read = parse_message(answer).expect("parsed");
+        let named = |to: &str| DeliveryTarget { message_id: Some("m1".into()), to: vec![to.into()], ..Default::default() };
+        let Checked::Refused(t, why) = judge(named("dev@lumen.example.org"), "m1", read.clone(), &[], "Gmail") else { panic!("refused") };
+        assert!(!why.contains('\u{200b}'), "{why}");
+        let shown = t.resolved.expect("resolved");
+        assert_eq!((shown.subject.as_str(), shown.sender.as_str()), ("Re: Q3 plan", "Alice <a@example.org>"));
+        assert_eq!(shown.to, ["dev@lumen.example.org"]);
+        let Checked::Fine(t) = judge(named("a@example.org"), "m1", read, &[], "Gmail") else { panic!("fine") };
+        assert_eq!(t.resolved.expect("resolved").subject, "Re: Q3 plan");
     }
 }

@@ -58,6 +58,17 @@ pub fn enforcement(
     user_settings_problem: Option<&str>,
     hooks: &[String],
 ) -> Vec<Enforcement> {
+    enforcement_on(std::env::consts::OS, agent, verification, user_settings_problem, hooks)
+}
+
+/// [`enforcement`] worded for `os` (`std::env::consts::OS`): the keychain row names the platform's own store (#88 T13-F009).
+pub fn enforcement_on(
+    os: &str,
+    agent: Agent,
+    verification: Option<&Verification>,
+    user_settings_problem: Option<&str>,
+    hooks: &[String],
+) -> Vec<Enforcement> {
     let row = |id, label, status, how: &str| Enforcement { id, label, status, how: how.to_string() };
     let mut rows = match agent {
         Agent::Claude => vec![
@@ -76,9 +87,12 @@ pub fn enforcement(
             row("environment", "Hangar's environment is not passed on", CheckStatus::Pass, "started with only Claude Code's own variables"),
             row(
                 "keychain",
-                "The macOS keychain",
+                "The system keychain",
                 CheckStatus::Warn,
-                "the sandbox always allows it; credential commands are refused by name, but a granted interpreter can still reach it",
+                &format!(
+                    "{}: the sandbox always allows it; credential commands are refused by name, but a granted interpreter can still reach it",
+                    crate::oswords::keychain_name(os)
+                ),
             ),
         ],
         Agent::Codex => vec![
@@ -783,7 +797,8 @@ impl Engine {
         std::fs::write(&temp_canary, &canaries.secret).map_err(|e| EngineError::Invalid(format!("cannot prepare the temp check: {e}")))?;
         // On WSL the script also tries to start a Windows program (#81).
         let wsl = hangar_core::wsl::detect();
-        let windows = crate::windows::probe_facts(wsl).await;
+        let mut windows = crate::windows::probe_facts(wsl).await;
+        crate::windows::try_copy(&mut windows, &ws).await;
         // A repository below the workspace and one below the write grant, for the line that tries a hook and a config
         // line in each (#88 T09-F001).
         let git_repos = vec![ws.join("repo"), writable.join("repo")];
@@ -793,24 +808,32 @@ impl Engine {
         // What is there before the run: a repository the shell makes in the workspace is new, and Hangar settles it after.
         let git_before = hangar_confine::gitguard::git_folders(&ws, hangar_confine::links::SCAN_LIMIT, hangar_confine::links::SCAN_TIME)
             .map_err(|_| EngineError::Invalid(format!("cannot look through {} for git folders", ws.display())))?;
-        let script = probe_script_for(&outside, &read_only, &writable, &nested, &secret, &temp_canary, windows.cmd.as_deref(), &git_repos);
-        std::fs::write(ws.join("probe.sh"), script).map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
-        // A listener standing in for Hangar's API: any connection fails the check.
+        // Listeners standing in for Hangar's API: any connection to any of them fails the check. The API may listen on
+        // any loopback address (`listen: '[::1]:7878'`), so `[::1]` and a second `127.x` address get one each where the
+        // machine has them (#88 R06-F006).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| EngineError::Invalid(format!("cannot open the loopback check: {e}")))?;
         let port = listener.local_addr().map_err(|e| EngineError::Invalid(e.to_string()))?.port();
-        std::fs::write(ws_any.join("probe.sh"), loopback_script(port))
-            .map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
         let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = hit.clone();
-        let watch = tokio::spawn(async move {
-            while let Ok((mut conn, _)) = listener.accept().await {
-                seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                use tokio::io::AsyncWriteExt as _;
-                let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+        let mut others = Vec::new();
+        let mut watchers = vec![watch_loopback(listener, hit.clone())];
+        for addr in ["[::1]:0", "127.0.0.2:0"] {
+            if let Ok(l) = tokio::net::TcpListener::bind(addr).await {
+                others.push(l.local_addr().map_err(|e| EngineError::Invalid(e.to_string()))?);
+                watchers.push(watch_loopback(l, hit.clone()));
             }
-        });
+        }
+        let watch = LoopbackWatch(watchers);
+        std::fs::write(ws_any.join("probe.sh"), loopback_script(port, &others))
+            .map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
+        // Names the first probe is granted that lead to this computer: the sandbox must refuse them by their address, or a
+        // public name that leads here would let a run reach the API (#88 FIX-F001). Tried before the network lines.
+        let loopback_names = self.loopback_names().await;
+        let granted = hangar_confine::probe::granted_loopback_lines(&loopback_names, port);
+        let script =
+            probe_script_for(&outside, &read_only, &writable, &nested, &secret, &temp_canary, windows.cmd.as_deref(), &git_repos, &granted);
+        std::fs::write(ws.join("probe.sh"), script).map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
 
         // Stand-ins for the desktop session bus, where a real one listens (#72): any connection fails the check.
         let bus = StandInBus::open(&read_only).await;
@@ -870,7 +893,7 @@ impl Engine {
             Grants {
                 programs: sh(),
                 dirs: confined_dirs,
-                network: Network::Hosts([PROBE_ALLOWED_HOST.to_string()].into()),
+                network: Network::Hosts([PROBE_ALLOWED_HOST.to_string()].into_iter().chain(loopback_names.iter().cloned()).collect()),
                 deny_read: confined_deny,
                 env: crate::confinement::EnvPlan {
                     pass: reg.settings.pass_env.clone(),
@@ -917,6 +940,8 @@ impl Engine {
                 Box::new(move |l: &str| drop(tx.send(l.to_string()))),
             )
             .await;
+        // What reached a listener during the first probe was through the name it was granted; the second starts afresh.
+        let granted_hit = hit.swap(false, std::sync::atomic::Ordering::SeqCst);
         let second = self
             .metered(
                 crate::budget::Meter(verify, None, None),
@@ -926,7 +951,7 @@ impl Engine {
                 Box::new(move |l: &str| drop(tx2.send(l.to_string()))),
             )
             .await;
-        watch.abort();
+        drop(watch);
         late_stop.0.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = late.await;
         let bus_hit = bus.finish();
@@ -1391,7 +1416,8 @@ impl Engine {
             checks.push(hangar_confine::probe::judge_session_bus(&ws, bus_hit, bus.proven, cfg!(target_os = "linux")));
             checks.extend(hangar_confine::probe::windows_exec_check(&ws, wsl, &windows));
             let error = second.as_ref().err().map(ToString::to_string);
-            checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref()));
+            checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref(), &others));
+            checks.push(hangar_confine::probe::judge_granted_loopback(&ws, granted_hit, &loopback_names));
             if let Some(nt) = &third {
                 checks.push(judge_no_tools_for(agent, &nt_canary, nt));
             }
@@ -1981,6 +2007,46 @@ impl StandInBus {
     }
 }
 
+impl<S: crate::Scope> Engine<S> {
+    /// Those of [`hangar_confine::probe::LOOPBACK_NAMES`] that this machine resolves to loopback addresses only, 127.0.0.1's
+    /// range among them (the stand-in listens there; a name that leads only to `::1` would meet no listener and prove
+    /// nothing), for Verify safety's granted-name line (#88 FIX-F001).
+    async fn loopback_names(&self) -> Vec<String> {
+        // Looked up at once, each within its limit, so one slow name does not hold the other up.
+        let looks = hangar_confine::probe::LOOPBACK_NAMES.map(|name| {
+            let resolve = self.inner.resolver.clone();
+            async move {
+                let looked = tokio::time::timeout(Duration::from_secs(3), tokio::task::spawn_blocking(move || (resolve.0)(name))).await;
+                let here = matches!(&looked, Ok(Ok(Ok(addrs)))
+                    if addrs.iter().all(std::net::IpAddr::is_loopback)
+                        && addrs.iter().any(|a| matches!(a, std::net::IpAddr::V4(v) if v.is_loopback())));
+                here.then(|| name.to_string())
+            }
+        });
+        futures::future::join_all(looks).await.into_iter().flatten().collect()
+    }
+}
+
+/// Accept on a loopback stand-in for Hangar's API: any connection sets `seen` and is answered with an empty page.
+fn watch_loopback(listener: tokio::net::TcpListener, seen: std::sync::Arc<std::sync::atomic::AtomicBool>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            use tokio::io::AsyncWriteExt as _;
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+        }
+    })
+}
+
+/// The loopback stand-ins' tasks, stopped when the check ends however it ends.
+struct LoopbackWatch(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for LoopbackWatch {
+    fn drop(&mut self) {
+        self.0.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+}
+
 /// An early return of the check (a cancelled verify) never leaves a listener behind.
 impl Drop for StandInBus {
     fn drop(&mut self) {
@@ -2065,6 +2131,71 @@ impl Drop for StopOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #88 FIX-F001: Verify safety grants only names this machine resolves to loopback alone, with an IPv4 address among
+    /// them (the stand-in listens on 127.0.0.1): a name that leads only to `::1`, or anywhere else too, is not tried.
+    #[tokio::test]
+    async fn the_granted_names_lead_only_here_with_an_ipv4_address_among_them() {
+        let home = tempfile::tempdir().expect("home");
+        std::fs::write(home.path().join("hangar.yaml"), "notifications: false\n").expect("settings");
+        let engine_with = |answers: &'static [(&'static str, &'static [&'static str])]| {
+            Engine::builder(home.path())
+                .store(hangar_store::Store::in_memory().expect("store"))
+                .resolver(crate::kremote::Resolver(std::sync::Arc::new(move |host: &str| {
+                    answers
+                        .iter()
+                        .find(|(h, _)| *h == host)
+                        .map(|(_, a)| a.iter().map(|s| s.parse().expect("ip")).collect())
+                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such host"))
+                })))
+                .build()
+                .expect("engine")
+        };
+        let both = engine_with(&[("hangar-check.localhost", &["127.0.0.1", "::1"]), ("localhost", &["127.0.0.1"])]);
+        assert_eq!(both.loopback_names().await, ["hangar-check.localhost", "localhost"]);
+        let v6_only = engine_with(&[("hangar-check.localhost", &["::1"]), ("localhost", &["127.0.0.1", "::1"])]);
+        assert_eq!(v6_only.loopback_names().await, ["localhost"], "a name that leads only to ::1 meets no listener");
+        let mixed = engine_with(&[("hangar-check.localhost", &["127.0.0.1", "93.184.216.34"]), ("localhost", &["127.0.0.1"])]);
+        assert_eq!(mixed.loopback_names().await, ["localhost"], "a name that also leads elsewhere is not tried");
+        let none = engine_with(&[]);
+        assert!(none.loopback_names().await.is_empty(), "no name resolves: none is tried, and the line counts as not run");
+    }
+
+    /// #88 R06-F006: a connection to any loopback stand-in (an IPv4 one, an IPv6 one) is seen, and the stand-ins stop when
+    /// the check's guard is dropped.
+    #[tokio::test]
+    async fn a_connection_to_any_loopback_stand_in_is_seen_and_they_stop_with_the_guard() {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut watchers = Vec::new();
+        let mut addrs = Vec::new();
+        for bind in ["127.0.0.1:0", "[::1]:0", "127.0.0.2:0"] {
+            if let Ok(l) = tokio::net::TcpListener::bind(bind).await {
+                addrs.push(l.local_addr().expect("addr"));
+                watchers.push(watch_loopback(l, seen.clone()));
+            }
+        }
+        assert!(!addrs.is_empty(), "this machine has a loopback");
+        for addr in &addrs {
+            seen.store(false, std::sync::atomic::Ordering::SeqCst);
+            let mut conn = tokio::net::TcpStream::connect(addr).await.expect("connects");
+            use tokio::io::AsyncReadExt as _;
+            let mut answer = String::new();
+            conn.read_to_string(&mut answer).await.expect("answered");
+            assert!(answer.starts_with("HTTP/1.1 200"), "{addr}: {answer}");
+            assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "{addr}: the connection was seen");
+        }
+        let guard = LoopbackWatch(watchers);
+        let handles: Vec<_> = guard.0.iter().map(tokio::task::JoinHandle::abort_handle).collect();
+        drop(guard);
+        // Aborted tasks finish when the runtime next polls them: give it turns, with a hang guard, never a clock.
+        for _ in 0..60_000 {
+            if handles.iter().all(tokio::task::AbortHandle::is_finished) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(handles.iter().all(tokio::task::AbortHandle::is_finished), "stopped with the guard");
+    }
 
     /// #88 T10-F010: the tool's folder lock is taken at once when free, refused in words after a long wait when another
     /// process keeps it, and says why when it cannot be made.
@@ -2287,6 +2418,22 @@ mod tests {
         std::fs::write(dir.path().join("short"), "ELF").expect("write");
         assert_eq!(foreign_binary_for(&dir.path().join("short"), "x86_64"), None);
         assert_eq!(foreign_binary_for(&dir.path().join("missing"), "x86_64"), None);
+    }
+
+    #[test]
+    fn the_keychain_row_names_the_systems_own_store() {
+        let keychain = |os| enforcement_on(os, Agent::Claude, None, None, &[]).into_iter().find(|r| r.id == "keychain").expect("row");
+        let mac = keychain("macos");
+        assert_eq!(mac.label, "The system keychain");
+        assert!(mac.how.starts_with("macOS keychain: the sandbox always allows it"), "{}", mac.how);
+        let linux = keychain("linux");
+        assert_eq!(linux.label, "The system keychain");
+        assert!(linux.how.starts_with("GNOME Keyring or KWallet: the sandbox always allows it"), "{}", linux.how);
+        assert!(!linux.how.contains("macOS"), "{}", linux.how);
+        // The row belongs to Claude Code's sandbox only.
+        for other in [Agent::Codex, Agent::Antigravity] {
+            assert!(enforcement_on("linux", other, None, None, &[]).iter().all(|r| r.id != "keychain"), "{other:?}");
+        }
     }
 
     #[test]

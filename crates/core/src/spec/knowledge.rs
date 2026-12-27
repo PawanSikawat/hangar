@@ -307,6 +307,10 @@ impl SourceSpec {
             SourceSpec::Url { url } if !(url.starts_with("https://") || url.starts_with("http://")) => {
                 p.push(format!("{field}: `url` must start with http:// or https://"));
             }
+            // A user part (`https://user:password@host/`) is shown to the model as the source's label (#88 R07-F005).
+            SourceSpec::Url { url } if crate::kindex::url_has_userinfo(url) => {
+                p.push(format!("{field}: `url` has a user name or password in it, which would reach every run; use a URL that needs none"));
+            }
             // Said at load, not only skipped at fetch time: a query parameter named like a credential
             // would sit in the document's key and reach runs (#40 Z4-F03).
             SourceSpec::Url { url } if crate::kindex::credential_query_key(url).is_some() => {
@@ -471,5 +475,17 @@ trust: high
         )
         .expect("parses");
         assert_eq!(bad.validate().len(), 3, "{:?}", bad.validate());
+    }
+
+    #[test]
+    fn a_url_source_with_a_user_part_is_refused_at_load() {
+        let k = |url: &str| -> KnowledgeSpec {
+            yaml::from_str(&format!("name: K\nsources:\n  - {{ type: url, url: '{url}' }}\ntrust: high\n")).expect("parses")
+        };
+        for bad in ["https://bot:ghp_xxx@git.example.com/wiki", "http://user@example.org/x", "https://example.org@evil.example/"] {
+            assert!(k(bad).validate().iter().any(|p| p.contains("user name or password")), "{bad}");
+        }
+        assert!(k("https://example.org/wiki?a=b@c").validate().is_empty(), "an @ in the query is not a user part");
+        assert!(k("https://example.org/docs").validate().is_empty());
     }
 }

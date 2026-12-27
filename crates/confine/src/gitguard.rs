@@ -530,6 +530,71 @@ fn ssh_user(value: &str) -> bool {
     }
 }
 
+/// The oldest git that honours `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` (2.32, 2021), which [`hardened_env`] relies on
+/// to keep the owner's global and system config away from a git run in a clone (#88 low). An older git ignores them.
+pub const MIN_GIT: (u32, u32) = (2, 32);
+
+/// The major and minor version in `git --version`'s output (`git version 2.39.5 (Apple Git-154)`, `2.45.windows.1`).
+pub fn parse_git_version(out: &str) -> Option<(u32, u32)> {
+    let v = out.trim().strip_prefix("git version ")?;
+    let mut parts = v.split(['.', ' ']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// What `git --version` answered: the version, or why it is not known (git did not run, did not finish, or printed
+/// something else).
+fn version_of(answer: Result<Vec<u8>, String>) -> Result<(u32, u32), String> {
+    let text = String::from_utf8_lossy(&answer?).into_owned();
+    parse_git_version(&text).ok_or_else(|| format!("git printed `{}` for its version", text.trim()))
+}
+
+/// When git's version was last asked, and what came of it.
+type Asked = Option<(Instant, Result<(u32, u32), String>)>;
+
+/// [`git_version`] over a remembered answer and a way to ask: a version read is remembered for a minute, a quick failure
+/// (no git, a broken one, an odd answer) for 5 seconds so a burst of pulls asks once, and a `git` that did not finish not
+/// at all (a busy machine is not a broken git). Every failure refuses the pull, remembered or not (#88 review).
+fn version_remembered(
+    last: &std::sync::Mutex<Asked>,
+    now: Instant,
+    ask: impl FnOnce() -> Result<(u32, u32), String>,
+) -> Result<(u32, u32), String> {
+    if let Ok(last) = last.lock()
+        && let Some((at, answer)) = &*last
+        && now.saturating_duration_since(*at) < Duration::from_secs(if answer.is_ok() { 60 } else { 5 })
+    {
+        return answer.clone();
+    }
+    let answer = ask();
+    if answer.as_ref().err().is_none_or(|why| why != "git did not finish")
+        && let Ok(mut last) = last.lock()
+    {
+        *last = Some((now, answer.clone()));
+    }
+    answer
+}
+
+/// This machine's git version; `Err` says why it is not known. See [`version_remembered`] for how long an answer lasts.
+pub fn git_version() -> Result<(u32, u32), String> {
+    static LAST: std::sync::Mutex<Asked> = std::sync::Mutex::new(None);
+    version_remembered(&LAST, Instant::now(), || version_of(git_capture(&["--version"], b"", &hardened_env())))
+}
+
+/// Why git may not run in a clone with the owner's environment, given what [`git_version`] said: older than [`MIN_GIT`],
+/// it would read the owner's global config (a credential helper answering for whatever remote the clone names) whatever
+/// Hangar says; a version that could not be read is not shown to be new enough either. `None` only for a version read
+/// as [`MIN_GIT`] or newer (#88 review: unknown never lets it run).
+pub fn git_too_old(version: &Result<(u32, u32), String>) -> Option<String> {
+    let need = format!("{}.{}", MIN_GIT.0, MIN_GIT.1);
+    match version {
+        Ok((major, minor)) if (*major, *minor) >= MIN_GIT => None,
+        Ok((major, minor)) => Some(format!(
+            "git {major}.{minor} is older than {need}, the first that lets Hangar keep your global git settings away from a clone; update git"
+        )),
+        Err(why) => Some(format!("Hangar could not tell whether git is {need} or newer ({why}); try again, or check `git --version`")),
+    }
+}
+
 /// Whether git runs at all (`git --version`), to tell a git that fails on everything from one that rejected a file.
 fn git_runs() -> bool {
     // A success is remembered for a minute, a quick failure (no git, a broken one) for 5 seconds, so a burst of
@@ -1257,6 +1322,57 @@ pub fn new_git_folders_skipping(
 
 #[cfg(test)]
 mod tests {
+    /// #88 low: git's version is read from what it prints, and one older than 2.32 is named and refused.
+    #[test]
+    fn a_git_older_than_2_32_is_named_and_refused() {
+        use super::{MIN_GIT, git_too_old, git_version, parse_git_version};
+        assert_eq!(parse_git_version("git version 2.39.5 (Apple Git-154)\n"), Some((2, 39)));
+        assert_eq!(parse_git_version("git version 2.45.2.windows.1"), Some((2, 45)));
+        assert_eq!(parse_git_version("git version 2.31.1"), Some((2, 31)));
+        assert_eq!(parse_git_version("git version 3.0"), Some((3, 0)));
+        for odd in ["", "hub version 2.14", "git version x.y", "git version 2"] {
+            assert_eq!(parse_git_version(odd), None, "{odd}");
+        }
+        let why = git_too_old(&Ok((2, 31))).expect("refused");
+        assert!(why.contains("git 2.31 is older than 2.32") && why.contains("update git"), "{why}");
+        assert!(git_too_old(&Ok((1, 99))).is_some());
+        assert_eq!(git_too_old(&Ok(MIN_GIT)), None);
+        assert_eq!(git_too_old(&Ok((2, 45))), None);
+        assert_eq!(git_too_old(&Ok((3, 0))), None);
+        // #88 review: a version that could not be read (a timeout, an odd answer) never lets it run.
+        let why = git_too_old(&Err("git did not finish".into())).expect("refused");
+        assert!(why.contains("could not tell whether git is 2.32 or newer (git did not finish)"), "{why}");
+        // What git answered: a version, or the reason it is not known.
+        use super::{version_of, version_remembered};
+        assert_eq!(version_of(Ok(b"git version 2.45.1\n".to_vec())), Ok((2, 45)));
+        assert_eq!(version_of(Err("git could not start".into())), Err("git could not start".into()));
+        assert_eq!(version_of(Ok(b"hello\n".to_vec())), Err("git printed `hello` for its version".into()));
+        // How long an answer lasts: a version a minute, a quick failure 5 s, a git that did not finish not at all.
+        let asks = std::cell::Cell::new(0);
+        let ask = |answer: Result<(u32, u32), String>| {
+            let asks = &asks;
+            move || {
+                asks.set(asks.get() + 1);
+                answer
+            }
+        };
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        let last = std::sync::Mutex::new(None);
+        assert_eq!(version_remembered(&last, t0, ask(Err("git did not finish".into()))), Err("git did not finish".into()));
+        assert_eq!(version_remembered(&last, t0, ask(Err("git could not start".into()))), Err("git could not start".into()));
+        assert_eq!(asks.get(), 2, "a git that did not finish is asked again at once");
+        assert_eq!(version_remembered(&last, t0 + s(4), ask(Ok((2, 45)))), Err("git could not start".into()), "a quick failure lasts 5 s");
+        assert_eq!(asks.get(), 2);
+        assert_eq!(version_remembered(&last, t0 + s(5), ask(Ok((2, 45)))), Ok((2, 45)), "then it is asked again");
+        assert_eq!(version_remembered(&last, t0 + s(64), ask(Err("x".into()))), Ok((2, 45)), "a version lasts a minute");
+        assert_eq!(asks.get(), 3);
+        assert_eq!(version_remembered(&last, t0 + s(65), ask(Ok((2, 46)))), Ok((2, 46)));
+        assert_eq!(asks.get(), 4);
+        // The repository's own checks need a recent git, so this machine's reads as one.
+        assert!(git_version().is_ok_and(|v| v >= MIN_GIT), "{:?}", git_version());
+    }
+
     use super::*;
 
     /// [`clone_login`]'s reason only.

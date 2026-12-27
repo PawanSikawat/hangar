@@ -7,6 +7,7 @@
 import { route, startRouter } from "./router.js";
 import { installGlobalBehaviours } from "./page.js";
 import { installPalette } from "./palette.js";
+import { installSecretToggle } from "./secret.js";
 import { installShell, syncShell, refreshBadges, libraryHash } from "./shell.js";
 import { startLive, onChange, resync } from "./live.js";
 import { api, signIn, whenLocked, whenChanged } from "./api.js";
@@ -59,6 +60,7 @@ const session = await signIn();
 await installShell();
 installGlobalBehaviours();
 installPalette();
+installSecretToggle();
 window.addEventListener("hashchange", syncShell);
 syncShell();
 const view = document.getElementById("view");

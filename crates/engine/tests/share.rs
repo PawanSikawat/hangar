@@ -1005,3 +1005,17 @@ async fn a_stale_refusal_names_the_file_that_changed_and_a_line_not_offered_says
     // Not claimed general by the tool: nothing is said.
     assert!(propose(&h, "Keep every pull request comment short.", false).await.share_note.is_none());
 }
+
+#[tokio::test]
+async fn a_merge_that_was_written_is_reported_applied_when_the_last_state_write_fails() {
+    let h = harness();
+    repeat_in(&h, &["reply-bot", "triage"]);
+    h.e.check_merges().await;
+    let id = h.e.suggestions(Some(hangar_core::share::HOME), &[]).await.expect("list")[0].suggestion.id.clone();
+    let p = h.e.apply_suggestion(&id, None, true).await.expect("preview");
+    h.e.store().fail_suggestion_status("applied", true).await.expect("disk full");
+    h.e.apply_suggestion(&id, Some(&p.hash), false).await.expect("the files were written, so it is not an error");
+    assert!(h.read("automations/reply-bot/automation.yaml").contains("guidelines:"), "the files are changed");
+    assert_eq!(h.e.store().get_suggestion(&id).await.expect("row").status, SuggestionStatus::Applying, "settled at the next start");
+    h.e.store().fail_suggestion_status("applied", false).await.expect("space again");
+}

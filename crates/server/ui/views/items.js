@@ -13,6 +13,7 @@ import { onChange } from "../live.js";
 import { setCrumbs, capture } from "../shell.js";
 import { fmtDue } from "../utils.js";
 import { md } from "../md.js";
+import { latestAsk } from "../redraw.js";
 
 /** One POSIX shell argument that the shell passes as written: single-quoted,
  *  so `$(…)`, backticks and `$VAR` in agent-written text never run when the
@@ -108,8 +109,12 @@ export async function renderItems(host, params) {
     patch(rowsEl, items.map(rowFor));
   }
 
+  const asked = latestAsk();
   async function refreshList() {
-    items = await api(`/items?${listQuery()}`);
+    const fresh = asked();
+    const answer = await api(`/items?${listQuery()}`);
+    if (!fresh()) return;
+    items = answer;
     renderTop();
     renderRows();
   }
@@ -226,7 +231,7 @@ export async function renderItems(host, params) {
         kv("Source", it.source_url ? lnk(it.source_url, it.source_url) : "—"),
       ]) })}`);
     const tagBox = detail.querySelector('input[name="tag"]');
-    tagBox.onkeydown = (e) => { if (e.key === "Enter" && tagBox.value.trim()) change(it.id, { tags: [...it.tags, tagBox.value] }); };
+    tagBox.onkeydown = (e) => { if (e.key === "Enter" && tagBox.value.trim()) change(it.id, { add_tags: [tagBox.value] }); };
     detail.querySelectorAll("[data-status]").forEach((s) => (s.onclick = () => setStatus(it, s.dataset.status)));
     detail.querySelectorAll("[data-priority]").forEach((s) => (s.onclick = () => change(it.id, { priority: s.dataset.priority })));
     detail.querySelector('select[name="owner"]').onchange = (e) => change(it.id, { owner: e.target.value });

@@ -36,8 +36,14 @@ use crate::{Engine, EngineError, Result};
 /// How many of an automation's latest runs, and how far back, the report reads.
 pub const RUNS_LOOKED_AT: usize = 20;
 pub const WINDOW_DAYS: i64 = 30;
+/// How many runs must name a path in the owner's own folders before it is offered as a grant.
+pub const USER_DATA_RUNS: usize = 2;
+/// The owner's own folders under the home folder, whose contents one run's say-so does not offer.
+const USER_DATA: &[&str] = &["Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Library/Mobile Documents"];
 /// The most paths offered for one automation at once; the rest wait for the next look.
 pub const MAX_OFFERED: usize = 12;
+/// The most paths the scan cache holds in all.
+const MAX_CACHED_PATHS: usize = 200_000;
 /// The most of one transcript read, as for usage (`cap_tune`).
 const MAX_TRANSCRIPT: u64 = 32 * 1024 * 1024;
 
@@ -135,6 +141,10 @@ pub struct AutomationReads {
     pub more: usize,
     /// Paths they read that stay refused whatever is granted (secrets, Hangar's state).
     pub stays_denied: Vec<String>,
+    /// Paths in the owner's own folders (Documents, Desktop, Downloads, ...) that only one run named. A name in a run's
+    /// commands can come from text the run read, so such a path is shown apart and is never offered as a grant until
+    /// a second run names it ([`USER_DATA_RUNS`]).
+    pub named_once: Vec<OutsideRead>,
 }
 
 /// One AI tool's standing for `granted`.
@@ -175,19 +185,8 @@ pub fn grant_key(path: &str) -> String {
     if path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '~')) {
         path.to_string()
     } else {
-        // JSON escapes the control characters below U+0020, but not the others YAML cannot hold raw or ends a line at
-        // (U+007F, U+0080 to U+009F including U+0085, U+2028, U+2029, U+FFFE, U+FFFF): written as \uXXXX (U10, EF10).
-        serde_json::to_string(path)
-            .unwrap_or_default()
-            .chars()
-            .map(|c| {
-                if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{FFFE}' | '\u{FFFF}') {
-                    format!("\\u{:04X}", c as u32)
-                } else {
-                    c.to_string()
-                }
-            })
-            .collect()
+        // The characters YAML cannot hold raw or ends a line at are written as \uXXXX (U10, EF10).
+        hangar_core::yaml::quote(path)
     }
 }
 
@@ -260,6 +259,11 @@ impl Offer {
         Self { home: real(home), root, cover, system, temp }
     }
 
+    /// Whether `p` (real) is inside one of the owner's own folders under the home folder.
+    fn in_user_data(&self, p: &Path) -> bool {
+        USER_DATA.iter().any(|d| p.starts_with(self.home.join(d)))
+    }
+
     /// Whether `p` (real) is something to offer as a grant: never `/`, a top-level folder, the home or what holds it,
     /// Hangar's home or **anything inside it** (its definitions, `connectors.yaml`, other automations' folders and
     /// knowledge: what this automation is given is already covered, and the rest is not a read to grant from a
@@ -325,13 +329,16 @@ pub fn outside_of(
     // A path inside another named one is that one's: the shorter is the grant.
     let names: Vec<PathBuf> = counts.keys().cloned().collect();
     let mut outside: Vec<OutsideRead> = Vec::new();
+    let mut named_once: Vec<OutsideRead> = Vec::new();
     for (p, runs) in &counts {
         if names.iter().any(|o| o != p && p.starts_with(o)) {
             continue;
         }
         let inside: usize = counts.iter().filter(|(q, _)| q.starts_with(p)).map(|(_, n)| *n).max().unwrap_or(*runs);
-        outside.push(OutsideRead { path: grant_name(p, home), folder: p.is_dir(), runs: inside });
+        let read = OutsideRead { path: grant_name(p, home), folder: p.is_dir(), runs: inside };
+        if inside < USER_DATA_RUNS && offer.in_user_data(p) { named_once.push(read) } else { outside.push(read) }
     }
+    named_once.sort_by(|a, b| a.path.cmp(&b.path));
     outside.sort_by(|a, b| b.runs.cmp(&a.runs).then_with(|| a.path.cmp(&b.path)));
     let more = outside.len().saturating_sub(MAX_OFFERED);
     outside.truncate(MAX_OFFERED);
@@ -343,6 +350,7 @@ pub fn outside_of(
         outside,
         more,
         stays_denied: denied.iter().map(|p| grant_name(p, home)).collect(),
+        named_once,
     }
 }
 
@@ -373,7 +381,8 @@ fn scanned(path: &Path) -> Option<Scanned> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let found: Scanned = std::sync::Arc::new(crate::reads_scan::candidate_paths(&text, &home));
     if let Ok(mut c) = cache.lock() {
-        if c.len() > 4000 {
+        // Bounded by entries and by the paths they hold, so a few huge transcripts cannot fill it either.
+        if c.len() > 4000 || c.values().map(|e| e.2.len()).sum::<usize>() > MAX_CACHED_PATHS {
             c.clear();
         }
         c.insert(path.to_path_buf(), (key.0, key.1, found.clone()));
@@ -613,8 +622,16 @@ pub struct SwitchPreview {
     /// AI-tool automations with no run to look at: nothing is known about what they read (U6), which is not the same
     /// as "nothing outside its grants".
     pub no_runs: Vec<String>,
+    /// Automations with paths only one run named ([`AutomationReads::named_once`]): shown apart, not counted in
+    /// `would_lose`, because a name from one run may have been steered by text it read (#88). Only for `granted`.
+    pub named_once: Vec<AutomationReads>,
     /// What the shown change hashes to, as for every confirmed change (#62).
     pub seen: String,
+}
+
+/// The automations that have a path only one run named, as the switch lists them apart from what they would lose.
+pub fn with_named_once(automations: &[AutomationReads]) -> Vec<AutomationReads> {
+    automations.iter().filter(|a| !a.named_once.is_empty()).cloned().collect()
 }
 
 fn set_reads_text(text: &str, to: Reads) -> String {
@@ -630,13 +647,14 @@ impl Engine {
         let original = std::fs::read_to_string(self.layout().settings()).unwrap_or_default();
         let diff = line_diff(&original, &set_reads_text(&original, to));
         let unseen: Vec<String> = report.automations.iter().filter(|a| a.runs_looked_at == 0).map(|a| a.id.clone()).collect();
+        let named_once = if to == Reads::Granted { with_named_once(&report.automations) } else { vec![] };
         let would_lose =
             if to == Reads::Granted { report.automations.into_iter().filter(|a| !a.outside.is_empty()).collect() } else { vec![] };
         let blocked_tools =
             if to == Reads::Granted { report.tools.into_iter().filter(|t| !t.verified && !t.used_by.is_empty()).collect() } else { vec![] };
         let no_runs = if to == Reads::Granted { unseen } else { vec![] };
         let seen = hangar_core::seen::change(&rel, &diff);
-        Ok(SwitchPreview { from: report.reads, to, diff, file: rel, would_lose, blocked_tools, no_runs, seen })
+        Ok(SwitchPreview { from: report.reads, to, diff, file: rel, would_lose, blocked_tools, no_runs, named_once, seen })
     }
 
     /// Move the home to `to`, on what the owner saw (`seen`, as every confirmed change).

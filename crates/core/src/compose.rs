@@ -392,6 +392,7 @@ fn verify_shape(text: &str, ticked: &[String], item: bool, starter: bool) -> Res
             "an executor, runbook or inputs",
         ),
         (spec.on_finding.is_empty() && spec.health.is_empty() && spec.limits.is_none(), "finding rules, checks or limits"),
+        (spec.autopilot.is_empty() && spec.send_after.is_empty(), "an autopilot or a delayed send"),
         (spec.lifecycle == Some(LifecycleSpec::Single), "a lifecycle other than single"),
         (spec.timeout_secs == Some(TIMEOUT_SECS) && spec.budget.as_ref().is_some_and(|b| b.monthly_usd == MONTHLY_USD), "no bounds"),
         (!matches!(spec.trigger, TriggerSpec::Event { .. }), "an event source"),
@@ -566,5 +567,18 @@ mod tests {
             assert!(verify(&wider, &[]).is_err(), "{wider}");
         }
         assert!(verify("not: [yaml", &[]).is_err());
+    }
+
+    #[test]
+    fn a_composed_or_starter_file_may_not_carry_an_autopilot_or_a_delayed_send() {
+        let d = compose(&hostile(), &catalog(), &["post-slack".to_string()]);
+        assert!(verify(&d.text, &["post-slack".to_string()]).is_ok());
+        for extra in ["autopilot:\n  post-slack:\n    undo_secs: 60\n", "send_after:\n  post-slack:\n    delay: 30m\n"] {
+            let text = format!("{}{extra}", if d.text.ends_with('\n') { d.text.clone() } else { format!("{}\n", d.text) });
+            let ok = |r: Result<AutomationSpec, String>| r.is_err_and(|e| e.contains("autopilot or a delayed send"));
+            assert!(ok(verify(&text, &["post-slack".to_string()])), "{extra}");
+            assert!(ok(verify_with(&text, &["post-slack".to_string()], false)), "{extra}");
+            assert!(ok(verify_starter(&text, &["post-slack".to_string()])), "{extra}");
+        }
     }
 }

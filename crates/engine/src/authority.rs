@@ -73,9 +73,27 @@ pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     hangar_store::private_dir(path.parent().unwrap_or(path))?;
     let tmp = path.with_extension(format!("tmp-{}", hangar_core::model::new_id()));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)
+    let done = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        // A failed save leaves no copy of the text beside the file.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// How old a `*.tmp-*` file in `state/` must be before the sweep removes it:
+/// another process may be writing one this moment.
+const TEMP_GRACE: Duration = Duration::seconds(60);
+
+/// Remove the temporary files a killed [`write_private`] left in `dir`.
+pub(crate) fn sweep_private_temps(dir: &Path, now: DateTime<Utc>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let made = e.metadata().ok().filter(std::fs::Metadata::is_file).and_then(|m| m.modified().ok()).map(DateTime::<Utc>::from);
+        if e.file_name().to_string_lossy().contains(".tmp-") && made.is_some_and(|t| now - t >= TEMP_GRACE) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 fn sessions_path(home: &Path) -> PathBuf {
@@ -438,6 +456,28 @@ impl<S: crate::Scope> crate::Engine<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_private_write_leaves_no_temporary_file_and_old_leftovers_are_swept() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let dir = t.path().join("state");
+        std::fs::create_dir_all(dir.join("alerts.json")).expect("a directory where the file belongs: the rename fails");
+        assert!(write_private(&dir.join("alerts.json"), "secret").is_err());
+        let names = |d: &Path| {
+            std::fs::read_dir(d).expect("dir").flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&dir), ["alerts.json"], "no temporary copy of the text stays");
+        // What a killed process left: swept once old, kept while it may still be written.
+        let fresh = dir.join("alerts.tmp-fresh");
+        let stale = dir.join("serve.tmp-stale");
+        std::fs::write(&fresh, "x").expect("fresh");
+        std::fs::write(&stale, "x").expect("stale");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&stale).expect("open").set_modified(old).expect("age");
+        sweep_private_temps(&dir, Utc::now());
+        assert!(fresh.exists() && !stale.exists());
+        assert!(dir.join("alerts.json").is_dir(), "other entries stay");
+    }
 
     #[test]
     fn writers_wait_on_a_file_lock_so_a_stale_touch_never_restores_a_signed_out_session() {

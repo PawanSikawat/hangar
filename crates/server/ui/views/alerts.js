@@ -14,6 +14,7 @@ import { serialDraw } from "../redraw.js";
 import { onChange } from "../live.js";
 import { desktopWords, sentWord } from "../desktop.js";
 import { DAYS, quietText, quietBody, heldText } from "../quiet.js";
+import { secret as secretInput } from "../secret.js";
 import { recapSettings, recapFallback } from "../recap.js";
 
 // The desktop target is stored as `macos`; what it is called depends on the platform (#51), set on every draw from `os` in /meta.
@@ -200,12 +201,12 @@ const chosen = (values, view) => view.kinds.map(([k]) => k).filter((k) => values
 
 async function setUp(ch, view, refresh) {
   const fields = ch === "telegram"
-    ? html`${field("Bot token", input("", { name: "token", ph: "123456:ABC…" }))}${field("Chat id", input("", { name: "chat", ph: "-100123456 or @channel" }))}`
+    ? html`${field("Bot token", secretInput("", { name: "token", ph: "123456:ABC…", label: "Bot token" }), { help: "From @BotFather." })}${field("Chat id", input("", { name: "chat", ph: "-100123456 or @channel" }))}`
     : ch === "teams"
-    ? field("Workflow URL", input("", { name: "url", ph: "https://….logic.azure.com:443/workflows/…" }),
+    ? field("Workflow URL", secretInput("", { name: "url", ph: "https://….logic.azure.com:443/workflows/…", label: "Workflow URL" }),
       { help: "In a Teams channel: Workflows → “Post to a channel when a webhook request is received”, then copy its URL." })
-    : field(ch === "slack" ? "Incoming webhook URL" : "Address", input("", { name: "url", ph: ch === "slack" ? "https://hooks.slack.com/services/…" : "https://ntfy.sh/your-topic" }),
-      { help: ch === "webhook" ? "https on port 443, a host name (no IP address), no user or password in it." : "" });
+    : field(ch === "slack" ? "Incoming webhook URL" : "Address", secretInput("", { name: "url", ph: ch === "slack" ? "https://hooks.slack.com/services/…" : "https://ntfy.sh/your-topic", label: ch === "slack" ? "Incoming webhook URL" : "Address" }),
+      { help: ch === "webhook" ? "The address can carry a secret (a topic name or a key), so it is shown masked. https on port 443, a host name (no IP address), no user or password in it." : "" });
   const warn = ch === "webhook"
     ? alert("A webhook is a third party.", "Whoever runs that address sees every alert you route to it.", "warn")
     : ch === "teams"
@@ -236,7 +237,7 @@ async function approveFromChat(ch, view, refresh, again = null) {
   const was = again?.values || {};
   const body = html`<div class="stack">
     ${field(slack ? "Your Slack member id" : "Your Telegram user id", input(was.owner || "", { name: "owner", ph: slack ? "U02ABCD8Q" : "5123456789" }), { help: OWNER_HELP[ch] })}
-    ${slack ? html`${field("Bot token", input(was.bot_token || "", { name: "bot_token", ph: "xoxb-…" }), { help: `Posts the message and updates it (chat:write). Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("App-level token", input(was.app_token || "", { name: "app_token", ph: "xapp-…" }), { help: `Opens Socket Mode (connections:write), an outbound WebSocket. Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("Channel id", input(was.channel || "", { name: "channel", ph: "D02ABCD8Q" }), { help: "Where offers are posted. It must be a direct message with the Hangar app: an id starting with D." })}${again?.notDirect ? alert("That is not a direct message.", "Decisions from Slack work only in a direct message with the app (an id starting with D).", "bad") : ""}`
+    ${slack ? html`${field("Bot token", secretInput(was.bot_token || "", { name: "bot_token", ph: "xoxb-…", label: "Bot token" }), { help: `Posts the message and updates it (chat:write). Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("App-level token", secretInput(was.app_token || "", { name: "app_token", ph: "xapp-…", label: "App-level token" }), { help: `Opens Socket Mode (connections:write), an outbound WebSocket. Kept in Hangar's private state, shown masked.${on ? " Leave empty to keep the stored one." : ""}` })}${field("Channel id", input(was.channel || "", { name: "channel", ph: "D02ABCD8Q" }), { help: "Where offers are posted. It must be a direct message with the Hangar app: an id starting with D." })}${again?.notDirect ? alert("That is not a direct message.", "Decisions from Slack work only in a direct message with the app (an id starting with D).", "bad") : ""}`
       : html`<div class="muted">Hangar asks Telegram for updates (long polling) with the bot you already set up: no public address, nothing listens on ${W.lower} but the app. Replies (snooze, why, reject) need no extra step; reply to Hangar's message. Use a chat with only you in it: the chat id above must be your own.</div>`}
     <div><b>What you will see in ${NAMES[ch]}</b></div><div class="mono ev-diff">${PREVIEW.map((l) => html`<div>${l || html`&nbsp;`}</div>`)}</div>
     <div class="muted">Each button works once, for 24 hours, for exactly the text shown. Approve goes through the same gate as the Inbox: if the draft changed, was decided elsewhere or the button was used, Hangar refuses and says so. An approval waits out the same undo window; Undo is in the Inbox. A draft too long to read in the chat can only be rejected there. Turning this on sends "A draft waits" to this channel as an offer instead of a plain alert.</div>

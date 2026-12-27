@@ -12,9 +12,11 @@ import { keyGuard, SETTLE_MS } from "../key-guard.js";
 import { html, v, row, tabs, dhead, head, card, kv, grid, btn, input, empty, skelRows, skelDetail, pill, lnk, label, meta, runRing, alert, ticks, checkRing, tbl, diff } from "../components.js";
 import { layout, load, patch, hashFor, ago, dialog, toast, pageKeys, heldWhileEditing, hasEdits } from "../page.js";
 import { onChange } from "../live.js";
+import { latestAsk } from "../redraw.js";
 import { findDecided, SUGGESTION_STATUSES } from "../lookup.js";
 import { desktopWords } from "../desktop.js";
 import { setCrumbs } from "../shell.js";
+import { isNever, neverActions, neverNote, neverTag, neverPolicy, NEVER_TIP } from "../never.js";
 import { needHandlers } from "../need-handlers.js";
 import { copyText } from "../utils.js";
 import { noteBatch } from "../friction.js";
@@ -249,23 +251,35 @@ export async function renderInbox(host, params) {
   // failed without sending anything (Back to Inbox, or create a draft).
   const waiting = (d) => d.status === "pending" || d.status === "sending" || (d.status === "failed" && d.nothing_sent);
 
+  const asked = latestAsk();
   async function refresh() {
+    // Only the latest ask draws: an answer to an earlier tab or a slower earlier read never replaces it (#88 A07-F008).
+    const fresh = asked();
+    const pendingTab = showing() === "pending";
     // Waiting: what is pending or sending is read apart from the failed ones, so a long history of failed drafts can
     // never push a draft that waits for a decision out of the cap.
     let raw = [];
-    if (showing() === "pending") {
+    if (pendingTab) {
       raw = (await Promise.all(["pending,sending", "failed"].map((status) => api(`/drafts?status=${status}&limit=1000`)))).flat();
     } else {
       raw = await decidedPage();
+    }
+    const next = pendingTab
+      ? {
+        proposals: await api("/proposals?status=pending"),
+        suggestions: await api("/suggestions?status=pending"),
+        needs: await api("/needs"),
+        groups: (await api("/drafts/groups")).map((g) => ({ ...g, id: g.key })),
+        snoozed: await loadSnoozed(),
+      }
+      : { proposals: [], suggestions: [], needs: [], groups: [], snoozed: [] };
+    if (!fresh()) return;
+    if (!pendingTab) {
       if (decidedLoaded && !raw.some((d) => d.id === decidedJoint)) { olderDecided = []; decidedLoaded = false; }
       if (!decidedLoaded) decidedMore = raw.length >= DECIDED_PAGE;
     }
-    drafts = (showing() === "pending" ? raw : [...raw, ...olderDecided]).filter((d) => waiting(d) === (showing() === "pending"));
-    proposals = showing() === "pending" ? await api("/proposals?status=pending") : [];
-    suggestions = showing() === "pending" ? await api("/suggestions?status=pending") : [];
-    needs = showing() === "pending" ? await api("/needs") : [];
-    groups = showing() === "pending" ? (await api("/drafts/groups")).map((g) => ({ ...g, id: g.key })) : [];
-    snoozed = showing() === "pending" ? await loadSnoozed() : [];
+    drafts = (pendingTab ? raw : [...raw, ...olderDecided]).filter((d) => waiting(d) === pendingTab);
+    ({ proposals, suggestions, needs, groups, snoozed } = next);
     syncBatch();
     patch(top, tabs([["Waiting for me", null, "pending"], ["Decided", null, "decided"]], showing(), "", { hrefFor: (s) => hashFor("#/inbox", { show: s }) }));
     const grouped = new Set(groups.flatMap((g) => g.drafts.map((d) => d.id)));
@@ -305,7 +319,7 @@ export async function renderInbox(host, params) {
       runRing(RING[d.status] || "cancelled"),
       html`<a href="${hashFor(`#/inbox/${d.id}`, p.query)}">${d.subject || d.action_name || d.action}</a>`,
       ago(d.created_at),
-      meta([cdTag(d), d.flagged ? html`<span class="bad">flagged case</span>` : "", d.shadow ? html`<span class="info">shadow</span>` : "", d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
+      meta([cdTag(d), d.flagged ? html`<span class="bad">flagged case</span>` : "", neverTag(d), d.shadow ? html`<span class="info">shadow</span>` : "", d.action_name || d.action, d.run_title || d.automation_id, d.status === "failed" && d.nothing_sent ? "failed · nothing sent" : d.status !== "pending" ? label(d.status) : ""]),
       { on: d.id === p.id, id: d.id },
     )), away]);
     wireSnoozed(rowsEl, async () => { await refresh(); await showDetail(); });
@@ -849,6 +863,7 @@ export async function renderInbox(host, params) {
     // The text, subject and target come from the pane: only ever for the
     // draft it shows (#40 WEB-F01).
     if (shown?.id !== d.id) return toast("Open it first: the pane shows another item", "info");
+    if (isNever(d)) return toast(NEVER_TIP, "info");
     const body = detail.querySelector('textarea[name="body"]')?.value ?? d.body;
     const subject = detail.querySelector('input[name="subject"]')?.value;
     const target = detail.querySelector('input[name="target"]')?.value;
@@ -1004,7 +1019,7 @@ export async function renderInbox(host, params) {
     const agent = d.action_kind === "agent";
     const how = manual ? "you carry it out" : agent ? `sent through ${d.via}` : "runs a command";
     const checking = agent && d.delivery?.message_id && !d.delivery.resolved && !d.delivery.unchecked;
-    const actions = pending
+    const actions = isNever(d) ? neverActions(d) : pending
       ? html`${btn("Reject", { icon: "x", data: { reject: "1" }, kbd: "r" })}${manual
         ? btn("Copy & approve", { kind: "primary", icon: "check", data: { approve: "1" }, kbd: "a" })
         : agent && !d.can_send ? btn(`Create draft in ${d.via}`, { kind: "primary", icon: "edit", data: { mkdraft: "1" }, kbd: "d" })
@@ -1037,6 +1052,7 @@ export async function renderInbox(host, params) {
     detail.innerHTML = v(html`
       ${dhead(html`${pill(d.refused ? "refused" : label(d.status), d.refused ? "bad" : STATUS_TONE[d.status])}${d.shadow ? pill("shadow", "info") : ""}<span class="muted">${d.action_name || d.action} · ${how}</span>`, actions, { href: hashFor("#/inbox", p.query), label: "Inbox" })}
       ${head(d.subject || d.action_name || d.action, [lnk(d.run_title || "the run", `#/runs/${d.run_id}`), lnk(d.automation_id, `#/automations/${d.automation_id}`), html`proposed ${ago(d.created_at, " ago")}`, ...whereLine(d)])}
+      ${isNever(d) ? neverNote(d) : ""}
       ${d.shadow && d.status === "pending" ? alert("Shadow: it would have gone on its own.", html`Its action's policy is <b>auto</b>, but ${d.automation_id} is in shadow mode until you have approved its drafts as written on enough runs. Approve it unchanged to count this run; edit or reject it and this run does not count.`, "info") : ""}
       ${d.flagged ? alert("From a case flagged for possible prompt injection.", html`${/^Held for you/.test(d.outcome || "") ? "Its action's policy is auto, but Hangar held it: " : ""}the run that wrote it ${lnk("tripped a check", `#/runs/${d.run_id}`)} after reading outside text. Read every word and where it goes before sending; the run may have been steered.`, "bad") : ""}
       ${inboxOnly}
@@ -1047,7 +1063,7 @@ export async function renderInbox(host, params) {
         : html`<div class="draft-text">${d.body}</div>` })}
       ${agent ? deliveryCard(d) : ""}
       ${d.contract?.length ? contractCard(d) : ""}
-      ${card({ title: "Decision", body: grid(3, [kv("Policy", d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : label(d.policy)), kv("Decided", d.decided_at ? ago(d.decided_at, " ago") : "—", d.decided_at ? html`from ${CHATS[d.remote?.decided_via] || "the Inbox"}${d.remote?.decided_by === "reply" ? " · by a reply" : ""}` : ""), kv("Outcome", d.outcome || "—")]) })}`);
+      ${card({ title: "Decision", body: grid(3, [kv("Policy", isNever(d) ? neverPolicy(d) : d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : label(d.policy)), kv("Decided", d.decided_at ? ago(d.decided_at, " ago") : "—", d.decided_at ? html`from ${CHATS[d.remote?.decided_via] || "the Inbox"}${d.remote?.decided_by === "reply" ? " · by a reply" : ""}` : ""), kv("Outcome", d.outcome || "—")]) })}`);
     if (pending) {
       detail.querySelector("[data-approve]")?.addEventListener("click", () => approve(d));
       detail.querySelector("[data-reject]").onclick = () => reject(d);
@@ -1376,9 +1392,9 @@ export async function renderInbox(host, params) {
   const decideSetting = async (x, how) => { if (x.status === "pending" && await how(x)) next(x.id); };
   const stopKeys = pageKeys({
     z: () => { if (acting("z", "snooze")) snoozeOpen(); },
-    a: (e) => { if (e?.repeat) return; const d = acting("a", "approve"); if (isGroup(d)) { batchApprove(); return; } if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !stillChecking(d)) approve(d); },
+    a: (e) => { if (e?.repeat) return; const d = acting("a", "approve"); if (isGroup(d)) { batchApprove(); return; } if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !d.never && !stillChecking(d)) approve(d); },
     e: () => { const d = acting("e", "edit"); if (isProposal(d) && d.status === "pending") { renderProposal(d, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); } },
-    d: () => { const d = acting("d", "draft"); if (d && d.status === "pending" && d.can_draft && !stillChecking(d)) approve(d, "draft"); },
+    d: () => { const d = acting("d", "draft"); if (d && d.status === "pending" && d.can_draft && !d.never && !stillChecking(d)) approve(d, "draft"); },
     u: () => { const d = acting("u", "undo"); if (d && d.status === "sending") undo(d); },
     s: () => { const d = acting("s", "stop the countdown"); if (d && d.status === "pending" && d.countdown?.stoppable) stopCountdown(d); },
     n: () => { const d = acting("n", "send"); if (d && d.status === "sending") sendNow(d); },

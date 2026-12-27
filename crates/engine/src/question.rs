@@ -15,7 +15,7 @@ use hangar_store::RunFilter;
 use crate::definitions::GrantKind;
 use crate::overview_run::{Cause, RefusedGroup};
 use crate::tune::SuggestionView;
-use crate::{Engine, health::INTERPRETERS};
+use crate::{Engine, health::is_interpreter};
 
 /// How many earlier runs of an automation a refusal is counted over.
 const EARLIER_RUNS: usize = 4;
@@ -70,7 +70,7 @@ impl<S: crate::Scope> Engine<S> {
             let facts = Facts::Refused {
                 automation: run.automation_id.clone(),
                 grant,
-                risky: grant == Grant::Program && INTERPRETERS.contains(&value.as_str()),
+                risky: grant == Grant::Program && is_interpreter(&value),
                 value,
                 runs_with,
                 runs_checked: 1 + earlier.len(),

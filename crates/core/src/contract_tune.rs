@@ -92,7 +92,7 @@ pub struct Candidate {
 
 /// A YAML flow list of quoted strings.
 fn flow_list(items: &[String]) -> String {
-    format!("[{}]", items.iter().map(|i| serde_json::to_string(i).unwrap_or_default()).collect::<Vec<_>>().join(", "))
+    format!("[{}]", items.iter().map(|i| crate::yaml::quote(i)).collect::<Vec<_>>().join(", "))
 }
 
 /// Whether `candidate` refuses no kept draft that `now` lets through.

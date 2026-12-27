@@ -833,14 +833,6 @@ pub fn temp_denials(home_root: &Path, temp: &Path, exists: impl Fn(&Path) -> boo
     out
 }
 
-/// The host part of a URL.
-fn host_of(url: &str) -> Option<&str> {
-    let rest = url.split("://").nth(1)?;
-    let host = rest.split(['/', '?', '#']).next()?;
-    let host = host.rsplit('@').next()?.split(':').next()?;
-    (!host.is_empty()).then_some(host)
-}
-
 /// For an eval run (#3): connector tools at `read` level only, whatever the
 /// automation is granted. Returns the tools that were dropped.
 pub fn read_only_connectors(g: &mut Grants, r: &Resolved<'_>) -> BTreeSet<String> {
@@ -898,8 +890,10 @@ pub fn grants(r: &Resolved<'_>, baseline: &[String]) -> Grants {
                 if !k.spec.access.paths() {
                     continue;
                 }
-                if let Some(host) = host_of(url).filter(|h| hangar_core::names::is_host_name(h)) {
-                    g.add_host(host);
+                // The same rule the indexer fetches by: `https`, no login, port 443 and a public host name, never an
+                // address or `localhost` (#88 R06-F002).
+                if let Ok(host) = hangar_core::kindex::public_url(url) {
+                    g.add_host(&host);
                 }
             }
         }
@@ -1017,8 +1011,56 @@ pub(crate) mod tests {
     fn network_any_is_kept_and_hosts_parse_from_urls() {
         let (_t, reg) = registry("name: A\nknowledge: [repo]\ncapabilities: { network: any }\n");
         assert_eq!(grants(&reg.resolve("a").expect("resolves"), &[]).network, Network::Any);
-        assert_eq!(host_of("https://user@h.org:8443/x?y"), Some("h.org"));
-        assert_eq!(host_of("nope"), None);
+    }
+
+    /// #88 R06-F002: a knowledge page's host is granted only by the indexer's rule: never an address, `localhost`, a
+    /// login, a port or a plain `http` page; and an address in `capabilities.network` is a definition problem.
+    #[test]
+    fn an_address_or_a_loopback_name_is_never_granted_as_a_host() {
+        let grants_of = |url: &str, network: &str| {
+            let t = tempfile::tempdir().expect("tempdir");
+            let w = |rel: &str, text: &str| {
+                let p = t.path().join(rel);
+                fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+                fs::write(p, text).expect("write");
+            };
+            w("knowledge/web/knowledge.yaml", &format!("name: Web\nsources: [{{ type: url, url: '{url}' }}]\n"));
+            w("automations/a/automation.yaml", &format!("name: A\nknowledge: [web]\ncapabilities: {{ network: {network} }}\n"));
+            let reg = Registry::load(t.path());
+            let problems = reg.problems.iter().map(|p| format!("{p:?}")).collect::<Vec<_>>().join(" ");
+            let resolved = reg.resolve("a");
+            (problems, resolved.map(|r| grants(&r, &[]).network))
+        };
+        for url in [
+            "https://127.0.0.1/x",
+            "https://169.254.169.254/latest",
+            "https://[::1]/x",
+            "https://localhost/x",
+            "https://a.localhost/x",
+            "http://127.0.0.1:7878/x",
+            "http://docs.example.org/x",
+            "https://user@docs.example.org/x",
+            "https://docs.example.org:8443/x",
+        ] {
+            let (_, net) = grants_of(url, "[]");
+            assert_eq!(net.expect("resolves"), Network::Hosts(Default::default()), "{url}");
+        }
+        let (_, net) = grants_of("https://User@Docs.Example.org/x", "[]");
+        assert_eq!(net.expect("resolves"), Network::Hosts(Default::default()), "a login is not indexed");
+        let (_, net) = grants_of("https://Docs.Example.org/x", "[]");
+        assert_eq!(net.expect("resolves"), Network::Hosts(["docs.example.org".to_string()].into()));
+        // A scheme in capitals is not silently left without a host: the source does not load, and says why (#88 review).
+        let (problems, _) = grants_of("HTTPS://docs.example.org/x", "[]");
+        assert!(problems.contains("must start with http:// or https://"), "{problems}");
+        // An address in the definition's own list does not load as a grant.
+        let (problems, net) = grants_of("https://docs.example.org/x", "[127.0.0.1, 169.254.169.254]");
+        assert!(problems.contains("network") && problems.contains("127.0.0.1"), "{problems}");
+        // Whether or not it resolves, it never grants the addresses (#88 review: asserted in every case).
+        match net {
+            None => {}
+            Some(Network::Hosts(h)) => assert!(!h.contains("127.0.0.1") && !h.contains("169.254.169.254"), "{h:?}"),
+            Some(other) => panic!("an address must not widen the network: {other:?}"),
+        }
     }
 
     #[test]

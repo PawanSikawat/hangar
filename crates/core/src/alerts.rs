@@ -1317,7 +1317,7 @@ mod tests {
     fn interactive_ids_are_checked_masked_and_never_in_debug() {
         let tg = |o: &str| Interactive::Telegram { owner: o.into() };
         assert!(tg("5123456789").validate().is_ok());
-        for bad in ["", "@pawan", "0123", "12 3", "1234567890123456", "-100123"] {
+        for bad in ["", "@sam", "0123", "12 3", "1234567890123456", "-100123"] {
             assert!(tg(bad).validate().is_err(), "{bad}");
         }
         assert_eq!((tg("5123456789").kind(), tg("5123456789").owner()), (ChannelKind::Telegram, "5123456789"));
@@ -1335,7 +1335,7 @@ mod tests {
         assert_eq!(ok.kind(), ChannelKind::Slack);
         assert_eq!(ok.masked(), "member …8Q, channel …8Q, tokens •••••");
         for bad in [
-            slack("pawan", bot, app, "D02ABCD8Q"),
+            slack("sam", bot, app, "D02ABCD8Q"),
             slack("U02ABCD8Q", "xoxp-1234567890-abcdefghijkl", app, "D02ABCD8Q"),
             slack("U02ABCD8Q", bot, "xapp-short", "D02ABCD8Q"),
             slack("U02ABCD8Q", bot, app, "#general"),

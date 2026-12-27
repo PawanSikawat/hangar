@@ -71,10 +71,9 @@ impl<S: crate::Scope> Engine<S> {
         let agent = reg.settings.default_agent;
         let model = reg.settings.triage_model.clone().map_or_else(|| agent.name().to_string(), |m| format!("{} · {m}", agent.name()));
         let since = self.now() - Duration::days(WINDOW_DAYS);
-        let items = self.inner.store.list_items(hangar_store::ItemFilter::default()).await?;
+        let items = self.inner.store.triaged_hand_items().await?;
         let triaged: Vec<_> = items
             .iter()
-            .filter(|i| i.run_id.is_none() && i.automation_id.is_none())
             .filter(|i| i.triage.state == TriageState::Done && i.triage.at.is_some_and(|at| at >= since))
             // triage set something (you may have decided first).
             .filter(|i| i.triage.set_priority.is_some() || i.triage.set_owner.is_some())
@@ -82,7 +81,9 @@ impl<S: crate::Scope> Engine<S> {
         let rows = self.inner.store.triage_corrections(since).await?;
         let corrected: std::collections::HashSet<&str> = rows.iter().map(|r| r.item_id.as_str()).collect();
         let kept = triaged.iter().filter(|i| !corrected.contains(i.id.as_str())).count();
-        let title = |id: &str| items.iter().find(|i| i.id == id).map(|i| i.title.clone()).unwrap_or_else(|| "(deleted)".into());
+        let ids: Vec<String> = rows.iter().map(|r| r.item_id.clone()).collect();
+        let titles = self.inner.store.item_titles(&ids).await?;
+        let title = |id: &str| titles.get(id).cloned().unwrap_or_else(|| "(deleted)".into());
         let mut groups: BTreeMap<(String, String, String), Vec<(String, String)>> = BTreeMap::new();
         for r in &rows {
             groups.entry((r.field.clone(), r.claude.clone(), r.yours.clone())).or_default().push((r.item_id.clone(), title(&r.item_id)));

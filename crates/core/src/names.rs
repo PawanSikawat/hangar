@@ -23,6 +23,22 @@ pub fn is_host_name(v: &str) -> bool {
         })
 }
 
+/// A host a run may be granted (`capabilities.network`, a knowledge page's host, a one-click grant): a [`is_host_name`]
+/// that is a public name. Never an address (`127.0.0.1`, `169.254.169.254`, `127.1`, `0x7f.1`: a name's last label
+/// starts with a letter, as every top-level domain does), private addresses included, and never a loopback name
+/// (`localhost`, any `.localhost` name, which resolvers keep on loopback, and `localhost.localdomain`, the usual
+/// `/etc/hosts` alias), so a grant cannot name loopback or the metadata address, which a run never reaches
+/// (docs/security). A public name that merely starts with `localhost.` (`localhost.run`) is a name like any other.
+pub fn is_grantable_host(v: &str) -> bool {
+    let name = v.strip_prefix("*.").unwrap_or(v);
+    let mut labels = name.rsplit('.');
+    let tld = labels.next().unwrap_or_default();
+    is_host_name(v)
+        && tld.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !tld.eq_ignore_ascii_case("localhost")
+        && !name.eq_ignore_ascii_case("localhost.localdomain")
+}
+
 /// Whether `host` matches `pattern`: exactly, or for `*.x.org` any subdomain
 /// of `x.org` (not `x.org` itself). Both are compared in lowercase; a host
 /// with any non-ASCII letter never matches (lookalike domains fail closed).
@@ -93,6 +109,39 @@ mod tests {
         }
         for bad in ["*", "*.com", "localhost", "a.org,b.org", "-a.org", "a..org"] {
             assert!(!is_host_name(bad), "{bad}");
+        }
+    }
+
+    /// #88 R06-F002: a host that may be granted is a public name, never an address or a loopback name.
+    #[test]
+    fn a_granted_host_is_never_an_address_or_a_loopback_name() {
+        for ok in ["pypi.org", "*.githubusercontent.com", "a-b.example.io", "xn--80ak6aa92e.com", "localhost.run", "localhost.example.org"]
+        {
+            assert!(is_grantable_host(ok), "{ok}");
+        }
+        for bad in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "0.0.0.0",
+            "127.1",
+            "2130706433.0",
+            "0x7f.0.0.1",
+            "*.127.0.0.1",
+            "[::1]",
+            "::1",
+            "a.localhost",
+            "*.localhost",
+            "localhost.localdomain",
+            "x.LOCALHOST",
+            "localhost",
+            "LocalHost.LocalDomain",
+            "192.168.1.20",
+            "a..org",
+            "*",
+            "*.com",
+        ] {
+            assert!(!is_grantable_host(bad), "{bad}");
         }
     }
 

@@ -59,6 +59,9 @@ fn hangar_profile_lists_sets_unsets_and_suggests() {
     assert!(ok && out.contains("No address is written out"), "{out}");
     let (ok, out) = hangar(&home, &["profile", "unset", "email"]);
     assert!(ok && out.contains("Removed email"), "{out}");
+    // A key that is not there is said once, without a doubled "not found" (R12-F006).
+    let (ok, out) = hangar(&home, &["profile", "unset", "nokey"]);
+    assert!(!ok && out.contains("profile value `nokey` not found") && !out.contains("not in profile.yaml"), "{out}");
     std::fs::write(home.join("profile.yaml"), "a: { value: x, type: nope }\n").expect("broken");
     let (ok, out) = hangar(&home, &["profile"]);
     assert!(ok && out.contains("problem: profile.yaml: `a`: type must be"), "{out}");

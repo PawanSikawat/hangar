@@ -10,10 +10,10 @@
 //! them on the engine's `Clock`. Every move is one compare-and-set the caller acts on only when its own update took the
 //! row, so two passes, a Stop and an Approve never all win (AGENTS.md, rules 6 and 8).
 //!
-//! **Delivered.** A countdown starts only when a notification reached the owner ([`Engine::note_delivered`]): a chat
-//! post that succeeded (a button offer or the plain message), a desktop notification shown (only where the desktop can
-//! show one), or a folded quiet-hours, digest or away message that was actually sent. A message held back for quiet
-//! hours or away time counts when it is sent, not when it was held.
+//! **Delivered.** A countdown starts only on a message that carries Stop ([`Engine::note_delivered`]): a chat offer
+//! that names the delay and was posted successfully, or the owner opening the draft in the Inbox. A plain chat
+//! message, a desktop notification or a folded quiet-hours, digest or away message never starts one, because the owner
+//! could not stop the send from it.
 //!
 //! **Seen.** It runs only while the owner could have seen the draft: not during the quiet hours of the channel that
 //! told them, not while away, not while everything is paused. Time left is kept across such a pause. A pass that finds

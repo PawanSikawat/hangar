@@ -79,6 +79,9 @@ pub struct Facts<'a> {
     pub held: bool,
     /// Its case is flagged, or its run cannot be read (fails closed).
     pub flagged: bool,
+    /// The action's policy for its automation as it is now (`None` when the automation is gone): a draft proposed
+    /// under `approve` is not batched once the owner has switched the action to `never`.
+    pub policy_now: Option<Policy>,
     /// It breaks its action's contract (or hides text from the Inbox).
     pub contract_broken: bool,
     /// Its action's definition is not the one it had when the draft was proposed (or was not recorded then).
@@ -103,7 +106,7 @@ pub fn alone(f: &Facts) -> Option<Alone> {
     if f.flagged {
         return Some(Alone::Flagged);
     }
-    if d.policy != Policy::Approve {
+    if d.policy != Policy::Approve || f.policy_now == Some(Policy::Never) {
         return Some(Alone::Policy);
     }
     if f.contract_broken {
@@ -144,14 +147,19 @@ pub fn alone(f: &Facts) -> Option<Alone> {
 /// draft reaches for the Inbox, for the new-recipient check and for the set of people already sent to,
 /// so what the owner is shown is what is checked.
 pub fn reaches(d: &Draft) -> Vec<String> {
+    reaches_of(d.target.as_deref(), d.delivery.as_ref())
+}
+
+/// [`reaches`] from the two fields it reads, for a caller that read only those (the people already sent to).
+pub fn reaches_of(target: Option<&str>, delivery: Option<&crate::model::DeliveryTarget>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    if let Some(x) = &d.delivery {
+    if let Some(x) = delivery {
         out.extend(x.to.iter().chain(&x.cc).cloned());
         if out.is_empty() && x.message_id.is_none() {
-            out.extend(d.target.iter().cloned());
+            out.extend(target.map(str::to_string));
         }
     } else {
-        out.extend(d.target.iter().cloned());
+        out.extend(target.map(str::to_string));
     }
     let mut out: Vec<String> = out.iter().map(|s| address(s)).filter(|s| !s.is_empty()).collect();
     out.sort();

@@ -45,7 +45,7 @@ The pages of Hangar's web app and their keys. Starting it: [Getting started](get
 
 **AI tools:** when a tool's version changes, Hangar runs Verify safety itself in the background (its card says "started by Hangar"). Runs that need the tool wait, queued ("waiting for Verify safety" on the run, 45 minutes at most), and start when it passes. A failure blocks them with the reason and leaves one Inbox row for the tool (Re-check, Open AI tools). `agents.<tool>.auto_verify: false` in `hangar.yaml` turns it off for a tool.
 
-Everywhere: `⌘K` go to anything, `c` capture an action item, `j` / `k` move, `↵` open, `/` search, `?` shortcuts.
+Everywhere: `⌘K` (`Ctrl K` when Hangar runs on Linux) go to anything, `c` capture an action item, `j` / `k` move, `↵` open, `/` search, `?` shortcuts.
 
 A run's **closure** follows from its items: it stays `open` while a required item is unresolved, becomes `closed_with_open_items` when only recommended items remain, and is `closed` otherwise. Failed and blocked runs get a required "investigate" item, so they never silently disappear.
 

@@ -128,6 +128,11 @@ impl CurrentPolicy {
         hangar_core::seen::DraftShown::of(&self.reg, d, flagged)
     }
 
+    /// The action's policy for this automation as it is now; none when the automation no longer exists.
+    pub(crate) fn policy_now_of(&self, automation: &str, action: &str) -> Option<hangar_core::enums::Policy> {
+        self.automation_spec(automation).map(|s| s.permissions.policy_for(action))
+    }
+
     /// An automation's per-action permissions as they are now (none when it no longer exists).
     pub(crate) fn permissions_of(&self, id: &str) -> hangar_core::spec::automation::PermissionsSpec {
         self.automation_spec(id).map(|s| s.permissions.clone()).unwrap_or_default()
@@ -310,8 +315,8 @@ pub struct Inner {
     pub(crate) describing: Mutex<Option<String>>,
     /// Whether this engine asks for proposed changes in the background (#4).
     pub(crate) analyse: bool,
-    /// The automation being analysed now.
-    pub(crate) analysing: Mutex<Option<String>>,
+    /// The automations being analysed now: one proposal in flight per automation.
+    pub(crate) analysing: Mutex<std::collections::BTreeSet<String>>,
     /// Whether `evals: on_change` automations run their evals after a change (#3).
     pub(crate) evals_on_change: bool,
     /// Whether runs wait when the disk is nearly full (#19).
@@ -590,7 +595,7 @@ impl EngineBuilder {
                 describe_again: std::sync::atomic::AtomicBool::new(false),
                 describing: Mutex::new(None),
                 analyse: self.analyse,
-                analysing: Mutex::new(None),
+                analysing: Mutex::new(Default::default()),
                 evals_on_change: self.evals_on_change,
                 watch_disk: self.watch_disk,
                 stale_checked: Mutex::new(None),
@@ -1011,7 +1016,7 @@ impl Engine {
         // What one-off calls left in `state/scratch` and `state/checks`: swept
         // before anything below starts a check of its own, which would work in
         // a folder this removes (#40 Y1-F04).
-        sweep_leftovers(self.inner.layout.root());
+        sweep_leftovers(self.inner.layout.root(), self.now());
         // An event claimed but never recorded (a stop between the two) runs on
         // the next poll instead of reading back as remembered (#40 Y3-F07).
         let unrun = self.inner.store.forget_unrecorded_events().await.unwrap_or(0);
@@ -1264,13 +1269,15 @@ impl Engine {
 }
 
 /// Remove what one-off calls left under `state/scratch/` and `state/checks/`
-/// (the folders themselves stay, `scratch/alerts` included).
-fn sweep_leftovers(root: &std::path::Path) {
+/// (the folders themselves stay, `scratch/alerts` included), and the old
+/// temporary files of a private write a stop cut short.
+fn sweep_leftovers(root: &std::path::Path, now: chrono::DateTime<chrono::Utc>) {
     let state = root.join(hangar_core::layout::STATE_DIR);
     for dir in [state.join("scratch/alerts"), state.join("checks")] {
         remove_children(&dir, |_| true);
     }
     remove_children(&state.join("scratch"), |name| name != "alerts");
+    crate::authority::sweep_private_temps(&state, now);
 }
 
 /// Remove each entry of `dir` whose name `which` accepts (a symlink goes as
