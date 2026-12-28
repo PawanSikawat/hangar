@@ -65,6 +65,7 @@ impl PageProvider for StandIn {
             parent_title: s("parent_title"),
             url: s("url").and_then(|u| hangar_core::outside::WebUrl::parse(&u)),
             trashed: v.get("trashed").and_then(Value::as_bool).unwrap_or(false),
+            has_children: v.get("has_children").and_then(Value::as_bool).unwrap_or(false),
             refusal: v.get("foreign").and_then(Value::as_bool).unwrap_or(false).then(|| "the page is in another space".to_string()),
             raw: None,
         })
@@ -181,7 +182,13 @@ fn session(h: &H, calls: &[(&str, Value, Result<String, String>)]) {
 }
 
 fn page(id: &str, title: &str, text: &str) -> String {
-    json!({ "id": id, "title": title, "text": text, "parent_title": "Team", "url": format!("https://wiki.example.org/{id}") }).to_string()
+    json!({ "id": id, "title": title, "text": text, "parent_id": PARENT, "parent_title": "Team", "url": format!("https://wiki.example.org/{id}") })
+        .to_string()
+}
+
+/// The page as the connector answers once it is in the trash.
+fn in_the_trash(h: &H, id: &str) {
+    session(h, &[(READ, json!({ "id": id }), Ok(json!({ "id": id, "title": "T", "text": "", "trashed": true }).to_string()))]);
 }
 
 fn read(h: &H, id: &str, title: &str, text: &str) {
@@ -298,6 +305,7 @@ async fn a_new_page_is_checked_written_recorded_and_undone() {
     assert!(undo.available, "{undo:?}");
     session(&h, &[(READ, json!({ "id": NEW_ID }), Ok(page(NEW_ID, "Weekly notes", text)))]);
     session(&h, &[(TRASH, json!({ "ids": [NEW_ID] }), Ok("{}".into()))]);
+    in_the_trash(&h, NEW_ID);
     h.e.undo_page(&d.id).await.expect("undone");
     assert!(!h.e.store().is_own_page("notes", "notion", NEW_ID).await.expect("own"), "a page taken back is not the action's any more");
     let again = h.e.undo_page(&d.id).await.expect_err("once");
@@ -602,8 +610,7 @@ async fn undo_is_refused_when_the_page_was_edited_since_and_its_claim_is_release
     // Two Undos at once: one runs.
     read(&h, NEW_ID, "T", text);
     session(&h, &[(TRASH, json!({ "ids": [NEW_ID] }), Ok("{}".into()))]);
-    read(&h, NEW_ID, "T", text);
-    session(&h, &[(TRASH, json!({ "ids": [NEW_ID] }), Ok("{}".into()))]);
+    in_the_trash(&h, NEW_ID);
     let (a, b) = tokio::join!(h.e.undo_page(&d.id), h.e.undo_page(&d.id));
     assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|x| **x).count(), 1, "{a:?} {b:?}");
 }
@@ -797,6 +804,7 @@ async fn undo_of_a_replace_writes_the_page_back_as_it_was() {
     // As Hangar left it: the page goes back to what was read before the write.
     read(&h, LISTED, "Plan", new);
     session(&h, &[(UPDATE, json!({ "id": LISTED, "title": "Plan", "content": old }), Ok("{}".into()))]);
+    read(&h, LISTED, "Plan", old);
     h.e.undo_page(&d.id).await.expect("undone");
     assert!(h.e.page_undo_view(&get(&h, &d.id).await).await.expect("view").done);
     assert!(get(&h, &d.id).await.outcome.is_some_and(|o| o.contains("Undone")));
@@ -841,4 +849,237 @@ async fn what_the_owner_edits_is_written_as_rendered_and_a_hidden_character_is_n
     let reqs = h.exec.requests();
     let planned = &reqs.iter().rev().nth(1).expect("write session").prompt;
     assert!(planned.contains(&create_input(PARENT, "Edited title", "a \\< b").to_string()), "{planned}");
+}
+
+/// The same home with a plain scripted executor: no approver log is written, as when a session's folder was swept.
+fn harness_without_approver_log() -> H {
+    let h = harness();
+    let exec = ScriptedExecutor::new();
+    let e = Engine::builder(h.home.path())
+        .store(Store::in_memory().expect("store"))
+        .clock(h.clock.clone())
+        .executors(Executors::default().with("claude", Arc::new(exec.clone())))
+        .page_providers(PageProviders::default().with(Arc::new(StandIn)))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .build()
+        .expect("engine");
+    H { home: h.home, exec, e, clock: h.clock }
+}
+
+#[tokio::test]
+async fn an_answer_to_a_call_the_log_does_not_show_is_not_proof_that_nothing_was_written() {
+    let h = harness_without_approver_log();
+    let d = propose(&h, "T", "body", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    read(&h, PARENT, "Team", "");
+    session(&h, &[(CREATE, create_input(PARENT, "T", "body"), Ok(json!({ "id": NEW_ID }).to_string()))]);
+    let done = after_window(&h, &d.id).await;
+    assert_eq!((done.status, done.nothing_sent), (DraftStatus::Failed, false), "{:?}", done.outcome);
+    assert!(done.outcome.as_deref().is_some_and(|o| o.contains("An answer came back all the same")), "{:?}", done.outcome);
+    assert!(h.e.reopen_draft(&d.id).await.is_err(), "it may have been written");
+}
+
+#[tokio::test]
+async fn a_page_that_is_not_read_back_under_the_approved_parent_is_never_the_actions_own() {
+    let h = harness();
+    let d = propose(&h, "T", "body", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    read(&h, PARENT, "Team", "");
+    // The connector answers with an id, and the page read back sits under another page: whatever was written, it is not
+    // a page this action may change again, and it cannot be taken back as one.
+    session(&h, &[(CREATE, create_input(PARENT, "T", "body"), Ok(json!({ "id": NEW_ID }).to_string()))]);
+    let elsewhere = json!({ "id": NEW_ID, "title": "T", "text": "body", "parent_id": OTHER }).to_string();
+    session(&h, &[(READ, json!({ "id": NEW_ID }), Ok(elsewhere))]);
+    let done = after_window(&h, &d.id).await;
+    assert_eq!(done.status, DraftStatus::Sent, "{:?}", done.outcome);
+    assert!(!h.e.store().is_own_page("notes", "notion", NEW_ID).await.expect("own"));
+    let view = h.e.page_undo_view(&done).await.expect("view");
+    assert!(!view.available && view.reason.as_deref().is_some_and(|r| r.contains("not directly under the parent")), "{view:?}");
+    let none = propose(&h, "x", "y", json!({ "mode": "append", "page": NEW_ID }), vec![]).await;
+    assert_eq!(none.status, DraftStatus::Rejected, "so it may not be appended to");
+}
+
+#[tokio::test]
+async fn a_page_the_action_made_is_changed_only_while_it_is_still_under_a_parent_the_contract_allows() {
+    let h = harness();
+    // The action made a page, recorded as its own.
+    h.e.store()
+        .record_page_write(hangar_store::PageWriteRow {
+            draft_id: "earlier".into(),
+            action: "notes".into(),
+            provider: "notion".into(),
+            page_id: NEW_ID.into(),
+            created: true,
+            at: chrono::Utc::now(),
+            after_hash: None,
+            undo: None,
+            undone_at: None,
+        })
+        .await
+        .expect("recorded");
+    // Someone moved it under another page: the contract no longer reaches it.
+    let moved = json!({ "id": NEW_ID, "title": "Mine", "text": "z", "parent_id": OTHER }).to_string();
+    let d =
+        propose(&h, "x", "y", json!({ "mode": "append", "page": NEW_ID }), vec![vec![(READ, json!({ "id": NEW_ID }), Ok(moved))]]).await;
+    assert_eq!(d.status, DraftStatus::Rejected, "{:?}", d.outcome);
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("no longer under a parent this action may use")), "{:?}", d.outcome);
+}
+
+#[tokio::test]
+async fn an_undo_the_page_does_not_show_is_not_done_and_its_claim_stays() {
+    let h = harness();
+    let d = sent_page(&h).await;
+    read(&h, NEW_ID, "T", "body");
+    session(&h, &[(TRASH, json!({ "ids": [NEW_ID] }), Ok(json!({ "async_task": "t1" }).to_string()))]);
+    // The page is still there, not in the trash.
+    read(&h, NEW_ID, "T", "body");
+    let e = h.e.undo_page(&d.id).await.expect_err("not proven");
+    assert!(e.to_string().contains("could not confirm"), "{e}");
+    let view = h.e.page_undo_view(&get(&h, &d.id).await).await.expect("view");
+    assert!(!view.done && !view.available && view.reason.as_deref().is_some_and(|r| r.contains("check the page")), "{view:?}");
+    assert!(h.e.store().is_own_page("notes", "notion", NEW_ID).await.expect("own"), "still the action's own");
+    assert!(h.e.undo_page(&d.id).await.is_err(), "never run twice");
+}
+
+#[tokio::test]
+async fn a_replace_that_would_delete_pages_under_it_and_an_undo_that_would_trash_them_write_nothing() {
+    let h = harness();
+    let with_children =
+        |text: &str| json!({ "id": LISTED, "title": "Plan", "text": text, "parent_id": PARENT, "has_children": true }).to_string();
+    let d = propose(
+        &h,
+        "Plan",
+        "new",
+        json!({ "mode": "replace", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "Plan", "old")))]],
+    )
+    .await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    session(&h, &[(READ, json!({ "id": LISTED }), Ok(with_children("old")))]);
+    let done = after_window(&h, &d.id).await;
+    assert_eq!((done.status, done.nothing_sent), (DraftStatus::Failed, true), "{:?}", done.outcome);
+    assert!(done.outcome.as_deref().is_some_and(|o| o.contains("delete the pages under it")), "{:?}", done.outcome);
+    assert!(h.exec.requests().iter().all(|r| !r.prompt.contains(UPDATE)));
+    // A created page that people added pages to is not trashed with them.
+    let d = sent_page(&h).await;
+    let kids = json!({ "id": NEW_ID, "title": "T", "text": "body", "parent_id": PARENT, "has_children": true }).to_string();
+    session(&h, &[(READ, json!({ "id": NEW_ID }), Ok(kids))]);
+    let e = h.e.undo_page(&d.id).await.expect_err("has children");
+    assert!(e.to_string().contains("pages under it"), "{e}");
+    assert!(h.e.page_undo_view(&get(&h, &d.id).await).await.expect("view").available, "released: nothing was touched");
+}
+
+#[tokio::test]
+async fn a_publish_that_cannot_be_taken_back_is_never_automatic() {
+    let h = harness();
+    write(h.home.path(), "automations/digest/automation.yaml", "name: Digest\npermissions: { default: approve, wikipub: auto }\n");
+    let mut actions = std::fs::read_to_string(h.home.path().join("actions.yaml")).expect("actions");
+    actions.push_str("wikipub:\n  name: Wiki publish\n  type: page\n  provider: confluence\n  connector: wiki\n  site: example.atlassian.net\n  space: '131073'\n  contract: { parents: ['5767501'] }\n");
+    write(h.home.path(), "actions.yaml", &actions);
+    h.e.reload();
+    h.exec.push_json(json!({ "summary": "s", "drafts": [{ "action": "wikipub", "subject": "T", "body": "x", "page": { "mode": "create", "parent": "5767501" } }] }));
+    h.exec.push_transcript(vec![]);
+    let run = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
+    settle(&h, &run.id).await;
+    let d = h.e.store().list_drafts(DraftFilter::default()).await.expect("drafts").into_iter().find(|d| d.run_id == run.id).expect("draft");
+    assert_eq!((d.policy, d.status), (hangar_core::enums::Policy::Approve, DraftStatus::Pending), "{:?}", d.outcome);
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("cannot take it back")), "{:?}", d.outcome);
+}
+
+#[tokio::test]
+async fn a_page_the_contract_no_longer_allows_is_not_read_again() {
+    let h = harness();
+    let d = propose(&h, "T", "x", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
+    write(h.home.path(), "actions.yaml", &actions("    parents: [\"aaaaaaaabbbb4cccddddeeeeeeeeeeee\"]\n"));
+    h.e.reload();
+    let before = h.exec.requests().len();
+    let e = h.e.recheck_page(&d.id).await.expect_err("refused");
+    assert!(matches!(e, EngineError::Conflict(_)) && e.to_string().contains("contract refuses"), "{e}");
+    assert_eq!(h.exec.requests().len(), before, "no session read the page");
+}
+
+#[tokio::test]
+async fn checking_again_while_a_check_runs_is_refused_and_a_reopened_change_without_its_text_says_so() {
+    let h = harness();
+    let d = propose(
+        &h,
+        "x",
+        "y",
+        json!({ "mode": "replace", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "P", "old")))]],
+    )
+    .await;
+    let mut w = d.page.clone().expect("page");
+    (w.base, w.resolved) = (None, None);
+    h.e.store().set_page(&d.id, &w).await.expect("set");
+    let e = h.e.recheck_page(&d.id).await.expect_err("already reading");
+    assert!(e.to_string().contains("already reading"), "{e}");
+    // A failed change reopened after its kept text was dropped: Send is off and it says why, with Check again.
+    let f = propose(
+        &h,
+        "x",
+        "z",
+        json!({ "mode": "replace", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "P", "old")))]],
+    )
+    .await;
+    h.e.decide_draft(&f.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    read(&h, LISTED, "P", "old");
+    session(&h, &[(UPDATE, json!({ "id": LISTED, "title": "P", "content": "z" }), Err("400 bad request".into()))]);
+    let failed = after_window(&h, &f.id).await;
+    assert_eq!((failed.status, failed.nothing_sent), (DraftStatus::Failed, true), "{:?}", failed.outcome);
+    h.clock.advance(Duration::from_secs(8 * 86_400));
+    h.e.tick().await;
+    let back = h.e.reopen_draft(&f.id).await.expect("reopened");
+    let w = back.page.expect("page");
+    assert!(!w.approvable() && w.unchecked.as_deref().is_some_and(|u| u.contains("read the page again")), "{w:?}");
+}
+
+#[tokio::test]
+async fn what_a_sent_page_draft_leaves_in_the_audit_is_counts_not_page_text() {
+    let h = harness();
+    let old = "# Plan\none";
+    let d = propose(
+        &h,
+        "Plan",
+        "# Plan\ntwo",
+        json!({ "mode": "replace", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "Plan", old)))]],
+    )
+    .await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    read(&h, LISTED, "Plan", old);
+    session(&h, &[(UPDATE, json!({ "id": LISTED, "title": "Plan", "content": "# Plan\ntwo" }), Ok(json!({ "id": LISTED }).to_string()))]);
+    read(&h, LISTED, "Plan", "# Plan\nthree");
+    let done = after_window(&h, &d.id).await;
+    assert_eq!(done.changed.len(), 1);
+    let audit = h.e.store().list_audit(Default::default()).await.expect("audit");
+    let sent = audit.iter().find(|a| a.action == "draft.sent").expect("sent");
+    assert_eq!(sent.detail["changed"], 1, "{}", sent.detail);
+    // And the page text the read-back differed by goes with the rest of it after its time.
+    h.clock.advance(Duration::from_secs(8 * 86_400));
+    h.e.tick().await;
+    assert!(get(&h, &d.id).await.changed.is_empty());
+}
+
+#[tokio::test]
+async fn the_actions_card_offers_no_undo_for_a_write_that_was_not_read_back() {
+    let h = harness();
+    let d = propose(&h, "T", "x", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
+    h.e.store()
+        .record_page_write(hangar_store::PageWriteRow {
+            draft_id: d.id.clone(),
+            action: "notes".into(),
+            provider: "notion".into(),
+            page_id: NEW_ID.into(),
+            created: true,
+            at: chrono::Utc::now(),
+            after_hash: None,
+            undo: None,
+            undone_at: None,
+        })
+        .await
+        .expect("recorded");
+    let made = h.e.page_action_view("notes").await.expect("view").made;
+    assert_eq!(made[0].undo, "no Undo: the write was not read back");
 }

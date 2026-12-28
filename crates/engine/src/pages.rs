@@ -66,7 +66,9 @@ pub trait PageProvider: Send + Sync {
     /// The exact call that reads a page.
     fn read_call(&self, cx: PageCx<'_>, page: &str) -> Planned;
 
-    /// A read's answer as a page. The error is a reason it is not a page Hangar can use.
+    /// A read's answer as a page. The error is a reason it is not a page Hangar can use. A page this provider cannot render
+    /// as Markdown without losing something (a panel, an embed, a block it has no text for) must be an error, never a
+    /// text with a gap: the diff the owner approves, the hash Undo compares and the read-back all work on this text only.
     fn parse_read(&self, cx: PageCx<'_>, page: &str, answer: &str) -> std::result::Result<PageRead, String>;
 
     /// Whether a read's error says exactly that this page does not exist (and not an outage or a refusal).
@@ -162,8 +164,45 @@ pub const UNCHECKED_PAGE_AUTO: &str =
 pub const CHANGE_BY_OWNER: &str =
     "Waiting for you: a change to a page that exists is always decided by you, on its diff, whatever the policy says.";
 
+/// Why an automatic publish that cannot be taken back waits: nothing could undo it.
+pub const PUBLISH_BY_OWNER: &str = "Waiting for you: this page would be published and the connector cannot take it back, so it is always decided by you, whatever the policy says.";
+
+/// Why a page draft is never carried out on its own, whatever its policy says: a change to a page that exists (nobody would
+/// see its diff), or a new page that is published with no way back.
+pub(crate) fn owner_only(reg: &CurrentPolicy, d: &Draft) -> Option<&'static str> {
+    let w = d.page.as_ref()?;
+    if w.mode.changes_existing() {
+        return Some(CHANGE_BY_OWNER);
+    }
+    let action = reg.action(&d.action)?;
+    let connector = match &action.kind {
+        hangar_core::spec::action::ActionKind::Page { connector, .. } => reg.connector(connector),
+        _ => return None,
+    };
+    hangar_core::batch::send_is_irreversible(action, connector).then_some(PUBLISH_BY_OWNER)
+}
+
 /// Why a draft goes back when the page is not the one the owner approved a change to.
 pub const PAGE_CHANGED: &str = "The page changed since Hangar read it: look at the new diff. Nothing was written.";
+
+/// What proves an Undo: a created page is gone or in the trash; a changed page reads as it did before the write.
+enum UndoKind {
+    Remove,
+    Restore(String),
+}
+
+/// Whether a page this action created may still be changed: it is under a parent the contract allows now, or it is listed.
+/// A page that is not the action's own is judged by the contract alone.
+fn own_still_allowed(reg: &CurrentPolicy, action: &str, w: &PageWrite, read: &PageRead) -> bool {
+    if !w.own {
+        return true;
+    }
+    let Some(c) = reg.action(action).and_then(|a| a.contract.as_ref()) else { return false };
+    c.pages.iter().any(|p| page::canon(p) == page::canon(&w.page))
+        || read.parent_id.as_deref().is_some_and(|p| c.parents.iter().any(|x| page::canon(x) == page::canon(p)))
+}
+
+const NOT_UNDER_PARENT: &str = "the page is no longer under a parent this action may use";
 
 fn failed(message: impl Into<String>, nothing_sent: bool) -> PageStep {
     PageStep::Failed(Failure { message: message.into(), nothing_sent })
@@ -200,6 +239,17 @@ impl<S: crate::Scope> Engine<S> {
         let settings =
             PageSettings { workspace: workspace.clone(), site: site.clone(), space: space.clone(), publish: publish.unwrap_or_default() };
         Ok(Target { provider: p, kind: *provider, settings, tools })
+    }
+
+    /// The one writer of a page at a time (this process), held until dropped. Entries nobody holds are dropped, so the map
+    /// does not grow with every page ever written.
+    pub(crate) async fn page_lock(&self, kind: Provider, page: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.inner.page_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.retain(|_, l| Arc::strong_count(l) > 1);
+            locks.entry(format!("{kind}:{page}")).or_default().clone()
+        };
+        lock.lock_owned().await
     }
 
     /// Read one page through its own pinned session.
@@ -270,6 +320,9 @@ impl<S: crate::Scope> Engine<S> {
         }
         if let Some(why) = &read.refusal {
             return PageChecked::Refused(Box::new(w), why.clone());
+        }
+        if !own_still_allowed(&reg, &d.action, &w, &read) {
+            return PageChecked::Refused(Box::new(w), NOT_UNDER_PARENT.into());
         }
         if read.text.chars().count() > page::MAX_TEXT_CHARS && w.mode.changes_existing() {
             return unchecked(w, format!("the page is over {} characters, too long to show a diff of", page::MAX_TEXT_CHARS));
@@ -362,6 +415,17 @@ impl<S: crate::Scope> Engine<S> {
         let Some(mut w) = d.page.clone().filter(|_| d.status == DraftStatus::Pending) else {
             return Err(EngineError::Conflict("only a draft waiting for a decision, for a page, can be checked again".into()));
         };
+        if w.checking() {
+            return Err(EngineError::Conflict("Hangar is already reading this page".into()));
+        }
+        // What the contract does not allow is not read: the draft is judged as it is decided and carried out.
+        let reg = self.policy_now();
+        let mut judged = d.clone();
+        self.refresh_own(&reg, &mut judged).await;
+        let broken = crate::drafts::contract_violations(&reg, &judged);
+        if !broken.is_empty() {
+            return Err(EngineError::Conflict(format!("The action's contract refuses this: {}", broken.join("; "))));
+        }
         w.unchecked = None;
         w.resolved = None;
         w.base = None;
@@ -388,12 +452,9 @@ impl<S: crate::Scope> Engine<S> {
             };
         }
         // One write to a page at a time in this process: two drafts approved from the same base would each find the page
-        // as approved, and the second would overwrite the first.
-        let lock = {
-            let mut locks = self.inner.page_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            locks.entry(format!("{}:{}", t.kind, w.page)).or_default().clone()
-        };
-        let _one_at_a_time = lock.lock().await;
+        // as approved, and the second would overwrite the first. This narrows the window in one process only: another
+        // process on the same home is not held back, and a write that was lost to one is still noticed by the next read.
+        let _one_at_a_time = self.page_lock(t.kind, &w.page).await;
         let meter = || Meter(Kind::Deliver, Some(&d.automation_id), Some(&d.run_id));
         let purpose = |scratch: &'static str, job: &'static str| Purpose {
             label: &d.id,
@@ -416,6 +477,12 @@ impl<S: crate::Scope> Engine<S> {
         }
         if let Some(why) = &fresh.refusal {
             return failed(format!("Refused: {why}. Nothing was written."), true);
+        }
+        if !own_still_allowed(reg, &d.action, &w, &fresh) {
+            return failed(format!("Refused: {NOT_UNDER_PARENT}. Nothing was written."), true);
+        }
+        if w.mode == Mode::Replace && fresh.has_children {
+            return failed("Nothing written: replacing this page would delete the pages under it. Hangar never allows that.", true);
         }
         if let Some(base) = &w.base
             && fresh.hash() != base.hash
@@ -459,7 +526,12 @@ impl<S: crate::Scope> Engine<S> {
             } else {
                 format!("the session asked for calls Hangar did not plan ({})", s.unplanned.join(", "))
             };
-            return failed(format!("Not written: {why}. Nothing was written."), true);
+            // Nothing was written only when the approver never allowed the call and nothing came back for it: an answer to a
+            // call the log does not show (a lost log, a session folder swept) proves nothing either way.
+            let nothing = answer.is_none();
+            let tail =
+                if nothing { "Nothing was written." } else { "An answer came back all the same: check the page before writing it again." };
+            return failed(format!("Not written: {why}. {tail}"), nothing);
         }
         let (page_id, url) = match answer {
             None => {
@@ -510,28 +582,15 @@ impl<S: crate::Scope> Engine<S> {
                 );
             }
         };
-        let row = PageWriteRow {
-            draft_id: d.id.clone(),
-            action: d.action.clone(),
-            provider: t.kind.as_str().into(),
-            page_id: page_id.clone(),
-            created,
-            at: now,
-            after_hash: None,
-            undo: None,
-            undone_at: None,
-        };
-        let recorded = self.inner.store.record_page_write(row).await.unwrap_or_else(|e| {
-            tracing::warn!("could not record the page {} wrote: {e}", d.id);
-            false
-        });
-        // 4. Read back.
+        // 4. Read back. A new page is the action's own only when the read-back shows it directly under the parent that was
+        // approved: the connector's answer alone never makes a page one this action may change again.
         let expected = match &op {
             WriteOp::Create { text, .. } | WriteOp::Replace { text, .. } => text.clone(),
             WriteOp::Append { text, .. } => hangar_core::page_diff::after_append(&fresh.text, text),
         };
         let mut written = PageWritten { page_id: page_id.clone(), url: url.clone(), at: now, after_hash: None, no_undo: None };
         let mut changed = vec![];
+        let mut own = created;
         match self.read_wiki_page(&t, &page_id, purpose("page", "Read a page for Hangar")).await {
             Read::Page(back) => {
                 written.after_hash = Some(back.hash());
@@ -541,15 +600,35 @@ impl<S: crate::Scope> Engine<S> {
                 if written.url.is_none() {
                     written.url = back.url.clone();
                 }
-                if let Err(e) = self.inner.store.set_after_hash(&d.id, &back.hash()).await {
-                    tracing::warn!("could not record what {page_id} read as after the write: {e}");
+                if created && back.parent_id.as_deref().map(page::canon).as_deref() != Some(w.page.as_str()) {
+                    own = false;
+                    written.no_undo = Some(
+                        "the page read back is not directly under the parent that was approved, so Hangar does not treat it as its own"
+                            .into(),
+                    );
                 }
             }
             Read::Missing(e) | Read::Failed(e) => {
+                own = false;
                 written.no_undo =
                     Some(format!("Hangar could not read the page back ({e}), so it cannot tell whether it is as Hangar left it"));
             }
         }
+        let row = PageWriteRow {
+            draft_id: d.id.clone(),
+            action: d.action.clone(),
+            provider: t.kind.as_str().into(),
+            page_id: page_id.clone(),
+            created: own,
+            at: now,
+            after_hash: written.after_hash.clone(),
+            undo: None,
+            undone_at: None,
+        };
+        let recorded = self.inner.store.record_page_write(row).await.unwrap_or_else(|e| {
+            tracing::warn!("could not record the page {} wrote: {e}", d.id);
+            false
+        });
         if written.no_undo.is_none() {
             written.no_undo = t.provider.no_undo(t.cx(), op.mode());
         }
@@ -628,6 +707,8 @@ pub struct PageView {
     pub diff: Option<hangar_core::page_diff::Diff>,
     /// `append`: the end of the page, and the new part.
     pub appended: Option<hangar_core::page_diff::Appended>,
+    /// How many days Undo is offered after a write.
+    pub undo_days: i64,
     /// The whole new text, and (replace, append) the page as it is now: the tabs one click away.
     pub new_text: String,
     pub current_text: Option<String>,
@@ -667,6 +748,10 @@ pub struct PageActionView {
     pub problem: Option<String>,
     /// Pages this action created, newest first, from Hangar's own record.
     pub made: Vec<MadeView>,
+    /// How many days Undo is offered after a write.
+    pub undo_days: i64,
+    /// The contract's size and link limits, in words, for the card.
+    pub limits: Vec<String>,
     /// Automations whose granted connector level lets a run write a page itself, with no draft to approve.
     pub wide_grants: Vec<String>,
 }
@@ -712,6 +797,8 @@ impl Engine {
                 "undone".to_string()
             } else if r.undo.is_some() {
                 "an undo is running, or could not be confirmed: check the page".to_string()
+            } else if w.and_then(|w| w.written.as_ref()).is_none() || r.after_hash.is_none() {
+                "no Undo: the write was not read back".to_string()
             } else if let Some(why) = w.and_then(|w| w.written.as_ref()).and_then(|x| x.no_undo.clone()) {
                 format!("no Undo: {why}")
             } else if self.now() > until {
@@ -745,6 +832,21 @@ impl Engine {
             tools,
             problem,
             made,
+            undo_days: page::UNDO_DAYS,
+            limits: action
+                .contract
+                .as_ref()
+                .map(|c| {
+                    let mut v = vec![];
+                    v.extend(c.max_chars.map(|n| format!("at most {n} characters")));
+                    v.extend(
+                        c.links
+                            .as_ref()
+                            .map(|l| if l.is_empty() { "no links".to_string() } else { format!("links only to {}", l.join(", ")) }),
+                    );
+                    v
+                })
+                .unwrap_or_default(),
             wide_grants,
         })
     }
@@ -785,6 +887,7 @@ impl Engine {
             as_draft: provider == Provider::Confluence && publish == Publish::Draft,
             diff,
             appended,
+            undo_days: page::UNDO_DAYS,
             new_text,
             current_text,
             written: w.written.clone(),
@@ -853,12 +956,15 @@ impl Engine {
         let Some(after) = row.after_hash.clone() else {
             return Err(EngineError::Conflict("Undo is not available: Hangar did not read the page back after the write".into()));
         };
+        let _one_at_a_time = self.page_lock(t.kind, &written.page_id).await;
         if !self.inner.store.claim_page_undo(id).await? {
             return Err(EngineError::Conflict("this write was already undone, or is being undone".into()));
         }
         // From here the claim is held: released only when the page certainly was not touched.
         let release = |why: String| async move {
-            let _ = self.inner.store.finish_page_undo(id, false).await;
+            if let Err(e) = self.inner.store.finish_page_undo(id, false).await {
+                tracing::warn!("could not release the undo claim of {id}: {e}");
+            }
             EngineError::Conflict(why)
         };
         let meter = Meter(Kind::Deliver, Some(&d.automation_id), Some(&d.run_id));
@@ -877,12 +983,22 @@ impl Engine {
         if fresh.hash() != after {
             return Err(release("the page was edited after Hangar wrote it, so Undo would also undo that: it was not touched".into()).await);
         }
+        if row.created && fresh.has_children {
+            return Err(release(
+                "the page has pages under it that people added, which taking it back would remove too: it was not touched".into(),
+            )
+            .await);
+        }
         let op = match (&row.created, &w.base) {
             (true, _) => UndoOp::Remove { page_id: written.page_id.clone() },
             (false, Some(base)) if base.text.is_some() => {
                 UndoOp::Restore { page_id: written.page_id.clone(), base: base.clone(), fresh: Box::new(fresh) }
             }
             (false, _) => return Err(release("the page as it was before the write is not kept any more".into()).await),
+        };
+        let op_kind = match &op {
+            UndoOp::Remove { .. } => UndoKind::Remove,
+            UndoOp::Restore { base, .. } => UndoKind::Restore(base.hash.clone()),
         };
         let planned = match t.provider.undo_call(t.cx(), &op) {
             Ok(Some(p)) => p,
@@ -892,22 +1008,39 @@ impl Engine {
         let s = self.pinned_as(purpose("page-undo", "Undo a page write for Hangar"), vec![planned], 0.5).await;
         let ran = s.approved.first().copied().unwrap_or(false);
         let answer = s.answers.into_iter().next().flatten();
-        if !ran {
+        if !ran && answer.is_none() {
             return Err(release("the session never made the call; the page was not touched".into()).await);
         }
+        let unconfirmed = || {
+            EngineError::Conflict(
+                "Hangar could not confirm that the undo happened: check the page, it may or may not have been undone".into(),
+            )
+        };
         match answer {
-            Some(Ok(_)) => {}
-            Some(Err(e)) if t.provider.wrote_nothing(&e) => {
-                return Err(release(format!("{} refused: {}; the page was not touched", t.kind, one_line(&e))).await);
+            Some(Ok(_)) if ran => {}
+            Some(Err(e)) if ran && t.provider.wrote_nothing(&e) => {
+                return Err(release(format!("{} refused: {}; the page was not touched", wiki(t.kind), one_line(&e))).await);
             }
-            // Allowed to run and not answered, or failed in a way that proves nothing: the claim stays, so it is never run twice.
-            _ => {
-                return Err(EngineError::Conflict(
-                    "Hangar could not confirm that the undo happened: check the page, it may or may not have been undone".into(),
-                ));
-            }
+            // Not allowed by the log but answered, allowed and not answered, or failed in a way that proves nothing: the
+            // claim stays, so it is never run twice.
+            _ => return Err(unconfirmed()),
         }
-        let _ = self.inner.store.finish_page_undo(id, true).await;
+        // An answer is not proof: the page is read again, and only a page that is gone (or in the trash), or that reads as it
+        // did before the write, counts as taken back.
+        let proven = match self.read_wiki_page(&t, &written.page_id, purpose("page", "Read a page for Hangar")).await {
+            Read::Missing(_) => matches!(op_kind, UndoKind::Remove),
+            Read::Page(back) => match &op_kind {
+                UndoKind::Remove => back.trashed,
+                UndoKind::Restore(hash) => &back.hash() == hash,
+            },
+            Read::Failed(_) => false,
+        };
+        if !proven {
+            return Err(unconfirmed());
+        }
+        if let Err(e) = self.inner.store.finish_page_undo(id, true).await {
+            tracing::warn!("the undo of {id} happened, but its record could not be finished: {e}");
+        }
         self.audit("me", "draft.page_undone", format!("draft:{id}"), json!({ "action": d.action, "page": written.page_id })).await;
         let mut d = d;
         let note = format!(" Undone on {}.", self.now().format("%-d %B"));

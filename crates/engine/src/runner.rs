@@ -1325,7 +1325,7 @@ impl RunEngine {
         }
         for p in result.drafts.into_iter().take(hangar_core::model::MAX_DRAFTS_PER_RUN) {
             let known = reg.has_action(&p.action);
-            let policy = if known { permissions.policy_for(&p.action) } else { Policy::Never };
+            let mut policy = if known { permissions.policy_for(&p.action) } else { Policy::Never };
             let mut d = Draft {
                 id: new_id(),
                 run_id: run.id.clone(),
@@ -1399,12 +1399,14 @@ impl RunEngine {
                 d.decided_at = Some(now);
                 d.outcome = Some(refusal.unwrap_or_else(|| crate::drafts::contract_outcome(&broken)));
             }
-            // A change to a page that exists waits for the owner whatever the policy: nobody would see the diff.
-            let mut policy = policy;
-            if policy == Policy::Auto && !refused && d.page.as_ref().is_some_and(|w| w.mode.changes_existing()) {
+            // A change to a page that exists, or a publish that cannot be taken back, waits for the owner whatever the policy.
+            if policy == Policy::Auto
+                && !refused
+                && let Some(why) = crate::pages::owner_only(&reg, &d)
+            {
                 policy = Policy::Approve;
                 d.policy = Policy::Approve;
-                d.outcome = Some(crate::pages::CHANGE_BY_OWNER.into());
+                d.outcome = Some(why.into());
             }
             // An action with an autopilot sends on its own only inside its
             // contract, and after its undo window; otherwise it waits (#44).

@@ -99,7 +99,13 @@ pub struct RunDetail {
 pub async fn detail(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<RunDetail> {
     let run = e.store().get_run(&id).await?;
     let items = e.store().list_items(ItemFilter { run_id: Some(id.clone()), ..Default::default() }).await?;
-    let drafts = e.store().list_drafts(DraftFilter { run_id: Some(id.clone()), ..Default::default() }).await?;
+    let drafts: Vec<Draft> = e
+        .store()
+        .list_drafts(DraftFilter { run_id: Some(id.clone()), ..Default::default() })
+        .await?
+        .into_iter()
+        .map(Draft::without_page_text)
+        .collect();
     let case = match &run.case_id {
         Some(c) => e.store().get_case(c).await.ok(),
         None => None,

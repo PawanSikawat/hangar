@@ -640,6 +640,12 @@ impl<S: crate::Scope> Engine<S> {
         d.send_at = None;
         d.nothing_sent = false;
         self.inner.store.update_draft(d.clone(), DraftStatus::Pending).await?;
+        // A change to a page whose kept text was dropped meanwhile has no diff to approve: it says so, and offers Check again.
+        if let Some(mut w) = d.page.clone().filter(|w| w.mode.changes_existing() && !w.approvable() && w.unchecked.is_none()) {
+            w.unchecked = Some("the page text kept for the diff was dropped after 7 days: read the page again".into());
+            let _ = self.inner.store.set_page_while(id, &w, DraftStatus::Pending).await;
+            d.page = Some(w);
+        }
         self.close_failure_items(&d, ItemStatus::Dropped, "The draft went back to the Inbox; nothing was sent.").await;
         self.audit("me", "draft.reopened", format!("draft:{id}"), json!({ "failure": failure })).await;
         // A chat approval that then failed: its message is stale, and it is decided nowhere now.
@@ -1006,11 +1012,17 @@ impl<S: crate::Scope> Engine<S> {
                 let _ = self.inner.store.set_delivery(&d.id, t).await;
             }
         }
+        // The owner's definitions as they are now, read once for this decision and never the run's snapshot
+        // (#64): the contract may have been tightened, the action or its connector changed or removed, or the
+        // action's policy switched since the draft was proposed or approved.
+        let mut reg = self.policy_now();
+        self.refresh_own(&reg, &mut d).await;
+        let mut broken = contract_violations(&reg, &d);
         // A page draft that is still being checked is checked now, as a delivery is: nothing is written to a page
-        // nobody has read.
-        if d.page.as_ref().is_some_and(hangar_core::page::PageWrite::checking)
-            && let Some(page) = d.page.clone()
-        {
+        // nobody has read. The contract is judged first: a page the contract does not allow is never read. (The read can
+        // take minutes, so the definitions are read again after it.)
+        let checks_page = broken.is_empty() && d.page.as_ref().is_some_and(hangar_core::page::PageWrite::checking);
+        if checks_page && let Some(page) = d.page.clone() {
             match self.check_page(&d, page).await {
                 crate::pages::PageChecked::Fine(w) | crate::pages::PageChecked::Unchecked(w) => d.page = Some(*w),
                 crate::pages::PageChecked::Refused(w, why) => {
@@ -1019,15 +1031,12 @@ impl<S: crate::Scope> Engine<S> {
                 }
             }
             if let Some(w) = &d.page {
-                let _ = self.inner.store.set_page(&d.id, w).await;
+                let _ = self.inner.store.set_page_while(&d.id, w, DraftStatus::Approved).await;
             }
+            reg = self.policy_now();
+            self.refresh_own(&reg, &mut d).await;
+            broken = contract_violations(&reg, &d);
         }
-        // The owner's definitions as they are now, read once for this decision and never the run's snapshot
-        // (#64): the contract may have been tightened, the action or its connector changed or removed, or the
-        // action's policy switched since the draft was proposed or approved.
-        let reg = self.policy_now();
-        self.refresh_own(&reg, &mut d).await;
-        let broken = contract_violations(&reg, &d);
         // An automatic send is only ever carried out while the action is still `auto` (#64): switched to
         // approve, it waits for the owner; switched to never, it is refused. The owner's own approval stands.
         if !by_owner && mode == Deliver::Send {
@@ -1045,8 +1054,8 @@ impl<S: crate::Scope> Engine<S> {
                 return self.wait_for_owner(d, actor, UNCHECKED_AUTO).await;
             }
             // A change to a page that exists is only ever decided by the owner, on its diff, whatever the policy says.
-            if d.page.as_ref().is_some_and(|w| w.mode.changes_existing()) {
-                return self.wait_for_owner(d, actor, crate::pages::CHANGE_BY_OWNER).await;
+            if let Some(why) = crate::pages::owner_only(&reg, &d) {
+                return self.wait_for_owner(d, actor, why).await;
             }
             if d.page.as_ref().is_some_and(|w| w.unchecked.is_some() || !w.approvable()) {
                 return self.wait_for_owner(d, actor, crate::pages::UNCHECKED_PAGE_AUTO).await;
@@ -1142,7 +1151,7 @@ impl<S: crate::Scope> Engine<S> {
                     actor,
                     if mode == Deliver::Draft { "draft.drafted" } else { "draft.sent" },
                     format!("draft:{}", d.id),
-                    json!({ "action": d.action, "outcome": d.outcome, "changed": d.changed, "page": d.page.as_ref().map(|w| json!({ "mode": w.mode, "page": w.page, "written": w.written })) }),
+                    json!({ "action": d.action, "outcome": d.outcome, "changed": if d.page.is_some() { json!(d.changed.len()) } else { json!(d.changed) }, "page": d.page.as_ref().map(|w| json!({ "mode": w.mode, "page": w.page, "written": w.written })) }),
                 )
                 .await;
                 if !by_owner && mode == Deliver::Send {

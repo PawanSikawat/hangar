@@ -477,6 +477,18 @@ pub struct Draft {
     pub page: Option<crate::page::PageWrite>,
 }
 
+impl Draft {
+    /// The draft without the page as Hangar read it (its text, and the connector's raw answer): what an API answer carries
+    /// when it is not the view that draws the diff. The text of an owner's page is sent only where it is shown.
+    pub fn without_page_text(mut self) -> Draft {
+        if let Some(b) = self.page.as_mut().and_then(|p| p.base.as_mut()) {
+            b.text = None;
+            b.raw = None;
+        }
+        self
+    }
+}
+
 /// Where an agent action's message goes, named by the run that proposed it
 /// (ids in the outbox's own terms), so the delivery reads no mail. Hangar
 /// checks the ids itself before the draft can be sent ([`ResolvedMessage`]).

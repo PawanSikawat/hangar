@@ -1,13 +1,14 @@
 // A draft for a page action (#90): where it writes, what it changes, and Undo. Drawn from `draft.page`, which the
 // server builds (`engine/src/pages.rs`, `PageView`); nothing here decides anything.
 
-import { html, v, card, btn, alert, pill, kv, grid, tbl, diff, tabs, lnk, checkRing, ticks, chip } from "./components.js";
+import { html, v, card, btn, alert, pill, kv, grid, tbl, diff, tabs, lnk, ticks } from "./components.js";
 import { md } from "./md.js";
 
 const WIKI = { notion: "Notion", confluence: "Confluence" };
 const day = (iso) => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 const mono = (t) => html`<span class="mono">${t}</span>`;
+const days = (d) => d.page?.undo_days ?? 7;
 
 /** A page draft: the action writes a page. */
 export const isPage = (d) => d.action_kind === "page" && !!d.page;
@@ -35,14 +36,23 @@ export const sendLabel = (d) => {
   return { text: p.mode === "append" ? "Add to page" : "Replace page" };
 };
 
-const hostWords = (d) => `${wiki(d)} through Claude Code`;
+/** Send is drawn off for this page draft (nothing was read to approve, or it is being read): the `a` key does not approve it either. */
+export const sendOff = (d) => isPage(d) && !!sendLabel(d).disabled;
+
+/** A batched page draft: the place it goes, as Hangar read it, and its text as it will be written. */
+export const goesTo = (d) => {
+  const p = d.page;
+  const name = p.title ? `“${p.title}”` : p.page;
+  return create(d) ? `a new page under ${name} in ${wiki(d)}` : `${p.mode === "append" ? "the end of" : "the text of"} ${name} in ${wiki(d)}`;
+};
+export const batchBody = (d) => html`${create(d) && d.subject ? html`<div><b>${d.subject}</b></div>` : ""}<div class="draft-text md">${md(d.body)}</div>`;
 
 /** The changes card: the diff, an append's new part, or a new page's whole text. Tabs only for a change to a page. */
-export function bodyCard(d, tab = "changes") {
+export function bodyCard(d, tab = "changes", raw = false) {
   const p = d.page;
   if (create(d)) {
-    return card({ title: "New page", right: btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } }),
-      body: html`<div class="pad stack"><div class="kv"><small>Title</small><b>${d.subject || "(no title)"}</b></div><div class="draft-text md" id="page-md">${md(d.body)}</div></div>`,
+    return card({ title: "New page", right: html`${btn(raw ? "Rendered" : "Raw", { cls: "sm", data: { pageraw: raw ? "0" : "1" } })}${btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } })}`,
+      body: html`<div class="pad stack"><div class="kv"><small>Title</small><b>${d.subject || "(no title)"}</b></div>${raw ? html`<pre class="draft-text mono" id="page-md">${d.body}</pre>` : html`<div class="draft-text md" id="page-md">${md(d.body)}</div>`}</div>`,
       note: "Shown as it will be written: Hangar escapes every tag, so nothing notifies anyone, and images are refused." });
   }
   const append = p.mode === "append";
@@ -62,7 +72,7 @@ export function bodyCard(d, tab = "changes") {
     right: p.read_at ? html`<span class="muted">read at ${clock(p.read_at)}</span>` : "",
     body: noBase ? html`<div class="pad"><div class="draft-text">${d.body}</div></div>`
       : html`${tabs([["Changes", null, "changes"], ["Whole new page", null, "whole"], ["Page as it is now", null, "now"]], tab)}<div class="pad" id="page-diff">${body}</div>${tab === "changes" && !append ? html`<div class="pad muted">Unchanged sections are folded.</div>` : ""}`,
-    note: p.diff?.replaced_whole ? "Too long to compare line by line: every old line is shown removed and every new line added." : "Both versions are Hangar's own plain-Markdown reading of the page, so the diff is exact." });
+    note: p.diff?.replaced_whole ? "Too long to compare line by line: every old line is shown removed and every new line added." : "The diff shows only what Hangar can read as text: both versions are its own plain-Markdown reading of the page." });
 }
 
 /** Where it goes: the place Hangar read, and what happens after Send. */
@@ -78,7 +88,7 @@ export function whereCard(d) {
   const publish = p.provider === "confluence" && create(d);
   const third = publish
     ? kv("Publish", p.as_draft ? "draft: you publish it" : html`<span class="warn">current: published at once</span>`, p.as_draft ? "an unpublished draft in Confluence" : "no Undo through the connector: delete it in Confluence")
-    : kv("Undo", `${7} days, while the page is as Hangar left it`, `after the ${d.undo_secs ?? 60} s window`);
+    : kv("Undo", `${days(d)} days, while the page is as Hangar left it`, `after the ${d.undo_secs ?? 60} s window`);
   return card({ icon: "send", title: "Where it goes", body: grid(3, [
     kv("Page", place, `${wiki(d)}${p.own ? " · created by this action" : ""}`),
     kv(create(d) ? "Parent" : "Page now", read, readNote),
@@ -96,6 +106,7 @@ export function status(d, left) {
   if (d.status === "pending") {
     if (p.unchecked && !create(d)) out.push(alert("The page could not be read.", "Hangar will not ask you to approve a change it cannot show you. Send is off. Try again, or reject the draft.", "warn", btn("Check again", { cls: "sm", icon: "refresh", data: { pagecheck: "1" } })));
     if (p.unchecked && create(d)) out.push(alert("The parent could not be read, so it was not checked.", "You can still send it: the contract is checked again right before the write. An automatic send would wait for you instead.", "warn", btn("Check again", { cls: "sm", icon: "refresh", data: { pagecheck: "1" } })));
+    if (/^Waiting for you: (a change to a page that exists|this page would be published)/.test(outcome)) out.push(alert("This waits for you, whatever its policy says.", outcome.replace(/^Waiting for you: /, "").replace(/^./, (c) => c.toUpperCase()), "info"));
     if (/^The page changed since Hangar read it/.test(outcome)) out.push(alert("The page changed since Hangar read it.", "Nothing was written, and your earlier approval no longer counts. This is the new diff: look at it, then send again.", "warn"));
     return out;
   }
@@ -111,29 +122,34 @@ export function status(d, left) {
   if (d.status !== "sent") return out;
   const written = p.written;
   const url = written?.url || p.url;
+  const u = p.undo;
+  if (outcome === "Sent by hand.") {
+    out.push(alert("You made the change yourself.", `Hangar wrote nothing to ${w}: the draft is closed because you did it by hand.`, "ok"));
+    return out;
+  }
+  if (u?.done) {
+    out.push(alert("Undone.", create(d) ? `The page is in ${w}'s trash. Restore it there if you change your mind.` : "The page is back as it was before the write.", "ok"));
+    return out;
+  }
   if (d.changed?.length) {
     out.push(alert(`Sent, but ${w} changed the text.`, html`Hangar read the page back and it is not exactly what you approved.<div class="mono changes">${d.changed.map((c) => html`<div>− ${c.approved}</div><div>+ ${c.sent}</div>`)}</div>A recommended action item asks whether to correct it. ${url ? lnk("Open page", url) : ""}`, "warn"));
   } else {
     out.push(alert(`Sent through ${w}.`, html`${ticks(outcome)} ${url ? lnk("Open page", url) : ""}`, "ok"));
   }
-  const u = p.undo;
-  if (u?.done) out.push(alert("Undone.", create(d) ? `The page is in ${w}'s trash. Restore it there if you change your mind.` : "The page is back as it was before the write.", "ok"));
-  else if (u?.available) out.push(alert(`Undo is available until ${day(u.until)}.`, `The page is as Hangar left it, so Undo can ${create(d) ? "take it back" : "put it back as it was"}. If someone edits the page first, Undo refuses.`, "info", btn("Undo", { icon: "refresh", cls: "sm", data: { pageundo: "1" } })));
+  if (u?.available) out.push(alert(`Undo is available until ${day(u.until)}.`, `Undo can ${create(d) ? "take the page back" : "put the page back as it was"} while it is as Hangar left it; if someone edits it first, Undo refuses. If an Undo cannot be confirmed, check the page yourself.`, "info", btn("Undo", { icon: "refresh", cls: "sm", data: { pageundo: "1" } })));
   else if (u) out.push(alert(create(d) && p.no_undo_on_publish ? "No Undo for this one." : "Undo is not available.", u.reason ? `${String(u.reason).replace(/^./, (c) => c.toUpperCase())}.` : "", "warn"));
   return out;
 }
 
-/** The contract card needs nothing page-specific: its rules come from the server. This is the one card all kinds share. */
-export const refusedLine = (d) => (d.refused ? "Refused" : "");
-
 /** Wire the tabs and the page buttons of a drawn page draft. */
 export function bind(root, d, { check, undo }) {
   const host = root.querySelector("#page-body");
-  if (host && d.page.current_text != null) {
+  if (host) {
     host.addEventListener("click", (e) => {
       const t = e.target.closest("[data-tab]");
-      if (!t) return;
-      host.innerHTML = v(bodyCard(d, t.dataset.tab));
+      const r = e.target.closest("[data-pageraw]");
+      if (t && d.page.current_text != null) host.innerHTML = v(bodyCard(d, t.dataset.tab));
+      if (r) host.innerHTML = v(bodyCard(d, "changes", r.dataset.pageraw === "1"));
     });
   }
   root.querySelector("[data-pagecheck]")?.addEventListener("click", check);
@@ -148,14 +164,18 @@ export function actionCard(a) {
   const w = WIKI[p.provider] || p.provider;
   const conf = p.provider === "confluence";
   const toolRows = p.tools.map((t) => [html`<span class="mono">${t.name}</span>`, pill("found", "ok"), t.used_for]);
+  // Undo needs its own tool: the card says so when the connector lists none.
+  if (p.tools.length && !p.tools.some((t) => t.used_for === "Undo")) toolRows.push([html`<span class="muted">Undo</span>`, pill("off", "warn"), "the connector lists no tool to take a write back: the draft says so"]);
+  const touch = a.contract.filter((r) => /^(new pages|changes|creates)/.test(r)).join("; ") || "—";
+  const limits = (p.limits || []).join("; ") || "no size or link limit: set `max_chars` and `links`";
   const made = p.made.map((m) => [m.url ? lnk(m.title || "page", m.url) : (m.title || "page"), day(m.at), m.undo.startsWith("no Undo") ? html`<span class="warn">${m.undo}</span>` : html`<span class="muted">${m.undo}</span>`]);
   return html`
     ${p.problem ? alert("This action cannot write pages now.", p.problem, "bad") : ""}
     ${p.wide_grants.length ? alert(`${p.wide_grants.join(", ")} can write pages without a draft.`, html`Its connector is granted a level that includes this action's create or update tools. A run could write a page itself, with no draft to approve. Grant it the read level only, and let this action write.`, "warn") : ""}
     ${card({ icon: "send", title: a.name, aside: `a page action · ${w}`, body: html`
       ${grid(3, conf
-        ? [kv("Where", p.site || "—", p.space ? `space ${p.space}` : ""), kv("Publish", p.publish, p.publish === "current" ? "Publish: no Undo through the connector" : "Create draft in Confluence: the owner publishes"), kv("Pages it may touch", a.contract.filter((r) => /^(new pages|changes|creates)/.test(r)).join("; ") || "—", "direct children only")]
-        : [kv("Where", w, p.workspace ? `workspace ${p.workspace}` : "the connector's one workspace"), kv("Pages it may touch", a.contract.filter((r) => /^(new pages|changes|creates)/.test(r)).join("; ") || "—", "direct children only"), kv("Undo", "7 days", "while the page is as Hangar left it")])}
+        ? [kv("Where", p.site || "—", p.space ? `space ${p.space}` : ""), kv("Publish", p.publish, p.publish === "current" ? "Publish: no Undo through the connector" : "Create draft in Confluence: the owner publishes"), kv("Size and links", limits, ""), kv("Pages it may touch", touch, "direct children only")]
+        : [kv("Where", w, p.workspace ? `workspace ${p.workspace}` : "the connector's one workspace"), kv("Pages it may touch", touch, "direct children only"), kv("Size and links", limits, `Undo ${p.undo_days ?? 7} days, while the page is as Hangar left it`)])}
       ${p.tools.length ? tbl(["Tool", "Found", "Used for"], toolRows) : html`<div class="pad muted">No tools found.</div>`}`,
       note: "Hangar looks the tools up by their names in the connector's levels. A draft is checked against the contract when it is proposed, when you send it, and again before the call." })}
     ${card({ icon: "layers", title: "Pages this action created", aside: "kept by Hangar, never taken from a run's text", body: p.made.length ? tbl(["Page", "Written", "Undo"], made) : html`<div class="pad muted">None yet.</div>` })}`;

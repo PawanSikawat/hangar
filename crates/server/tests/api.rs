@@ -3762,6 +3762,12 @@ async fn a_page_draft_is_served_once_with_its_diff_and_its_routes_refuse_what_is
     // Reading it again clears what was read and asks again: here no provider can, and the draft says why.
     let (s, v) = a.send("POST", "/api/drafts/pd1/page-check", None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["page"]["base"].get("text").is_none() && v["page"]["base"].get("raw").is_none(),
+        "the page as read is only in the Inbox view: {v}"
+    );
+    let run = a.get("/api/runs/run-pd1").await;
+    assert!(run["drafts"][0]["page"]["base"].get("text").is_none(), "nor in the run's page: {run}");
     let again = a.get("/api/drafts/pd1").await;
     assert!(again["page"]["unchecked"].as_str().is_some_and(|u| u.contains("cannot keep pages in Notion yet")), "{again}");
     assert_eq!(again["page"]["approvable"], false, "a change to a page that was not read has no diff to approve");
@@ -3790,9 +3796,24 @@ async fn an_approval_drawn_before_the_page_was_read_again_is_refused() {
         no_undo: Some("not read back".into()),
     });
     page_draft(&a, "pd3", DraftStatus::Sent, sent).await;
+    a.engine
+        .store()
+        .record_page_write(hangar_store::PageWriteRow {
+            draft_id: "pd3".into(),
+            action: "notes".into(),
+            provider: "notion".into(),
+            page_id: LISTED_PAGE.into(),
+            created: false,
+            at: chrono::Utc::now(),
+            after_hash: Some("h2".into()),
+            undo: None,
+            undone_at: None,
+        })
+        .await
+        .expect("recorded");
     let (s, v) = a.send("POST", "/api/drafts/pd3/page-undo", None).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
-    assert!(v["error"].as_str().is_some_and(|e| e.contains("no record of this write") || e.contains("Undo is not available")), "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("Undo is not available: not read back")), "the write's own reason: {v}");
     let view = a.get("/api/drafts/pd3").await;
     assert_eq!(
         (view["page"]["undo"]["available"].as_bool(), view["page"]["undo"]["reason"].as_str()),

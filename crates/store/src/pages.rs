@@ -159,13 +159,21 @@ impl Store {
     /// `before`: the owner's page content is not kept longer than an Undo can use it. Returns how many drafts changed.
     pub async fn purge_page_texts(&self, before: DateTime<Utc>) -> Result<usize> {
         self.call(move |c| {
-            Ok(c.execute(
+            // What a read-back differed by is the page's own text too: dropped with the rest.
+            let changed = c.execute(
+                "UPDATE drafts SET changed = NULL
+                  WHERE page IS NOT NULL AND changed IS NOT NULL AND status NOT IN ('pending', 'sending', 'approved')
+                    AND julianday(COALESCE(json_extract(page, '$.written.at'), decided_at, created_at)) < julianday(?1)",
+                params![before],
+            )?;
+            let texts = c.execute(
                 "UPDATE drafts SET page = json_remove(page, '$.base.text', '$.base.raw')
                   WHERE page IS NOT NULL AND status NOT IN ('pending', 'sending', 'approved')
                     AND (json_extract(page, '$.base.text') IS NOT NULL OR json_extract(page, '$.base.raw') IS NOT NULL)
                     AND julianday(COALESCE(json_extract(page, '$.written.at'), decided_at, created_at)) < julianday(?1)",
                 params![before],
-            )?)
+            )?;
+            Ok(texts.max(changed))
         })
         .await
     }

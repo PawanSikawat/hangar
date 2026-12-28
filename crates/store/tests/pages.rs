@@ -161,4 +161,14 @@ async fn the_page_text_kept_for_a_diff_goes_when_the_draft_is_old_and_decided() 
     assert_eq!(text("rejected").await, Some((None, None)));
     assert_eq!(s.get_draft("sent").await.expect("draft").page.expect("page").base.expect("base").hash, "h", "the hash stays");
     assert_eq!(s.purge_page_texts(Utc::now() - Duration::days(7)).await.expect("again"), 0);
+    // What a read-back differed by is page text too: it goes with the rest, from the same drafts.
+    let mut old_sent = draft("old-changed", DraftStatus::Sent, Some(write(None, Some(old))));
+    old_sent.changed = vec![hangar_core::model::TextChange { approved: "a".into(), sent: "b".into() }];
+    let mut recent = draft("new-changed", DraftStatus::Sent, Some(write(None, Some(Utc::now()))));
+    recent.changed = old_sent.changed.clone();
+    s.save_draft(old_sent).await.expect("saved");
+    s.save_draft(recent).await.expect("saved");
+    s.purge_page_texts(Utc::now() - Duration::days(7)).await.expect("purged");
+    assert!(s.get_draft("old-changed").await.expect("draft").changed.is_empty());
+    assert_eq!(s.get_draft("new-changed").await.expect("draft").changed.len(), 1, "Undo's time is not over");
 }

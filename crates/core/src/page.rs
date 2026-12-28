@@ -296,6 +296,9 @@ pub struct PageRead {
     pub parent_title: Option<String>,
     pub url: Option<crate::outside::WebUrl>,
     pub trashed: bool,
+    /// The page has pages (or other blocks of its own) under it: replacing its text, or taking a created page back,
+    /// would also remove them.
+    pub has_children: bool,
     /// Why the page must not be written though it was read (another Confluence site or space, for one).
     pub refusal: Option<String>,
     pub raw: Option<Value>,

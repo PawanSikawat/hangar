@@ -1172,12 +1172,13 @@ export async function renderInbox(host, params) {
     const changed = batch.stale.changed.includes(d.id) || batch.stale.gone.includes(d.id);
     const out = batch.out.has(d.id) || changed;
     // The same list a batch checks (`reaches` on the draft): to and cc as they will go.
-    const goes = d.reaches?.length ? d.reaches.join(", ") : "nobody Hangar can name";
+    const page = pg.isPage(d);
+    const goes = page ? pg.goesTo(d) : d.reaches?.length ? d.reaches.join(", ") : "nobody Hangar can name";
     return card({
       cls: `batch-item${i === batch.cursor ? " kb" : ""}${out ? " out" : ""}${changed ? " changed" : ""}`,
       title: html`${i + 1} of ${n} · ${d.subject || d.action_name || d.action}`,
       right: html`${out ? pill(changed ? "changed since: not in this batch" : "taken out", changed ? "warn" : "") : ""}${lnk("Open alone", `#/inbox/${d.id}`)}${changed ? "" : btn(out ? "Put back" : "Take out", { cls: "sm", icon: out ? "plus" : "x", data: { take: String(i) }, kbd: "x" })}`,
-      body: html`<div class="to"><span>goes to <b>${goes}</b></span>${d.delivery?.resolved ? html`<span>replies to ${d.delivery.resolved.sender}'s message</span>` : ""}<span>action <b>${d.action_name || d.action}</b></span></div><div class="draft-text">${d.body}</div>${d.rationale ? html`<div class="why">Why: ${d.rationale}</div>` : ""}`,
+      body: html`<div class="to"><span>goes to <b>${goes}</b></span>${d.delivery?.resolved ? html`<span>replies to ${d.delivery.resolved.sender}'s message</span>` : ""}<span>action <b>${d.action_name || d.action}</b></span></div>${page ? pg.batchBody(d) : html`<div class="draft-text">${d.body}</div>`}${d.rationale ? html`<div class="why">Why: ${d.rationale}</div>` : ""}`,
     });
   }
 
@@ -1410,7 +1411,7 @@ export async function renderInbox(host, params) {
   const decideSetting = async (x, how) => { if (x.status === "pending" && await how(x)) next(x.id); };
   const stopKeys = pageKeys({
     z: () => { if (acting("z", "snooze")) snoozeOpen(); },
-    a: (e) => { if (e?.repeat) return; const d = acting("a", "approve"); if (isGroup(d)) { batchApprove(); return; } if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !d.never && !stillChecking(d)) approve(d); },
+    a: (e) => { if (e?.repeat) return; const d = acting("a", "approve"); if (isGroup(d)) { batchApprove(); return; } if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !d.never && !stillChecking(d) && !pg.sendOff(d)) approve(d); },
     e: () => { const d = acting("e", "edit"); if (isProposal(d) && d.status === "pending") { renderProposal(d, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); } },
     d: () => { const d = acting("d", "draft"); if (d && d.status === "pending" && d.can_draft && !d.never && !stillChecking(d)) approve(d, "draft"); },
     u: () => { const d = acting("u", "undo"); if (d && d.status === "sending") undo(d); },

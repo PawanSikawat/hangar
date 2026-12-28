@@ -99,7 +99,7 @@ async fn view(e: &Engine, d: Draft) -> DraftView {
         seen: hangar_core::seen::draft(&d, &shown),
         shown,
         reaches: hangar_core::batch::reaches(&d),
-        // The view's own `page` is the one the Inbox draws; the raw record (with the page text) is not sent twice.
+        // The view's own `page` is the one the Inbox draws: the raw record (with the page as read) is not sent beside it.
         draft: Draft { page: None, ..d },
     }
 }
@@ -172,7 +172,7 @@ pub async fn approve(
 ) -> ApiResult<Draft> {
     let origin = seen_origin(&e, &id, seen).await?;
     let edit = DraftEdit { body: b.body, subject: b.subject, target: b.target };
-    Ok(Json(e.decide_draft_via(&id, edit, b.mode, origin).await?))
+    Ok(Json(e.decide_draft_via(&id, edit, b.mode, origin).await?.without_page_text()))
 }
 
 /// An Inbox decision that names what it was made on (#62): the gate compares it with the draft
@@ -189,23 +189,23 @@ async fn seen_origin(e: &Engine, id: &str, seen: Seen) -> Result<Origin, ApiErro
 
 /// Undo a Send during its undo window.
 pub async fn undo(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
-    Ok(Json(e.undo_send(&id).await?))
+    Ok(Json(e.undo_send(&id).await?.without_page_text()))
 }
 
 /// Take back a page Hangar wrote (#90): for 7 days, once, and only while the page is as Hangar left it.
 pub async fn page_undo(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
-    Ok(Json(e.undo_page(&id).await?))
+    Ok(Json(e.undo_page(&id).await?.without_page_text()))
 }
 
 /// Read the page of a draft waiting for a decision again (#90): one that could not be read, or one that changed.
 pub async fn page_check(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
-    Ok(Json(e.recheck_page(&id).await?))
+    Ok(Json(e.recheck_page(&id).await?.without_page_text()))
 }
 
 /// Stop a draft's countdown (#75): it waits for the owner as an ordinary draft. Safe by construction (it only
 /// withholds a send), so it names nothing it was made on.
 pub async fn stop_countdown(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
-    Ok(Json(e.stop_countdown(&id).await?))
+    Ok(Json(e.stop_countdown(&id).await?.without_page_text()))
 }
 
 #[derive(Deserialize)]
@@ -227,17 +227,17 @@ pub async fn seen(
 
 /// Skip the rest of the undo window.
 pub async fn send_now(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
-    Ok(Json(e.send_now(&id).await?))
+    Ok(Json(e.send_now(&id).await?.without_page_text()))
 }
 
 /// I sent it myself: a failed delivery that sent nothing was done by hand.
 pub async fn sent_by_hand(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
-    Ok(Json(e.sent_by_hand(&id).await?))
+    Ok(Json(e.sent_by_hand(&id).await?.without_page_text()))
 }
 
 /// Back to Inbox: a failed delivery that sent nothing is pending again.
 pub async fn reopen(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
-    Ok(Json(e.reopen_draft(&id).await?))
+    Ok(Json(e.reopen_draft(&id).await?.without_page_text()))
 }
 
 #[derive(Deserialize, Default)]
@@ -253,5 +253,5 @@ pub async fn reject(
     crate::extract::OptJson(b): crate::extract::OptJson<RejectBody>,
 ) -> ApiResult<Draft> {
     let origin = seen_origin(&e, &id, seen).await?;
-    Ok(Json(e.reject_draft_via(&id, b.reason, origin).await?))
+    Ok(Json(e.reject_draft_via(&id, b.reason, origin).await?.without_page_text()))
 }
