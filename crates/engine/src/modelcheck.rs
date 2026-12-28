@@ -543,7 +543,21 @@ impl<S: crate::Scope> Engine<S> {
             created_at: self.now(),
             decided_at: None,
         };
-        if !self.inner.store.add_suggestion(s.clone()).await.unwrap_or(false) {
+        // Never silently: a check that earned a suggestion and lost it is said where the owner can find out why.
+        let why = match self.inner.store.add_suggestion(s.clone()).await {
+            Ok(true) => None,
+            Ok(false) => Some("one is already open for it, or it was decided before".to_string()),
+            Err(e) => Some(format!("it could not be stored ({e})")),
+        };
+        if let Some(why) = why {
+            tracing::warn!("no suggestion made for {automation_id} after its model check {set_id}: {why}");
+            self.audit(
+                "hangar",
+                "suggestion.not_made",
+                format!("automation:{automation_id}"),
+                json!({ "facet": s.facet, "set": set_id, "why": why }),
+            )
+            .await;
             return;
         }
         let name = self.registry().automations.get(automation_id).map_or_else(|| automation_id.to_string(), |a| a.spec.name.clone());

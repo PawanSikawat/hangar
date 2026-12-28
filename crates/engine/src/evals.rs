@@ -247,6 +247,10 @@ impl<S: crate::Scope> Engine<S> {
     /// (not its evals), what it links, the home's settings, connectors and
     /// actions, its knowledge versions, the AI tool, model and tool version,
     /// and Hangar's own version (prompts and confinement change with it).
+    ///
+    /// A knowledge version whose read times out (a stalled mount) is "unknown", and that counts as a change: the
+    /// safe direction, since a suggestion or check that goes stale for it is only asked for again. Reads of the
+    /// same folders that overlap share one answer, so "unknown" never comes from another look being in flight.
     pub async fn eval_fingerprint(&self, automation_id: &str) -> Result<String> {
         use sha2::Digest as _;
         let reg = self.registry();

@@ -2955,11 +2955,17 @@ await step("automations-model-result", async () => {
   await shoot("automations-model-result");
 });
 await step("inbox-suggestion-model", async () => {
-  // The check's results read "suggest" as soon as its last eval is in; the suggestion itself is made as the check ends.
+  // The check's outcome appears once its set is Done, which is after the suggestion is stored.
   const pending = async () => (await api("GET", "/suggestions?status=pending")).find((x) => x.facet === "executor.model")?.id;
   let sid;
   for (let i = 0; i < 300 && !(sid = await pending()); i++) await sleep(200);
-  if (!sid) throw new Error("the model check made no suggestion within 60 s");
+  if (!sid) {
+    // Say what became of it, so a rare miss explains itself: the suggestions, the latest check and what was audited.
+    const all = (await api("GET", "/suggestions")).filter((x) => x.automation_id === "pr-review").map((x) => `${x.id} ${x.facet} ${x.status}${x.reason ? ` (${x.reason})` : ""}`).join("; ") || "none";
+    const l = (await api("GET", "/automations/pr-review/model")).latest;
+    const audited = (await api("GET", "/audit?limit=200")).filter((a) => /^(suggestion|model)\./.test(a.action)).map((a) => `${a.action} ${a.subject} ${JSON.stringify(a.detail)}`).join("; ") || "none";
+    throw new Error(`the model check made no suggestion within 60 s; pr-review suggestions: ${all}; latest check: status ${l?.set?.status}, outcome ${JSON.stringify(l?.outcome)}, fingerprint ${l?.set?.fingerprint}; audit: ${audited}`);
+  }
   await go(`#/inbox/${sid}`);
   await expect(() => b.eval("document.body.textContent.includes('Use sonnet for Lumen pull-request review') && document.querySelector('.ev-diff .add')?.textContent.includes('model: sonnet')"), "the one-line change and the evals");
   await shoot("inbox-suggestion-model");

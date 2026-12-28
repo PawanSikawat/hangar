@@ -45,6 +45,8 @@ struct ByModel {
 enum During {
     Hold(Store),
     Write(std::path::PathBuf, String),
+    /// Another suggestion for the same facet is stored first, as one made by hand would be.
+    Suggest(Store, hangar_core::tune::Suggestion),
 }
 
 #[async_trait::async_trait]
@@ -62,6 +64,7 @@ impl Executor for ByModel {
                 store.trip("vote", "run-x").await.expect("held");
             }
             Some(During::Write(p, text)) => std::fs::write(p, text).expect("write"),
+            Some(During::Suggest(store, s)) => assert!(store.add_suggestion(s).await.expect("added")),
             None => {}
         }
         let slow = *self.slow.lock().expect("slow");
@@ -383,4 +386,95 @@ async fn analyse_skip_hides_the_offer_and_refuses_the_check() {
     let v = h.e.model_view("vote").await.expect("view");
     assert!(v.offer.is_none() && v.why_not.is_none(), "not offered, not explained away");
     assert!(matches!(h.e.check_model("vote", "me").await, Err(EngineError::Conflict(m)) if m.contains("analyse: skip")));
+}
+
+/// The VOTE automation reading a knowledge pack over a folder, so its fingerprint includes that pack's version.
+fn harness_with_knowledge() -> (H, hangar_core::registry::Knowledge, tempfile::TempDir) {
+    let notes = tempfile::tempdir().expect("notes");
+    write(notes.path(), "guide.md", "# Guide\n");
+    let h = harness(VOTE, &["one", "two", "three"]);
+    write(h.home.path(), "automations/vote/automation.yaml", &VOTE.replace("executor:", "knowledge: [notes]\nexecutor:"));
+    write(
+        h.home.path(),
+        "knowledge/notes/knowledge.yaml",
+        &format!("name: Notes\nsources: [{{ type: dir, path: {} }}]\naccess: lookup\n", notes.path().display()),
+    );
+    h.e.reload();
+    assert!(h.e.registry().problems.is_empty(), "{:#?}", h.e.registry().problems);
+    let k = h.e.registry().knowledge.get("notes").expect("pack").clone();
+    (h, k, notes)
+}
+
+/// Wait until `n` looks are parked on the held read (a hang guard, not a pause).
+async fn parked_on(held: &hangar_engine::knowledge::HeldRead, n: usize) {
+    for _ in 0..60_000 {
+        if held.waiting() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("nothing waited for the read");
+}
+
+/// A model suggestion is not staled because something else was reading its knowledge folder at the moment it was
+/// checked again: that read answered "unknown", which made the fingerprint differ (the intermittent UI-walk failure).
+#[tokio::test]
+async fn a_suggestion_is_not_staled_by_a_fingerprint_taken_during_another_read() {
+    let (h, k, _notes) = harness_with_knowledge();
+    let e = h.e.clone();
+    checked(&e).await;
+    let s = e.suggestions(Some("vote"), &[SuggestionStatus::Pending]).await.expect("list")[0].suggestion.clone();
+    let real = hangar_engine::knowledge::version(&k).await.expect("a version");
+    let held = hangar_engine::knowledge::hold_read(&k).expect("held");
+    let again = tokio::spawn({
+        let e = e.clone();
+        async move { e.suggestions(Some("vote"), &[SuggestionStatus::Pending]).await.expect("list") }
+    });
+    parked_on(&held, 1).await;
+    // The read in flight ends with the real version: the look that waited for it agrees with the check's print.
+    held.release(&real);
+    assert_eq!(again.await.expect("joined").len(), 1, "still pending");
+    assert_eq!(e.suggestion(&s.id).await.expect("view").suggestion.status, SuggestionStatus::Pending);
+}
+
+/// A check that earned a suggestion and could not store it says so, where the owner can find out why.
+#[tokio::test]
+async fn a_suggestion_that_is_not_stored_is_audited() {
+    let h = harness(VOTE, &["one", "two", "three"]);
+    let e = &h.e;
+    let open = hangar_core::tune::Suggestion {
+        id: "open-one".into(),
+        automation_id: "vote".into(),
+        facet: "executor.model".into(),
+        from: "opus".into(),
+        to: "sonnet".into(),
+        runs: 1,
+        evidence: vec!["gone".into()],
+        days: 0,
+        cost_usd: None,
+        status: SuggestionStatus::Pending,
+        reason: None,
+        created_at: chrono::Utc::now(),
+        decided_at: None,
+    };
+    *h.x.during.lock().expect("during") = Some((1, During::Suggest(e.store().clone(), open)));
+    let set = e.check_model("vote", "me").await.expect("started");
+    tokio::time::timeout(Duration::from_secs(600), e.wait_for_evals(&set.id)).await.expect("not stuck").expect("set");
+    let mut rows = vec![];
+    for _ in 0..60_000 {
+        rows = e
+            .store()
+            .list_audit(Default::default())
+            .await
+            .expect("audit")
+            .into_iter()
+            .filter(|a| a.action == "suggestion.not_made")
+            .collect();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rows.len(), 1, "said once");
+    assert!(rows[0].detail.to_string().contains("already open"), "{}", rows[0].detail);
 }
