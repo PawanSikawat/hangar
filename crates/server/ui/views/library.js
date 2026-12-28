@@ -2,6 +2,7 @@
 // they behave), connectors and actions (what they may touch and do).
 
 import { showSendAfter } from "../send-after-card.js";
+import { actionCard as pageActionCard } from "../pagedraft.js";
 import { api, post } from "../api.js";
 import { html, raw, v, ic, join, row, dhead, head, card, kv, grid, btn, empty, alert, skelRows, skelDetail, tbl, pill, tag, lnk, meta, chip, checkRing, ticks, input } from "../components.js";
 
@@ -405,6 +406,7 @@ export async function renderActions(host) {
         a.contract.length ? html`<span class="chipset">${a.contract.map((r) => html`<span class="chip">${r}</span>`)}</span>` : html`<span class="muted">none</span>`,
         html`<span class="chipset">${Object.entries(a.policies).map(([auto, pol]) => html`<span class="chip">${auto}: <b class="${pol === "auto" ? "warn" : ""}">${pol}</b></span>`)}</span><div class="ap-tag auto-since" data-action="${a.id}"></div>`,
       ])) }) : empty("No actions.", "Define outward actions in actions.yaml.", { icon: "send" })}
+      ${as.filter((a) => a.page).map(pageActionCard)}
       <div id="send-after-slot"></div>
       <div id="contract-learning"></div>
       <div id="actions-history"></div>`);

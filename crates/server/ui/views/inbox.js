@@ -28,6 +28,7 @@ import { when, chatName } from "../quiet.js";
 import { freeze, staleness, isStale, members, request, reload, inFlight, keepResult } from "../batch.js";
 import { hm, cdLeft, cdWords, nextPoll, HOLD, HOLD_END, wantsPing, seenState, seenStep, askOnce, cdResumeSends, cdPausedLine } from "../countdown.js";
 import { isShare, shareTitle } from "../share.js";
+import * as pg from "../pagedraft.js";
 import { changeSetting, keepSetting, undoSetting, isReminder, isModel, isContract, isGrant, isLimit, isAutopilot, isSendAfter, isRoutine, isRhythm, routineLines, routineCost, routinePerRun, routineBudget, routineCap, routineAfter, timeSpan, actionOf } from "../suggest.js";
 
 // ---- send unless you stop it (#75) ----------------------------------------------------------
@@ -153,6 +154,7 @@ const stillChecking = (d) => d.action_kind === "agent" && d.delivery?.message_id
 
 /** One line under the title saying where it goes. */
 const whereLine = (d) => {
+  if (pg.isPage(d)) return pg.whereLine(d);
   const x = d.delivery;
   if (d.action_kind !== "agent") return [];
   if ((!x || !x.message_id) && d.can_search) return [html`<span class="warn">Claude Code finds the thread itself</span>`];
@@ -886,6 +888,18 @@ export async function renderInbox(host, params) {
     }
   }
 
+  /** Check a page again, or take a write back (#90): both name no text, and the server refuses what is not allowed. */
+  async function pageDo(d, what, done) {
+    try {
+      await post(`/drafts/${d.id}/${what}`);
+      toast(done, "ok");
+      await refresh();
+      await showDetail();
+    } catch (e) {
+      toast(e.message, "bad");
+    }
+  }
+
   /** Stop (#75): the draft is an ordinary waiting draft. Safe by construction, so it names nothing it was made on. */
   async function stopCountdown(d) {
     try {
@@ -1017,16 +1031,18 @@ export async function renderInbox(host, params) {
     const pending = d.status === "pending";
     const manual = d.action_kind === "manual";
     const agent = d.action_kind === "agent";
-    const how = manual ? "you carry it out" : agent ? `sent through ${d.via}` : "runs a command";
+    const page = pg.isPage(d);
+    const how = manual ? "you carry it out" : agent ? `sent through ${d.via}` : page ? `written in ${d.page.provider === "confluence" ? "Confluence" : "Notion"} through Claude Code` : "runs a command";
     const checking = agent && d.delivery?.message_id && !d.delivery.resolved && !d.delivery.unchecked;
     const actions = isNever(d) ? neverActions(d) : pending
       ? html`${btn("Reject", { icon: "x", data: { reject: "1" }, kbd: "r" })}${manual
         ? btn("Copy & approve", { kind: "primary", icon: "check", data: { approve: "1" }, kbd: "a" })
+        : page ? ((s) => btn(s.text, { kind: "primary", icon: s.icon || "send", data: s.disabled ? {} : { approve: "1" }, disabled: !!s.disabled, title: s.title || "", kbd: "a" }))(pg.sendLabel(d))
         : agent && !d.can_send ? btn(`Create draft in ${d.via}`, { kind: "primary", icon: "edit", data: { mkdraft: "1" }, kbd: "d" })
           : checking ? btn("Checking where it goes…", { kind: "primary", icon: "send", disabled: true })
         : html`${agent && d.can_draft ? btn(`Create draft in ${d.via}`, { icon: "edit", data: { mkdraft: "1" }, kbd: "d" }) : ""}${btn("Send", { kind: d.countdown?.stoppable ? undefined : "primary", icon: "send", data: { approve: "1" }, kbd: "a" })}${d.countdown?.stoppable ? btn("Stop", { kind: "primary", icon: "pause", data: { stop: "1" }, kbd: "s" }) : ""}`}`
       : d.status === "sending" ? html`${btn("Undo", { icon: "x", data: { undo: "1" }, kbd: "u" })}${btn("Send now", { kind: "primary", icon: "send", data: { sendnow: "1" }, kbd: "n" })}`
-        : d.status === "approved" && agent ? btn("Sending…", { kind: "primary", icon: "send", disabled: true })
+        : d.status === "approved" && (agent || page) ? btn("Sending…", { kind: "primary", icon: "send", disabled: true })
         : d.status === "failed" && d.nothing_sent ? html`${btn("I sent it myself", { icon: "check", data: { byhand: "1" }, kbd: "h" })}${btn("Back to Inbox", { icon: "inbox", data: { reopen: "1" }, kbd: "b" })}` : "";
     const left = () => Math.max(0, Math.round((new Date(d.send_at) - Date.now()) / 1000));
     // #43: decided from Telegram or Slack, and why a draft is Inbox only.
@@ -1035,7 +1051,8 @@ export async function renderInbox(host, params) {
       : chat && d.status === "rejected" ? alert(`Rejected from ${chat}.`, `You rejected it in ${chat}${d.remote?.decided_by === "reply" ? " by a reply" : " with the button"}; the message there says so. A reason you gave is the Outcome below.`, "ok")
       : chat && ["sent", "approved", "drafted"].includes(d.status) ? alert(`Approved from ${chat}.`, `You pressed Approve in ${chat}${d.status === "approved" ? "; it is being sent now" : ""}. The Decision card below says what came of it.`, "ok") : "";
     const inboxOnly = pending && d.remote?.inbox_only ? alert(`Inbox only: ${d.remote.inbox_only}`, "No chat or notification offers buttons for this draft; decide it here. The decision is recorded as made in the Inbox.", "info") : "";
-    const status = chatNote ? chatNote : cdBanner(d, left, seenSt.held?.id === d.id ? seenSt.held : null) || (d.status === "sending" && d.outcome === "Autopilot: it sends once its undo window is over."
+    const pageStatus = page ? pg.status(d, left) : [];
+    const status = chatNote ? chatNote : pageStatus.length ? html`${pageStatus}` : cdBanner(d, left, seenSt.held?.id === d.id ? seenSt.held : null) || (d.status === "sending" && d.outcome === "Autopilot: it sends once its undo window is over."
       ? alert(html`Autopilot: sends in <span id="send-left">${left()}</span> s.`, html`It goes on its own because ${d.action_name || d.action} is on autopilot for ${d.automation_id} and this draft is inside what it may send. <b>Undo</b> puts it back here unchanged and switches autopilot off for this action; so does rejecting it. Send now skips the wait.`, "info")
       : pending && /^Waiting for you: (outside what autopilot|autopilot was switched back)/.test(d.outcome || "") ? alert(String(d.outcome).replace(/^./, (c) => c.toUpperCase()), "Autopilot sends only what its contract allows, and only while the model, skills and guidelines are what the record was made under. Decide this one as you would any draft; it changes nothing about autopilot.", "warn")
       : d.status === "sending"
@@ -1058,10 +1075,10 @@ export async function renderInbox(host, params) {
       ${inboxOnly}
       ${status}
       ${cdCard(d)}
-      ${card({ title: pending ? "Text (edit before approving)" : "Text", right: html`${pending ? html`<span class="muted edited-tag" hidden>Edited · kept while this page updates</span>` : ""}${btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } })}`, body: pending
+      ${page ? html`<div id="page-body">${pg.bodyCard(d)}</div>` : card({ title: pending ? "Text (edit before approving)" : "Text", right: html`${pending ? html`<span class="muted edited-tag" hidden>Edited · kept while this page updates</span>` : ""}${btn("Copy", { icon: "copy", cls: "sm", data: { copy: d.body } })}`, body: pending
         ? html`<div class="pad"><div class="form one" style="padding:0">${d.target != null && !d.delivery?.message_id && !d.delivery?.to?.length ? html`<div class="field"><label>Target</label>${input(d.target || "", { name: "target" })}</div>` : ""}${d.subject != null ? html`<div class="field"><label>Subject</label>${input(d.subject || "", { name: "subject" })}</div>` : ""}<textarea class="draft-body" name="body">${d.body}</textarea></div></div>`
         : html`<div class="draft-text">${d.body}</div>` })}
-      ${agent ? deliveryCard(d) : ""}
+      ${page ? pg.whereCard(d) : agent ? deliveryCard(d) : ""}
       ${d.contract?.length ? contractCard(d) : ""}
       ${card({ title: "Decision", body: grid(3, [kv("Policy", isNever(d) ? neverPolicy(d) : d.shadow ? html`auto <span class="muted">· shadow: waits for you</span>` : label(d.policy)), kv("Decided", d.decided_at ? ago(d.decided_at, " ago") : "—", d.decided_at ? html`from ${CHATS[d.remote?.decided_via] || "the Inbox"}${d.remote?.decided_by === "reply" ? " · by a reply" : ""}` : ""), kv("Outcome", d.outcome || "—")]) })}`);
     if (pending) {
@@ -1070,6 +1087,7 @@ export async function renderInbox(host, params) {
       detail.querySelector("[data-mkdraft]")?.addEventListener("click", () => approve(d, "draft"));
       detail.querySelector("[data-stop]")?.addEventListener("click", () => stopCountdown(d));
     }
+    if (page) pg.bind(detail, d, { check: () => pageDo(d, "page-check", "Read again"), undo: () => pageDo(d, "page-undo", "Undone") });
     // Send unless you stop it (#75): opening the draft where its countdown and Stop are on the page is what starts it.
     seenDo({ type: "render", id: d.id, wants: wantsPing(d) });
     if (pending && d.countdown?.state === "running") {
@@ -1154,12 +1172,13 @@ export async function renderInbox(host, params) {
     const changed = batch.stale.changed.includes(d.id) || batch.stale.gone.includes(d.id);
     const out = batch.out.has(d.id) || changed;
     // The same list a batch checks (`reaches` on the draft): to and cc as they will go.
-    const goes = d.reaches?.length ? d.reaches.join(", ") : "nobody Hangar can name";
+    const page = pg.isPage(d);
+    const goes = page ? pg.goesTo(d) : d.reaches?.length ? d.reaches.join(", ") : "nobody Hangar can name";
     return card({
       cls: `batch-item${i === batch.cursor ? " kb" : ""}${out ? " out" : ""}${changed ? " changed" : ""}`,
       title: html`${i + 1} of ${n} · ${d.subject || d.action_name || d.action}`,
       right: html`${out ? pill(changed ? "changed since: not in this batch" : "taken out", changed ? "warn" : "") : ""}${lnk("Open alone", `#/inbox/${d.id}`)}${changed ? "" : btn(out ? "Put back" : "Take out", { cls: "sm", icon: out ? "plus" : "x", data: { take: String(i) }, kbd: "x" })}`,
-      body: html`<div class="to"><span>goes to <b>${goes}</b></span>${d.delivery?.resolved ? html`<span>replies to ${d.delivery.resolved.sender}'s message</span>` : ""}<span>action <b>${d.action_name || d.action}</b></span></div><div class="draft-text">${d.body}</div>${d.rationale ? html`<div class="why">Why: ${d.rationale}</div>` : ""}`,
+      body: html`<div class="to"><span>goes to <b>${goes}</b></span>${d.delivery?.resolved ? html`<span>replies to ${d.delivery.resolved.sender}'s message</span>` : ""}<span>action <b>${d.action_name || d.action}</b></span></div>${page ? pg.batchBody(d) : html`<div class="draft-text">${d.body}</div>`}${d.rationale ? html`<div class="why">Why: ${d.rationale}</div>` : ""}`,
     });
   }
 
@@ -1392,7 +1411,7 @@ export async function renderInbox(host, params) {
   const decideSetting = async (x, how) => { if (x.status === "pending" && await how(x)) next(x.id); };
   const stopKeys = pageKeys({
     z: () => { if (acting("z", "snooze")) snoozeOpen(); },
-    a: (e) => { if (e?.repeat) return; const d = acting("a", "approve"); if (isGroup(d)) { batchApprove(); return; } if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !d.never && !stillChecking(d)) approve(d); },
+    a: (e) => { if (e?.repeat) return; const d = acting("a", "approve"); if (isGroup(d)) { batchApprove(); return; } if (isSuggestion(d)) { decideSetting(d, changeSetting); return; } if (isProposal(d)) { if (d.status === "pending") accept(d); return; } if (d && d.status === "pending" && d.can_send && !d.never && !stillChecking(d) && !pg.sendOff(d)) approve(d); },
     e: () => { const d = acting("e", "edit"); if (isProposal(d) && d.status === "pending") { renderProposal(d, { editing: true }); detail.querySelector('input[name="rule"]')?.focus(); } },
     d: () => { const d = acting("d", "draft"); if (d && d.status === "pending" && d.can_draft && !d.never && !stillChecking(d)) approve(d, "draft"); },
     u: () => { const d = acting("u", "undo"); if (d && d.status === "sending") undo(d); },

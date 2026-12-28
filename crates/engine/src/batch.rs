@@ -104,7 +104,7 @@ impl<S: crate::Scope> Engine<S> {
     pub(crate) async fn batch_alone(&self, reg: &crate::engine::CurrentPolicy, d: &Draft, known: &Known) -> Option<Alone> {
         let action = reg.action(&d.action);
         let connector = action.and_then(|a| match &a.kind {
-            ActionKind::Agent { connector, .. } => reg.connector(connector),
+            ActionKind::Agent { connector, .. } | ActionKind::Page { connector, .. } => reg.connector(connector),
             _ => None,
         });
         let run = self.inner.store.get_run(&d.run_id).await.ok();

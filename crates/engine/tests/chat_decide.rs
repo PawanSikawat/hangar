@@ -2698,6 +2698,7 @@ async fn earlier_log(h: &H) {
         changed: vec![],
         delivery: None,
         shadow: false,
+        page: None,
     };
     h.e.store().save_draft(d).await.expect("draft");
 }

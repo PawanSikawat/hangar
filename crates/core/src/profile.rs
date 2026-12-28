@@ -337,7 +337,7 @@ pub(crate) fn apply(reg: &mut crate::registry::Registry) {
         match &mut a.kind {
             crate::spec::action::ActionKind::Command { command, .. } => f.args("command", command),
             crate::spec::action::ActionKind::Agent { instructions, .. } => f.text("instructions", instructions, None),
-            crate::spec::action::ActionKind::Manual => {}
+            crate::spec::action::ActionKind::Manual | crate::spec::action::ActionKind::Page { .. } => {}
         }
         if let Some(c) = &mut a.contract {
             for t in c.to.iter_mut() {

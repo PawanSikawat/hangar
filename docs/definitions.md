@@ -658,6 +658,45 @@ post-release:
 - Without `destination:`, an agent action's draft must be pinned some other way: a thread or message the run named, people it named, or an address in the target, the instructions or the contract. Otherwise the delivery is refused before anything runs ("nothing pins where the call goes"). `destination:` is checked for plain field names only.
 - A draft's target is fixed when the run named who it goes to (`delivery.to`) or the message it replies to: editing it in the Inbox is refused, because it would be ignored. Reject the draft to send it elsewhere.
 
+### Pages in Notion or Confluence (`type: page`, #90)
+
+A `page` action keeps a run's output as a page: it creates one under a parent, replaces a page's text, or appends to it. Hangar writes it itself, after you approve it, through your connector.
+
+**Claude Code only, and not usable yet.** Hangar's own reads and writes of pages go through your claude.ai connector, which only Claude Code reaches, whichever AI tool is your default. This build has no Notion or Confluence provider (they follow, built on answers captured from the real connectors). A page action loads, the contract and the Inbox work, but a draft for it says "this Hangar cannot keep pages in Notion yet" and nothing is written.
+
+```yaml
+weekly-notes:
+  name: Weekly notes in Notion
+  type: page
+  provider: notion                 # notion | confluence
+  connector: notion                # the connector that lists the provider's read, create and update tools
+  workspace: <id>                  # Notion, optional: when the sign-in covers several workspaces
+  undo_secs: 60                    # seconds between Send and the write; Undo works in them (default 60, at most 3600)
+  contract:
+    parents: ["1f2e3d4c5b6a47989a0b1c2d3e4f5a6b"]   # new pages go directly under one of these, and nowhere else
+    pages: ["9a8b7c6d5e4f43218a9b0c1d2e3f4a5b"]     # replace and append only these (and pages this action created)
+    max_chars: 20000
+    links: [github.com]
+release-page:
+  name: Release page in Confluence
+  type: page
+  provider: confluence
+  connector: atlassian
+  site: example.atlassian.net      # Confluence: the site every page is on
+  space: "131073"                  # Confluence: the numeric id of the space a new page goes in
+  publish: current                 # current (default): published, and the connector cannot delete it: no Undo. draft: an unpublished draft you publish in Confluence
+  contract: { parents: ["5767501"] }
+```
+
+- **The run's draft** names the page in `page`: `mode: create` with `parent` (the page it goes directly under) and the title as `subject`; `mode: replace` or `append` with `page`. Ids are Notion's 32 hexadecimal characters (dashes optional) or Confluence's digits, or the page's own web address; a view of a database is refused. `body` is the page's text in Markdown.
+- **The contract pins where it goes**, and a page action without `parents` or `pages` does not load ("nothing pins where a page goes"). `parents` covers its direct children only, not deeper pages. `replace` and `append` are allowed only on a listed page and on pages this action created, which Hangar knows from its own record of what it wrote, never from a run's words. `to` and `targets` do not apply. Checked as every contract is: when the run proposes the draft, when you send it (your edits too) and just before the write. The call is then built by Hangar from that checked draft, and the approver allows exactly that call.
+- **What is written is what you see.** The text is Markdown with `<` written `\<` (no tag or mention can be written; a `<` in code shows with its backslash) and no image (a page that loads an address reports that it was read): a draft with one is refused. A link is still a link, of any kind: **set `links:` on a page action** (the hosts its pages may point to; `links: []` allows none), or any link a run writes is allowed.
+- **What you approve.** Hangar reads the parent (new page) or the page itself when the draft arrives. A new page shows its whole text; a `replace` shows the new text against the page as it is (changes by heading, the rest folded), with the whole new page and the page as it is one tab away; an `append` shows the new part after the last lines of the page. A change to a page Hangar could not read cannot be sent: there is no diff to approve. If the page is different when the write comes, nothing is written and the draft returns to the Inbox with the new diff, so an approval is never used on text you did not see. A short window between that last read and the write remains; both wikis keep page history.
+- **Policy.** `approve` is the default. `replace` and `append` are never offered in Telegram or Slack and never decided in a batch. A new Notion page may be. A Confluence page published with `publish: current` (no Undo) is neither. A page action is never an autopilot or a "send unless you stop it" countdown, so it is never earned. **Replace and append are never automatic, even under a hand-written `auto`**: they always wait for you, because nobody would see their diff. A hand-written `auto` makes only a new page go on its own, once its parent was read (the first runs wait in shadow mode), and only inside `parents`; a Confluence page that would be published with no way back (`publish: current`) waits for you under `auto` too. **A page action is never earned as an autopilot or a countdown**, so nothing makes it automatic by itself.
+- **Undo.** The `undo_secs` window before the write works as for any action. After it, **Undo** on the draft takes the write back for 7 days, once, and only while the page reads as Hangar left it (a page edited since is left alone): a new page goes to the trash, a changed page is put back as it was. Confluence cannot delete a page through its connector, so with `publish: current` the button says there is no Undo; with `publish: draft` the page is unpublished. The text of the page as Hangar read it, kept for the diff and for Undo, is dropped after those 7 days (the title, hash and what the read-back differed by are kept). A draft waiting for your decision keeps the page text until it is decided. Undo is refused when the page has pages under it, whatever was written, and a `replace` of a page with pages under it is refused when the draft is checked.
+- **Only on Claude Code.** Hangar's own reads and writes of pages go through your claude.ai connector, which only Claude Code reaches, whatever your default AI tool is. A run that proposes a page draft runs on Claude Code, Codex or Antigravity alike: the draft is text and a place, and the run is given no connector tool to write with. Without Claude Code ready, the draft says it could not read the page and a change to it cannot be sent. A direct API with its own token, which would work without Claude Code, is recorded in the roadmap as later.
+- Keep the provider's create and update tools on "Needs approval" in Claude's connector settings, and out of any automation's `capabilities`: a run granted one could write a page itself, with no draft. The Actions page lists the automations whose grants include one.
+
 ### Limits per run
 
 One run may propose at most 20 drafts, 200 action items, 50 recipients (`to` and `cc`) on a draft, 100,000 characters in a draft's body and 20,000 in an item's text. Beyond that the extras are dropped or refused, a required action item says what was over, and the run's `auto` drafts wait for you in the Inbox ("Held for you: … went over its limits").
@@ -675,6 +714,7 @@ A `contract:` says what any draft for an action may contain and where it may go.
 | `must_contain: [phrase]` | the body contains each phrase (literal, case-sensitive) |
 | `must_not_contain: [phrase]` | the target, subject and body contain none of them |
 | `only_for: [automation]` | only these automations may propose it; others are not offered it |
+| `parents: [id]`, `pages: [id]` | a page action only: where a page may go and which pages may be replaced or appended to (see Pages in Notion or Confluence) |
 
 It is checked four times: when a run proposes the draft (one that breaks it is **refused**, whatever the policy, so `auto` can only ever send what the contract allows), when you send it (your edits too: the draft stays pending and the error says which rule), just before the action runs (a contract tightened meanwhile still holds), and, for agent actions, on the outward call itself. Runs are told each offered action's rules. The Inbox shows the contract ticked against the text, and a refused draft under **Decided** with what broke. `must_contain` and `must_not_contain` guard against mistakes; they are not a security boundary. A contract that does not validate removes its action (its drafts are refused) and names the problem.
 

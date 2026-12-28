@@ -127,6 +127,7 @@ fn approved(e: &Engine, run_id: &str) -> Draft {
         changed: vec![],
         delivery: None,
         shadow: false,
+        page: None,
     }
 }
 

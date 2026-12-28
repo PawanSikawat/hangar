@@ -176,6 +176,7 @@ async fn decide(h: &H, days_ago: i64, o: Opt) -> Draft {
         changed: vec![],
         delivery: None,
         shadow: o.shadow,
+        page: None,
     };
     if let Some(to) = o.to {
         d.delivery = Some(hangar_core::model::DeliveryTarget { to: vec![to.to_string()], ..Default::default() });

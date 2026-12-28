@@ -87,6 +87,10 @@ pub enum Refusal {
     Contract,
     /// Hangar has not checked where it goes yet, or could not.
     Unchecked,
+    /// It changes a page that exists: a diff is decided on its own page, never in a chat.
+    PageChange,
+    /// Its page is published and the connector cannot delete it again.
+    NoUndo,
     /// Its action's connector is not in `connectors.yaml`: whether its tools are
     /// destructive cannot be told, so it fails closed.
     UnknownConnector,
@@ -102,6 +106,8 @@ impl Refusal {
             Refusal::Held => "its automation is held, or its case is flagged, for possible prompt injection.",
             Refusal::Contract => "it breaks its action's contract.",
             Refusal::Unchecked => "Hangar has not checked where it goes.",
+            Refusal::PageChange => "it changes a page that exists: its diff is decided on its own page.",
+            Refusal::NoUndo => "its action publishes a page that the connector cannot take back.",
             Refusal::UnknownConnector => "its action's connector is not in connectors.yaml, so its tools cannot be judged.",
         }
     }
@@ -179,8 +185,11 @@ pub fn action_refusal(action: Option<&ActionSpec>, connector: Option<&ConnectorS
     if a.never_remote {
         return Some(Refusal::NeverRemote);
     }
-    if matches!(a.kind, ActionKind::Agent { .. }) && connector.is_none() {
+    if matches!(a.kind, ActionKind::Agent { .. } | ActionKind::Page { .. }) && connector.is_none() {
         return Some(Refusal::UnknownConnector);
+    }
+    if crate::batch::send_is_irreversible(a, connector) && matches!(a.kind, ActionKind::Page { .. }) {
+        return Some(Refusal::NoUndo);
     }
     if let (ActionKind::Agent { send, draft, .. }, Some(c)) = (&a.kind, connector) {
         let destructive = c.levels.get(&AccessLevel::Destructive).map(Vec::as_slice).unwrap_or_default();
@@ -190,6 +199,11 @@ pub fn action_refusal(action: Option<&ActionSpec>, connector: Option<&ConnectorS
         }
     }
     None
+}
+
+/// [`action_refusal`] for what one draft does: a change to a page that exists is never offered in a chat.
+pub fn draft_refusal(d: &crate::model::Draft) -> Option<Refusal> {
+    d.page.as_ref().is_some_and(|p| p.mode.changes_existing()).then_some(Refusal::PageChange)
 }
 
 /// A new one-time token: 128 random bits as hex. Unlike an id it is never
@@ -565,6 +579,7 @@ mod tests {
             changed: vec![],
             delivery: Some(DeliveryTarget { to: vec!["dev@example.org".into()], ..Default::default() }),
             shadow: false,
+            page: None,
         }
     }
 
@@ -923,6 +938,8 @@ mod tests {
             Refusal::Contract,
             Refusal::Unchecked,
             Refusal::UnknownConnector,
+            Refusal::PageChange,
+            Refusal::NoUndo,
         ] {
             assert!(r.reason().ends_with('.'));
         }
@@ -1015,5 +1032,47 @@ mod tests {
             assert!(line.contains("evil[.]example"), "defanged, not dropped: {line}");
         }
         assert!(!notice(&d, "Reply", "http://h").body.contains("evil.example/"), "the desktop notice shares the line");
+    }
+
+    #[test]
+    fn a_page_change_is_never_offered_in_a_chat_and_an_unrevocable_publish_is_not_either() {
+        use crate::page::{Mode, PageWrite};
+        let action = |yaml: &str| -> ActionSpec { crate::yaml::from_str(yaml).expect("action") };
+        let conn: ConnectorSpec = crate::yaml::from_str("name: C\nlevels:\n  read: [x]\n").expect("connector");
+        let notion =
+            action("name: N\ntype: page\nprovider: notion\nconnector: n\ncontract: { parents: ['1f2e3d4c5b6a47989a0b1c2d3e4f5a6b'] }");
+        let wiki = action(
+            "name: W\ntype: page\nprovider: confluence\nconnector: a\nsite: x.atlassian.net\nspace: '1'\ncontract: { parents: ['1'] }",
+        );
+        assert_eq!(action_refusal(Some(&notion), Some(&conn)), None);
+        assert_eq!(action_refusal(Some(&notion), None), Some(Refusal::UnknownConnector));
+        assert_eq!(action_refusal(Some(&wiki), Some(&conn)), Some(Refusal::NoUndo));
+        let mut d = crate::model::Draft {
+            id: "d".into(),
+            run_id: "r".into(),
+            automation_id: "a".into(),
+            action: "x".into(),
+            target: None,
+            subject: None,
+            body: String::new(),
+            rationale: None,
+            policy: crate::enums::Policy::Approve,
+            status: crate::enums::DraftStatus::Pending,
+            outcome: None,
+            created_at: chrono::Utc::now(),
+            decided_at: None,
+            send_at: None,
+            nothing_sent: false,
+            changed: vec![],
+            delivery: None,
+            shadow: false,
+            page: None,
+        };
+        assert_eq!(draft_refusal(&d), None);
+        let page = |mode| PageWrite { mode, page: "p".into(), own: false, resolved: None, base: None, unchecked: None, written: None };
+        d.page = Some(page(Mode::Create));
+        assert_eq!(draft_refusal(&d), None);
+        d.page = Some(page(Mode::Append));
+        assert_eq!(draft_refusal(&d), Some(Refusal::PageChange));
     }
 }

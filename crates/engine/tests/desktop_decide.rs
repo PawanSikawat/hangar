@@ -941,6 +941,7 @@ async fn a_notification_never_carries_a_stop_starts_a_countdown_or_is_replaced_b
         changed: vec![],
         delivery: None,
         shadow: false,
+        page: None,
     };
     h.e.store().save_draft(earlier).await.expect("draft");
 

@@ -387,6 +387,7 @@ async fn delayed_send(engine: &Engine) -> Result<()> {
             changed: vec![],
             delivery: None,
             shadow: false,
+            page: None,
         };
         let waiting = draft.clone();
         engine.store().save_run(run).await?;
@@ -459,6 +460,7 @@ async fn send_after_offer(engine: &Engine) -> Result<()> {
             changed: vec![],
             delivery: Some(hangar_core::model::DeliveryTarget { to: vec!["dev@lists.example.org".into()], ..Default::default() }),
             shadow: false,
+            page: None,
         };
         let signal = Signal {
             id: hangar_core::model::new_id(),
@@ -540,6 +542,7 @@ async fn earned_autopilot(engine: &Engine) -> Result<()> {
             changed: vec![],
             delivery: None,
             shadow: false,
+            page: None,
         };
         let signal = Signal {
             id: hangar_core::model::new_id(),
@@ -636,6 +639,7 @@ async fn batch_replies(engine: &Engine) -> Result<()> {
             changed: vec![],
             delivery: Some(hangar_core::model::DeliveryTarget { to: vec![list.into()], ..Default::default() }),
             shadow: false,
+            page: None,
         };
         engine.store().save_run(run).await?;
         let hash = engine.registry().actions.get("list-reply").map(|a| a.fingerprint());

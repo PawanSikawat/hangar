@@ -27,7 +27,8 @@ const opt = (name, def) => { const i = args.indexOf(`--${name}`); return i >= 0 
 const out = resolve(opt("out", join(tmpdir(), "hangar-walk")));
 const bin = resolve(opt("bin", join(repo, "target/release/hangar")));
 const only = opt("only", "") ? opt("only", "").split(",") : null;
-// `--steps settings-menubar`: run only the steps named (a step that stands alone, such as the menu bar app's) and the sign-in.
+// `--steps pages-` or `--steps settings-menubar,inbox-need-verify` runs only the steps whose name starts so (they must not need what
+// an earlier step left); the sign-in step always runs.
 const stepsOnly = opt("steps", "") ? opt("steps", "").split(",") : null;
 mkdirSync(out, { recursive: true });
 
@@ -166,7 +167,7 @@ async function shoot(name) {
 
 /** Run one step; `expected` matches a problem the step causes on purpose (a refused request). */
 async function step(name, fn, { expected = null } = {}) {
-  if (stepsOnly && !stepsOnly.includes(name) && name !== "shell-signed-in") return;
+  if (stepsOnly && name !== "shell-signed-in" && !stepsOnly.some((p) => name.startsWith(p))) return;
   b.problems.length = 0;
   try {
     await fn();
@@ -4986,6 +4987,152 @@ await step("inbox-decided-newest-1000", async () => {
     db.exec("DELETE FROM drafts WHERE id LIKE 'walk-cap-%'");
     db.close();
   }
+});
+
+// ---- pages kept in Notion or Confluence (#90): the mockups' `pages` states ------------------------------------------
+// The demo has no wiki to read, so the drafts are written into the database as Hangar would have left them after its own
+// reads (a page that was read, one that could not be, one that changed, one written and read back), and the action is
+// defined for the step and taken out again after it. Saved as `pages-<mockup state>`.
+const pageHome = { actions: join(home, "actions.yaml"), connectors: join(home, "connectors.yaml") };
+const pageSaved = { actions: readFileSync(pageHome.actions, "utf8"), connectors: readFileSync(pageHome.connectors, "utf8") };
+const PAGE_ID = "1f2e3d4c-5b6a-4798-9a0b-1c2d3e4f5a6b";
+const PAGE_ACTIONS = `
+weekly-notes:
+  name: Weekly notes in Notion
+  type: page
+  provider: notion
+  connector: wiki
+  undo_secs: 60
+  contract:
+    parents: ["1f2e3d4c5b6a47989a0b1c2d3e4f5a6b"]
+    pages: ["9a8b7c6d5e4f43218a9b0c1d2e3f4a5b"]
+    max_chars: 20000
+    links: [github.com]
+release-page:
+  name: Release page in Confluence
+  type: page
+  provider: confluence
+  connector: wiki
+  site: example.atlassian.net
+  space: "131073"
+  publish: current
+  contract: { parents: ["5767501"] }
+`;
+const PAGE_CONNECTOR = `
+wiki:
+  name: Wiki
+  levels:
+    read: [mcp__wiki__read]
+    write: [mcp__wiki__create, mcp__wiki__update]
+`;
+const BASE = "# Release plan\n\n## Scope\nThe retry change, the docs for it, and the queue rename.\n\n## Open questions\n- Should the queue rename ship in 3.3?\n- Who owns the migration guide? (open)\n\n## Risks\nThe rename touches every config file.";
+const NEXT = "# Release plan\n\n## Scope\nThe retry change, the docs for it, and the queue rename.\n\n## Open questions\n- Should the queue rename ship in 3.3?\n- Who owns the migration guide? Sam, by 6 Jan.\n- Does the 3.3 deprecation list need a vote?\n\n## Risks\nThe rename touches every config file.";
+const NEW_PAGE = "## Week of 28 December\n\n- Merged the retry change (#412) and the docs for it.\n- Two open questions on the queue rename; both are in the thread.\n- Next: the 3.3 deprecation list.";
+let pageRun = null;
+let pageAutomation = null;
+const pageDb = () => { const db = new DatabaseSync(join(home, "state/hangar.db")); db.exec("PRAGMA busy_timeout = 5000"); return db; };
+const baseOf = (text, hash = "h1") => ({ hash, read_at: new Date().toISOString(), title: "Release plan", text });
+/** One draft of a page action as Hangar would hold it. `o`: action, mode, subject, body, page (the PageWrite), status, outcome, nothing_sent. */
+function putPageDraft(id, o) {
+  const db = pageDb();
+  const at = new Date().toISOString();
+  db.prepare("INSERT OR REPLACE INTO drafts (id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at, nothing_sent, page) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'approve', ?, ?, ?, ?, ?, ?)")
+    .run(id, pageRun.id, pageRun.automation_id, o.action || "weekly-notes", o.page.page, o.subject ?? null, o.body, o.status || "pending", o.outcome ?? null, at, o.status && o.status !== "pending" ? at : null, o.nothing_sent ? 1 : 0, JSON.stringify(o.page));
+  if (o.write) db.prepare("INSERT OR REPLACE INTO page_writes (draft_id, action, provider, page_id, created, at, after_hash, undo, undone_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(id, o.action || "weekly-notes", o.provider || "notion", o.write.page_id, o.write.created ? 1 : 0, o.write.at || at, o.write.after_hash ?? "h2", o.write.undo ?? null, o.write.undone_at ?? null);
+  db.close();
+}
+const readTitle = { title: "Release plan", parent_title: "Team notes", url: "https://www.notion.so/release-plan" };
+const writtenAt = (hours = 1) => new Date(Date.now() - hours * 3600e3).toISOString();
+const pageOpen = async (id, state, expected) => {
+  await go("#/inbox");
+  await go(`#/inbox/${id}`);
+  if (expected) await expect(() => b.eval(`document.body.textContent.includes(${JSON.stringify(expected)})`), `says ${expected}`);
+  await shoot(`pages-${state}`);
+};
+await step("pages-setup", async () => {
+  // An automation that may draft these actions: the demo's one with `team-note: approve` gets them too, for this step.
+  const dir = readdirSync(join(home, "automations")).find((d) => existsSync(join(home, "automations", d, "automation.yaml")) && readFileSync(join(home, "automations", d, "automation.yaml"), "utf8").includes("default: never, team-note: approve }"));
+  if (!dir) throw new Error("no demo automation with `team-note: approve`");
+  pageAutomation = { file: join(home, "automations", dir, "automation.yaml"), text: readFileSync(join(home, "automations", dir, "automation.yaml"), "utf8"), id: dir };
+  writeFileSync(pageAutomation.file, pageAutomation.text.replace("team-note: approve }", "team-note: approve, weekly-notes: approve, release-page: approve }"));
+  pageRun = (await api("GET", "/runs?limit=500")).find((r) => r.automation_id === dir);
+  if (!pageRun) throw new Error(`no run of ${dir}`);
+  writeFileSync(pageHome.actions, pageSaved.actions + PAGE_ACTIONS);
+  writeFileSync(pageHome.connectors, pageSaved.connectors + PAGE_CONNECTOR);
+  await api("POST", "/reload");
+  const kinds = (await api("GET", "/actions")).filter((a) => a.kind === "page").map((a) => a.id).sort();
+  if (kinds.join() !== "release-page,weekly-notes") throw new Error(`the page actions did not load: ${kinds}`);
+});
+await step("pages-actions", async () => {
+  putPageDraft("walk-page-made", { subject: "Weekly notes: 21 Dec", body: NEW_PAGE, status: "sent", outcome: "Created “Weekly notes: 21 Dec” in notion.", page: { mode: "create", page: PAGE_ID, resolved: { title: "Team notes" }, written: { page_id: "11111111-2222-4333-8444-555555555555", url: "https://www.notion.so/weekly", at: writtenAt(24), after_hash: "h2" } }, write: { page_id: "11111111-2222-4333-8444-555555555555", created: true, at: writtenAt(24) } });
+  await go("#/actions");
+  await expect(() => b.eval("document.body.textContent.includes('Pages this action created') && document.body.textContent.includes('Weekly notes: 21 Dec') && document.body.textContent.includes('a page action')"), "the page action's card");
+  await shoot("pages-actions-page");
+});
+await step("pages-draft-create", async () => {
+  putPageDraft("walk-page-create", { subject: "Weekly notes: 28 Dec", body: NEW_PAGE, page: { mode: "create", page: PAGE_ID, resolved: { title: "Team notes" } } });
+  await pageOpen("walk-page-create", "draft-create");
+  if (!(await b.eval("!![...document.querySelectorAll('.dhead .btn.primary')].find((x) => x.textContent.includes('Create page'))"))) throw new Error("the button says Create page");
+  putPageDraft("walk-page-create-checking", { subject: "Weekly notes: checking", body: NEW_PAGE, page: { mode: "create", page: PAGE_ID } });
+  await pageOpen("walk-page-create-checking", "draft-create-checking", "Checking");
+  putPageDraft("walk-page-create-unread", { subject: "Weekly notes: unread", body: NEW_PAGE, page: { mode: "create", page: PAGE_ID, unchecked: "the page was not read: 503 unavailable" } });
+  await pageOpen("walk-page-create-unread", "draft-create-unread", "The parent could not be read");
+  putPageDraft("walk-page-create-sending", { subject: "Weekly notes: sending", body: NEW_PAGE, status: "sending", page: { mode: "create", page: PAGE_ID, resolved: { title: "Team notes" } } });
+  const db = pageDb(); db.prepare("UPDATE drafts SET send_at = ? WHERE id = 'walk-page-create-sending'").run(new Date(Date.now() + 42e3).toISOString()); db.close();
+  await pageOpen("walk-page-create-sending", "draft-create-sending", "Sending in");
+  putPageDraft("walk-page-create-refused", { subject: "Weekly notes: Archive", body: NEW_PAGE, status: "rejected", outcome: "Refused by the action's contract: new pages only directly under 1f2e3d4c-5b6a-4798-9a0b-1c2d3e4f5a6b (would create a page under aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee). Nothing was sent.", page: { mode: "create", page: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" } });
+  await pageOpen("walk-page-create-refused", "draft-create-refused", "Refused");
+});
+await step("pages-draft-create-confluence", async () => {
+  putPageDraft("walk-page-conf", { action: "release-page", provider: "confluence", subject: "Release 3.2", body: NEW_PAGE, page: { mode: "create", page: "5767501", resolved: { title: "Release pages" } } });
+  await pageOpen("walk-page-conf", "draft-create-confluence-current");
+  if (!(await b.eval("!![...document.querySelectorAll('.dhead .btn.primary')].find((x) => x.textContent.includes('Publish'))"))) throw new Error("the button says Publish");
+  putPageDraft("walk-page-conf-sent", { action: "release-page", provider: "confluence", subject: "Release 3.1", body: NEW_PAGE, status: "sent", outcome: "Created “Release 3.1” in confluence.", page: { mode: "create", page: "5767501", resolved: { title: "Release pages" }, written: { page_id: "9001", url: "https://example.atlassian.net/wiki/9001", at: writtenAt(2), after_hash: "h2", no_undo: "the connector has no way to delete a page" } }, write: { page_id: "9001", created: true, at: writtenAt(2) } });
+  await pageOpen("walk-page-conf-sent", "draft-create-no-undo", "No Undo for this one");
+});
+await step("pages-draft-replace", async () => {
+  const page = (extra = {}) => ({ mode: "replace", page: "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b", resolved: readTitle, base: baseOf(BASE), ...extra });
+  putPageDraft("walk-page-replace", { subject: "Release plan", body: NEXT, page: page() });
+  await pageOpen("walk-page-replace", "draft-replace", "Changes to the page");
+  await b.click('[data-tab="whole"]');
+  await expect(() => b.eval("document.querySelector('#page-diff')?.textContent.includes('Sam, by 6 Jan')"), "the whole new page tab");
+  await shoot("pages-draft-replace-whole");
+  await b.click('[data-tab="now"]');
+  await expect(() => b.eval("document.querySelector('#page-diff')?.textContent.includes('(open)')"), "the page as it is now tab");
+  await shoot("pages-draft-replace-now");
+  putPageDraft("walk-page-replace-checking", { subject: "Release plan", body: NEXT, page: { mode: "replace", page: "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b" } });
+  await pageOpen("walk-page-replace-checking", "draft-replace-checking", "Checking");
+  putPageDraft("walk-page-replace-unread", { subject: "Release plan", body: NEXT, page: { mode: "replace", page: "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b", unchecked: "the page was not read: 503 unavailable" } });
+  await pageOpen("walk-page-replace-unread", "draft-replace-unread", "The page could not be read");
+  if (!(await b.eval("!![...document.querySelectorAll('.dhead .btn')].find((x) => x.textContent.trim().startsWith('Send') && x.disabled)"))) throw new Error("Send is off when there is no diff to approve");
+  putPageDraft("walk-page-replace-changed", { subject: "Release plan", body: NEXT, outcome: "The page changed since Hangar read it: look at the new diff. Nothing was written.", page: page({ base: baseOf(BASE.replace("(open)", "(open, Sam by 5 Jan)"), "h3") }) });
+  await pageOpen("walk-page-replace-changed", "draft-replace-changed", "The page changed since Hangar read it");
+  putPageDraft("walk-page-replace-refused", { subject: "Old plan", body: NEXT, status: "rejected", outcome: "Refused by the action's contract: changes only 9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b and the pages it created (would change page aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee, which is not listed and was not created by this action). Nothing was sent.", page: { mode: "replace", page: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" } });
+  await pageOpen("walk-page-replace-refused", "draft-replace-refused", "Refused");
+  putPageDraft("walk-page-replace-failed", { subject: "Release plan", body: NEXT, status: "failed", nothing_sent: true, outcome: "notion refused the write: 400 bad request. Nothing was written.", page: page() });
+  await pageOpen("walk-page-replace-failed", "draft-replace-failed", "nothing was written");
+  putPageDraft("walk-page-replace-unsure", { subject: "Release plan", body: NEXT, status: "failed", outcome: "notion did not finish the write (task a1 is still running): check the page before writing it again.", page: page() });
+  await pageOpen("walk-page-replace-unsure", "draft-replace-unsure", "may or may not have happened");
+  putPageDraft("walk-page-replace-readback", { subject: "Release plan", body: NEXT, status: "sent", outcome: "Replaced the text of “Release plan” in notion.", page: page({ written: { page_id: "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b", at: writtenAt(1), after_hash: "h2", no_undo: "Hangar could not read the page back" } }), write: { page_id: "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b", at: writtenAt(1) } });
+  const db = pageDb(); db.prepare("UPDATE drafts SET changed = ? WHERE id = 'walk-page-replace-readback'").run(JSON.stringify([{ approved: "https://github.com/example/lumen/pull/412", sent: "https://github.com/example/lumen/pull/412?src=notion" }])); db.close();
+  await pageOpen("walk-page-replace-readback", "draft-replace-readback", "changed the text");
+  putPageDraft("walk-page-replace-undo", { subject: "Release plan", body: NEXT, status: "sent", outcome: "Replaced the text of “Release plan” in notion.", page: page({ written: { page_id: "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b", at: writtenAt(1), after_hash: "h2" } }), write: { page_id: "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b", at: writtenAt(1) } });
+  await pageOpen("walk-page-replace-undo", "draft-replace-undo", "Undo is available until");
+  putPageDraft("walk-page-replace-undone", { subject: "Release plan", body: NEXT, status: "sent", outcome: "Replaced the text of “Release plan” in notion.", page: page({ written: { page_id: "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b", at: writtenAt(1), after_hash: "h2" } }), write: { page_id: "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b", at: writtenAt(1), undo: "done", undone_at: writtenAt(0.5) } });
+  await pageOpen("walk-page-replace-undone", "draft-replace-undone", "Undone");
+});
+await step("pages-draft-append", async () => {
+  putPageDraft("walk-page-append", { subject: "Add this week to Release plan", body: "## Week of 28 December\n- Merged the retry change (#412).\n- Next: the 3.3 deprecation list.", page: { mode: "append", page: "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b", resolved: readTitle, base: baseOf(BASE) } });
+  await pageOpen("walk-page-append", "draft-append", "Added to the end");
+});
+await step("pages-teardown", async () => {
+  const db = pageDb();
+  db.exec("DELETE FROM page_writes WHERE draft_id LIKE 'walk-page-%'; DELETE FROM drafts WHERE id LIKE 'walk-page-%'");
+  db.close();
+  writeFileSync(pageHome.actions, pageSaved.actions);
+  writeFileSync(pageHome.connectors, pageSaved.connectors);
+  if (pageAutomation) writeFileSync(pageAutomation.file, pageAutomation.text);
+  await api("POST", "/reload");
 });
 
 // Last: the demo's fake tools have no sandbox, so verifying one fails, honestly,

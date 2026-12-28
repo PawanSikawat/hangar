@@ -80,6 +80,12 @@ pub fn system_prompt(r: &Resolved<'_>, actions: &[OfferedAction<'_>], agent: Opt
                 if find.is_empty() { "" } else { " Without a `message_id`, the delivery searches mail for the thread." }
             );
         }
+        if let hangar_core::spec::action::ActionKind::Page { provider, .. } = &a.spec.kind {
+            let _ = writeln!(
+                s,
+                "  It keeps a page in {provider}. Give the draft's `page` a `mode`: `create` (a new page: `page.parent` is the id of the page it goes directly under, `subject` is its title), `replace` (the whole text of `page.page`) or `append` (new text at the end of `page.page`). `body` is the page's text in Markdown: plain Markdown only, no HTML tags and no images. Hangar reads the page itself and shows the owner what changes before anything is written; you write nothing yourself."
+            );
+        }
         if let Some(c) = &a.spec.contract {
             let _ = writeln!(s, "  Its contract (Hangar refuses a draft that breaks it): {}.", c.describe().join("; "));
         }
