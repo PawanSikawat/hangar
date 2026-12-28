@@ -80,13 +80,13 @@ fn read(root: &Path, rel: &str) -> String {
 }
 
 #[tokio::test]
-async fn a_round_trip_lands_paused_with_identical_definitions_for_each_default_tool() {
+async fn a_round_trip_lands_paused_with_identical_definitions() {
     let src_home = source_home();
     let src = engine(src_home.path());
     let text = bundle_text(&src).await;
-    for tool in ["claude", "codex", "antigravity"] {
+    {
         let dst = tempfile::tempdir().expect("tempdir");
-        write(dst.path(), "hangar.yaml", &format!("min_free_disk_gb: 0\ndefault_agent: {tool}\n"));
+        write(dst.path(), "hangar.yaml", "min_free_disk_gb: 0\n");
         let e = engine(dst.path());
         let v = preview(&e, &text).await;
         assert_eq!(v.id, "review");
@@ -104,9 +104,13 @@ async fn a_round_trip_lands_paused_with_identical_definitions_for_each_default_t
             "guidelines/voice.md",
             "knowledge/docs/knowledge.yaml",
         ] {
-            assert_eq!(read(dst.path(), rel), read(src_home.path(), rel), "{tool}: {rel}");
+            assert_eq!(read(dst.path(), rel), read(src_home.path(), rel), "{rel}");
         }
-        assert!(read(dst.path(), "actions.yaml").contains("comment:") && read(dst.path(), "actions.yaml").contains("notify:"));
+        // Each action entry as the source wrote it, and nothing else (the source's comment line stays with the source).
+        assert_eq!(
+            read(dst.path(), "actions.yaml"),
+            "comment:\n  name: Comment\n  type: manual\nnotify:\n  name: Notify\n  type: manual\n"
+        );
         // It loads, paused, with nothing fired, and its pack held.
         let reg = e.registry();
         assert!(reg.automations.contains_key("review"));
@@ -139,7 +143,8 @@ async fn nothing_is_activated_a_held_pack_waits_and_an_unticked_program_never_ru
     let clock = hangar_engine::Clock::manual();
     let e = Engine::builder(dst.path()).store(Store::in_memory().expect("store")).clock(clock.clone()).build().expect("engine");
     let v = preview(&e, &text).await;
-    let grants = ids(&v, |t| t.tier == Tier::Grant && t.on_by_default);
+    // Adding an action to the home is its own tick, off until it is ticked.
+    let grants = ids(&v, |t| t.tier == Tier::Grant && (t.on_by_default || t.kind == "action"));
     // What was earned on the other home's runs (an `auto` policy) arrives off: nothing is ticked for it by default.
     assert!(v.analysis.ticks.iter().any(|t| t.tier == Tier::Grant && !t.on_by_default && t.note.is_some()));
     e.import_apply(&apply_of(&v, grants)).await.expect("imports");
@@ -576,4 +581,66 @@ async fn a_file_kept_by_the_startup_settle_keeps_its_pause_and_its_hold() {
     assert!(e.store().trigger_state("edit").await.expect("state").paused, "what the owner kept stays paused");
     assert!(e.store().knowledge_held("p").await.expect("held"), "and held");
     assert_eq!(read(r, "automations/edit/automation.yaml"), "name: Edited by hand\n");
+}
+
+#[tokio::test]
+async fn an_undo_that_put_actions_yaml_back_but_stopped_before_the_rest_is_finished() {
+    let src_home = source_home();
+    let text = bundle_text(&engine(src_home.path())).await;
+    let dst = tempfile::tempdir().expect("tempdir");
+    write(dst.path(), "hangar.yaml", "min_free_disk_gb: 0\n");
+    write(dst.path(), "actions.yaml", "# mine\nping:\n  name: Ping\n  type: manual\n");
+    let before = read(dst.path(), "actions.yaml");
+    let e = engine(dst.path());
+    let v = preview(&e, &text).await;
+    let done = e.import_apply(&apply_of(&v, all_ticks(&v))).await.expect("imports");
+    assert_ne!(read(dst.path(), "actions.yaml"), before, "the import added actions");
+    // The first Undo restored actions.yaml and one file, then stopped.
+    write(dst.path(), "actions.yaml", &before);
+    std::fs::remove_file(dst.path().join("automations/review/skills/local/SKILL.md")).expect("rm");
+    e.reload();
+    let card = e.import_undo(&done.change).await.expect("finished");
+    assert_eq!(card.state, "reverted");
+    assert_eq!(read(dst.path(), "actions.yaml"), before);
+    assert!(!dst.path().join("automations/review").exists());
+}
+
+#[tokio::test]
+async fn a_file_that_is_no_longer_text_is_a_changed_file_and_the_card_still_shows() {
+    let src_home = source_home();
+    let text = bundle_text(&engine(src_home.path())).await;
+    let dst = tempfile::tempdir().expect("tempdir");
+    write(dst.path(), "hangar.yaml", "min_free_disk_gb: 0\n");
+    let e = engine(dst.path());
+    let v = preview(&e, &text).await;
+    let done = e.import_apply(&apply_of(&v, all_ticks(&v))).await.expect("imports");
+    let file = dst.path().join("guidelines/voice.md");
+    let original = std::fs::read(&file).expect("read");
+    std::fs::write(&file, [0xff, 0xfe, 0x00, 0x9f]).expect("binary");
+    let card = e.last_import("review").await.expect("the card renders").expect("there is one");
+    assert!(card.undo_refused.as_deref().is_some_and(|m| m.contains("changed since")), "{:?}", card.undo_refused);
+    assert!(matches!(e.import_undo(&done.change).await, Err(EngineError::Conflict(m)) if m.contains("changed since")));
+    std::fs::write(&file, original).expect("restore");
+    assert_eq!(e.import_undo(&done.change).await.expect("undone").state, "reverted");
+}
+
+#[tokio::test]
+async fn the_first_switch_on_of_an_imported_schedule_does_not_catch_up_on_the_time_it_was_paused() {
+    let src_home = source_home();
+    let text = bundle_text(&engine(src_home.path())).await;
+    let text =
+        text.replace("trigger: { type: schedule, cron: '0 9 * * 1-5' }", "trigger: { type: schedule, cron: '* * * * *', catch_up: all }");
+    assert!(text.contains("catch_up: all"));
+    let dst = tempfile::tempdir().expect("tempdir");
+    write(dst.path(), "hangar.yaml", "min_free_disk_gb: 0\nclaude_binary: sh\n");
+    let clock = hangar_engine::Clock::manual();
+    let e = Engine::builder(dst.path()).store(Store::in_memory().expect("store")).clock(clock.clone()).build().expect("engine");
+    let v = preview(&e, &text).await;
+    e.import_apply(&apply_of(&v, all_ticks(&v))).await.expect("imports");
+    clock.advance(std::time::Duration::from_secs(5 * 3600));
+    e.set_paused("review", false).await.expect("switched on");
+    clock.advance(std::time::Duration::from_secs(120));
+    e.tick().await;
+    let runs = e.store().list_runs(Default::default()).await.expect("runs").len();
+    assert!((1..=3).contains(&runs), "five hours of paused time is not owed: {runs} runs");
 }

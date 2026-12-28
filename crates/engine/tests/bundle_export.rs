@@ -47,6 +47,9 @@ fn home() -> (tempfile::TempDir, Engine) {
     write(r, "automations/review/evals/e1.yaml", &format!("name: e1\nevent: {CANARY}\n"));
     write(r, "automations/review/.gitignore", "x");
     write(r, "automations/review/.DS_Store", "x");
+    std::fs::create_dir_all(r.join("automations/review/__pycache__")).expect("mkdir");
+    std::fs::write(r.join("automations/review/__pycache__/x.cpython-312.pyc"), [0u8, 159, 146, 150]).expect("pyc");
+    std::fs::write(r.join("automations/review/helper.pyc"), [0u8, 1, 2]).expect("pyc");
     write(r, "runs/r1/transcript.jsonl", CANARY);
     write(r, "state/alerts.json", CANARY);
     write(r, "triage.md", CANARY);
@@ -77,6 +80,7 @@ async fn an_export_holds_what_the_automation_leans_on_and_nothing_else() {
     assert_eq!(own, ["automation.yaml", "guidelines/learned.md", "skills/local/SKILL.md"], "no evals, hidden files or junk");
     assert_eq!(b.executable.iter().collect::<Vec<_>>(), ["skills/verify/scripts/check.sh"]);
     assert!(done.warnings.iter().any(|w| w.contains(".gitignore") && w.contains("left out")), "{:?}", done.warnings);
+    assert!(done.warnings.iter().any(|w| w.contains("guidelines/learned.md") && w.contains("learned")), "{:?}", done.warnings);
     // The file is the owner's alone, and an audit row says how many, never what.
     use std::os::unix::fs::PermissionsExt as _;
     assert_eq!(std::fs::metadata(&done.path).expect("meta").permissions().mode() & 0o777, 0o600);

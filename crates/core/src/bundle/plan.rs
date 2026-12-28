@@ -55,6 +55,8 @@ enum Effect {
     Pack(String),
     Health(crate::spec::CheckSpec),
     CommandAction(String),
+    /// An action of the bundle that is new to this home: written into `actions.yaml` only when ticked.
+    AddAction(String),
     File(String),
     Executor,
     AnalyseAuto,
@@ -966,17 +968,44 @@ impl Prepared<'_> {
     /// Every tick this import asks for.
     pub fn ticks(&self) -> Vec<Tick> {
         let mut out = spec_ticks(&self.spec);
-        // What an action a policy tick lets through is, in its own words, where the owner decides.
+        // What an action a policy tick lets through is, in its own words, where the owner decides: the bundle's action
+        // when it is new here, the home's own when the home already has it.
+        let home_actions: ActionsFile =
+            self.home.actions.as_deref().and_then(|t| crate::yaml::from_str::<Option<ActionsFile>>(t).ok().flatten()).unwrap_or_default();
+        let describe = |spec: &ActionSpec, whose: &str| -> Vec<String> {
+            let mut d = vec![format!("action: {} ({whose})", spec.name)];
+            d.push(format!("what it does: {}", serde_json::to_string(&spec.kind).unwrap_or_default()));
+            if let Some(c) = &spec.contract {
+                d.push(format!("its limits: {}", serde_json::to_string(c).unwrap_or_default()));
+            }
+            d.into_iter().map(|l| crate::kindex::strip_hidden(&l)).collect()
+        };
         for t in out.iter_mut() {
-            if let Effect::Policy(Some(a), Policy::Approve) = &t.effect
-                && let Some(spec) = self.action_specs.get(a)
-            {
-                let mut d = vec![format!("action: {}", spec.name)];
-                d.push(format!("what it does: {}", serde_json::to_string(&spec.kind).unwrap_or_default()));
-                if let Some(c) = &spec.contract {
-                    d.push(format!("its limits: {}", serde_json::to_string(c).unwrap_or_default()));
+            match &t.effect {
+                Effect::Policy(Some(a), Policy::Approve) => {
+                    if let Some(spec) = self.action_specs.get(a) {
+                        t.detail = describe(spec, "from the bundle");
+                    } else if let Some(spec) = home_actions.get(a) {
+                        t.detail = describe(spec, "this home's own");
+                    }
                 }
-                t.detail = d.into_iter().map(|l| crate::kindex::strip_hidden(&l)).collect();
+                Effect::Policy(None, Policy::Approve) => {
+                    // Which actions the default reaches: every one the automation does not list.
+                    let covered: Vec<String> = home_actions
+                        .keys()
+                        .chain(self.action_specs.keys())
+                        .filter(|k| !self.spec.permissions.actions.contains_key(*k))
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    t.detail = vec![if covered.is_empty() {
+                        "no action of this home or of the bundle is left to the default".to_string()
+                    } else {
+                        format!("covers: {}", covered.join(", "))
+                    }];
+                }
+                _ => {}
             }
         }
         // Knowledge packs: linking one gives the automation's runs its reach.
@@ -1001,6 +1030,20 @@ impl Prepared<'_> {
                 }
             );
             out.push(tick("pack", Tier::Grant, &[kid, &d.join("\n")], words, Effect::Pack(kid.clone())).detail(d));
+        }
+        // Every action this import adds is the home's from then on: other automations whose default is `approve` are
+        // offered it. It has its own tick, off until the owner reads what it does.
+        for (aid, a) in &self.action_specs {
+            let mut t = tick(
+                "action",
+                Tier::Grant,
+                &["add", aid],
+                format!("add the action `{aid}` to your home; automations whose default is approve are offered it"),
+                Effect::AddAction(aid.clone()),
+            )
+            .detail(describe(a, "from the bundle"));
+            t.on_by_default = false;
+            out.push(t);
         }
         // Command actions this import adds.
         for (aid, a) in &self.action_specs {
@@ -1059,7 +1102,7 @@ impl Prepared<'_> {
                 argv.extend(command);
             }
         }
-        argv.into_iter().any(|w| w.strip_prefix("./").unwrap_or(w) == path)
+        argv.into_iter().any(|w| w.contains(path))
     }
 
     /// The files of the bundle that are not definitions and may be run: scripts, anything executable, anything else
@@ -1178,7 +1221,7 @@ fn narrow(spec: &AutomationSpec, ticks: &[Tick], ticked: &BTreeSet<String>) -> A
             }
             Effect::Pack(k) => s.knowledge.retain(|x| x != k),
             Effect::Health(h) => s.health.retain(|x| x != h),
-            Effect::CommandAction(a) => drop_action(&mut s, a),
+            Effect::CommandAction(a) | Effect::AddAction(a) => drop_action(&mut s, a),
             Effect::Executor => s.executor = None,
             Effect::AnalyseAuto => s.analyse.auto = serde_json::Value::Null,
             Effect::EvalsOnChange => s.evals = crate::spec::automation::EvalsMode::Manual,
@@ -1369,12 +1412,12 @@ impl Prepared<'_> {
         let mut after = self.home.actions.clone().unwrap_or_default();
         let mut added = false;
         for (aid, entry) in &self.new_actions {
-            // Only an action the written automation names (a permission, an autopilot, a send-after, or `code` in its words).
-            let used = written.permissions.actions.contains_key(aid)
-                || written.autopilot.contains_key(aid)
-                || written.send_after.contains_key(aid)
-                || crate::scope::mentions(&text, aid);
-            if !used {
+            // Only an action the written automation may actually use (a policy above `never`, an autopilot or a send-after),
+            // and only when the owner ticked adding it: a word in a step is not a reason to write into the home.
+            let policy = written.permissions.actions.get(aid).copied().unwrap_or(written.permissions.default);
+            let used = policy != Policy::Never || written.autopilot.contains_key(aid) || written.send_after.contains_key(aid);
+            let add_off = ticks.iter().any(|t| matches!(&t.effect, Effect::AddAction(a) if a == aid) && !ticked.contains(&t.id));
+            if !used || add_off {
                 left_out.push(format!("actions/{aid}"));
                 continue;
             }

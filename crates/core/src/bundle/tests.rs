@@ -434,3 +434,41 @@ fn a_small_file_that_names_a_big_list_many_times_is_refused_at_once() {
     assert!(refused(&text).message.contains("alias"));
     assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
 }
+
+#[test]
+fn more_token_shapes_and_hex_values_under_a_secret_name_are_found() {
+    let hex32 = "0123456789abcdef".repeat(2);
+    let cases = [
+        format!("MAILGUN_KEY: key-{hex32}\n"),
+        format!("api_key: {}\n", "3f2504e0-4f89-11d3-9a0c-0305e82c3301"),
+        format!("secret_key: {}\n", "3f2504e0_4f89_11d3_9a0c_0305e82c3301"),
+        format!("twilio: {}{hex32}\n", "SK"),
+        format!("oauth: {}{}\n", "GOCSPX-", "abcdefghijklmnopqrstuvwxyz12"),
+        format!("dsn: {}{}\n", "sntrys_", "abcdefghijklmnopqrstuvwxyz1234567890"),
+        format!("figma: {}{}\n", "figd_", "abcdefghijklmnopqrstuvwxyz1234567890"),
+    ];
+    for text in cases {
+        assert!(!scan::scan_text("x.md", &text).is_empty(), "{text}");
+    }
+    // The same shapes without a secret's name or prefix are words.
+    assert!(scan::scan_text("x.md", "request_id: 3f2504e0-4f89-11d3-9a0c-0305e82c3301\n").is_empty());
+    assert!(scan::scan_text("x.md", "api_key: ${API_KEY}\n").is_empty());
+}
+
+#[test]
+fn a_word_of_dots_is_scanned_in_linear_time() {
+    // A megabyte of `eyJ.` pieces used to be scanned from every dot to the end of the word.
+    let word = "eyJ.".repeat(250_000);
+    let findings = scan::scan_text("x.md", &word);
+    assert!(findings.len() <= 1);
+    let jwt = format!("eyJ{}.eyJ{}.{}", "a".repeat(20), "b".repeat(20), "c".repeat(20));
+    assert!(!scan::scan_text("x.md", &jwt).is_empty(), "a real token is still found");
+}
+
+#[test]
+fn a_file_and_a_folder_that_differ_only_in_case_are_refused() {
+    let mut b = fixture();
+    b.automation.insert("Notes/a.md".into(), "x\n".into());
+    b.automation.insert("notes".into(), "y\n".into());
+    assert_eq!(b.check().expect_err("one name on a case-folding disk").kind, "bad_path");
+}

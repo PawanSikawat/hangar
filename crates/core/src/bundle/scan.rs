@@ -87,6 +87,9 @@ const PREFIXES: &[(&str, usize)] = &[
     ("sbp_", 30),
     ("sq0atp-", 20),
     ("cfut_", 30),
+    ("GOCSPX-", 20),
+    ("sntrys_", 30),
+    ("figd_", 30),
 ];
 
 fn word_char(c: char) -> bool {
@@ -116,8 +119,22 @@ fn token_shape(w: &str) -> bool {
     {
         return true;
     }
-    // A JSON web token: three dot-separated parts, the first starting `eyJ`.
-    w.starts_with("eyJ") && w.len() >= 40 && w.matches('.').count() == 2
+    // A Twilio key (`SK` and 32 hex digits) and a Mailgun key (`key-` and 32 hex digits).
+    let hex = |r: &str| r.len() >= 32 && r.chars().all(|c| c.is_ascii_hexdigit());
+    if w.strip_prefix("SK").is_some_and(|r| r.len() == 32 && hex(r)) || w.strip_prefix("key-").is_some_and(hex) {
+        return true;
+    }
+    // A JSON web token: three dot-separated parts, the first starting `eyJ`. A real one is far shorter than the cap,
+    // which keeps the scan of a word of dots linear (the length is checked before anything counts).
+    w.starts_with("eyJ") && (40..=4096).contains(&w.len()) && w.matches('.').count() == 2
+}
+
+/// Sixteen or more hex digits, with `-` or `_` between them allowed (a UUID, an id, a hex key): under a secret's name
+/// that is a value, whatever the separators.
+fn hex_like(v: &str) -> bool {
+    !placeholder(v)
+        && v.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, '-' | '_'))
+        && v.chars().filter(char::is_ascii_hexdigit).count() >= 16
 }
 
 /// A placeholder, not a value: a variable, a whole template, an empty or masked word.
@@ -314,7 +331,7 @@ pub fn scan_text(file: &str, text: &str) -> Vec<Finding> {
         for cap in assignment().captures_iter(line) {
             let (name, value) = (&cap[1], cap.get(2).or_else(|| cap.get(3)).or_else(|| cap.get(4)).map_or("", |m| m.as_str()));
             let (secret, password) = secret_named(name);
-            if secret && (credential_like(value, 8) || (password && password_like(value))) {
+            if secret && (credential_like(value, 8) || hex_like(value) || (password && password_like(value))) {
                 out.push(Finding::new(file, n, "a secret-named setting with a value", true, &cap[0]));
             }
         }

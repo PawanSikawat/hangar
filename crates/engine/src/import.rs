@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::Result;
-use crate::definitions::{write_atomic, write_new_atomic};
+use crate::definitions::{write_atomic, write_new_atomic, write_new_atomic_mode};
 use crate::engine::Engine;
 use crate::error::EngineError;
 
@@ -409,7 +409,10 @@ impl Engine {
         let fired_at = self.now();
         st.last_fired_at = Some(fired_at);
         let stored = async {
-            self.inner.store.set_trigger_state(&id, st).await?;
+            // Claimed, never overwritten: another process importing the same id first keeps its row (and its Undo).
+            if !self.inner.store.claim_trigger_state(&id, st).await? {
+                return Err(EngineError::Conflict(format!("`{id}` is being imported by another process; open the file again")));
+            }
             for k in &plan.new_packs {
                 if self.inner.store.hold_knowledge(k, self.now()).await? {
                     held.push(k.clone());
@@ -419,6 +422,11 @@ impl Engine {
         }
         .await;
         if let Err(e) = stored {
+            if matches!(e, EngineError::Conflict(_)) && held.is_empty() {
+                // The row is another process's: only this journal row is ours to take back.
+                let _ = self.inner.store.roll_back_change(&change, None).await;
+                return Err(e);
+            }
             self.undo_store(&id, &held, &state_before, fired_at).await;
             let _ = self.inner.store.roll_back_change(&change, None).await;
             return Err(e);
@@ -521,7 +529,6 @@ impl Engine {
     /// the text it was planned from. Returns what was written, to be put back, and why it stopped, if it did.
     #[allow(clippy::type_complexity)]
     fn write_import(&self, plan: &Plan) -> (Vec<Written>, Option<EngineError>) {
-        use std::os::unix::fs::PermissionsExt as _;
         let root = self.layout().root().to_path_buf();
         let mut written = Vec::new();
         let r = (|| -> Result<()> {
@@ -542,12 +549,9 @@ impl Engine {
                     crate::bundle::no_link_below(&root, parent, rel)?;
                     std::fs::create_dir_all(parent).map_err(|e| EngineError::Io(format!("{rel}: {e}")))?;
                 }
-                write_new_atomic(&path, &w.text).map_err(|e| crate::definitions::file_error(rel, e))?;
+                // The mode is set on the file before it is published: a stop never leaves a script that is not executable.
+                write_new_atomic_mode(&path, &w.text, w.executable.then_some(0o755)).map_err(|e| crate::definitions::file_error(rel, e))?;
                 written.push(Written::File(path.clone(), w.text.clone()));
-                if w.executable {
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                        .map_err(|e| EngineError::Io(format!("{rel}: {e}")))?;
-                }
             }
             if let Some((before, after)) = &plan.actions {
                 let path = root.join(hangar_core::layout::ACTIONS_FILE);
@@ -618,6 +622,13 @@ fn automation_of(rec: &ChangeRecord) -> Option<String> {
     rec.files.iter().find_map(|f| {
         f.file.strip_prefix("automations/")?.strip_suffix("/automation.yaml").filter(|id| !id.contains('/')).map(String::from)
     })
+}
+
+/// Whether the automation was made by an import that is still applied (not undone).
+pub(crate) async fn made_by_open_import(store: &hangar_store::Store, id: &str) -> bool {
+    let prefix = format!("{}/{id}/automation.yaml", hangar_core::layout::AUTOMATIONS_DIR);
+    let rows = store.changes_touching(IMPORT_HOME, &prefix, 5).await.unwrap_or_default();
+    rows.iter().find(|r| automation_of(r).as_deref() == Some(id)).is_some_and(|r| r.state == "applied")
 }
 
 /// The packs an import row added.
@@ -700,7 +711,8 @@ impl Engine {
     fn undo_file_problem(&self, rec: &ChangeRecord) -> Result<Option<String>> {
         let listed: BTreeSet<&str> = rec.files.iter().filter(|f| !f.file.ends_with('/')).map(|f| f.file.as_str()).collect();
         for f in rec.files.iter().filter(|f| !f.file.ends_with('/')) {
-            let current = match std::fs::read_to_string(self.import_path(&f.file)?) {
+            // A file that is no longer text is a changed file, not an error.
+            let current = match std::fs::read(self.import_path(&f.file)?).map(|b| String::from_utf8_lossy(&b).into_owned()) {
                 Ok(t) => Some(t),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(crate::definitions::file_error(&f.file, e)),
@@ -730,6 +742,20 @@ impl Engine {
             }
         }
         Ok(None)
+    }
+
+    /// The files of imports that are still open: applied, and their automation still paused. Hangar writes nothing of its
+    /// own into them (no description), so an Undo still finds each file as the import left it.
+    pub(crate) async fn open_import_files(&self) -> BTreeSet<PathBuf> {
+        let Ok(rows) = self.inner.store.changes_touching(IMPORT_HOME, "", 200).await else { return BTreeSet::new() };
+        let mut out = BTreeSet::new();
+        for rec in rows.iter().filter(|r| r.state == "applied") {
+            let Some(id) = automation_of(rec) else { continue };
+            if self.inner.store.trigger_state(&id).await.is_ok_and(|s| s.paused) {
+                out.extend(rec.files.iter().filter(|f| !f.file.ends_with('/')).map(|f| self.layout().root().join(&f.file)));
+            }
+        }
+        out
     }
 
     /// The card of an import on its automation's page.
@@ -765,6 +791,8 @@ impl Engine {
     /// nothing outside the import uses what it made.
     pub async fn import_undo(&self, change_id: &str) -> Result<ImportCard> {
         let _one_at_a_time = self.inner.edits.lock().await;
+        // What is on disk now, not what was loaded a while ago: another automation may have linked what the import added.
+        self.reload();
         let rec = self.import_row(change_id).await?;
         if rec.state != "applied" {
             return Err(EngineError::Conflict(if rec.state == "reverted" {
@@ -801,6 +829,8 @@ impl Engine {
         for f in rec.files.iter().filter(|f| !f.file.ends_with('/')) {
             let path = self.import_path(&f.file)?;
             let r = match &f.before {
+                // Already as it was before (a first Undo got this far): nothing to swap.
+                Some(b) if std::fs::read(&path).is_ok_and(|now| now == b.as_bytes()) => Ok(()),
                 Some(b) => write_atomic(&path, b, &f.after),
                 None => std::fs::remove_file(&path),
             };
@@ -879,7 +909,7 @@ impl Engine {
         let mut kept = Vec::new();
         for f in rec.files.iter().filter(|f| !f.file.ends_with('/')) {
             let path = self.import_path(&f.file).ok()?;
-            let now = match std::fs::read_to_string(&path) {
+            let now = match std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()) {
                 Ok(t) => Some(t),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => return None,

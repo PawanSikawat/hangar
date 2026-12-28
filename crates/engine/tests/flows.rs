@@ -4246,3 +4246,42 @@ async fn an_event_title_is_stored_without_hidden_or_reordering_characters() {
     let runs = e.poll("thread").await.expect("polls");
     assert_eq!(settle(e, &runs[0].id).await.title, "Follow-up: Re: x");
 }
+
+#[tokio::test]
+async fn nothing_is_written_into_the_files_of_an_automation_imported_and_still_paused() {
+    // The bundle comes from another home: one automation with a guideline that has no description yet.
+    let src = tempfile::tempdir().expect("tempdir");
+    write(src.path(), "hangar.yaml", "min_free_disk_gb: 0\n");
+    write(src.path(), "guidelines/voice.md", "# Voice\n\nBe direct.\n");
+    write(src.path(), "automations/watch/automation.yaml", "name: Watch\ndescription: Watches.\nguidelines: [voice]\n");
+    let source = Engine::builder(src.path()).store(Store::in_memory().expect("store")).build().expect("engine");
+    let text = source.export_automation("watch", &Default::default(), None).await.expect("exports").text;
+
+    let h = harness(|_| {});
+    let e = &h.engine;
+    let home = h._home.path().to_path_buf();
+    let v = e.import_preview(&hangar_engine::import::ImportAsk { text: Some(text), ..Default::default() }).await.expect("preview");
+    let ticked = v.analysis.ticks.iter().map(|t| t.id.clone()).collect();
+    e.import_apply(&hangar_engine::import::ImportApply {
+        pid: v.pid.clone(),
+        id: v.id.clone(),
+        ticked,
+        choices: Default::default(),
+        not_secret: vec![],
+        hash: v.hash.clone(),
+    })
+    .await
+    .expect("imports");
+    let imported = std::fs::read_to_string(home.join("guidelines/voice.md")).expect("read");
+    // Whatever the tool answers, the files of the import stay as it wrote them, so Undo still finds them unchanged.
+    for _ in 0..4 {
+        h.exec.push_json(json!({ "description": "Sets the tone of every reply, so they read as one voice." }));
+    }
+    e.describe_pending().await;
+    assert_eq!(std::fs::read_to_string(home.join("guidelines/voice.md")).expect("read"), imported);
+    assert!(e.last_import("watch").await.expect("card").expect("there is one").undo_refused.is_none());
+    // Once it is switched on the file is the home's like any other.
+    e.set_paused("watch", false).await.expect("switched on");
+    e.describe_pending().await;
+    assert_ne!(std::fs::read_to_string(home.join("guidelines/voice.md")).expect("read"), imported);
+}

@@ -306,10 +306,9 @@ async fn main() -> Result<()> {
         Command::Friction { command } => friction(&home, command).await,
         Command::Import { file, id, accept, not_secret, pick } => {
             use std::io::IsTerminal as _;
-            let engine = Engine::builder(&home).build().with_context(|| format!("cannot open {}", home.display()))?;
             let interactive = std::io::stdin().is_terminal() && accept.is_empty();
             let args = import::Args { file, id, accept, not_secret, pick, interactive };
-            import::run(&engine, &mut std::io::stdin().lock(), &mut std::io::stdout(), &args).await
+            import::in_home(&home, &mut std::io::stdin().lock(), &mut std::io::stdout(), &args).await
         }
         Command::Export { id, out, with_evals, not_secret } => export(&home, &id, out.as_deref(), with_evals, not_secret).await,
         Command::Test { dir, listen, no_open, no_serve } => test(dir, listen, !no_open, !no_serve).await,

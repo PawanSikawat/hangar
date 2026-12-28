@@ -107,6 +107,20 @@ impl Store {
         .await
     }
 
+    /// Write an automation's trigger state only when it has none: true when this call wrote it. An import claims its
+    /// pause this way, so a second process importing the same id never overwrites (and later undoes) the first's row.
+    pub async fn claim_trigger_state(&self, automation_id: &str, s: TriggerState) -> Result<bool> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            Ok(c.execute(
+                "INSERT INTO trigger_state (automation_id, last_fired_at, last_polled_at, last_error, paused)
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(automation_id) DO NOTHING",
+                params![id, s.last_fired_at, s.last_polled_at, s.last_error, s.paused],
+            )? == 1)
+        })
+        .await
+    }
+
     /// Set only the owner's pause switch, so a tick's `last_fired_at` written
     /// meanwhile stands (#40 RUN-F09).
     pub async fn set_paused(&self, automation_id: &str, paused: bool) -> Result<()> {
@@ -496,11 +510,16 @@ impl Store {
             "changes",
         ];
         self.call(|c| {
-            let sql = TABLES
+            let mut parts: Vec<String> = TABLES
                 .iter()
                 .map(|t| format!("SELECT automation_id AS a FROM {t} WHERE automation_id IS NOT NULL AND automation_id NOT LIKE 'home:%'"))
-                .collect::<Vec<_>>()
-                .join(" UNION ");
+                .collect();
+            // An alert names its automation directly; what the tuning loop keeps is keyed `automation:<id>`.
+            parts.push("SELECT automation AS a FROM alerts WHERE automation IS NOT NULL".into());
+            for t in ["proposals", "signals", "skip_offers"] {
+                parts.push(format!("SELECT substr(element, 12) AS a FROM {t} WHERE element LIKE 'automation:%'"));
+            }
+            let sql = parts.join(" UNION ");
             let mut st = c.prepare(&format!("{sql} ORDER BY a"))?;
             let rows = st.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)

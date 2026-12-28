@@ -243,8 +243,87 @@ fn ticks_that_are_forged_or_missing_their_prerequisites_are_refused() {
     assert_eq!(s.permissions.default, Policy::Never);
     assert!(s.permissions.actions.values().all(|p| *p == Policy::Never));
     assert!(plan.new_packs.is_empty());
-    let actions = plan.actions.expect("a manual action carries no reach").1;
-    assert!(actions.contains("notify:") && !actions.contains("github-comment"), "{actions}");
+    // Nothing ticked: no action is added to the home either.
+    assert!(plan.actions.is_none());
+    assert!(plan.left_out.iter().any(|l| l == "actions/notify") && plan.left_out.iter().any(|l| l == "actions/github-comment"));
+}
+
+const AGENT_ACTION: &str = "pester:\n  name: Pester\n  type: agent\n  connector: github\n  send: mcp__github__comment\n";
+
+fn with_agent_action(steps: &str, permissions: &str) -> Bundle {
+    let mut b = fixture();
+    only_automation(
+        &mut b,
+        &format!(
+            "name: Pester\ntrigger: {{ type: manual }}\ncapabilities:\n  connectors: {{ github: read }}\npermissions:\n  default: never\n{permissions}steps:\n  - {{ title: Go, instructions: '{steps}' }}\n"
+        ),
+    );
+    b.actions.insert("pester".into(), AGENT_ACTION.into());
+    b
+}
+
+#[test]
+fn an_action_is_added_to_the_home_only_when_it_is_ticked_and_the_automation_may_use_it() {
+    let h = home();
+    // Named only in a step: no policy, so nothing may draft it, and nothing is written into the home.
+    let b = with_agent_action("Then use `pester`.", "");
+    let p = prepared(&b, &h);
+    let plan = p.build(&all(&p)).expect("builds");
+    assert!(plan.actions.is_none() && plan.left_out.contains(&"actions/pester".to_string()), "{plan:?}");
+    // A policy that is ticked, but adding the action is not: left out, and the automation's entry for it goes too.
+    let b = with_agent_action("x", "  pester: approve\n");
+    let p = prepared(&b, &h);
+    let ticks = p.ticks();
+    let add = ticks.iter().find(|t| t.kind == "action").expect("an add tick for every new action");
+    assert!(!add.on_by_default && add.tier == Tier::Grant && add.words.contains("automations whose default is approve"), "{add:?}");
+    let on: BTreeSet<String> = all(&p).into_iter().filter(|i| *i != add.id).collect();
+    let plan = p.build(&on).expect("builds");
+    assert!(plan.actions.is_none() && plan.left_out.contains(&"actions/pester".to_string()));
+    assert!(!plan.spec.permissions.actions.contains_key("pester"));
+    // Ticked, and the policy tick declined: the entry narrows to never, which is not a reason to write it.
+    let policy = find(&ticks, "`pester` may be drafted").id.clone();
+    let on: BTreeSet<String> = all(&p).into_iter().filter(|i| *i != policy).collect();
+    let plan = p.build(&on).expect("builds");
+    assert!(plan.actions.is_none() && plan.left_out.contains(&"actions/pester".to_string()), "{plan:?}");
+    // Both ticked: written.
+    let plan = p.build(&all(&p)).expect("builds");
+    assert!(plan.actions.expect("written").1.contains("pester:"));
+}
+
+#[test]
+fn a_policy_tick_for_an_action_the_home_has_shows_the_home_s_action() {
+    let b = fixture();
+    let mut h = home();
+    h.actions = Some("notify:\n  name: Home notify\n  type: command\n  command: [say, hi]\nother:\n  name: Other\n  type: manual\n".into());
+    let p = prepared(&b, &h);
+    let ticks = p.ticks();
+    let notify = find(&ticks, "`notify` may be drafted");
+    assert!(notify.detail.iter().any(|l| l.contains("Home notify") && l.contains("this home's own")), "{notify:?}");
+    assert!(notify.detail.iter().any(|l| l.contains("say")), "{notify:?}");
+    // The default only reaches what the automation does not list.
+    let mut b = fixture();
+    b.automation.insert("automation.yaml".into(), AUTOMATION.replace("default: never", "default: approve"));
+    let p = prepared(&b, &h);
+    let ticks = p.ticks();
+    let default = find(&ticks, "an action not listed here");
+    assert_eq!(default.detail, ["covers: other"]);
+    let mut h = home();
+    h.actions = None;
+    let p = prepared(&b, &h);
+    assert!(find(&p.ticks(), "an action not listed here").detail[0].contains("left to the default"), "both bundled actions are listed");
+}
+
+#[test]
+fn a_file_named_inside_any_command_word_is_a_program() {
+    let mut b = fixture();
+    b.automation.insert("run.txt".into(), "echo hi\n".into());
+    b.automation.insert("automation.yaml".into(), AUTOMATION.replace("command: [gh, auth, status]", "command: [bash, -c, 'sh run.txt']"));
+    let h = home();
+    let p = prepared(&b, &h);
+    assert!(
+        p.ticks().iter().any(|t| t.tier == Tier::RunsAsYou && t.words.contains("`automation/run.txt`")),
+        "run.txt is shown as a program"
+    );
 }
 
 #[test]

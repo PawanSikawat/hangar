@@ -952,6 +952,13 @@ impl<S: crate::Scope> Engine<S> {
         if !self.registry().automations.contains_key(id) {
             return Err(EngineError::NotFound(format!("automation {id}")));
         }
+        // The first switch-on of an imported automation counts from now: the time it was paused is not missed ticks.
+        if !paused
+            && crate::import::made_by_open_import(&self.inner.store, id).await
+            && !self.inner.store.automation_has_history(id).await.unwrap_or(true)
+        {
+            self.inner.store.set_last_fired(id, self.now()).await?;
+        }
         self.inner.store.set_paused(id, paused).await?;
         self.audit("me", if paused { "trigger.paused" } else { "trigger.resumed" }, format!("automation:{id}"), json!({})).await;
         if !paused && self.inner.store.has_friction(hangar_core::friction::Kind::NewSaved, id).await.unwrap_or(false) {

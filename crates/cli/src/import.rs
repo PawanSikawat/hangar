@@ -92,6 +92,14 @@ fn show(out: &mut dyn Write, v: &ImportView) -> Result<()> {
     Ok(())
 }
 
+/// `hangar import` in a home: registered as working for as long as it runs, so a `serve` that is starting does not
+/// settle an import this process is in the middle of writing.
+pub async fn in_home(home: &std::path::Path, input: &mut dyn BufRead, out: &mut dyn Write, args: &Args) -> Result<()> {
+    let _working = hangar_engine::authority::hold_foreground(home).await?;
+    let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
+    run(&engine, input, out, args).await
+}
+
 pub async fn run(engine: &Engine, input: &mut dyn BufRead, out: &mut dyn Write, args: &Args) -> Result<()> {
     let text = std::fs::read(&args.file).with_context(|| format!("cannot read {}", args.file.display()))?;
     if text.len() > hangar_core::bundle::MAX_FILE_BYTES {
@@ -255,16 +263,16 @@ mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let file = bundle(t.path()).await;
         let e = target(t.path());
-        // The skill clash (no), the random string (yes, not a secret), every tick (yes), then the last question (no).
+        // The skill clash (no), the random string (yes, not a secret), every tick (yes: the added action, its policy, the host), then the last question (no).
         let mut out = Vec::new();
-        let answers = "n\ny\ny\ny\nn\n".to_string();
+        let answers = "n\ny\ny\ny\ny\nn\n".to_string();
         run(&e, &mut Cursor::new(answers), &mut out, &args(file.clone(), true)).await.expect("runs");
         let out = String::from_utf8(out).expect("utf8");
         assert!(out.contains("It arrives paused") && out.contains("Allow:") && out.contains("Nothing was written"), "{out}");
         assert!(e.registry().automations.is_empty());
         // Yes to everything, and the clash switched to the home's skill.
         let mut out = Vec::new();
-        let answers = "y\ny\ny\ny\ny\n".to_string();
+        let answers = "y\ny\ny\ny\ny\ny\n".to_string();
         run(&e, &mut Cursor::new(answers), &mut out, &args(file, true)).await.expect("runs");
         let out = String::from_utf8(out).expect("utf8");
         assert!(out.contains("Imported `review` paused"), "{out}");
@@ -311,12 +319,64 @@ mod tests {
         let file = bundle(t.path()).await;
         let e = target(t.path());
         let mut out = Vec::new();
-        // The clash (no), the random string (yes, not a secret), both ticks (no), the last question (yes).
-        run(&e, &mut Cursor::new("n\ny\nn\nn\ny\n"), &mut out, &args(file, true)).await.expect("runs");
+        // The clash (no), the random string (yes, not a secret), all three ticks (no), the last question (yes).
+        run(&e, &mut Cursor::new("n\ny\nn\nn\nn\ny\n"), &mut out, &args(file, true)).await.expect("runs");
         let out = String::from_utf8(out).expect("utf8");
-        assert!(out.contains("Imported `review` paused") && out.contains("with 0 of 2 allowed"), "{out}");
+        assert!(out.contains("Imported `review` paused") && out.contains("with 0 of 3 allowed"), "{out}");
         let spec = &e.registry().automations["review"].spec;
         assert!(spec.capabilities.network.hosts().is_empty());
         assert_eq!(spec.permissions.policy_for("notify"), hangar_core::enums::Policy::Never);
+    }
+
+    /// Answers "no" to everything, and looks at the home's foreground lock the first time it is asked.
+    struct Probe {
+        home: PathBuf,
+        saw_it_held: bool,
+        asked: bool,
+        inner: Cursor<String>,
+    }
+
+    impl std::io::Read for Probe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl BufRead for Probe {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if !self.asked {
+                self.asked = true;
+                self.saw_it_held =
+                    matches!(hangar_engine::authority::recovery_gate(&self.home), Err(hangar_engine::authority::LockError::Foreground(_)));
+            }
+            self.inner.fill_buf()
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.inner.consume(amt);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_in_a_home_is_registered_as_working_so_a_starting_serve_leaves_it_alone() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let file = bundle(t.path()).await;
+        let _ = target(t.path());
+        let home = t.path().join("dst");
+        let mut probe =
+            Probe { home: home.clone(), saw_it_held: false, asked: false, inner: Cursor::new("n\ny\ny\ny\ny\nn\n".to_string()) };
+        let mut out = Vec::new();
+        in_home(&home, &mut probe, &mut out, &args(file, true)).await.expect("runs");
+        assert!(probe.asked && probe.saw_it_held, "a recovering serve is refused while the import works");
+        // A tool another test starts at this moment may hold a copy of the lock until it has exec'd: wait for that to pass.
+        let mut free = false;
+        for _ in 0..60_000 {
+            if hangar_engine::authority::recovery_gate(&home).is_ok() {
+                free = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(free, "and the registration ends with it");
     }
 }

@@ -523,8 +523,10 @@ impl Bundle {
             }
         };
         let dir_conflict = |paths: Vec<&String>, what: &str| -> Result<(), Refusal> {
-            for a in &paths {
-                if paths.iter().any(|b| b.len() > a.len() && b.starts_with(&format!("{a}/"))) {
+            // Compared without regard to case: a file `notes` and a folder `Notes/` are one name on a case-folding disk.
+            let lower: Vec<String> = paths.iter().map(|p| p.to_lowercase()).collect();
+            for (a, la) in paths.iter().zip(&lower) {
+                if lower.iter().any(|b| b.len() > la.len() && b.starts_with(&format!("{la}/"))) {
                     return Err(bad(format!("{what}: `{a}` is both a file and a folder")));
                 }
             }

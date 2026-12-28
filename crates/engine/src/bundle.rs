@@ -149,7 +149,8 @@ pub(crate) fn walk(
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for e in entries {
             let name = e.file_name();
-            if hangar_core::registry::is_junk(&name) {
+            // What a tool leaves beside the files (`__pycache__`, `*.pyc`) is not part of the automation.
+            if hangar_core::registry::is_junk(&name) || name == "__pycache__" || name.to_string_lossy().ends_with(".pyc") {
                 continue;
             }
             let Some(n) = name.to_str() else {
@@ -234,6 +235,12 @@ impl Engine {
         let mut executable: BTreeSet<String> = exec.into_iter().map(|p| format!("automation/{p}")).collect();
         if opts.with_evals && files.keys().any(|p| p.starts_with(&format!("{}/", hangar_core::eval::EVALS_DIR))) {
             warnings.push("The evals are included: they can hold real event text from your runs.".into());
+        }
+        if files.contains_key("guidelines/learned.md") {
+            warnings.push(
+                "guidelines/learned.md is included: it holds rules Hangar learned from how you decided its drafts, which may say more about your work than you mean to share."
+                    .into(),
+            );
         }
         let mut skills = BTreeMap::new();
         for sid in spec.skills.iter().filter(|s| !automation.local_skills.contains_key(*s)) {
