@@ -48,7 +48,7 @@ trigger ──► run ──► AI tool (confined) ──► result
 ## Get started
 
 ```sh
-curl -fsSL https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh | sh   # needs the GitHub CLI (gh) to verify the build
+curl -fsSL https://github.com/hangar-ops/hangar/releases/latest/download/install.sh | sh   # needs the GitHub CLI (gh) to verify the build
 hangar test            # an offline demo with sample data, opened in your browser
 hangar init            # example definitions in ~/Hangar
 hangar serve --open    # the app, at http://127.0.0.1:7878

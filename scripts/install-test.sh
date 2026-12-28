@@ -132,14 +132,14 @@ ok() { if ! eval "$2"; then echo "FAIL $case_name: $1"; failures=$((failures + 1
 installed() { [ -x "$case_dir/bin/hangar" ]; }
 says() { cat "$case_dir/out" "$case_dir/err" | grep -q -- "$1"; }
 logged() { grep -q -- "$1" "$case_dir/log"; }
-VERIFY="attestation verify $T --repo PawanSikawat/hangar --bundle $T.sigstore.json --signer-workflow PawanSikawat/hangar/.github/workflows/release.yml"
+VERIFY="attestation verify $T --repo hangar-ops/hangar --bundle $T.sigstore.json --signer-workflow hangar-ops/hangar/.github/workflows/release.yml"
 
 run verified 0 gh=1 STUB_GH_AUTHED=1
 ok "installed" installed
 ok "says verified, naming the tag" "says 'Provenance verified: .* for v1.2.3'"
 ok "no warning" "! says WARNING"
-ok "resolves the latest tag first" "logged 'gh release view -R PawanSikawat/hangar'"
-ok "downloads that tag, bundle included" "logged 'release download v1.2.3 -R PawanSikawat/hangar -p $T -p $T.sha256 -p $T.sigstore.json'"
+ok "resolves the latest tag first" "logged 'gh release view -R hangar-ops/hangar'"
+ok "downloads that tag, bundle included" "logged 'release download v1.2.3 -R hangar-ops/hangar -p $T -p $T.sha256 -p $T.sigstore.json'"
 ok "verifies against the bundle: release workflow, that tag, GitHub's runners" \
   "logged '$VERIFY --source-ref refs/tags/v1.2.3 --deny-self-hosted-runners'"
 
@@ -160,8 +160,8 @@ ok "still refused: gh is there, so it must check" "! installed"
 
 run signed-out 0 gh=1
 ok "installed" installed
-ok "resolves the latest tag through its redirect" "logged 'curl https://github.com/PawanSikawat/hangar/releases/latest'"
-ok "downloads that tag's files with curl" "logged 'curl https://github.com/PawanSikawat/hangar/releases/download/v1.2.3/$T.sigstore.json'"
+ok "resolves the latest tag through its redirect" "logged 'curl https://github.com/hangar-ops/hangar/releases/latest'"
+ok "downloads that tag's files with curl" "logged 'curl https://github.com/hangar-ops/hangar/releases/download/v1.2.3/$T.sigstore.json'"
 ok "still verifies, offline, pinned to the tag" "logged '--source-ref refs/tags/v1.2.3'"
 
 run no-gh 1
@@ -175,7 +175,7 @@ ok "installed" installed
 ok "warns that only the checksum was checked" "says 'WARNING: HANGAR_ALLOW_UNVERIFIED=1: only the checksum'"
 
 run pinned 0 gh=1 HANGAR_VERSION=v9.9.9
-ok "downloads that release" "logged 'curl https://github.com/PawanSikawat/hangar/releases/download/v9.9.9/$T'"
+ok "downloads that release" "logged 'curl https://github.com/hangar-ops/hangar/releases/download/v9.9.9/$T'"
 ok "pins its tag" "logged '--source-ref refs/tags/v9.9.9'"
 ok "never asks for the latest" "! logged 'releases/latest'"
 
@@ -189,10 +189,37 @@ ok "an archive that is not the published v0.1.0 is refused" "says 'is not the pu
 ok "nothing installed" "! installed"
 run moved-unverified 1 HANGAR_VERSION=v0.1.0 HANGAR_ALLOW_UNVERIFIED=1
 ok "the pin holds without gh too" "says 'is not the published v0.1.0 archive' && ! installed"
+for moved_tag in v0.1.1 v0.1.2; do
+  run "moved-$moved_tag" 1 gh=1 HANGAR_VERSION=$moved_tag
+  ok "$moved_tag verifies under the name the repository had when it was released" \
+    "logged 'attestation verify $T --repo PawanSikawat/hangar --bundle $T.sigstore.json --signer-workflow PawanSikawat/hangar/.github/workflows/release.yml --source-ref refs/tags/$moved_tag'"
+  ok "$moved_tag is still downloaded from the repository's current name" "logged 'releases/download/$moved_tag/$T'"
+  ok "an archive that is not the published $moved_tag is refused" "says 'is not the published $moved_tag archive' && ! installed"
+  run "moved-$moved_tag-unverified" 1 HANGAR_VERSION=$moved_tag HANGAR_ALLOW_UNVERIFIED=1
+  ok "the $moved_tag pin holds without gh too" "says 'is not the published $moved_tag archive' && ! installed"
+done
+# The published archive itself is accepted: a copy of install.sh pins this test's stand-in
+# archive as v0.1.1's, so the accepting side of the pin runs too.
+pinned="$work/pinned"; mkdir -p "$pinned/scripts"
+stub_sum="$($sum "$rel/$T")"; stub_sum="${stub_sum%% *}"
+sed "s/0ad83932218e61fb570c5ed422cd0fb77eeb5145c923de2732d1ed6948ca342e/$stub_sum/" "$here/install.sh" > "$pinned/install.sh"
+grep -q "$stub_sum" "$pinned/install.sh" || { echo "FAIL pinned: the v0.1.1 pin was not found in install.sh"; failures=$((failures + 1)); }
+real_here="$here"; here="$pinned"
+run moved-v0.1.1-published 0 gh=1 HANGAR_VERSION=v0.1.1
+ok "the published v0.1.1 archive is installed" "installed && logged '--repo PawanSikawat/hangar'"
+run moved-v0.1.1-published-unverified 0 HANGAR_VERSION=v0.1.1 HANGAR_ALLOW_UNVERIFIED=1
+ok "and without gh, on its pin and checksum" "installed"
+here="$real_here"
+run moved-own-repo-v0.1.2 0 gh=1 HANGAR_VERSION=v0.1.2 HANGAR_REPO=someone/hangar
+ok "a repository named by HANGAR_REPO checks v0.1.2 under its own name, unpinned" "logged '--repo someone/hangar' && ! logged 'PawanSikawat' && installed"
+run moved-latest 1 gh=1 STUB_LATEST=v0.1.2
+ok "the latest release resolving to v0.1.2 is still checked under the old name and pinned" "logged '--repo PawanSikawat/hangar' && says 'is not the published v0.1.2 archive' && ! installed"
+run moved-v0.1.3 0 gh=1 HANGAR_VERSION=v0.1.3
+ok "the first release after the move verifies under the current name" "logged '--repo hangar-ops/hangar' && ! logged 'PawanSikawat' && installed"
 run moved-other 0 gh=1 HANGAR_VERSION=v9.9.9
-ok "any later release verifies under the current name" "logged '--repo PawanSikawat/hangar'"
+ok "any later release verifies under the current name" "logged '--repo hangar-ops/hangar'"
 run moved-spelling 0 gh=1 HANGAR_VERSION=v0.1.00
-ok "only v0.1.0 itself is the old one" "logged '--repo PawanSikawat/hangar' && ! logged 'pecsorabs'"
+ok "only v0.1.0 itself is the old one" "logged '--repo hangar-ops/hangar' && ! logged 'pecsorabs' && ! logged 'PawanSikawat'"
 run moved-own-repo 0 gh=1 HANGAR_VERSION=v0.1.0 HANGAR_REPO=someone/hangar
 ok "a repository named by HANGAR_REPO is checked under its own name, unpinned" "logged '--repo someone/hangar' && ! logged 'pecsorabs' && installed"
 
@@ -200,11 +227,11 @@ ok "a repository named by HANGAR_REPO is checked under its own name, unpinned" "
 for arch in aarch64 arm64; do
   run "linux-$arch" 0 gh=1 STUB_GH_AUTHED=1 RELEASE="$rel_arm" STUB_OS=Linux STUB_ARCH=$arch
   ok "$arch installs the aarch64 Linux build" "installed && says 'Installed hangar 9.9.9 arm'"
-  ok "downloads that archive, its checksum and bundle" "logged 'release download v1.2.3 -R PawanSikawat/hangar -p $L -p $L.sha256 -p $L.sigstore.json'"
-  ok "verifies its provenance like the others" "logged 'attestation verify $L --repo PawanSikawat/hangar --bundle $L.sigstore.json' && logged '--source-ref refs/tags/v1.2.3'"
+  ok "downloads that archive, its checksum and bundle" "logged 'release download v1.2.3 -R hangar-ops/hangar -p $L -p $L.sha256 -p $L.sigstore.json'"
+  ok "verifies its provenance like the others" "logged 'attestation verify $L --repo hangar-ops/hangar --bundle $L.sigstore.json' && logged '--source-ref refs/tags/v1.2.3'"
 done
 run linux-arm-unverified 0 RELEASE="$rel_arm" STUB_OS=Linux STUB_ARCH=aarch64 HANGAR_ALLOW_UNVERIFIED=1
-ok "without gh the checksum is still checked, from the release's file" "installed && logged 'curl https://github.com/PawanSikawat/hangar/releases/download/v1.2.3/$L.sha256'"
+ok "without gh the checksum is still checked, from the release's file" "installed && logged 'curl https://github.com/hangar-ops/hangar/releases/download/v1.2.3/$L.sha256'"
 # A release made before the ARM build: said plainly, nothing installed, never unverified.
 for authed in 0 1; do
   run "linux-arm-old-release-$authed" 1 gh=1 STUB_GH_AUTHED=$authed RELEASE="$work/release-old" STUB_OS=Linux STUB_ARCH=aarch64

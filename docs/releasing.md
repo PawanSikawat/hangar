@@ -39,7 +39,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`:
    | `install.sh` | picks the right archive, checks it, installs it |
    | `install.sh.sigstore.json` | the script's own attestation |
 
-   `install.sh` pins no checksum of its own: it downloads the archive's `.sha256` and attestation from the same release, so a new target's checksum exists as soon as a release builds it (v0.1.0's three archives are the only pinned ones). On a release made before a target existed, `install.sh` says that release has no build for the machine and installs nothing; 32-bit ARM is refused with a pointer to building from source.
+   `install.sh` pins no checksum of its own: it downloads the archive's `.sha256` and attestation from the same release, so a new target's checksum exists as soon as a release builds it (the only pinned ones are the archives of v0.1.0, v0.1.1 and v0.1.2, which were signed under the repository's earlier names, `pecsorabs/hangar` and `PawanSikawat/hangar`). On a release made before a target existed, `install.sh` says that release has no build for the machine and installs nothing; 32-bit ARM is refused with a pointer to building from source.
 
    Before announcing a release, check that every target `docs/getting-started.md` promises has an asset on it (`gh release view <tag> --json assets`): the Linux ARM64 build exists only in releases cut after v0.1.1.
 
@@ -58,9 +58,9 @@ Each archive is attested (`actions/attest-build-provenance`) after CI passed on 
 `install.sh` resolves the release's tag first, downloads that tag's archive, checksum and bundle, and runs
 
 ```sh
-gh attestation verify hangar-<target>.tar.gz --repo PawanSikawat/hangar \
+gh attestation verify hangar-<target>.tar.gz --repo hangar-ops/hangar \
   --bundle hangar-<target>.tar.gz.sigstore.json \
-  --signer-workflow PawanSikawat/hangar/.github/workflows/release.yml \
+  --signer-workflow hangar-ops/hangar/.github/workflows/release.yml \
   --source-ref refs/tags/<tag> --deny-self-hosted-runners
 ```
 
@@ -69,9 +69,9 @@ offline against the bundle, so `gh` needs to be installed but not signed in (che
 `install.sh` itself is trusted on first use: check it before running it.
 
 ```sh
-gh release download v0.2.0 -R PawanSikawat/hangar -p install.sh -p install.sh.sigstore.json
-gh attestation verify install.sh --repo PawanSikawat/hangar --bundle install.sh.sigstore.json \
-  --signer-workflow PawanSikawat/hangar/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
+gh release download v0.2.0 -R hangar-ops/hangar -p install.sh -p install.sh.sigstore.json
+gh attestation verify install.sh --repo hangar-ops/hangar --bundle install.sh.sigstore.json \
+  --signer-workflow hangar-ops/hangar/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
 ```
 
 What it does not cover: anyone who can push a `v*` tag can release with an edited `release.yml`, and the attestation would still name that workflow. Restrict who can create `v*` tags with a tag ruleset (below).

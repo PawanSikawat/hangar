@@ -10,13 +10,13 @@
 #   HANGAR_INSTALL_DIR=/usr/local/bin sh install.sh
 #   HANGAR_ALLOW_UNVERIFIED=1 sh install.sh   # without the GitHub CLI: checksum only
 #
-#   curl -fsSL https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/hangar-ops/hangar/releases/latest/download/install.sh | sh
 #
 # With a signed-in GitHub CLI downloads go through it; otherwise curl. Piping
 # this into sh runs it unread: to read it first, download it, then sh install.sh.
 set -eu
 
-REPO="${HANGAR_REPO:-PawanSikawat/hangar}"
+REPO="${HANGAR_REPO:-hangar-ops/hangar}"
 VERSION="${HANGAR_VERSION:-latest}"
 DEST="${HANGAR_INSTALL_DIR:-$HOME/.local/bin}"
 # The install happens from a temporary folder, so a relative folder means where the owner stands now.
@@ -117,30 +117,40 @@ else
   sha256sum -c "$asset.sha256" >/dev/null || fail "checksum mismatch; nothing was installed"
 fi
 
-# v0.1.0 was released before the repository moved from pecsorabs/hangar, and was signed under
-# that name. Its three archives are also pinned here, so its check never rests on a name this
-# repository no longer holds.
-moved=0
-if [ -z "${HANGAR_REPO:-}" ] && [ "$tag" = v0.1.0 ]; then moved=1; fi
+# Releases made before the repository moved to hangar-ops/hangar were signed under the name it had
+# then: v0.1.0 under pecsorabs/hangar, v0.1.1 and v0.1.2 under PawanSikawat/hangar. Their archives
+# are also pinned here, so their check never rests on a name this repository no longer holds.
+signer="$REPO"
+if [ -z "${HANGAR_REPO:-}" ]; then
+  case "$tag" in
+    v0.1.0) signer=pecsorabs/hangar ;;
+    v0.1.1 | v0.1.2) signer=PawanSikawat/hangar ;;
+  esac
+fi
 if [ "$have_gh" = 1 ]; then
-  signer="$REPO"
-  if [ "$moved" = 1 ]; then signer=pecsorabs/hangar; fi
   gh attestation verify "$asset" --repo "$signer" --bundle "$bundle" \
     --signer-workflow "$signer/.github/workflows/release.yml" --source-ref "refs/tags/$tag" \
     --deny-self-hosted-runners >/dev/null 2>verify.err \
     || { cat verify.err >&2; fail "could not verify that $asset was built by $signer's release workflow for $tag (changed since, or from another release); nothing was installed"; }
   echo "Provenance verified: $asset was built by $signer's release workflow for $tag."
 fi
-if [ "$moved" = 1 ]; then
-  case "$asset" in
-    hangar-aarch64-apple-darwin.tar.gz) want=3ee643d408210764d83a716eef3d0dfeb1ab35572f61c32396e627fcb01b28fd ;;
-    hangar-x86_64-apple-darwin.tar.gz) want=23b4809145b603e7133c5db24e8c66dfe26ca33c8c0e0c3bfa5d52590d74553e ;;
-    hangar-x86_64-unknown-linux-gnu.tar.gz) want=c4ca3a868be5fade1c9f57626922cf72097b99bfce6ffed7ed939ae832abfb97 ;;
+if [ "$signer" != "$REPO" ]; then
+  case "$tag/$asset" in
+    v0.1.0/hangar-aarch64-apple-darwin.tar.gz) want=3ee643d408210764d83a716eef3d0dfeb1ab35572f61c32396e627fcb01b28fd ;;
+    v0.1.0/hangar-x86_64-apple-darwin.tar.gz) want=23b4809145b603e7133c5db24e8c66dfe26ca33c8c0e0c3bfa5d52590d74553e ;;
+    v0.1.0/hangar-x86_64-unknown-linux-gnu.tar.gz) want=c4ca3a868be5fade1c9f57626922cf72097b99bfce6ffed7ed939ae832abfb97 ;;
+    v0.1.1/hangar-aarch64-apple-darwin.tar.gz) want=0ad83932218e61fb570c5ed422cd0fb77eeb5145c923de2732d1ed6948ca342e ;;
+    v0.1.1/hangar-x86_64-apple-darwin.tar.gz) want=09bd4940418c96c8de79559cccbed2c2c528b13fc29bf171e4e83d9a6c673452 ;;
+    v0.1.1/hangar-x86_64-unknown-linux-gnu.tar.gz) want=a863a20a12b2aaef049fd82eea0724890ca37bc20344cbd9b7dd2d72b9458a35 ;;
+    v0.1.2/hangar-aarch64-apple-darwin.tar.gz) want=e212388086011086967f5f0e6c982ca0683951d330c73e10a6d437dcd1cd9246 ;;
+    v0.1.2/hangar-aarch64-unknown-linux-gnu.tar.gz) want=43456c9d5404e83219cd120a1b06b7ce278633ef9655118fccd129fbfdafdeb4 ;;
+    v0.1.2/hangar-x86_64-apple-darwin.tar.gz) want=6b848f5e13c33335ff76f4221ad2d24bc73242131e6e7850dff6faa9d38fc2aa ;;
+    v0.1.2/hangar-x86_64-unknown-linux-gnu.tar.gz) want=d2aae22fd530d1e53ffc98218ece38f8eabbeeeedcf9cc35498c4a5c6b67e45c ;;
     *) want="" ;;
   esac
   if command -v shasum >/dev/null 2>&1; then have="$(shasum -a 256 "$asset")"; else have="$(sha256sum "$asset")"; fi
   have="${have%% *}"
-  [ -n "$want" ] && [ "$have" = "$want" ] || fail "$asset is not the published v0.1.0 archive; nothing was installed"
+  [ -n "$want" ] && [ "$have" = "$want" ] || fail "$asset is not the published $tag archive; nothing was installed"
 fi
 if [ "$have_gh" != 1 ]; then
   echo "install.sh: WARNING: HANGAR_ALLOW_UNVERIFIED=1: only the checksum was checked, not where this build came from." >&2

@@ -7,18 +7,18 @@ Installing Hangar, trying it offline, starting your own home, the command line, 
 One command installs the release binary for your Mac (Apple silicon or Intel) or Linux x86_64 into `~/.local/bin`. The Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later; not Alpine/musl): the installer checks this before it downloads anything and, on an older system, points to the source install. Linux ARM64 (such as a Raspberry Pi 4 or 5 on a 64-bit system) has a release build from the first release after v0.1.1; v0.1.1 and earlier have none, so on ARM64 until then use the source install below:
 
 ```sh
-curl -fsSL https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/hangar-ops/hangar/releases/latest/download/install.sh | sh
 ```
 
-To read the script first: `curl -fsSLO https://github.com/PawanSikawat/hangar/releases/latest/download/install.sh`, then `sh install.sh`. It needs the [GitHub CLI](https://cli.github.com) installed (not signed in) to check the binary's attestation.
+To read the script first: `curl -fsSLO https://github.com/hangar-ops/hangar/releases/latest/download/install.sh`, then `sh install.sh`. It needs the [GitHub CLI](https://cli.github.com) installed (not signed in) to check the binary's attestation.
 
-`install.sh` picks the binary for your machine, checks its SHA-256 and where it was built (the release's attestation must say this exact file came from this repository's release workflow, for that release's tag), and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder; a relative one means the folder you run it from). The check needs the GitHub CLI installed (a version with `gh attestation verify --source-ref`), not signed in. Without the GitHub CLI `install.sh` refuses unless you set `HANGAR_ALLOW_UNVERIFIED=1`, which checks the SHA-256 only; with it, a failed check always refuses.
+`install.sh` picks the binary for your machine, checks its SHA-256 and where it was built (the release's attestation must say this exact file came from this repository's release workflow, for that release's tag; releases up to v0.1.2 were signed under the repository's earlier names and are also pinned by checksum), and installs it (`HANGAR_VERSION=v0.2.0` for a specific release, `HANGAR_INSTALL_DIR` for another folder; a relative one means the folder you run it from). The check needs the GitHub CLI installed (a version with `gh attestation verify --source-ref`), not signed in. Without the GitHub CLI `install.sh` refuses unless you set `HANGAR_ALLOW_UNVERIFIED=1`, which checks the SHA-256 only; with it, a failed check always refuses.
 
 32-bit ARM (`armv7`, `armhf`) has no release binary: `install.sh` says so and points here. An AI tool that has no Linux ARM64 build shows on the AI tools page as not installed, with the reason, not as a failure; Verify safety runs on ARM like anywhere else, so a tool whose sandbox does not hold there is blocked.
 
 Hangar looks for processes a run left running by reading `/proc` on Linux and by the `ps` and `lsof` programs on macOS, and stops a run's processes itself, so a minimal Linux image needs no `procps`, `lsof` or `kill` package. Where it cannot look (no readable `/proc` and no `ps` or `lsof`), Health shows a failing row that names the packages (`apt install procps lsof`).
 
-From source (Rust 1.89 or newer; CI builds with exactly 1.89): `cargo install --git https://github.com/PawanSikawat/hangar hangar`, or `cargo build --release` in a clone.
+From source (Rust 1.89 or newer; CI builds with exactly 1.89): `cargo install --git https://github.com/hangar-ops/hangar hangar`, or `cargo build --release` in a clone.
 
 Runs need an AI tool signed in: [Claude Code](https://claude.com/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`) or Antigravity (`agy`). Each must pass `hangar verify <tool>` (or Verify safety on the AI tools page) once per installed version before it runs anything. The demo below needs none of them. A knowledge pack that pulls a git clone needs git 2.32 or newer, the first that lets Hangar keep your global git settings away from the clone.
 

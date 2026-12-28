@@ -19,9 +19,9 @@ node scripts/readme-shots.mjs                                                 # 
 - The docs site is `docs/site/`, generated from `docs/*.md`: `cd docs/site && npm ci && npm test && npm run build && npm run check` ([docs/site/README.md](docs/site/README.md)). The website is in its own repository, [hangar-ops/hangar-ops.github.io](https://github.com/hangar-ops/hangar-ops.github.io).
 - In debug builds the UI is served from `crates/server/ui/` on every request: edit, refresh, no rebuild. UI changes start with mockups on the `designs` branch ([docs/design.md](docs/design.md)).
 
-Questions and ideas go to [Discussions](https://github.com/PawanSikawat/hangar/discussions) (Q&A, Ideas, Show and tell); issues are for bugs and work that has been agreed.
+Questions and ideas go to [Discussions](https://github.com/hangar-ops/hangar/discussions) (Q&A, Ideas, Show and tell); issues are for bugs and work that has been agreed.
 
-New here? Issues labelled [`good first issue`](https://github.com/PawanSikawat/hangar/labels/good%20first%20issue) are small, self-contained and meant as a way in; say on the issue that you are taking one.
+New here? Issues labelled [`good first issue`](https://github.com/hangar-ops/hangar/labels/good%20first%20issue) are small, self-contained and meant as a way in; say on the issue that you are taking one.
 
 Hangar is licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Hangar by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
