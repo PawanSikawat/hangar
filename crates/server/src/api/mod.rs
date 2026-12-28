@@ -56,6 +56,7 @@ pub fn routes() -> Router<Engine> {
         .route("/pause", post(system::pause_all))
         // the menu bar app (#91)
         .route("/app/status", get(app::status))
+        .route("/app/info", get(app::info))
         .route("/app/hotkey", put(app::set_hotkey))
         .route("/friction", get(friction::view).delete(friction::delete_all))
         .route("/friction/events", post(friction::events))

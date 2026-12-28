@@ -147,6 +147,9 @@ async fn the_app_session_reaches_the_three_routes_and_every_other_route_refuses_
     assert_eq!((status, v["auth"].clone()), (StatusCode::FORBIDDEN, json!(true)));
     assert_eq!(f.browser("GET", "/api/app/status", None).await.0, StatusCode::OK, "the console may read the same numbers");
     assert_eq!(f.browser("GET", "/api/runs", None).await.0, StatusCode::OK);
+    // What Settings shows: nothing installed, and Hangar was not told where to look.
+    let (status, info) = f.browser("GET", "/api/app/info", None).await;
+    assert_eq!((status, info["supported"].clone(), info["installed"].clone()), (StatusCode::OK, json!(false), json!(false)), "{info}");
 }
 
 #[tokio::test]

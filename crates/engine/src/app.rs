@@ -30,8 +30,11 @@ pub struct AppStatus {
 }
 
 impl<S: crate::Scope> Engine<S> {
-    /// The menu bar app's numbers.
+    /// The menu bar app's numbers. Asking is how the app is known to be there: the moment is kept for Settings.
     pub async fn app_status(&self) -> Result<AppStatus> {
+        if let Ok(mut seen) = self.inner.app_seen.lock() {
+            *seen = Some(self.now());
+        }
         let o = self.overview().await?;
         Ok(AppStatus {
             version: env!("CARGO_PKG_VERSION"),
@@ -63,6 +66,63 @@ impl<S: crate::Scope> Engine<S> {
             }
         }
         out
+    }
+}
+
+/// What Settings and Health show of the menu bar app (#91).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MenuBarView {
+    /// This machine can have the app at all (it is a Mac and Hangar looks in the applications folder).
+    pub supported: bool,
+    /// `Hangar.app` is there and is Hangar's.
+    pub installed: bool,
+    /// A folder of that name that is another app's (its bundle id), which `hangar app install` will not replace.
+    pub other_app: Option<String>,
+    pub version: Option<String>,
+    pub hangar_version: &'static str,
+    /// Installed, and not the version of this Hangar.
+    pub outdated: bool,
+    /// When the app last asked for its numbers (since this Hangar started).
+    pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
+    pub hotkey: String,
+    /// What is wrong with the `capture_hotkey` in the file, if anything.
+    pub hotkey_problem: Option<String>,
+}
+
+/// The value of `<key>name</key><string>…</string>` in an XML property list, unescaped.
+pub fn plist_string(xml: &str, name: &str) -> Option<String> {
+    let after = xml.split_once(&format!("<key>{name}</key>"))?.1;
+    let rest = after.trim_start().strip_prefix("<string>")?;
+    let value = rest.split_once("</string>")?.0;
+    Some(value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#64;", "@").replace("&amp;", "&"))
+}
+
+impl<S: crate::Scope> Engine<S> {
+    /// The menu bar app as Settings and Health show it: read from the bundle's `Info.plist`, never run.
+    pub fn menubar_view(&self) -> MenuBarView {
+        let hotkey = self.registry().settings.capture_hotkey.clone();
+        let mut v = MenuBarView {
+            supported: self.inner.applications.is_some(),
+            installed: false,
+            other_app: None,
+            version: None,
+            hangar_version: env!("CARGO_PKG_VERSION"),
+            outdated: false,
+            last_seen: self.inner.app_seen.lock().ok().and_then(|s| *s),
+            hotkey_problem: hotkey_problem(&hotkey),
+            hotkey,
+        };
+        let Some(dir) = &self.inner.applications else { return v };
+        let Ok(xml) = std::fs::read_to_string(dir.join("Hangar.app/Contents/Info.plist")) else { return v };
+        match plist_string(&xml, "CFBundleIdentifier") {
+            Some(id) if id == "io.github.pawansikawat.hangar" => {
+                v.installed = true;
+                v.version = plist_string(&xml, "CFBundleShortVersionString");
+                v.outdated = v.version.as_deref() != Some(v.hangar_version);
+            }
+            other => v.other_app = Some(other.unwrap_or_else(|| "unknown".into())),
+        }
+        v
     }
 }
 

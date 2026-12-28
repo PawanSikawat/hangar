@@ -9,7 +9,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use hangar_core::analyse::{Signal, SignalKind};
 use hangar_core::autopilot::AutopilotSpec;
-use hangar_core::enums::{Closure, DraftStatus, Policy, RunStatus, TriggerKind};
+use hangar_core::enums::{CheckStatus, Closure, DraftStatus, Policy, RunStatus, TriggerKind};
 use hangar_core::friction::Kind;
 use hangar_core::model::{AuditEntry, Draft, Run, new_id};
 use hangar_core::tune::SuggestionStatus;
@@ -1803,4 +1803,79 @@ async fn the_capture_hotkey_is_written_only_when_changed_and_is_never_part_of_a_
     assert_eq!(h.e.registry().settings.capture_hotkey, "off", "a refused one changes nothing");
     let audit = h.e.store().list_audit(hangar_store::AuditFilter { limit: Some(50), ..Default::default() }).await.expect("audit");
     assert_eq!(audit.iter().filter(|a| a.action == "settings.capture_hotkey").count(), 4);
+}
+
+/// #91: Settings and Health see the menu bar app only through its installed `Info.plist`, only where Hangar was told where to look.
+#[tokio::test]
+async fn the_menu_bar_app_is_read_from_its_plist_and_has_a_health_row_only_when_installed() {
+    let apps = tempfile::tempdir().expect("apps");
+    let plist = |id: &str, version: &str| {
+        format!(
+            "<plist><dict>\n\t<key>CFBundleIdentifier</key>\n\t<string>{id}</string>\n\t<key>CFBundleShortVersionString</key>\n\t<string>{version}</string>\n</dict></plist>"
+        )
+    };
+    let put = |text: &str| {
+        let d = apps.path().join("Hangar.app/Contents");
+        std::fs::create_dir_all(&d).expect("mkdir");
+        std::fs::write(d.join("Info.plist"), text).expect("plist");
+    };
+    let engine = |dir: Option<std::path::PathBuf>, home: &std::path::Path| {
+        Engine::builder(home)
+            .store(Store::in_memory().expect("store"))
+            .executors(Executors::default().with("claude", Arc::new(ScriptedExecutor::new())))
+            .notifier(Arc::new(RecordingNotifier::default()))
+            .applications_dir(dir)
+            .build()
+            .expect("engine")
+    };
+    let row = |e: &Engine| {
+        let e = e.clone();
+        async move {
+            e.health_all().await.into_iter().find(|r| r.subject == "app").and_then(|r| r.checks.into_iter().find(|c| c.id == "menubar"))
+        }
+    };
+    let h = harness();
+    let home = h.home.path();
+    // Not told where to look (a test, Linux): unsupported, no row.
+    let v = h.e.menubar_view();
+    assert!(!v.supported && !v.installed && v.other_app.is_none());
+    assert!(row(&h.e).await.is_none());
+    // Told, nothing there: supported, not installed, still no row.
+    let e = engine(Some(apps.path().to_path_buf()), home);
+    let v = e.menubar_view();
+    assert!(v.supported && !v.installed && v.version.is_none() && v.hotkey == "ctrl+option+h" && v.hotkey_problem.is_none());
+    assert!(row(&e).await.is_none(), "no row for an app that is not there");
+    // Installed, this version, never connected; then connected (the app asked for its numbers).
+    put(&plist("io.github.pawansikawat.hangar", env!("CARGO_PKG_VERSION")));
+    let v = e.menubar_view();
+    assert!(v.installed && !v.outdated && v.last_seen.is_none());
+    let r = row(&e).await.expect("a row");
+    assert!(r.status == CheckStatus::Pass && r.detail.contains("not connected yet"), "{r:?}");
+    e.app_status().await.expect("status");
+    assert!(e.menubar_view().last_seen.is_some());
+    assert!(row(&e).await.expect("a row").detail.contains("connected 20"));
+    // Older: a warning with the fix.
+    put(&plist("io.github.pawansikawat.hangar", "0.0.1"));
+    let v = e.menubar_view();
+    assert!(v.installed && v.outdated);
+    let r = row(&e).await.expect("a row");
+    assert!(r.status == CheckStatus::Warn && r.detail.contains("0.0.1") && r.remedy.as_deref() == Some("hangar app install"), "{r:?}");
+    // Another app under the name: never ours, no row, named.
+    put(&plist("com.example.other", "1"));
+    let v = e.menubar_view();
+    assert!(!v.installed && v.other_app.as_deref() == Some("com.example.other"));
+    assert!(row(&e).await.is_none());
+    put("<plist><dict></dict></plist>");
+    assert_eq!(e.menubar_view().other_app.as_deref(), Some("unknown"));
+    // A bad hotkey in the file is said.
+    write(home, "hangar.yaml", "notifications: false\nclaude_binary: sh\ncapture_hotkey: h\n");
+    e.reload();
+    assert!(e.menubar_view().hotkey_problem.is_some_and(|p| p.contains("capture_hotkey")));
+    // The plist reader unescapes what the installer escaped.
+    assert_eq!(
+        hangar_engine::app::plist_string("<key>A</key>\n\t<string>/x/&lt;a&gt; &amp; &quot;b&quot; &#64;</string>", "A").as_deref(),
+        Some("/x/<a> & \"b\" @")
+    );
+    assert_eq!(hangar_engine::app::plist_string("<key>A</key><data/>", "A"), None);
+    assert_eq!(hangar_engine::app::plist_string("", "A"), None);
 }

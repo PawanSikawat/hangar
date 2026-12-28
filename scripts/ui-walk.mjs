@@ -2389,6 +2389,83 @@ await step("settings-default", async () => {
   await expect(() => b.eval("document.getElementById('sessions')?.textContent.includes('this one') && document.getElementById('sessions').textContent.includes('Sign out everywhere')"), "the Sessions card, marking this browser");
   await shoot("settings-default");
 });
+// The menu bar app (#91): Settings' card, the Sessions row and Health's row, in the states of the mockups (settings-*, health-*).
+// The app is looked for in the served Hangar's own `Applications` (its HOME is `ownerHome`), so a plist put there stands in
+// for an installed app; off a Mac Hangar does not look at all and the card is not drawn.
+await step("settings-menubar", async () => {
+  const card = "document.getElementById('menubar-card')";
+  if (process.platform !== "darwin") {
+    await go("#/settings");
+    await expect(() => b.eval(`!${card} && document.getElementById('sessions')?.textContent.includes('Sign out everywhere')`), "no Menu bar app card off a Mac");
+    await shoot("settings-linux");
+    await go("#/health");
+    await expect(() => b.eval("!document.body.textContent.includes('Menu bar app')"), "no Menu bar app row off a Mac");
+    return;
+  }
+  const version = (await api("GET", "/meta")).version;
+  const dir = join(ownerHome, "Applications/Hangar.app/Contents");
+  const plist = (v) => `<?xml version="1.0"?><plist version="1.0"><dict>\n\t<key>CFBundleIdentifier</key>\n\t<string>io.github.pawansikawat.hangar</string>\n\t<key>CFBundleShortVersionString</key>\n\t<string>${v}</string>\n</dict></plist>\n`;
+  const install = (v) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "Info.plist"), plist(v)); };
+  const conf = join(home, "hangar.yaml");
+  const before = readFileSync(conf, "utf8");
+  try {
+    await go("#/settings");
+    await expect(() => b.eval(`${card}?.textContent.includes('hangar app install') && ${card}.textContent.includes('not installed')`), "the card with the command to install");
+    await b.eval(`${card}.scrollIntoView()`);
+    await shoot("settings-none");
+    await go("#/health");
+    await expect(() => b.eval("!document.body.textContent.includes('Menu bar app')"), "no Health row without the app");
+    await shoot("health-none");
+    install(version);
+    await go("#/settings");
+    await expect(() => b.eval(`${card}?.textContent.includes('same as Hangar') && !!${card}.querySelector('input[name=\"hotkey\"]')`), "installed, with the hotkey field");
+    await expect(() => b.eval("document.getElementById('sessions')?.textContent.includes('Sign out everywhere')"), "the Sessions card");
+    await b.eval(`${card}.scrollIntoView()`);
+    await shoot("settings-installed");
+    await go("#/health");
+    await expect(() => b.eval("document.body.textContent.includes('Menu bar app') && document.body.textContent.includes(`Hangar.app ${" + JSON.stringify(version) + "}`)"), "the Health row, current");
+    await shoot("health-current");
+    install("0.0.1");
+    await go("#/settings");
+    await expect(() => b.eval(`${card}?.textContent.includes('older than Hangar')`), "the older-version warning");
+    await b.eval(`${card}.scrollIntoView()`);
+    await shoot("settings-old");
+    await go("#/health");
+    await expect(() => b.eval("document.body.textContent.includes('Hangar.app is 0.0.1')"), "the Health row warns");
+    await shoot("health-old");
+    install(version);
+    // A hotkey that is not valid: said under the field.
+    writeFileSync(conf, `${before}\ncapture_hotkey: ctrl+alt+hh\n`);
+    await api("POST", "/reload");
+    await go("#/settings");
+    await expect(() => b.eval(`${card}?.textContent.includes('capture_hotkey') && ${card}.querySelector('.help.bad')`), "the invalid hotkey is said");
+    await b.eval(`${card}.scrollIntoView()`);
+    await shoot("settings-hotkey-invalid");
+    writeFileSync(conf, before);
+    await api("POST", "/reload");
+    // Turn it off from the field, then back.
+    await go("#/settings");
+    const type = (text) => b.eval(`(() => { const i = document.querySelector('#menubar-card input[name=\"hotkey\"]'); i.value = ${JSON.stringify(text)}; return true; })()`);
+    await type("off");
+    await b.click("#menubar-card [data-hotkey]");
+    await expect(() => b.eval(`${card}?.textContent.includes('turned off')`), "the hotkey is off");
+    if (!readFileSync(conf, "utf8").includes("capture_hotkey: off")) throw new Error("the setting was not written");
+    await b.eval(`${card}.scrollIntoView()`);
+    await shoot("settings-hotkey-off");
+    await type("h");
+    await b.click("#menubar-card [data-hotkey]");
+    await expect(() => b.eval(`${card}.querySelector('.help.bad')?.textContent.includes('capture_hotkey')`), "a bad hotkey is refused with its reason");
+    if (!readFileSync(conf, "utf8").includes("capture_hotkey: off")) throw new Error("a refused hotkey changed the file");
+    await type("ctrl+option+h");
+    await b.click("#menubar-card [data-hotkey]");
+    await expect(() => b.eval(`${card}?.textContent.includes('Control-Option-H') || ${card}?.textContent.includes('ctrl+option+h')`), "back to the default");
+    if (readFileSync(conf, "utf8") !== before) throw new Error("the default left a line in hangar.yaml");
+  } finally {
+    writeFileSync(conf, before);
+    rmSync(join(ownerHome, "Applications"), { recursive: true, force: true });
+    await api("POST", "/reload");
+  }
+}, { expected: /status of 4\d\d .*\/app\/hotkey$/ });
 // What a run may read (#69). Seeds its own automation, run and file; leaves nothing behind, and never leaves the home on granted.
 await step("health-reads", async () => {
   const dir = join(ownerHome, "reads-walk"); // in the owner's home as the server sees it: the report offers neither a temp folder nor Hangar's home

@@ -325,6 +325,12 @@ async fn main() -> Result<()> {
     }
 }
 
+/// Where the menu bar app is looked for: `~/Applications` on a Mac (where `hangar app install` puts it); elsewhere nowhere,
+/// so the console shows no card for it.
+fn applications_dir() -> Option<PathBuf> {
+    cfg!(target_os = "macos").then(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Applications"))
+}
+
 /// `hangar app` (#91).
 async fn app(home: &std::path::Path, command: AppCommand) -> Result<()> {
     let options = |into: Option<PathBuf>, out: Option<PathBuf>, app_name: String, if_installed: bool| -> Result<menubar::Options> {
@@ -570,6 +576,7 @@ async fn serve(home: PathBuf, listen: Option<SocketAddr>, open: bool) -> Result<
         .analyse(true)
         .evals_on_change(true)
         .watch_disk(true)
+        .applications_dir(applications_dir())
         .build()
         .with_context(|| format!("cannot open {}", home.display()))?;
     let addr = match listen {
@@ -678,6 +685,7 @@ async fn test(dir: Option<PathBuf>, listen: SocketAddr, open: bool, serve: bool)
         .auto_describe(serve)
         .analyse(serve)
         .evals_on_change(serve)
+        .applications_dir(applications_dir())
         // Offline: alerts to a channel set up in the demo are recorded, never sent (#26).
         .alert_sender(std::sync::Arc::new(hangar_engine::alerts::RecordingSender::answering(200)))
         // The same for Telegram and Slack: offers are recorded in the demo folder, never posted (#43).

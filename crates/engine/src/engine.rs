@@ -372,6 +372,9 @@ pub struct Inner {
     pub(crate) deriving: Mutex<HashSet<String>>,
     /// How remote knowledge sources' hosts are resolved (#15).
     pub(crate) resolver: crate::kremote::Resolver,
+    /// Where the menu bar app is looked for, and when it last asked for its numbers (#91).
+    pub(crate) applications: Option<std::path::PathBuf>,
+    pub(crate) app_seen: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     /// Model fixes waiting for the owner's Apply (#14 slice 16).
     pub(crate) fixes: Mutex<Vec<crate::fix::Kept>>,
     /// Problems whose fix is being asked for right now (one ask each).
@@ -408,6 +411,7 @@ pub struct EngineBuilder {
     kindex: Option<hangar_store::KnowledgeIndex>,
     verify_wait: Option<std::time::Duration>,
     prober: Option<Arc<dyn crate::autoverify::Prober>>,
+    applications: Option<std::path::PathBuf>,
 }
 
 impl EngineBuilder {
@@ -420,6 +424,13 @@ impl EngineBuilder {
     /// Judge a tool with this instead of running the real probe (tests).
     pub fn prober(mut self, p: Arc<dyn crate::autoverify::Prober>) -> Self {
         self.prober = Some(p);
+        self
+    }
+
+    /// Where the macOS menu bar app is looked for (`~/Applications`): without it Hangar does not look, which is how every
+    /// test and every non-Mac home stays as it was (#91).
+    pub fn applications_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.applications = dir;
         self
     }
 
@@ -622,6 +633,8 @@ impl EngineBuilder {
                 derived,
                 deriving: Mutex::new(HashSet::new()),
                 resolver,
+                applications: self.applications,
+                app_seen: Mutex::new(None),
                 fixes: Mutex::new(Vec::new()),
                 fix_asking: Mutex::new(HashSet::new()),
                 changes: Mutex::new(Vec::new()),
@@ -655,6 +668,7 @@ impl Engine {
             kindex: None,
             verify_wait: None,
             prober: None,
+            applications: None,
         }
     }
 }
@@ -988,6 +1002,8 @@ impl<S: crate::Scope> Engine<S> {
         let env: Vec<(String, String)> = hangar_core::secrets::env_vars();
         checks.extend(crate::health::proxy_credentials_check(&env, &reg.settings.pass_env));
         checks.push(crate::health::audit_chain(self.inner.store.verify_audit().await.map_err(|e| e.to_string())));
+        // A row only where the menu bar app is installed (#91).
+        checks.extend(crate::health::menubar_check(&self.menubar_view()));
         // Without the default AI tool's real row it is not the whole report.
         HealthReport { partial: !ask_tool, ..HealthReport::new(report.subject, checks) }
     }

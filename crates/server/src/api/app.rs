@@ -18,6 +18,11 @@ pub async fn status(State(e): State<Engine>) -> ApiResult<AppStatus> {
     Ok(Json(e.app_status().await?))
 }
 
+/// `GET /api/app/info`: the menu bar app as Settings shows it (a browser's session only).
+pub async fn info(State(e): State<Engine>) -> Json<hangar_engine::app::MenuBarView> {
+    Json(e.menubar_view())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HotkeyBody {

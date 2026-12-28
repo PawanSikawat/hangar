@@ -651,6 +651,26 @@ pub async fn app(reg: &Registry, free_gb: Option<f64>, desktop: &crate::notify::
     HealthReport::new("app", checks)
 }
 
+/// The menu bar app's row (#91): none unless it is installed; a warning while it is older than Hangar, which still
+/// works but may not know a newer answer.
+pub fn menubar_check(v: &crate::app::MenuBarView) -> Option<CheckResult> {
+    let version = v.version.as_deref().filter(|_| v.installed)?;
+    let label = "Menu bar app";
+    Some(if v.outdated {
+        result(
+            "menubar".into(),
+            "app",
+            label,
+            CheckStatus::Warn,
+            format!("Hangar.app is {version} and Hangar is {}", v.hangar_version),
+            Some("hangar app install".into()),
+        )
+    } else {
+        let seen = v.last_seen.map_or("not connected yet".to_string(), |t| format!("connected {}", t.format("%Y-%m-%d %H:%M UTC")));
+        result("menubar".into(), "app", label, CheckStatus::Pass, format!("Hangar.app {version}, {seen}"), None)
+    })
+}
+
 /// Whether Hangar can look for processes a run left running (#88 T13-F008): through the kernel's `/proc`, or the
 /// `ps` and `lsof` programs. A row only when it cannot: without it a run's background commands may go unseen, and the
 /// owner would otherwise learn it from an Inbox item per run. Names what to install.

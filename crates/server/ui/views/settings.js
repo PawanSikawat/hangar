@@ -9,6 +9,7 @@ import { setPausedAll } from "../pause.js";
 import { awayCard } from "../away.js";
 import { awayModel, wireAway } from "../away-actions.js";
 import { fmtAge } from "../utils.js";
+import { menubarCard, wireMenubar } from "../menubar.js";
 
 const TOOLS = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
 
@@ -208,7 +209,7 @@ export async function renderSettings(host) {
     slot.innerHTML = v(awayCard(awayModel(away, os)));
   };
   const draw = async () => {
-    const [meta, overview, sessions, profile, triage, answers, away] = await Promise.all([api("/meta"), api("/overview"), api("/sessions"), api("/profile"), api("/triage"), api("/analyse/answers"), api("/away")]);
+    const [meta, overview, sessions, profile, triage, answers, away, menubar] = await Promise.all([api("/meta"), api("/overview"), api("/sessions"), api("/profile"), api("/triage"), api("/analyse/answers"), api("/away"), api("/app/info")]);
     const s = meta.settings;
     os = meta.os;
     detail.innerHTML = v(html`
@@ -221,10 +222,11 @@ export async function renderSettings(host) {
         kv("A run may read", s.reads === "granted" ? html`only what it is given <span class="muted">(granted)</span> · ${lnk("see what it reads", "#/health")}` : html`anything not denied <span class="muted">(open)</span> · ${lnk("switch to granted…", "#/health")}`),
       ]) })}
       ${card({ icon: "pulse", title: "Friction log", id: "friction-link", aside: s.friction_log ? "recording on this machine only" : "off", right: lnk("See the numbers", "#/settings/friction"), body: html`<div class="pad">How much effort Hangar asks of you, measured as counts and times: never what a draft, item or search says. It never leaves this machine; turn it off with <span class="mono">friction_log: false</span> in hangar.yaml or on its page.</div>` })}
+      <div id="menubar-slot">${menubarCard(menubar, meta.os)}</div>
       <div id="profile-slot">${profileCard(profile)}</div>
       <div id="triage-slot">${triageCard(triage)}</div>
       <div id="analyse-slot">${analyseCard(answers)}</div>
-      ${card({ icon: "shield", title: "Sessions", tag: sessions.length, id: "sessions", right: btn("Sign out everywhere", { icon: "x", cls: "sm", data: { rotate: "1" } }), body: tbl(["Browser", ["Opened", "nw"], ["Last used", "nw"], ""], sessions.map((x) => [x.label, day(x.created_at), x.current ? "now" : `${fmtAge(x.last_used)} ago`, x.current ? html`<span class="muted">this one</span>` : ""])), note: html`A browser gets a session from <span class="mono">hangar open</span>; one idle for 30 days ends. Signing out everywhere includes this browser.` })}
+      ${card({ icon: "shield", title: "Sessions", tag: sessions.length, id: "sessions", right: btn("Sign out everywhere", { icon: "x", cls: "sm", data: { rotate: "1" } }), body: tbl(["Browser", ["Opened", "nw"], ["Last used", "nw"], ""], sessions.map((x) => [x.label, day(x.created_at), x.current ? "now" : `${fmtAge(x.last_used)} ago`, x.current ? html`<span class="muted">this one</span>` : x.scope === "app" ? html`<span class="muted">counts, capture and pause only</span>` : ""])), note: html`A browser gets a session from <span class="mono">hangar open</span>; one idle for 30 days ends. Signing out everywhere includes this browser.${sessions.some((x) => x.scope === "app") ? " It also ends the menu bar app’s session; the app signs in again by itself." : ""}` })}
       ${card({ icon: "folder", title: "Where things live", body: tbl(["Path", "Holds"], LAYOUT.map(([p, h]) => [html`<span class="mono">${p}</span>`, h])) })}
       ${card({ icon: "terminal", title: "From the terminal", body: html`<div class="pad">${code("hangar open              # this app, signed in (--rotate signs every browser out)\nhangar serve --open      # start Hangar and open it\nhangar check             # validate definitions and run every health check\nhangar verify [tool]     # what each AI tool enforces; check one on this machine\nhangar run <automation> -i name=value\nhangar init              # add the example definitions (keeps your files)", { lang: "text" })}</div>` })}`);
     detail.querySelector('input[name="pause"]').onchange = async (e) => {
@@ -242,6 +244,7 @@ export async function renderSettings(host) {
       // This browser too: the reload lands on the page without a session.
       location.reload();
     };
+    wireMenubar(detail.querySelector("#menubar-slot"), draw);
     wireProfile(detail.querySelector("#profile-slot"), profile);
     wireTriage(detail.querySelector("#triage-slot"), triage);
     wireAnalyse(detail.querySelector("#analyse-slot"), answers);
