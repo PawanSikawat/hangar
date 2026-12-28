@@ -590,15 +590,15 @@ fn put_back(written: &[Written]) -> Vec<String> {
     for w in written.iter().rev() {
         let r = match w {
             Written::Replaced(p, Some(before), after) => write_atomic(p, before, after),
-            Written::Replaced(p, None, after) => match std::fs::read_to_string(p) {
-                Ok(now) if now == *after => std::fs::remove_file(p),
+            Written::Replaced(p, None, after) => match std::fs::read(p) {
+                Ok(now) if now == after.as_bytes() => std::fs::remove_file(p),
                 Ok(_) => Err(std::io::Error::other("changed since it was written")),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(e),
             },
             // Files inside a folder this import made go with the folder; the others are removed only as written.
-            Written::File(p, text) => match std::fs::read_to_string(p) {
-                Ok(now) if now == *text => std::fs::remove_file(p),
+            Written::File(p, text) => match std::fs::read(p) {
+                Ok(now) if now == text.as_bytes() => std::fs::remove_file(p),
                 Ok(_) => Err(std::io::Error::other("changed since it was written")),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(e),
@@ -716,14 +716,14 @@ impl Engine {
     fn undo_file_problem(&self, rec: &ChangeRecord) -> Result<Option<String>> {
         let listed: BTreeSet<&str> = rec.files.iter().filter(|f| !f.file.ends_with('/')).map(|f| f.file.as_str()).collect();
         for f in rec.files.iter().filter(|f| !f.file.ends_with('/')) {
-            // A file that is no longer text is a changed file, not an error.
-            let current = match std::fs::read(self.import_path(&f.file)?).map(|b| String::from_utf8_lossy(&b).into_owned()) {
+            // Bytes against bytes: a file that is no longer text, or cannot be read, is a changed file, not an error.
+            let current = match std::fs::read(self.import_path(&f.file)?) {
                 Ok(t) => Some(t),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(crate::definitions::file_error(&f.file, e)),
+                Err(_) => Some(b"\0unreadable".to_vec()),
             };
             // A file already as it was before is left (so an Undo that stopped halfway is finished by running it again).
-            if current.as_deref() != Some(f.after.as_str()) && current != f.before {
+            if current.as_deref() != Some(f.after.as_bytes()) && current.as_deref() != f.before.as_deref().map(str::as_bytes) {
                 return Ok(Some(format!("{} changed since it was imported, so nothing is undone", f.file)));
             }
         }
@@ -749,25 +749,38 @@ impl Engine {
         Ok(None)
     }
 
-    /// The files of imports that are still open: written or being written, and their automation still paused. Hangar
-    /// writes nothing of its own (no description) into them, so an Undo still finds each file as the import left it.
-    pub(crate) async fn open_import_files(&self) -> BTreeSet<PathBuf> {
-        let Ok(rows) = self.inner.store.open_change_files(IMPORT_HOME).await else { return BTreeSet::new() };
-        let mut by_change: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (change, file) in rows {
-            by_change.entry(change).or_default().push(file);
+    /// The files Hangar writes nothing of its own into (no description) so that an Undo still finds each as the import
+    /// left it, or `None` when that cannot be told (then nothing is written this time). While the import is being
+    /// written every file of it counts; once it is applied only the automation's own folder does, and only while the
+    /// automation is paused: the shared skills, guidelines and actions are the home's like any other.
+    pub(crate) async fn open_import_files(&self) -> Option<BTreeSet<PathBuf>> {
+        let rows = match self.inner.store.open_change_files(IMPORT_HOME).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("could not tell which files belong to an import that is still open, so nothing is described this time: {e}");
+                return None;
+            }
+        };
+        let mut by_change: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
+        for (change, state, file) in rows {
+            let e = by_change.entry(change).or_insert_with(|| (state == "applying", Vec::new()));
+            e.1.push(file);
         }
         let mut out = BTreeSet::new();
-        for files in by_change.values() {
+        for (applying, files) in by_change.values() {
             let id = files.iter().find_map(|f| {
                 f.strip_prefix("automations/")?.strip_suffix("/automation.yaml").filter(|id| !id.contains('/')).map(String::from)
             });
             let Some(id) = id else { continue };
-            if self.inner.store.trigger_state(&id).await.is_ok_and(|s| s.paused) {
-                out.extend(files.iter().filter(|f| !f.ends_with('/')).map(|f| self.layout().root().join(f)));
+            if !self.inner.store.trigger_state(&id).await.is_ok_and(|s| s.paused) {
+                continue;
             }
+            let own = format!("automations/{id}/");
+            out.extend(
+                files.iter().filter(|f| !f.ends_with('/') && (*applying || f.starts_with(&own))).map(|f| self.layout().root().join(f)),
+            );
         }
-        out
+        Some(out)
     }
 
     /// The card of an import on its automation's page.
@@ -922,15 +935,15 @@ impl Engine {
         for f in rec.files.iter().filter(|f| !f.file.ends_with('/')) {
             let path = self.import_path(&f.file).ok()?;
             // A file that cannot be read is a file that is not as the import left it (kept and named), never a row that
-            // stays `applying` for good.
-            let now = match std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()) {
+            // stays `applying` for good; and bytes are compared with bytes.
+            let now = match std::fs::read(&path) {
                 Ok(t) => Some(t),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => Some("\u{0}unreadable".to_string()),
+                Err(_) => Some(b"\0unreadable".to_vec()),
             };
-            if now.as_deref() != Some(f.after.as_str()) {
+            if now.as_deref() != Some(f.after.as_bytes()) {
                 all_new = false;
-                if now != f.before {
+                if now.as_deref() != f.before.as_deref().map(str::as_bytes) {
                     kept.push(f.file.clone());
                 }
             }
@@ -943,7 +956,7 @@ impl Engine {
         let mut ok = true;
         for f in rec.files.iter().filter(|f| !f.file.ends_with('/')) {
             let Ok(path) = self.import_path(&f.file) else { continue };
-            if std::fs::read(&path).ok().map(|b| String::from_utf8_lossy(&b).into_owned()).as_deref() != Some(f.after.as_str()) {
+            if std::fs::read(&path).ok().as_deref() != Some(f.after.as_bytes()) {
                 continue;
             }
             let r = match &f.before {

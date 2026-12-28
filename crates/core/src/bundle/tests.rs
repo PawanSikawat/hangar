@@ -529,3 +529,9 @@ fn a_line_of_repeated_authorization_markers_is_scanned_in_bounded_time() {
     let _ = scan::scan_text("x.md", &line);
     assert!(scan::scan_text("x.md", "Authorization: Bearer abcdef123456\n").iter().any(|f| f.hard), "a real header is still found");
 }
+
+#[test]
+fn padding_after_an_authorization_marker_does_not_hide_the_value() {
+    let line = format!("authorization:{}Bearer abcdef123456\n", " ".repeat(5_000));
+    assert!(scan::scan_text("x.md", &line).iter().any(|f| f.hard));
+}

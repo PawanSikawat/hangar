@@ -713,3 +713,20 @@ async fn undo_is_refused_for_a_file_added_since_and_for_an_action_another_automa
     // Not an import's change at all.
     assert!(e.import_undo("no-such-change").await.is_err());
 }
+
+#[tokio::test]
+async fn a_file_that_is_different_bytes_is_changed_even_when_it_reads_the_same_as_text() {
+    let src_home = source_home();
+    let text = bundle_text(&engine(src_home.path())).await;
+    let dst = tempfile::tempdir().expect("tempdir");
+    write(dst.path(), "hangar.yaml", "min_free_disk_gb: 0\n");
+    let e = engine(dst.path());
+    let v = preview(&e, &text).await;
+    let done = e.import_apply(&apply_of(&v, all_ticks(&v))).await.expect("imports");
+    // The same text with an invalid byte sequence swapped for the replacement character a lossy read gives.
+    let file = dst.path().join("guidelines/voice.md");
+    let mut bytes = std::fs::read(&file).expect("read");
+    bytes.extend_from_slice(&[0xff]);
+    std::fs::write(&file, &bytes).expect("write");
+    assert!(matches!(e.import_undo(&done.change).await, Err(EngineError::Conflict(m)) if m.contains("changed since")));
+}

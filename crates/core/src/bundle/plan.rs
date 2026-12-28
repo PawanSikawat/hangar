@@ -990,7 +990,11 @@ impl Prepared<'_> {
                     } else {
                         Vec::new()
                     };
-                    t.detail.extend(shown);
+                    for l in shown {
+                        if !t.detail.contains(&l) {
+                            t.detail.push(l);
+                        }
+                    }
                 }
                 Effect::Policy(None, Policy::Approve) => {
                     // Which actions the default reaches: every one the automation does not list.
@@ -1194,7 +1198,8 @@ fn narrow(spec: &AutomationSpec, ticks: &[Tick], ticked: &BTreeSet<String>) -> A
     let mut s = spec.clone();
     let off: Vec<&Tick> = ticks.iter().filter(|t| !ticked.contains(&t.id)).collect();
     let drop_action = |s: &mut AutomationSpec, a: &str| {
-        s.permissions.actions.remove(a);
+        // An explicit `never`, not a missing entry: the action is not here, and the default must not say otherwise.
+        s.permissions.actions.insert(a.to_string(), Policy::Never);
         s.autopilot.remove(a);
         s.send_after.remove(a);
     };

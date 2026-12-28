@@ -299,7 +299,7 @@ fn authorization_value(line: &str) -> bool {
         let mut from = 0;
         while let Some(at) = lower[from..].find(marker) {
             // Only what a value and its scheme can fill is looked at, so each marker costs a bounded amount.
-            let rest = cap_at(&line[from + at + marker.len()..], 600);
+            let rest = cap_at(line[from + at + marker.len()..].trim_start(), 600);
             // A word longer than any credential is cut once, so a line of repeated markers costs a bounded amount each.
             let mut words = rest.split_whitespace().map(|w| trim_word(cap_word(w)));
             let mut first = words.next().unwrap_or_default();

@@ -153,7 +153,8 @@ fn each_kind_of_tick_narrows_the_right_entry() {
     let s = spec("health check");
     assert!(s.health.is_empty());
     let s = spec("the action `github-comment`");
-    assert!(!s.permissions.actions.contains_key("github-comment") && s.send_after.is_empty());
+    assert_eq!(s.permissions.policy_for("github-comment"), Policy::Never, "kept as an explicit never, not left to the default");
+    assert!(s.send_after.is_empty());
     // A command action and a script left off are not written.
     let plan = p.build(&minus(&p, &find(&ticks, "the action `github-comment`").id)).expect("builds");
     assert!(plan.actions.as_ref().is_some_and(|(_, a)| !a.contains("github-comment") && a.contains("notify")));
@@ -279,7 +280,7 @@ fn an_action_is_added_to_the_home_only_when_it_is_ticked_and_the_automation_may_
     let on: BTreeSet<String> = all(&p).into_iter().filter(|i| *i != add.id).collect();
     let plan = p.build(&on).expect("builds");
     assert!(plan.actions.is_none() && plan.left_out.contains(&"actions/pester".to_string()));
-    assert!(!plan.spec.permissions.actions.contains_key("pester"));
+    assert_eq!(plan.spec.permissions.actions.get("pester"), Some(&Policy::Never), "an action left out is never, not the default");
     // Ticked, and the policy tick declined: the entry narrows to never, which is not a reason to write it.
     let policy = find(&ticks, "`pester` may be drafted").id.clone();
     let on: BTreeSet<String> = all(&p).into_iter().filter(|i| *i != policy).collect();
