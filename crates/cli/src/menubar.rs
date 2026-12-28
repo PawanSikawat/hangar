@@ -1,0 +1,716 @@
+//! `hangar app install | remove | status` (#91): the macOS menu bar app, built on this Mac from the Swift sources
+//! embedded in this binary (`crates/cli/menubar/`), so no one has to download or trust a prebuilt app.
+//!
+//! Nothing here runs unasked: `install.sh` never installs the app, it only rebuilds an installed one (`--if-installed`).
+//! Every outside command goes through [`Host`], so the steps and the commands they build are tested on any system; the
+//! macOS-only test builds the real app.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+/// The bundle id the app has, and the one an existing bundle must have before it is replaced or removed.
+pub const BUNDLE_ID: &str = "io.github.pawansikawat.hangar";
+/// The app's folder name.
+pub const APP_NAME: &str = "Hangar.app";
+/// The oldest macOS that has `SMAppService` (start at login).
+pub const MIN_MACOS: &str = "13.0";
+
+/// The Swift sources, in the order they are compiled.
+pub const SOURCES: &[(&str, &str)] = &[
+    ("main.swift", include_str!("../menubar/main.swift")),
+    ("Client.swift", include_str!("../menubar/Client.swift")),
+    ("StatusMenu.swift", include_str!("../menubar/StatusMenu.swift")),
+    ("Hotkey.swift", include_str!("../menubar/Hotkey.swift")),
+    ("CaptureBox.swift", include_str!("../menubar/CaptureBox.swift")),
+];
+const PLIST: &str = include_str!("../menubar/Info.plist.in");
+
+/// What a command run through [`Host`] said.
+pub struct Ran {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// The outside world: whether this is macOS, and running a program.
+pub trait Host {
+    fn macos(&self) -> bool;
+    fn run(&self, program: &str, args: &[String]) -> std::io::Result<Ran>;
+}
+
+/// The real thing.
+pub struct System;
+
+impl Host for System {
+    fn macos(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    fn run(&self, program: &str, args: &[String]) -> std::io::Result<Ran> {
+        let out = std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output()?;
+        Ok(Ran {
+            ok: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+/// What to install and where.
+pub struct Options {
+    pub home: PathBuf,
+    /// The Hangar program the app runs: this one.
+    pub binary: PathBuf,
+    pub version: String,
+    /// The folder the app goes into (`~/Applications`).
+    pub into: PathBuf,
+    pub app_name: String,
+    /// Build the bundle here and stop: no replacing, no quitting, no starting (CI, and a look at the result).
+    pub out: Option<PathBuf>,
+    /// Only when the app is already there (an upgrade by `install.sh`).
+    pub if_installed: bool,
+    pub arch: String,
+}
+
+impl Options {
+    pub fn target(&self) -> PathBuf {
+        self.into.join(&self.app_name)
+    }
+}
+
+/// The compiler's target for this machine: `arm64-apple-macos13.0`.
+pub fn target_triple(arch: &str) -> String {
+    let arch = if arch == "aarch64" { "arm64" } else { arch };
+    format!("{arch}-apple-macos{MIN_MACOS}")
+}
+
+/// `xcrun swiftc` arguments (after `xcrun`) compiling `sources` into `exe`.
+pub fn swiftc_args(arch: &str, sources: &[PathBuf], exe: &Path) -> Vec<String> {
+    let mut a: Vec<String> = ["swiftc", "-O", "-target"].iter().map(ToString::to_string).collect();
+    a.push(target_triple(arch));
+    for f in ["AppKit", "Carbon", "ServiceManagement"] {
+        a.extend(["-framework".to_string(), f.to_string()]);
+    }
+    a.extend(sources.iter().map(|s| s.display().to_string()));
+    a.extend(["-o".to_string(), exe.display().to_string()]);
+    a
+}
+
+/// `codesign` arguments: ad hoc (no paid account needed) with the hardened runtime, which blocks a debugger attaching or
+/// code being injected into the running app.
+pub fn codesign_args(bundle: &Path) -> Vec<String> {
+    ["--force", "--sign", "-", "--options", "runtime", "--identifier", BUNDLE_ID]
+        .iter()
+        .map(ToString::to_string)
+        .chain([bundle.display().to_string()])
+        .collect()
+}
+
+pub fn verify_args(bundle: &Path) -> Vec<String> {
+    ["--verify", "--strict"].iter().map(ToString::to_string).chain([bundle.display().to_string()]).collect()
+}
+
+fn xml(s: &str) -> String {
+    // `@` too, so one value can never read as the next placeholder.
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('@', "&#64;")
+}
+
+/// `Info.plist`: the app's version, the program it runs and the home it talks to.
+pub fn info_plist(version: &str, binary: &Path, home: &Path) -> String {
+    PLIST
+        .replace("@BUNDLE_ID@", BUNDLE_ID)
+        .replace("@VERSION@", &xml(version))
+        .replace("@BINARY@", &xml(&binary.display().to_string()))
+        .replace("@HOME@", &xml(&home.display().to_string()))
+}
+
+/// The pid and bundle path in `lsappinfo info -only pid -only bundlepath -app <id>` output (`"pid"=80642`, then
+/// `"LSBundlePath"="/Users/x/Applications/Hangar.app"`).
+pub fn parse_lsappinfo(out: &str) -> Option<(i32, PathBuf)> {
+    // `lsappinfo` names the path `"LSBundlePath"` (checked 2026-12-28).
+    let field = |name: &str| {
+        let line = out.lines().find(|l| l.trim_start().to_ascii_lowercase().starts_with(&format!("\"{name}\"")))?;
+        Some(line.split_once('=')?.1.trim().trim_matches('"').to_string())
+    };
+    let pid = field("pid")?.parse::<i32>().ok().filter(|p| *p > 1)?;
+    Some((pid, PathBuf::from(field("lsbundlepath").or_else(|| field("bundlepath"))?)))
+}
+
+/// What an install did, for the command to say.
+#[derive(Debug)]
+pub struct Report {
+    pub bundle: PathBuf,
+    pub replaced: bool,
+    pub started: bool,
+}
+
+fn tool(host: &dyn Host, program: &str, args: &[String], what: &str) -> Result<Ran> {
+    let r = host.run(program, args).with_context(|| format!("cannot run `{program}` to {what}"))?;
+    if !r.ok {
+        bail!("could not {what}: {}", r.stderr.trim().lines().last().unwrap_or("it failed without saying why"));
+    }
+    Ok(r)
+}
+
+/// The bundle id of the app at `bundle`, or `None` when it is not there or says none.
+fn bundle_id(host: &dyn Host, bundle: &Path) -> Option<String> {
+    let plist = bundle.join("Contents/Info.plist");
+    if !plist.exists() {
+        return None;
+    }
+    plist_value(host, &plist, "CFBundleIdentifier")
+}
+
+/// One string of an `Info.plist` (`plutil -extract`, which also reads plists that hold dates or data).
+fn plist_value(host: &dyn Host, plist: &Path, key: &str) -> Option<String> {
+    let args: Vec<String> =
+        ["-extract", key, "raw", "-o", "-"].map(String::from).into_iter().chain([plist.display().to_string()]).collect();
+    host.run("plutil", &args).ok().filter(|r| r.ok).map(|r| r.stdout.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Quit the app at `bundle` if it is running (SIGTERM to the pid `lsappinfo` names, only when its bundle path is this one:
+/// another copy of the app, or an app of the same id elsewhere, is left alone). Says whether one was asked to quit.
+fn quit_running(host: &dyn Host, bundle: &Path) -> bool {
+    let args = ["info", "-only", "pid", "-only", "bundlepath", "-app", BUNDLE_ID].map(String::from);
+    let Some((pid, path)) = host.run("lsappinfo", &args).ok().filter(|r| r.ok).and_then(|r| parse_lsappinfo(&r.stdout)) else {
+        return false;
+    };
+    // Both must exist and be the same folder: "neither exists" is no match.
+    match (path.canonicalize(), bundle.canonicalize()) {
+        (Ok(a), Ok(b)) if a == b => {}
+        _ => return false,
+    }
+    host.run("kill", &["-TERM".to_string(), pid.to_string()]).is_ok_and(|r| r.ok)
+}
+
+fn private_dir(p: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p).with_context(|| format!("cannot make {}", p.display()))
+}
+
+/// Compile, bundle and sign the app in `work`, and return the bundle's path.
+fn build(host: &dyn Host, o: &Options, work: &Path) -> Result<PathBuf> {
+    // A fresh folder each time: nothing of an earlier build is kept or reused.
+    let _ = std::fs::remove_dir_all(work);
+    private_dir(work)?;
+    let mut files = Vec::new();
+    for (name, text) in SOURCES {
+        let p = work.join(name);
+        std::fs::write(&p, text).with_context(|| format!("cannot write {}", p.display()))?;
+        files.push(p);
+    }
+    let bundle = work.join(APP_NAME);
+    let macos = bundle.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos).with_context(|| format!("cannot make {}", macos.display()))?;
+    let exe = macos.join("Hangar");
+    tool(host, "xcrun", &swiftc_args(&o.arch, &files, &exe), "compile the menu bar app")?;
+    let plist = bundle.join("Contents/Info.plist");
+    std::fs::write(&plist, info_plist(&o.version, &o.binary, &o.home)).with_context(|| format!("cannot write {}", plist.display()))?;
+    tool(host, "plutil", &["-lint".into(), plist.display().to_string()], "check the app's Info.plist")?;
+    tool(host, "codesign", &codesign_args(&bundle), "sign the menu bar app")?;
+    tool(host, "codesign", &verify_args(&bundle), "verify the menu bar app's signature")?;
+    Ok(bundle)
+}
+
+/// `hangar app install`. Returns `None` for `--if-installed` when the app is not there.
+pub fn install(host: &dyn Host, o: &Options) -> Result<Option<Report>> {
+    if !host.macos() {
+        bail!("the menu bar app is for macOS only");
+    }
+    check_app_name(&o.app_name)?;
+    // A folder given to `--out` is never emptied: only a new or empty one is built in.
+    if let Some(out) = &o.out
+        && std::fs::read_dir(out).is_ok_and(|mut d| d.next().is_some())
+    {
+        bail!("{} is not empty: give --out a new or empty folder (it is never cleared)", out.display());
+    }
+    let target = o.target();
+    if o.if_installed && o.out.is_none() && !target.exists() {
+        return Ok(None);
+    }
+    if !host.run("xcrun", &["--find".into(), "swiftc".into()]).is_ok_and(|r| r.ok) {
+        bail!(
+            "Apple's Command Line Tools are needed to build the menu bar app: run `xcode-select --install`, then `hangar app install` again"
+        );
+    }
+    if o.out.is_none() && target.exists() {
+        // Only ever replaced when it says it is Hangar's: a folder whose id cannot be read is not.
+        match bundle_id(host, &target) {
+            Some(id) if id == BUNDLE_ID => {}
+            other => bail!(
+                "{} is another app (bundle id {}), not Hangar's: move it away or remove it first, nothing was changed",
+                target.display(),
+                other.unwrap_or_else(|| "none".into())
+            ),
+        }
+    }
+    let work = o.out.clone().unwrap_or_else(|| o.home.join("state/app-build"));
+    let built = build(host, o, &work)?;
+    if o.out.is_some() {
+        return Ok(Some(Report { bundle: built, replaced: false, started: false }));
+    }
+    // Staged beside the target (same disk), so the swap is a rename.
+    std::fs::create_dir_all(&o.into).with_context(|| format!("cannot make {}", o.into.display()))?;
+    let stage = o.into.join(format!(".{}.new.{}", o.app_name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&stage);
+    tool(host, "ditto", &[built.display().to_string(), stage.display().to_string()], "copy the menu bar app into place")?;
+    let replaced = target.exists();
+    quit_running(host, &target);
+    if replaced {
+        std::fs::remove_dir_all(&target).with_context(|| format!("cannot replace {}", target.display()))?;
+    }
+    std::fs::rename(&stage, &target).with_context(|| format!("cannot move the new app to {}", target.display()))?;
+    let started = host.run("open", &["-g".into(), target.display().to_string()]).is_ok_and(|r| r.ok);
+    let _ = std::fs::remove_dir_all(&work);
+    Ok(Some(Report { bundle: target, replaced, started }))
+}
+
+/// The app's folder name: one plain name ending in `.app`, so it cannot be empty, climb out of the install folder or
+/// make the install folder itself the thing replaced.
+pub fn check_app_name(name: &str) -> Result<()> {
+    let plain =
+        Path::new(name).components().count() == 1 && Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !(plain && name.len() > ".app".len() && name.ends_with(".app")) {
+        bail!("`{name}` is not an app name: use one plain folder name ending in .app");
+    }
+    Ok(())
+}
+
+/// `hangar app remove`: quit it, delete the bundle (only one that is Hangar's) and end its session. Says whether a bundle was
+/// there.
+pub fn remove(host: &dyn Host, o: &Options) -> Result<bool> {
+    check_app_name(&o.app_name)?;
+    let target = o.target();
+    let existed = target.exists();
+    if existed {
+        match bundle_id(host, &target) {
+            Some(id) if id == BUNDLE_ID => {}
+            other => bail!(
+                "{} is not Hangar's app (bundle id {}), so it was left alone",
+                target.display(),
+                other.unwrap_or_else(|| "none".into())
+            ),
+        }
+        quit_running(host, &target);
+        std::fs::remove_dir_all(&target).with_context(|| format!("cannot remove {}", target.display()))?;
+    }
+    hangar_engine::authority::disconnect_app(&o.home).with_context(|| format!("cannot end the app's session in {}", o.home.display()))?;
+    Ok(existed)
+}
+
+/// What `hangar app status` knows.
+pub struct Status {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub binary: Option<String>,
+    pub other_app: Option<String>,
+    pub last_used: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Read the installed app's `Info.plist` and the app's session.
+pub fn status(host: &dyn Host, o: &Options) -> Status {
+    let plist = o.target().join("Contents/Info.plist");
+    let id = plist_value(host, &plist, "CFBundleIdentifier");
+    let text = |k: &str| plist_value(host, &plist, k);
+    Status {
+        installed: id.as_deref() == Some(BUNDLE_ID),
+        version: text("CFBundleShortVersionString"),
+        binary: text("HangarBinary"),
+        other_app: id.filter(|i| i != BUNDLE_ID),
+        last_used: hangar_engine::authority::app_session(&o.home).map(|s| s.last_used),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// A stand-in for the system: records every command, answers from a script, and makes the files the real tools make.
+    struct Fake {
+        macos: bool,
+        swiftc: bool,
+        /// What `plutil -convert json` says of an installed app.
+        installed: RefCell<Option<String>>,
+        /// What `lsappinfo` says about a running app.
+        running: Option<String>,
+        fail: Option<&'static str>,
+        log: RefCell<Vec<String>>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Fake { macos: true, swiftc: true, installed: RefCell::new(None), running: None, fail: None, log: RefCell::new(vec![]) }
+        }
+        fn ran(&self, needle: &str) -> bool {
+            self.log.borrow().iter().any(|l| l.contains(needle))
+        }
+    }
+
+    impl Host for Fake {
+        fn macos(&self) -> bool {
+            self.macos
+        }
+
+        fn run(&self, program: &str, args: &[String]) -> std::io::Result<Ran> {
+            self.log.borrow_mut().push(format!("{program} {}", args.join(" ")));
+            let done = |ok: bool, out: &str| {
+                Ok(Ran { ok, stdout: out.into(), stderr: if ok { String::new() } else { "no good\nreally no good".into() } })
+            };
+            if self.fail == Some(program) {
+                return done(false, "");
+            }
+            match (program, args.first().map(String::as_str)) {
+                ("xcrun", Some("--find")) => done(self.swiftc, ""),
+                ("xcrun", _) => {
+                    let exe = args.last().expect("-o target");
+                    std::fs::write(exe, "exe").expect("the compiler's output");
+                    done(true, "")
+                }
+                ("plutil", Some("-extract")) => {
+                    let value = self.installed.borrow().as_ref().and_then(|json| {
+                        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+                        v[args[1].as_str()].as_str().map(String::from)
+                    });
+                    match value {
+                        Some(v) => done(true, &format!("{v}\n")),
+                        None => done(false, ""),
+                    }
+                }
+                ("ditto", _) => {
+                    let to = Path::new(&args[1]);
+                    std::fs::create_dir_all(to.join("Contents")).expect("copy");
+                    std::fs::copy(Path::new(&args[0]).join("Contents/Info.plist"), to.join("Contents/Info.plist")).expect("copy plist");
+                    done(true, "")
+                }
+                ("lsappinfo", _) => match &self.running {
+                    Some(out) => done(true, out),
+                    None => done(false, ""),
+                },
+                _ => done(true, ""),
+            }
+        }
+    }
+
+    fn opts(root: &Path) -> Options {
+        Options {
+            home: root.join("home"),
+            binary: PathBuf::from("/opt/it's & <mine>/hangar"),
+            version: "1.2.3".into(),
+            into: root.join("Applications"),
+            app_name: APP_NAME.into(),
+            out: None,
+            if_installed: false,
+            arch: "aarch64".into(),
+        }
+    }
+
+    fn ids(json: &str) -> String {
+        format!(r#"{{"CFBundleIdentifier":"{json}"}}"#)
+    }
+
+    #[test]
+    fn the_commands_are_built_for_this_arch_with_the_frameworks_and_an_ad_hoc_hardened_signature() {
+        assert_eq!(target_triple("aarch64"), "arm64-apple-macos13.0");
+        assert_eq!(target_triple("x86_64"), "x86_64-apple-macos13.0");
+        let a = swiftc_args(
+            "aarch64",
+            &[PathBuf::from("/b/main.swift"), PathBuf::from("/b/Hotkey.swift")],
+            Path::new("/b/Hangar.app/Contents/MacOS/Hangar"),
+        );
+        let line = a.join(" ");
+        assert!(line.starts_with("swiftc -O -target arm64-apple-macos13.0 -framework AppKit -framework Carbon -framework ServiceManagement /b/main.swift /b/Hotkey.swift"), "{line}");
+        assert!(line.ends_with("-o /b/Hangar.app/Contents/MacOS/Hangar"), "{line}");
+        assert_eq!(
+            codesign_args(Path::new("/b/Hangar.app")).join(" "),
+            "--force --sign - --options runtime --identifier io.github.pawansikawat.hangar /b/Hangar.app"
+        );
+        assert_eq!(verify_args(Path::new("/b/Hangar.app")).join(" "), "--verify --strict /b/Hangar.app");
+        assert_eq!(
+            parse_lsappinfo("\"pid\"=4242\n\"LSBundlePath\"=\"/Users/x/Applications/Hangar.app\"\n"),
+            Some((4242, PathBuf::from("/Users/x/Applications/Hangar.app")))
+        );
+        assert_eq!(parse_lsappinfo("\"pid\" = 1\n\"bundlepath\"=\"/x\""), None, "pid 1 is never ours");
+        assert_eq!(parse_lsappinfo("\"pid\"=abc\n\"bundlepath\"=\"/x\""), None);
+        assert_eq!(parse_lsappinfo("\"pid\"=7"), None);
+        assert_eq!(parse_lsappinfo(""), None);
+    }
+
+    #[test]
+    fn the_plist_names_the_version_the_program_and_the_home_escaped_and_nothing_that_listens() {
+        let p = info_plist("1.2.3", Path::new("/opt/it's & <mine>/hangar"), Path::new("/Users/a \"b\"/Hangar"));
+        assert!(p.contains("<key>HangarBinary</key>\n\t<string>/opt/it's &amp; &lt;mine&gt;/hangar</string>"), "{p}");
+        assert!(p.contains("<string>/Users/a &quot;b&quot;/Hangar</string>") && p.contains("<string>1.2.3</string>"), "{p}");
+        assert!(p.contains("<string>io.github.pawansikawat.hangar</string>") && p.contains("<key>LSUIElement</key>\n\t<true/>"));
+        assert!(p.contains("<string>13.0</string>") && !p.contains('@'), "every placeholder is filled: {p}");
+        // Nothing in the template lets another program talk to the app: no URL types, services, document types, scripting.
+        for key in [
+            "CFBundleURLTypes",
+            "NSServices",
+            "CFBundleDocumentTypes",
+            "NSAppleScriptEnabled",
+            "OSAScriptingDefinition",
+            "NSUserActivityTypes",
+            "UTExportedTypeDeclarations",
+            "NSSupportsAutomaticTermination",
+            "XPCService",
+            "NSExtension",
+            "LSBackgroundOnly",
+        ] {
+            assert!(!PLIST.contains(key), "{key}");
+        }
+    }
+
+    /// The app listens on nothing, writes nothing, runs only the program it was built for and takes no input from outside:
+    /// a scan of its sources for the APIs that would change that.
+    #[test]
+    fn the_swift_sources_use_no_listener_ipc_scripting_file_write_or_launch_argument_api() {
+        let forbidden = [
+            // Listening, or being reached by another process.
+            "NWListener",
+            "NSXPC",
+            "xpc_",
+            "CFMessagePort",
+            "NSMachPort",
+            "NSSocketPort",
+            "CFSocket",
+            "bootstrap_",
+            "NSConnection",
+            "DistributedNotificationCenter",
+            "CFNotificationCenterGetDistributedCenter",
+            "NSAppleScript",
+            "OSAScript",
+            "NSAppleEventManager",
+            "NSServicesProvider",
+            "servicesProvider",
+            "registerServicesMenu",
+            "NSPasteboard",
+            "NSUserActivity",
+            "handleOpen",
+            "application(_ application: NSApplication, open",
+            "application(_ sender: NSApplication, openFile",
+            "NSWorkspace.shared.open",
+            "listen(",
+            "bind(",
+            "accept(",
+            "GCDAsyncSocket",
+            "SocketPort",
+            // Writing files.
+            "FileManager",
+            "createFile",
+            ".write(to",
+            ".write(toFile",
+            "FileHandle(forWriting",
+            "forWritingAtPath",
+            "forUpdating",
+            "UserDefaults",
+            "NSKeyedArchiver",
+            "fopen(",
+            "open(\"",
+            // What the app is started with.
+            "CommandLine",
+            "ProcessInfo.processInfo.arguments",
+            "launchArguments",
+            // A shell string built from text typed by the owner, or a network that is not loopback.
+            "NSTask",
+            "system(",
+            "popen(",
+            "dlopen",
+            "NSAppleScript",
+            "https://",
+            "WKWebView",
+            "WebKit",
+        ];
+        for (name, text) in SOURCES {
+            let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+            for api in forbidden {
+                assert!(!code.contains(api), "{name} uses {api}");
+            }
+        }
+        // The only program started is the one named in the plist or the user's login shell (to start Hangar), and the only
+        // address talked to is the loopback address Hangar named.
+        let all: String = SOURCES.iter().map(|(_, t)| *t).collect();
+        assert_eq!(all.matches("Process()").count(), 3, "each start of a program is deliberate: connect, open a page, start Hangar");
+        assert_eq!(all.matches("http://").count(), 1);
+        assert!(all.contains("\"http://\\(listen)\\(path)\""), "only the listen address Hangar printed");
+        assert!(
+            all.contains("(st.st_uid == getuid() || st.st_uid == 0) && (st.st_mode & 0o022) == 0"),
+            "the program is the user's or root's and nobody else can write it"
+        );
+    }
+
+    #[test]
+    fn an_install_compiles_signs_checks_swaps_in_and_starts_the_app_and_leaves_nothing_staged() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let o = opts(t.path());
+        let fake = Fake::new();
+        let r = install(&fake, &o).expect("installs").expect("a report");
+        assert_eq!((r.replaced, r.started), (false, true));
+        assert_eq!(r.bundle, t.path().join("Applications/Hangar.app"));
+        let plist = std::fs::read_to_string(r.bundle.join("Contents/Info.plist")).expect("plist");
+        assert!(plist.contains("&lt;mine&gt;"), "{plist}");
+        let log = fake.log.borrow().join("\n");
+        let order: Vec<usize> =
+            ["xcrun --find swiftc", "xcrun swiftc", "plutil -lint", "codesign --force", "codesign --verify --strict", "ditto", "open -g"]
+                .iter()
+                .map(|n| log.find(n).unwrap_or_else(|| panic!("`{n}` was not run: {log}")))
+                .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "in order: {log}");
+        let left: Vec<String> = std::fs::read_dir(t.path().join("Applications"))
+            .expect("dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["Hangar.app"], "no staged copy is left");
+        assert!(!o.home.join("state/app-build").exists(), "the build folder goes");
+        // The build folder is private, and a fresh one each time.
+        // Updating: the same again over an installed app of ours, quitting the one that runs.
+        *fake.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+        let mut running = Fake::new();
+        std::fs::create_dir_all(r.bundle.join("Contents")).expect("bundle");
+        running.running = Some(format!("\"pid\"=4242\n\"LSBundlePath\"=\"{}\"\n", r.bundle.display()));
+        *running.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+        let again = install(&running, &o).expect("updates").expect("report");
+        assert!(again.replaced && running.ran("kill -TERM 4242"), "{:?}", running.log.borrow());
+        // Another copy of the app, elsewhere, is not quit.
+        let mut elsewhere = Fake::new();
+        elsewhere.running = Some("\"pid\"=77\n\"bundlepath\"=\"/Applications/Hangar.app\"\n".into());
+        *elsewhere.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+        install(&elsewhere, &o).expect("updates");
+        assert!(!elsewhere.ran("kill"), "{:?}", elsewhere.log.borrow());
+    }
+
+    #[test]
+    fn an_install_refuses_what_it_cannot_do_and_changes_nothing_when_it_does() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let o = opts(t.path());
+        let mut f = Fake::new();
+        f.macos = false;
+        assert!(install(&f, &o).expect_err("not macOS").to_string().contains("macOS only"));
+        assert!(remove(&f, &o).is_ok(), "removing needs no compiler and no macOS");
+        let mut f = Fake::new();
+        f.swiftc = false;
+        let e = install(&f, &o).expect_err("no compiler").to_string();
+        assert!(e.contains("Command Line Tools") && e.contains("xcode-select --install"), "{e}");
+        assert!(!f.ran("xcrun swiftc"));
+        // A folder that is another app is never replaced.
+        std::fs::create_dir_all(o.target().join("Contents")).expect("mkdir");
+        std::fs::write(o.target().join("Contents/Info.plist"), "x").expect("plist");
+        let f = Fake::new();
+        *f.installed.borrow_mut() = Some(ids("com.example.other"));
+        let e = install(&f, &o).expect_err("other app").to_string();
+        assert!(e.contains("com.example.other") && e.contains("nothing was changed"), "{e}");
+        assert!(o.target().join("Contents/Info.plist").exists() && !f.ran("xcrun swiftc"));
+        // Each step that can fail says which, and stops.
+        for (tool, what) in [("xcrun", "compile"), ("plutil", "Info.plist"), ("codesign", "sign"), ("ditto", "copy")] {
+            let t2 = tempfile::tempdir().expect("tempdir");
+            let mut f = Fake::new();
+            f.fail = Some(tool);
+            let e = install(&f, &opts(t2.path())).err().map(|e| e.to_string());
+            if tool == "xcrun" {
+                assert!(e.as_deref().is_some_and(|e| e.contains("Command Line Tools")), "{e:?}: --find fails first");
+            } else {
+                assert!(e.as_deref().is_some_and(|e| e.contains(what) && e.contains("really no good")), "{tool}: {e:?}");
+                assert!(!f.ran("open -g"), "{tool}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_app_name_is_one_plain_folder_name_and_an_out_folder_is_never_cleared() {
+        for ok in ["Hangar.app", "Hangar test.app", "H.app"] {
+            assert!(check_app_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", ".", "..", ".app", "../X.app", "a/b.app", "/abs.app", "Hangar", "Hangar.app/", "x.app/.."] {
+            assert!(check_app_name(bad).is_err(), "`{bad}`");
+        }
+        let t = tempfile::tempdir().expect("tempdir");
+        let mut o = opts(t.path());
+        o.app_name = String::new();
+        let f = Fake::new();
+        assert!(install(&f, &o).is_err() && remove(&f, &o).is_err() && f.log.borrow().is_empty(), "nothing is run or deleted");
+        assert!(o.into.parent().is_some_and(Path::exists));
+        // A folder with anything in it is no place to build.
+        let mut o = opts(t.path());
+        let out = t.path().join("precious");
+        std::fs::create_dir_all(&out).expect("mkdir");
+        std::fs::write(out.join("mine.txt"), "x").expect("file");
+        o.out = Some(out.clone());
+        let e = install(&f, &o).expect_err("refused").to_string();
+        assert!(e.contains("not empty") && out.join("mine.txt").exists() && f.log.borrow().is_empty(), "{e}");
+        // An empty one is fine.
+        std::fs::remove_file(out.join("mine.txt")).expect("rm");
+        assert!(install(&f, &o).expect("builds").is_some());
+        // A value holding another placeholder is only text.
+        let p = info_plist("1", Path::new("/x/@HOME@/hangar"), Path::new("/h"));
+        assert!(p.contains("/x/&#64;HOME&#64;/hangar") && p.contains("<string>/h</string>"), "{p}");
+    }
+
+    #[test]
+    fn if_installed_does_nothing_without_the_app_and_out_builds_without_installing() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let mut o = opts(t.path());
+        o.if_installed = true;
+        let f = Fake::new();
+        assert!(install(&f, &o).expect("fine").is_none());
+        assert!(f.log.borrow().is_empty(), "nothing was run: {:?}", f.log.borrow());
+        o.if_installed = false;
+        o.out = Some(t.path().join("scratch"));
+        let r = install(&f, &o).expect("builds").expect("report");
+        assert_eq!(r.bundle, t.path().join("scratch/Hangar.app"));
+        assert!(r.bundle.join("Contents/Info.plist").exists() && r.bundle.join("Contents/MacOS/Hangar").exists());
+        assert!(!o.into.exists() && !f.ran("ditto") && !f.ran("open -g") && !f.ran("lsappinfo"), "{:?}", f.log.borrow());
+        for name in SOURCES.iter().map(|(n, _)| n) {
+            assert!(t.path().join("scratch").join(name).exists(), "{name}");
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(t.path().join("scratch")).expect("dir").permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn remove_quits_deletes_only_hangars_app_and_ends_its_session() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let o = opts(t.path());
+        std::fs::create_dir_all(o.home.join("state")).expect("state");
+        let token = hangar_engine::authority::connect_app(&o.home, "1").expect("session");
+        // Not installed: only the session goes.
+        let f = Fake::new();
+        assert!(!remove(&f, &o).expect("fine"));
+        assert!(!hangar_engine::authority::app_check(&o.home, &token), "the session ends even without a bundle");
+        // Another app under the name is left alone.
+        std::fs::create_dir_all(o.target().join("Contents")).expect("mkdir");
+        std::fs::write(o.target().join("Contents/Info.plist"), "x").expect("plist");
+        let f = Fake::new();
+        *f.installed.borrow_mut() = Some(ids("com.example.other"));
+        let e = remove(&f, &o).expect_err("other").to_string();
+        assert!(e.contains("com.example.other") && o.target().exists(), "{e}");
+        let f = Fake::new();
+        let e = remove(&f, &o).expect_err("no id").to_string();
+        assert!(e.contains("bundle id none"), "{e}");
+        // Ours: quit and deleted.
+        let mut f = Fake::new();
+        f.running = Some(format!("\"pid\"=99\n\"LSBundlePath\"=\"{}\"\n", o.target().display()));
+        *f.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+        assert!(remove(&f, &o).expect("removed") && !o.target().exists() && f.ran("kill -TERM 99"));
+    }
+
+    #[test]
+    fn status_reads_the_installed_app_and_tells_ours_from_another() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let o = opts(t.path());
+        let f = Fake::new();
+        let s = status(&f, &o);
+        assert!(!s.installed && s.version.is_none() && s.last_used.is_none() && s.other_app.is_none());
+        *f.installed.borrow_mut() =
+            Some(format!(r#"{{"CFBundleIdentifier":"{BUNDLE_ID}","CFBundleShortVersionString":"0.9.0","HangarBinary":"/x/hangar"}}"#));
+        std::fs::create_dir_all(o.home.join("state")).expect("state");
+        hangar_engine::authority::connect_app(&o.home, "0.9.0").expect("session");
+        let s = status(&f, &o);
+        assert!(s.installed && s.version.as_deref() == Some("0.9.0") && s.binary.as_deref() == Some("/x/hangar") && s.last_used.is_some());
+        *f.installed.borrow_mut() = Some(ids("com.example.other"));
+        let s = status(&f, &o);
+        assert!(!s.installed && s.other_app.as_deref() == Some("com.example.other"));
+    }
+}

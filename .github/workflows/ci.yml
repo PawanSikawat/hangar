@@ -151,7 +151,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
+      # A missing Swift compiler fails the job here instead of skipping the menu bar app's build test (#91).
       - run: cargo test --workspace --locked
+        env:
+          HANGAR_REQUIRE_SWIFTC: "1"
+      - name: Build, sign and check the menu bar app
+        run: |
+          cargo run --locked -p hangar -- app install --out "$RUNNER_TEMP/menubar"
+          codesign --verify --strict "$RUNNER_TEMP/menubar/Hangar.app"
+          plutil -lint "$RUNNER_TEMP/menubar/Hangar.app/Contents/Info.plist"
 
   # The declared minimum Rust (`rust-version` in Cargo.toml) must build the workspace.
   msrv:

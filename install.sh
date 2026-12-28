@@ -166,6 +166,17 @@ case ":$PATH:" in
   *":$DEST:"*) ;;
   *) echo "Add $DEST to your PATH, e.g.: export PATH=\"$DEST:\$PATH\"" ;;
 esac
+# The macOS menu bar app is never installed unasked: an installed one is rebuilt for this version (it is built on
+# this Mac, so it needs the Command Line Tools), and otherwise one line says it exists.
+if [ "$(uname -s)" = Darwin ]; then
+  if [ -d "$HOME/Applications/Hangar.app" ]; then
+    echo "Updating the menu bar app to this version..."
+    "$DEST/hangar" app install --if-installed \
+      || echo "The menu bar app was not updated (see above). It keeps working with the version it has; run \`hangar app install\` to try again."
+  else
+    echo "Optional, on macOS: a menu bar app with a capture shortcut:  hangar app install"
+  fi
+fi
 echo
 echo "Try everything on a demo home (offline, no AI-tool calls):  hangar test"
 echo "Then start your own:                                        hangar init && hangar serve --open"

@@ -18,7 +18,8 @@ T=hangar-aarch64-apple-darwin.tar.gz
 # ---- a release: a tarball, its checksum, its provenance bundle ----
 rel="$work/release"
 mkdir -p "$rel/hangar-aarch64-apple-darwin"
-printf '#!/bin/sh\necho "hangar 9.9.9"\n' > "$rel/hangar-aarch64-apple-darwin/hangar"
+# shellcheck disable=SC2016 # the stand-in's own variables, expanded when it runs
+printf '#!/bin/sh\necho "hangar 9.9.9"\necho "hangar-ran $*" >> "${STUB_LOG:-/dev/null}"\n[ "${STUB_APP_FAIL:-0}" = 0 ] || { [ "$1 $2" != "app install" ] || exit 1; }\n' > "$rel/hangar-aarch64-apple-darwin/hangar"
 chmod +x "$rel/hangar-aarch64-apple-darwin/hangar"
 (cd "$rel" && tar -czf "$T" hangar-aarch64-apple-darwin)
 if command -v shasum >/dev/null 2>&1; then sum="shasum -a 256"; else sum="sha256sum"; fi
@@ -113,6 +114,10 @@ run() {
   # STUB_PREINSTALL=1: an earlier working hangar is already there.
   for kv in "$@"; do
     if [ "$kv" = STUB_PREINSTALL=1 ]; then printf '#!/bin/sh\necho "hangar 0.0.1"\n' > "$case_dir/bin/hangar"; chmod +x "$case_dir/bin/hangar"; fi
+  done
+  # STUB_APP=1: the menu bar app is already installed.
+  for kv in "$@"; do
+    if [ "$kv" = STUB_APP=1 ]; then mkdir -p "$case_dir/home/Applications/Hangar.app"; fi
   done
   set +e
   env -i PATH="$case_dir/path" HOME="$case_dir/home" RELEASE="$rel" STUB_LOG="$case_dir/log" \
@@ -306,6 +311,20 @@ run relative-dir 0 gh=1 STUB_GH_AUTHED=1 HANGAR_INSTALL_DIR=rel/bin
 ok "installed under the owner's folder" "[ -x '$work/rel-cwd/rel/bin/hangar' ]"
 ok "names the absolute path" "says '$work/rel-cwd/rel/bin/hangar'"
 cd "$here_cwd"
+
+# The menu bar app (#91): never installed unasked; an installed one is rebuilt, and a failed rebuild never fails the install.
+run app-absent 0 gh=1 STUB_GH_AUTHED=1
+ok "installed" installed
+ok "one hint line" "says 'Optional, on macOS: a menu bar app with a capture shortcut:  hangar app install'"
+ok "never runs the app install" "! logged 'hangar-ran app'"
+run app-present 0 gh=1 STUB_GH_AUTHED=1 STUB_APP=1
+ok "rebuilds only the installed app" "logged 'hangar-ran app install --if-installed' && says 'Updating the menu bar app'"
+ok "no hint when it is there" "! says 'Optional, on macOS'"
+run app-failed 0 gh=1 STUB_GH_AUTHED=1 STUB_APP=1 STUB_APP_FAIL=1
+ok "the binary is installed all the same" "installed && says 'Installed hangar 9.9.9'"
+ok "says the app was not updated and what to run" "says 'The menu bar app was not updated' && says 'hangar app install'"
+run app-linux 0 gh=1 STUB_GH_AUTHED=1 RELEASE="$rel_arm" STUB_OS=Linux STUB_ARCH=aarch64 STUB_APP=1
+ok "Linux never hears of it" "! says 'menu bar' && ! logged 'hangar-ran app'"
 
 # An archive whose hangar is a symlink: never installed, even when it checks out.
 mkdir -p "$work/evil/hangar-aarch64-apple-darwin"

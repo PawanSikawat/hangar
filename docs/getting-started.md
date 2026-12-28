@@ -78,7 +78,8 @@ What to do in the app: [Using the app](using-the-app.md).
 ## Commands
 
 ```sh
-hangar open [--print] [--rotate]        # open the running app signed in; print the link; sign every browser out
+hangar open [--print] [--rotate] [--page inbox|items|settings]  # open the running app signed in (at a page); print the link; sign every browser out
+hangar app install|remove|status        # macOS: the menu bar app and its capture shortcut, built on this Mac (needs the Command Line Tools)
 hangar run <automation> -i name=value   # run one automation in the foreground
 hangar eval <automation> [--name N] [--list] [--accept]  # run its evals (evals/*.yaml) on its real tool and judge them; nothing is acted on
 hangar profile [set|unset|suggest]      # your named values (address, name, handles), used as {{profile.key}}

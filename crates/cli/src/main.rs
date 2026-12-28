@@ -5,6 +5,7 @@ mod demo;
 mod docs;
 mod fake_agent;
 mod first_run;
+mod menubar;
 mod starter;
 
 use std::net::SocketAddr;
@@ -190,6 +191,26 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AppCommand {
+    /// Build the menu bar app on this Mac from the sources inside this program, sign it and put it in ~/Applications.
+    /// Needs Apple's Command Line Tools. Run it again to update the app.
+    Install {
+        /// Only when the app is already installed (what `install.sh` runs on an upgrade).
+        #[arg(long)]
+        if_installed: bool,
+        /// Build the app into this folder and stop (for CI and a look at the result).
+        #[arg(long, hide = true)]
+        out: Option<PathBuf>,
+        /// Install into this folder instead of ~/Applications (for tests).
+        #[arg(long, hide = true)]
+        into: Option<PathBuf>,
+        /// The app's folder name (for tests; the default is Hangar.app).
+        #[arg(long, hide = true, default_value = menubar::APP_NAME)]
+        app_name: String,
+    },
+    /// Quit the app, delete it and end its session. Hangar itself keeps running.
+    Remove,
+    /// Whether the app is installed, its version, and when it last talked to Hangar.
+    Status,
     /// What the menu bar app asks when it starts: whether Hangar runs, where, and a session of its own, as JSON on
     /// stdout (never in an argument list or a file). Run by the app, not by hand.
     #[command(hide = true)]
@@ -306,8 +327,68 @@ async fn main() -> Result<()> {
 
 /// `hangar app` (#91).
 async fn app(home: &std::path::Path, command: AppCommand) -> Result<()> {
+    let options = |into: Option<PathBuf>, out: Option<PathBuf>, app_name: String, if_installed: bool| -> Result<menubar::Options> {
+        let into = match into {
+            Some(i) => hangar_core::layout::absolute(i),
+            None => std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?.join("Applications"),
+        };
+        Ok(menubar::Options {
+            home: home.to_path_buf(),
+            binary: std::env::current_exe().and_then(std::fs::canonicalize).context("cannot find this program's own path")?,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            into,
+            app_name,
+            out: out.map(hangar_core::layout::absolute),
+            if_installed,
+            arch: std::env::consts::ARCH.to_string(),
+        })
+    };
     match command {
         AppCommand::Connect { app_version } => println!("{}", app_connect(home, &app_version).await?),
+        AppCommand::Install { if_installed, out, into, app_name } => {
+            let o = options(into, out, app_name, if_installed)?;
+            match menubar::install(&menubar::System, &o)? {
+                None => {}
+                Some(r) if o.out.is_some() => println!("Built {} (not installed).", r.bundle.display()),
+                Some(r) => println!(
+                    "{} {}.{}",
+                    if r.replaced { "Updated" } else { "Installed" },
+                    r.bundle.display(),
+                    if r.started { " It is in the menu bar now." } else { " Open it from there to start it." }
+                ),
+            }
+        }
+        AppCommand::Remove => {
+            let o = options(None, None, menubar::APP_NAME.to_string(), false)?;
+            if menubar::remove(&menubar::System, &o)? {
+                println!("Removed {}. If Start Hangar at login was on, check Login Items in System Settings.", o.target().display());
+            } else {
+                println!("The menu bar app is not installed.");
+            }
+        }
+        AppCommand::Status => {
+            let o = options(None, None, menubar::APP_NAME.to_string(), false)?;
+            let s = menubar::status(&menubar::System, &o);
+            if let Some(other) = &s.other_app {
+                println!("{} is another app (bundle id {other}), not Hangar's.", o.target().display());
+            } else if !s.installed {
+                println!("The menu bar app is not installed. Install it with `hangar app install`.");
+            } else {
+                let v = s.version.unwrap_or_default();
+                println!(
+                    "Installed: {} (version {v}{})",
+                    o.target().display(),
+                    if v == env!("CARGO_PKG_VERSION") { "" } else { ", not this Hangar's: run `hangar app install`" }
+                );
+                if let Some(b) = &s.binary {
+                    println!("Runs: {b}");
+                }
+                match s.last_used {
+                    Some(t) => println!("Last talked to Hangar: {}", t.format("%Y-%m-%d %H:%M UTC")),
+                    None => println!("Has not connected to this Hangar yet."),
+                }
+            }
+        }
     }
     Ok(())
 }
