@@ -61,6 +61,10 @@ Format facts come from the binary: `hangar docs knowledge`.
   owner's Atlassian connector (its `read` level must list `getConfluencePage`,
   and `getConfluencePageDescendants` for a tree); `access: lookup` or `both`.
   A tree's pages are served at trust low, and hold whatever the owner can see.
+- Notion: `{ type: notion, connector: notion, page: "<id or address>" }`, with `tree: true`
+  for the page and the pages under it (read in turn, 25 a refresh) and `workspace: <id>` when
+  the sign-in covers several; read through the owner's Notion connector (its `read` level
+  must list `notion-fetch`); `access: lookup` or `both`. A tree's pages are served at trust low.
 - `derive` (optional): one value per document (a summary) by the default AI
   tool, with `max_usd_per_month` and `max_values`. Nothing is made until the
   owner clicks Derive now on the Knowledge page; then only changed documents

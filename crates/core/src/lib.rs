@@ -43,6 +43,7 @@ pub mod kentity;
 pub mod kgap;
 pub mod kindex;
 pub mod klinks;
+pub mod knotion;
 pub mod ksplit;
 pub mod layout;
 pub mod limits;

@@ -368,6 +368,7 @@ impl Registry {
                             crate::spec::knowledge::SourceSpec::Confluence { tree, .. } => {
                                 crate::kconfluence::confluence_tools(c, read, *tree).map(|_| ())
                             }
+                            crate::spec::knowledge::SourceSpec::Notion { .. } => crate::knotion::notion_tools(c, read).map(|_| ()),
                             _ => crate::kdrive::drive_tools(c, read).map(|_| ()),
                         };
                         match found {

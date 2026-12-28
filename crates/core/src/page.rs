@@ -90,7 +90,12 @@ fn notion_id(raw: &str) -> Result<String, String> {
     let Some(rest) = raw.strip_prefix("https://") else { return Err(bad()) };
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let host = host.to_ascii_lowercase();
-    if !(host == "notion.so" || host == "www.notion.so" || host.ends_with(".notion.site") || host.ends_with(".notion.so")) {
+    if !(host == "notion.so"
+        || host == "www.notion.so"
+        || host == "app.notion.com"
+        || host.ends_with(".notion.site")
+        || host.ends_with(".notion.so"))
+    {
         return Err(bad());
     }
     let (path, query) = path.split_once('?').unwrap_or((path, ""));

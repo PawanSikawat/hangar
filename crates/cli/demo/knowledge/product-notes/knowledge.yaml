@@ -1,0 +1,13 @@
+name: Product notes
+description: The product plan and the team handbook the team keeps in Notion.
+purpose: the team's product plan and handbook in Notion
+tags: [product]
+# Read through your Notion connector in Claude: Hangar allows only the exact
+# reads it planned. A tree is read in turn, 25 pages a refresh.
+# Fetched the first time only when you click Reindex.
+sources:
+  - { type: notion, connector: notion, page: 1f2e3d4c5b6a47989a0b1c2d3e4f5a6b }
+  - { type: notion, connector: notion, page: 9a8b7c6d5e4f43218a9b0c1d2e3f4a5b, tree: true }
+trust: medium
+access: lookup
+refresh: "0 9 * * *"

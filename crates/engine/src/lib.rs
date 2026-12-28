@@ -65,6 +65,7 @@ pub mod kdrive;
 pub mod kentity;
 pub mod kindex;
 pub mod klinks;
+pub mod knotion;
 pub mod knowledge;
 pub mod kremote;
 pub mod limits;

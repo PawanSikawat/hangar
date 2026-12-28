@@ -1,0 +1,2 @@
+{"tool":"notion-delete-pages","input":{"page_ids":["44440290af6c818ab5fdf69dacf26563"],"user_confirmed":true},
+ "output":{"results":[{"id":"44440290-af6c-818a-b5fd-f69dacf26563","url":"https://app.notion.com/p/44440290af6c818ab5fdf69dacf26563","title":"Weekly notes"}],"note":"These items are in Trash. They can be restored with the restore_pages tool or from Trash in Notion."}}

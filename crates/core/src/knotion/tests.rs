@@ -1,0 +1,277 @@
+use super::*;
+
+/// Real answers of the claude.ai Notion connector (captured 2026-12-28, throwaway pages in Notion's Trash).
+const ROOT: &str = include_str!("fixtures/03-fetch-root.json");
+const CHILD: &str = include_str!("fixtures/04-fetch-child.json");
+const MISSING: &str = include_str!("fixtures/05-fetch-missing.error.json");
+const TRASHED: &str = include_str!("fixtures/16-fetch-trashed.json");
+const PARENT_AFTER: &str = include_str!("fixtures/17-fetch-parent-after-child-trashed.json");
+const REPLACE_REFUSED: &str = include_str!("fixtures/09-replace-with-children.error.json");
+const RESTORE_UNCONFIRMED: &str = include_str!("fixtures/12-restore-version-unconfirmed.error.json");
+
+const ROOT_ID: &str = "44440290-af6c-815a-a744-c4ba7d8a3e5e";
+const CHILD_ID: &str = "44440290-af6c-818a-b5fd-f69dacf26563";
+
+fn l(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+fn md(content: &str) -> String {
+    convert(content).expect("converts").markdown
+}
+
+/// A fetch answer around some content.
+fn answer(content: &str, extra: Value) -> String {
+    let text = format!(
+        "Here is the result of \"fetch\" as of 2026-12-28T06:47:09.763Z:\n<page url=\"https://app.notion.com/p/{}\">\n<ancestor-path></ancestor-path>\n<content>\n{content}\n</content>\n</page>",
+        plain(ROOT_ID)
+    );
+    with_text(&text, extra)
+}
+
+/// A fetch answer with exactly this text.
+fn with_text(text: &str, extra: Value) -> String {
+    let mut v = json!({ "metadata": { "type": "page" }, "title": "Notes", "url": format!("https://app.notion.com/p/{}", plain(ROOT_ID)), "text": text });
+    for (k, x) in extra.as_object().cloned().unwrap_or_default() {
+        v[k] = x;
+    }
+    v.to_string()
+}
+
+#[test]
+fn the_tool_comes_from_the_connectors_read_level_and_one_name() {
+    let read = l(&["mcp__claude_ai_Notion__notion-fetch", "mcp__claude_ai_Notion__notion-search"]);
+    assert_eq!(notion_tools("notion", &read).expect("found").names(), ["mcp__claude_ai_Notion__notion-fetch"]);
+    assert!(notion_tools("notion", &[]).expect_err("missing").contains("notion-fetch"));
+    let twice = l(&["mcp__a__notion-fetch", "mcp__b__notion-fetch"]);
+    assert!(notion_tools("notion", &twice).expect_err("twice").contains("more than one"));
+    // A tool of another name, or one that is not an MCP tool, is not it.
+    assert!(notion_tools("notion", &l(&["notion-fetch", "mcp__x__not-notion-fetch"])).is_err());
+}
+
+#[test]
+fn ids_and_inputs_are_exact() {
+    let plain_id = "44440290af6c815aa744c4ba7d8a3e5e";
+    for raw in [
+        plain_id,
+        ROOT_ID,
+        "https://app.notion.com/p/44440290af6c815aa744c4ba7d8a3e5e?pvs=204",
+        "https://www.notion.so/team/Test-Hangar-44440290af6c815aa744c4ba7d8a3e5e",
+        "https://example.notion.site/44440290af6c815aa744c4ba7d8a3e5e",
+    ] {
+        assert_eq!(page_id(raw).as_deref(), Ok(ROOT_ID), "{raw}");
+    }
+    assert!(page_id("https://www.notion.so/44440290af6c815aa744c4ba7d8a3e5e?v=aaaabbbbccccddddeeeeffff00001111").is_err());
+    assert!(page_id("https://evil.example/p/44440290af6c815aa744c4ba7d8a3e5e").is_err() && page_id("TQFY").is_err());
+    assert_eq!(plain(ROOT_ID), plain_id);
+    assert_eq!(fetch_input(ROOT_ID, None), json!({ "id": plain_id }));
+    assert_eq!(fetch_input(ROOT_ID, Some("ws1")), json!({ "id": plain_id, "workspace": "ws1" }));
+    assert!(text_version("a").starts_with("n1:") && text_version("a") != text_version("b"));
+}
+
+#[test]
+fn only_the_exact_not_found_for_this_page_says_it_is_gone() {
+    assert!(gone(MISSING, "44440290-af6c-81ff-a744-c4ba7d8a0000"));
+    assert!(gone(MISSING, "44440290af6c81ffa744c4ba7d8a0000"), "either spelling");
+    assert!(!gone(MISSING, ROOT_ID), "another page's error is not this page gone");
+    for other in [
+        "503 Service Unavailable",
+        "{\"code\":\"rate_limited\",\"message\":\"slow down 44440290-af6c-81ff-a744-c4ba7d8a0000\"}",
+        "{\"code\":\"unauthorized\",\"message\":\"Could not find page with ID: 44440290-af6c-81ff-a744-c4ba7d8a0000\"}",
+        "not json object_not_found 44440290-af6c-81ff-a744-c4ba7d8a0000",
+    ] {
+        assert!(!gone(other, "44440290-af6c-81ff-a744-c4ba7d8a0000"), "{other}");
+    }
+}
+
+#[test]
+fn a_validation_error_is_a_client_error_the_service_names_as_such() {
+    assert!(is_validation_error(REPLACE_REFUSED) && is_validation_error(RESTORE_UNCONFIRMED));
+    assert!(
+        !is_validation_error(MISSING)
+            && !is_validation_error("validation_error")
+            && !is_validation_error("{\"code\":\"validation_error\"}")
+    );
+    let retryable = REPLACE_REFUSED.replace("\"tool_error_retryable\":\"false\"", "\"tool_error_retryable\":\"true\"");
+    assert!(!is_validation_error(&retryable));
+}
+
+#[test]
+fn a_captured_page_converts_to_plain_markdown_with_its_child_listed() {
+    let f = parse_fetch(ROOT).expect("page");
+    assert_eq!((f.id.as_str(), f.title.as_str(), f.deleted), (ROOT_ID, "Test Hangar", false));
+    assert!(f.converted.markdown.contains("A short paragraph with **bold** text and a [link](https://example.com)."), "<b> is bold");
+    assert!(
+        f.converted.markdown.contains("- first point\n- second point")
+            && f.converted.markdown.contains("1. Does the read keep numbered lists?")
+    );
+    assert!(f.converted.markdown.contains("| Name | Value |\n| --- | --- |\n| alpha | 1 |"), "a table stays a table");
+    assert!(f.converted.lossy.is_empty(), "everything on it is plain Markdown: {:?}", f.converted.lossy);
+    assert_eq!(f.converted.children, [Child { id: CHILD_ID.into(), title: Title::parse("Weekly notes") }]);
+    assert!(
+        !f.converted.markdown.contains("<page") && !f.converted.markdown.contains("Weekly notes"),
+        "children are listed, not in the text"
+    );
+    let doc = page_markdown(&f).expect("document");
+    assert!(doc.starts_with("# Test Hangar\n\nThrowaway page"), "{doc}");
+    assert!(doc.contains("- [page: Weekly notes]"), "{doc}");
+    assert!(!doc.contains("as of") && !doc.contains("2026-12-28"), "the time of the read is never part of the text");
+}
+
+#[test]
+fn a_childs_answer_does_not_name_its_parent_and_a_reread_gives_the_same_text() {
+    let f = parse_fetch(CHILD).expect("page");
+    assert_eq!((f.id.as_str(), f.title.as_str()), (CHILD_ID, "Weekly notes"));
+    assert_eq!(f.parent_title.as_deref(), Some("Test Hangar"), "the parent is named by its title only");
+    assert_eq!(parse_fetch(ROOT).expect("page").parent_title, None);
+    assert!(f.converted.children.is_empty());
+    let once = page_markdown(&f).expect("text");
+    // The same page read again, at another time: the same text and version.
+    let later = CHILD.replace("2026-12-28T06:47:09.785Z", "2027-01-05T10:00:00.000Z");
+    let again = page_markdown(&parse_fetch(&later).expect("page")).expect("text");
+    assert_eq!((text_version(&once), once.as_str()), (text_version(&again), again.as_str()));
+    assert_eq!(once, "# Weekly notes\n\n## This week\n\n- Reviewed three pull requests.\n- Wrote the release plan.\n");
+}
+
+#[test]
+fn a_trashed_page_says_so_and_its_parent_no_longer_lists_it() {
+    let t = parse_fetch(TRASHED).expect("page");
+    assert!(t.deleted && t.converted.markdown.is_empty() && t.id == CHILD_ID);
+    let p = parse_fetch(PARENT_AFTER).expect("page");
+    assert!(p.converted.children.is_empty() && !p.deleted, "the parent read after it: the child is gone from it");
+}
+
+#[test]
+fn an_answer_must_be_a_page_that_was_not_cut() {
+    for (bad, says) in [
+        ("not json", "not JSON"),
+        ("{\"metadata\":{\"type\":\"database\"}}", "a database, not a page"),
+        ("{\"metadata\":{}}", "not a page"),
+        ("{\"metadata\":{\"type\":\"page\"}}", "no page text"),
+        ("{\"metadata\":{\"type\":\"page\"},\"text\":\"nothing\"}", "has no page"),
+    ] {
+        assert!(parse_fetch(bad).expect_err(bad).contains(says), "{bad}");
+    }
+    assert!(parse_fetch(&answer("x", json!({ "truncated": true }))).expect_err("cut").contains("cut the page short"));
+    assert!(parse_fetch(&answer("x", json!({ "truncated": false }))).is_ok());
+    let other = answer("x", json!({ "url": "https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa" }));
+    assert!(parse_fetch(&other).expect_err("two pages").contains("two different pages"));
+    let page = |tag: &str, rest: &str| with_text(&format!("As of now:\n{tag}\n{rest}"), json!({}));
+    let ok = "<ancestor-path></ancestor-path>\n<content>\nx\n</content>\n</page>";
+    assert!(parse_fetch(&page("<page url=\"https://app.notion.com/p/44440290af6c815aa744c4ba7d8a3e5e\">", ok)).is_ok());
+    assert!(
+        parse_fetch(&page("<page url=\"https://evil.example/p/44440290af6c815aa744c4ba7d8a3e5e\">", ok))
+            .expect_err("not Notion")
+            .contains("not a Notion page")
+    );
+    assert!(parse_fetch(&page("<page url=\"x\" bad=>", ok)).expect_err("no address").contains("no address"));
+    let page_ok = "<page url=\"https://app.notion.com/p/44440290af6c815aa744c4ba7d8a3e5e\">";
+    assert!(
+        parse_fetch(&page(page_ok, "<ancestor-path></ancestor-path>\n</page>")).expect_err("no content").contains("no content section")
+    );
+    assert!(
+        parse_fetch(&page(page_ok, "<blank-page>This page is blank.</blank-page>\n</page>")).expect("blank").converted.markdown.is_empty()
+    );
+    assert!(parse_fetch(&with_text("As of now:\n<page url=\"x\"", json!({}))).expect_err("open").contains("not closed"));
+}
+
+#[test]
+fn blocks_the_connector_did_not_return_are_counted_and_marked() {
+    // Not yet seen on a real page: from the tool's documented fields.
+    let f = parse_fetch(&answer("Text.", json!({ "unknown_block_count": 3 }))).expect("page");
+    assert_eq!(f.unknown_blocks, 3);
+    assert!(page_markdown(&f).expect("text").contains("[3 blocks the connector did not return]"));
+    let ids = parse_fetch(&answer("Text.", json!({ "unknown_block_ids": ["a", "b"] }))).expect("page");
+    assert_eq!(ids.unknown_blocks, 2);
+    let big = Fetched { converted: Converted { markdown: "x".repeat(crate::kdrive::MAX_TEXT + 1), ..Default::default() }, ..f };
+    assert!(page_markdown(&big).expect_err("large").contains("larger than 400 KB"));
+}
+
+#[test]
+fn page_text_cannot_make_markdown_structure_or_tags() {
+    // A `<` that is not a Notion tag is text; a tag-shaped name Notion does not have is text; an escaped tag is text.
+    assert_eq!(md("a < b and <script>alert(1)</script> and \\<b>x\\</b>"), "a \\< b and \\<script>alert(1)\\</script> and \\<b>x\\</b>");
+    // Code keeps its text, tags and all.
+    assert_eq!(
+        md("`<b>x</b>` and\n```html\n<page url=\"https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\">x</page>\n```"),
+        "`<b>x</b>` and\n```html\n<page url=\"https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\">x</page>\n```"
+    );
+    let c = convert("text <page url=\"https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\">victim</page> more").expect("converts");
+    assert!(c.children.is_empty(), "a page tag in the middle of a line is text, never a child to follow: {c:?}");
+    assert_eq!(c.markdown, "text victim more");
+    let c = convert("<page url=\"javascript:alert(1)\">x</page>").expect("converts");
+    assert!(c.children.is_empty() && c.lossy.contains("page"), "{c:?}");
+    // Links keep web targets only; images are not loaded.
+    assert_eq!(
+        md("[a](https://x.example/p) [b](javascript:alert(1)) [c](data:text/html,x) [d](/rel) [e](mailto:a@b.c) [f](#top) [g](plain)"),
+        "[a](https://x.example/p) [b] [c] [d](/rel) [e](mailto:a@b.c) [f](#top) [g](plain)"
+    );
+    assert_eq!(md("see ![alt](https://x.example/p.png) here"), "see [image] here");
+    assert_eq!(md("a [broken](link and](more"), "a [broken](link and](more");
+    // An unclosed or stray tag changes nothing else.
+    assert_eq!(md("one </b> two <b>three"), "one  two **three**");
+}
+
+#[test]
+fn tags_are_mapped_or_flattened_and_their_meaning_is_recorded() {
+    let c = convert("<b>bold</b> <i>it</i> <s>gone</s> <u>under</u> <span color=\"red\">red</span>line<br>next").expect("converts");
+    assert_eq!(c.markdown, "**bold** *it* ~~gone~~ under redline\nnext");
+    assert_eq!(c.lossy.iter().map(String::as_str).collect::<Vec<_>>(), ["span", "u"], "only what Markdown cannot keep");
+    assert_eq!(md("<b> padded </b>x <b> </b>"), "**padded** x");
+    let c = convert("<callout icon=\"x\" color=\"gray_bg\">\n\t## Heading\n\tText\n</callout>\nafter").expect("converts");
+    assert_eq!(c.markdown, "> **Heading**\n> Text\n\nafter", "a heading in a callout is not a section");
+    assert!(c.lossy.contains("callout"));
+    let c = convert("<details>\n<summary>More</summary>\n\t# Inner\n\tBody\n</details>").expect("converts");
+    assert_eq!(c.markdown, "**More**\n\n**Inner**\nBody");
+    let c = convert("<columns>\n\t<column>\n\t\tLeft\n\t</column>\n\t<column>\n\t\tRight\n\t</column>\n</columns>").expect("converts");
+    assert!(c.markdown.contains("Left") && c.markdown.contains("Right") && c.lossy.contains("columns"), "{c:?}");
+    let c = convert("<table>\n<tr><td>A | x</td><td>B</td></tr>\n<tr><td>1</td></tr>\n</table>").expect("converts");
+    assert_eq!(c.markdown, "| A \\| x | B |\n| --- | --- |\n| 1 |  |");
+    let c = convert("Hi <mention-user url=\"user://x\">Ana</mention-user> on <mention-date start=\"2026-12-28\"/> in <mention-page url=\"https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\">Plan</mention-page>")
+        .expect("converts");
+    assert_eq!(c.markdown, "Hi @Ana on 2026-12-28 in Plan");
+    let c = convert("<image source=\"https://x.example/a.png\">cap</image>\n<pdf source=\"x\"/>\n<empty-block/>\n<toc/>\n<synced_block>\n\tShared\n</synced_block>").expect("converts");
+    assert_eq!(c.markdown, "[image]\n\n[file]\n\nShared");
+    let c = convert("<database url=\"https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\">Tasks</database>\n<unknown url=\"x\"/>")
+        .expect("converts");
+    assert_eq!(c.skipped.get("databases"), Some(&1));
+    assert_eq!(c.skipped.get("blocks Notion could not show"), Some(&1));
+    let doc = page_markdown(&Fetched {
+        id: ROOT_ID.into(),
+        title: Title::parse("T"),
+        deleted: false,
+        url: None,
+        parent_title: None,
+        converted: c,
+        unknown_blocks: 0,
+    })
+    .expect("text");
+    assert!(doc.contains("[1 databases not indexed]") && doc.contains("[database]"), "{doc}");
+    let c = convert("<equation>x^2</equation> <mark>m</mark> <weird>kept</weird>").expect("converts");
+    assert_eq!(c.markdown, "x^2 m \\<weird>kept\\</weird>");
+}
+
+#[test]
+fn tables_cut_visibly_and_nesting_past_the_limit_fails_the_page() {
+    let rows: String = (0..MAX_ROWS + 3).map(|r| format!("<tr><td>{r}</td></tr>")).collect();
+    let c = convert(&format!("<table>{rows}</table>")).expect("converts");
+    assert!(c.markdown.contains("[table cut: 3 more rows]") && !c.markdown.contains(&format!("| {} |", MAX_ROWS + 1)), "{}", c.markdown);
+    let cells: String = (0..MAX_COLUMNS + 2).map(|r| format!("<td>{r}</td>")).collect();
+    let c = convert(&format!("<table><tr>{cells}</tr></table>")).expect("converts");
+    assert!(c.markdown.contains("[table cut: 2 more columns]"), "{}", c.markdown);
+    assert_eq!(convert("<table></table><table><tr></tr></table>").expect("empty").markdown, "");
+    let deep = "<callout>".repeat(MAX_NESTING + 5);
+    assert!(convert(&deep).expect_err("deep").contains("nests deeper"));
+    assert!(convert(&"<callout>".repeat(MAX_NESTING - 5)).is_ok());
+}
+
+#[test]
+fn code_fences_and_spans_are_kept_whole() {
+    assert_eq!(md("```\ncode <b>\n```\nafter <b>x</b>"), "```\ncode <b>\n```\nafter **x**");
+    assert_eq!(md("```rust\nnever closed <b>"), "```rust\nnever closed <b>");
+    assert_eq!(md("an `unclosed span <b>x</b>"), "an `unclosed span **x**");
+    assert_eq!(md("``a ` b`` <i>x</i>"), "``a ` b`` *x*");
+    assert_eq!(md("é <b>ü</b> \\é"), "é **ü** \\é");
+    assert_eq!(md("<b attr=oops>x</b> <b a=\"1\" b>y</b>"), "\\<b attr=oops>x **y**");
+    assert_eq!(md("<b\nx>"), "\\<b\nx>");
+}

@@ -2304,6 +2304,19 @@ await step("knowledge-pack-confluence", async () => {
   await b.eval("document.getElementById('remote-card').scrollIntoView()");
   await shoot("knowledge-pack-confluence");
 });
+// A Notion page and a page tree (#90 slice 3): waiting, then read through pinned calls on Reindex, a tree in turn.
+await step("knowledge-pack-notion", async () => {
+  await go("#/knowledge/product-notes");
+  await expect(() => b.eval("document.getElementById('remote-card')?.textContent.includes('waiting for Reindex')"), "the Notion sources wait for the owner");
+  await b.eval("document.querySelector('[data-reindex]').click()");
+  await expect(() => b.eval("document.getElementById('remote-card')?.textContent.includes('Team handbook')"), "the tree's title after Reindex");
+  const text = await b.eval("document.getElementById('remote-card').textContent");
+  for (const want of ["Product plan", "via notion", "trust low", "3 pages, 3 read", "read in turn, 25 pages a refresh"]) {
+    if (!text.includes(want)) throw new Error(`the remote card lacks ${want}: ${text.slice(0, 600)}`);
+  }
+  await b.eval("document.getElementById('remote-card').scrollIntoView()");
+  await shoot("knowledge-pack-notion");
+});
 await step("knowledge-pack-refused", async () => {
   mkdirSync(join(home, "automations/notes-writer"), { recursive: true });
   writeFileSync(join(home, "automations/notes-writer/automation.yaml"), `name: Notes writer\ncapabilities: { paths: { '${join(home, "knowledge/review-history/notes")}': write } }\nlifecycle: single\n`);

@@ -1,0 +1,2 @@
+{"tool":"notion-create-pages","input":{"parent":{"type":"page_id","page_id":"44440290af6c815aa744c4ba7d8a3e5e"},"allow_async":false,"pages":[{"properties":{"title":"Weekly notes"},"content":"## This week\n\n- Reviewed three pull requests.\n- Wrote the release plan."}]},
+ "output":{"pages":[{"id":"44440290-af6c-818a-b5fd-f69dacf26563","url":"https://app.notion.com/p/44440290af6c818ab5fdf69dacf26563?pvs=204","properties":{"title":"Weekly notes"}}]}}

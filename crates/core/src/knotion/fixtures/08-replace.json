@@ -1,0 +1,2 @@
+{"tool":"notion-update-page","input":{"page_id":"44440290af6c818ab5fdf69dacf26563","command":"replace_content","new_str":"## This week\n\n- Reviewed four pull requests.\n\n## Next week\n\n- Ship the release on Thursday.","allow_async":false},
+ "output":{"page_id":"44440290-af6c-818a-b5fd-f69dacf26563"}}

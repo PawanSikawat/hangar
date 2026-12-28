@@ -474,7 +474,7 @@ pub struct SourceView {
     pub label: String,
     pub path: Option<String>,
     pub exists: Option<bool>,
-    /// The connector a Drive or Confluence source is read through (#15 slice 3b, 3c).
+    /// The connector a Drive, Confluence or Notion source is read through (#15 slice 3b, 3c, #90).
     pub connector: Option<String>,
     /// Anyone who can write the place adds a document: served at trust low.
     pub shared: bool,

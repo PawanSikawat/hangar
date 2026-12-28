@@ -82,7 +82,7 @@ impl Failed {
     }
 }
 
-fn cost(usd: f64) -> String {
+pub(crate) fn cost(usd: f64) -> String {
     match usd {
         u if u <= 0.0 => String::new(),
         u if u < 0.005 => " · under $0.01".into(),
@@ -374,7 +374,7 @@ impl<S: crate::Scope> Engine<S> {
 }
 
 /// Skipped entries by kind, in words: "1 embeds, 2 folders".
-fn kinds(skipped: &BTreeMap<String, usize>) -> String {
+pub(crate) fn kinds(skipped: &BTreeMap<String, usize>) -> String {
     skipped.iter().map(|(k, c)| format!("{c} {k}")).collect::<Vec<_>>().join(", ")
 }
 

@@ -134,7 +134,7 @@ function indexCard(k, x) {
 const CHANGE_TONE = { added: "ok", removed: "bad", changed: "info" };
 const FETCH_TONE = { changed: "ok", unchanged: "ok", failed: "bad", waiting: "warn", skipped: "warn", removed: "bad" };
 
-/** Where a remote source is: a page or folder path, or (Drive, Confluence: #15 slice 3b, 3c) its title and connector. */
+/** Where a remote source is: a page or folder path, or (Drive, Confluence, Notion: #15 slice 3b, 3c, #90) its title and connector. */
 function remoteWhere(s, r) {
   if (!s.connector) return html`<span class="mono">${s.path || s.label || ""}</span>`;
   return html`<b>${r.title || s.label}</b>${s.shared ? html` ${tag("trust low")}` : ""}<div class="sub2 mono">${s.label} · via ${s.connector}</div>`;
@@ -148,6 +148,7 @@ function remoteCard(k, x) {
   const pages = k.sources.some((s) => s.kind === "url");
   const drive = k.sources.some((s) => s.kind === "gdoc" || s.kind === "gdrive");
   const wiki = k.sources.some((s) => s.kind === "confluence");
+  const notion = k.sources.some((s) => s.kind === "notion");
   return card({ icon: "refresh", title: "Remote sources", id: "remote-card", aside: "fetched by Hangar on Reindex and the pack's refresh",
     body: tbl(["Kind", "Where", "Last fetch"], f.map((r) => {
       const s = k.sources[r.source] || {};
@@ -156,7 +157,7 @@ function remoteCard(k, x) {
         ? html`<div class="sub2">${btn("Reindex to confirm", { icon: "refresh", cls: "sm", data: { reindex: "1" } })}</div>` : "";
       return [s.kind || "", remoteWhere(s, r), html`<span class="${FETCH_TONE[r.status] || ""}">${r.status}${r.at ? html` ${at(r.at)}` : ""}</span><div class="sub2">${r.detail}</div>${confirm}`];
     })),
-    note: html`Hangar fetches a new or changed remote source only when you click Reindex; then on the pack's refresh, never at startup.${pages ? " Pages: https only, never a private address, at most 2 MB, no redirects followed." : ""}${gh ? " GitHub folders are read with your GitHub login (gh), only the files that changed." : ""}${drive ? " Google Docs and Drive folders are read through your Drive connector in Claude: Hangar allows only the exact reads it planned (one session per document), and refuses every other call before it runs. A Drive folder's documents are served at trust low: anyone who can add a file to it adds a document." : ""}${wiki ? " Confluence pages are read through your Atlassian connector in Claude: Hangar allows only the exact reads it planned (one session per page), and checks every answer came from the source's site. A page alone is read at each refresh to compare (Confluence gives no version for it); pages under a tree's root are read only when they changed. A tree's pages are served at trust low: anyone who can add a page under it adds a document." : ""}` });
+    note: html`Hangar fetches a new or changed remote source only when you click Reindex; then on the pack's refresh, never at startup.${pages ? " Pages: https only, never a private address, at most 2 MB, no redirects followed." : ""}${gh ? " GitHub folders are read with your GitHub login (gh), only the files that changed." : ""}${drive ? " Google Docs and Drive folders are read through your Drive connector in Claude: Hangar allows only the exact reads it planned (one session per document), and refuses every other call before it runs. A Drive folder's documents are served at trust low: anyone who can add a file to it adds a document." : ""}${wiki ? " Confluence pages are read through your Atlassian connector in Claude: Hangar allows only the exact reads it planned (one session per page), and checks every answer came from the source's site. A page alone is read at each refresh to compare (Confluence gives no version for it); pages under a tree's root are read only when they changed. A tree's pages are served at trust low: anyone who can add a page under it adds a document." : ""}${notion ? " Notion pages are read through your Notion connector in Claude: Hangar allows only the exact reads it planned (one session per page), and refuses every other call before it runs. Notion gives no version and no listing of a tree, so a page is read to compare, and a tree is read in turn, 25 pages a refresh. Pages are removed only when Notion says a page is not found or in the trash, or its parent no longer lists it. A tree's pages are served at trust low: anyone who can add a page under it adds a document." : ""}` });
 }
 const nodeLink = (k, key) => hashFor(`#/knowledge/${k.id}`, { node: key });
 

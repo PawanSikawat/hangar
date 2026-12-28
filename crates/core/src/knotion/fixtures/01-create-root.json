@@ -1,0 +1,2 @@
+{"tool":"notion-create-pages","input":{"creation_mode":"draft","allow_async":false,"pages":[{"properties":{"title":"Test Hangar"},"content":"(a paragraph, two ## headings, a bullet list, a numbered list, a table)"}]},
+ "output":{"pages":[{"id":"44440290-af6c-815a-a744-c4ba7d8a3e5e","url":"https://app.notion.com/p/44440290af6c815aa744c4ba7d8a3e5e?pvs=204","properties":{"title":"Test Hangar"}}]}}

@@ -23,3 +23,8 @@ atlassian:
   description: Your Confluence, through the claude.ai Atlassian connector.
   levels:
     read: [mcp__claude_ai_Atlassian__getConfluencePage, mcp__claude_ai_Atlassian__getConfluencePageDescendants]
+notion:
+  name: Notion
+  description: Your Notion, through the claude.ai Notion connector.
+  levels:
+    read: [mcp__claude_ai_Notion__notion-fetch]

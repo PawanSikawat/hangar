@@ -553,12 +553,18 @@ impl<S: crate::Scope> Engine<S> {
         };
         let mut drive: Vec<(usize, hangar_core::kdrive::DriveTools)> = Vec::new();
         let mut confluence: Vec<(usize, hangar_core::kconfluence::ConfluenceTools)> = Vec::new();
+        let mut notion: Vec<(usize, hangar_core::knotion::NotionTools)> = Vec::new();
         for (i, s) in k.spec.sources.iter().enumerate() {
             let (Some(c), Some(read)) = (s.connector(), read_level(s)) else { continue };
             match s {
                 SourceSpec::Confluence { tree, .. } => {
                     if let Ok(t) = hangar_core::kconfluence::confluence_tools(c, &read, *tree) {
                         confluence.push((i, t));
+                    }
+                }
+                SourceSpec::Notion { .. } => {
+                    if let Ok(t) = hangar_core::knotion::notion_tools(c, &read) {
+                        notion.push((i, t));
                     }
                 }
                 _ => {
@@ -575,6 +581,7 @@ impl<S: crate::Scope> Engine<S> {
         // Changing a connector's tools asks for the owner again.
         let mut named: Vec<(usize, Vec<&str>)> = drive.iter().map(|(i, t)| (*i, t.names().to_vec())).collect();
         named.extend(confluence.iter().map(|(i, t)| (*i, t.names())));
+        named.extend(notion.iter().map(|(i, t)| (*i, t.names())));
         named.sort();
         let sig = if named.is_empty() { sig } else { format!("{sig}|{}", crate::kdrive::tools_signature(&named)) };
         let row = self.inner.kindex.pack(&k.id).ok().flatten();
@@ -676,6 +683,38 @@ impl<S: crate::Scope> Engine<S> {
                         owner,
                     };
                     self.fetch_confluence(&src).await
+                }
+                SourceSpec::Notion { page, tree, workspace, .. } => {
+                    let Some((_, tools)) = notion.iter().find(|(j, _)| *j == i) else {
+                        out.push(Fetched::Keep(crate::kremote::fetch(
+                            self.now(),
+                            i,
+                            "skipped",
+                            "its connector does not list the Notion tool notion-fetch",
+                            None,
+                        )));
+                        continue;
+                    };
+                    // Each fetch costs model calls: at most hourly, unless the owner asks.
+                    if let Some(last) = prev_fetch(i).filter(|f| !owner && crate::kdrive::too_soon(Some(f), now)) {
+                        out.push(Fetched::Keep(last));
+                        continue;
+                    }
+                    let mine: std::collections::HashMap<String, DocStat> =
+                        old.iter().filter(|(key, _)| key.starts_with(&format!("{i}/"))).map(|(a, b)| (a.clone(), b.clone())).collect();
+                    let last = prev_fetch(i);
+                    let src = crate::knotion::NotionSource {
+                        pack: &k.id,
+                        i,
+                        tools,
+                        page,
+                        workspace: workspace.as_deref(),
+                        tree: *tree,
+                        prev: &mine,
+                        prev_fetch: last.as_ref(),
+                        owner,
+                    };
+                    self.fetch_notion(&src).await
                 }
                 _ => continue,
             };

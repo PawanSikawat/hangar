@@ -1,0 +1,2 @@
+{"tool":"notion-restore-version","input":{"page":"44440290af6c818ab5fdf69dacf26563","time":"2026-12-28T06:47:40Z","user_confirmed":true},
+ "output":{"status":"started","started_at":"2026-12-28T06:48:16.157Z","message":"The restore started and runs in the background, so the page can look unchanged for a short time. Tell the user the restore started."}}

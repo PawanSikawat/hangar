@@ -996,9 +996,51 @@ fn confluence_answer(name: &str, input: &Value) -> Result<String, String> {
     }
 }
 
+/// The demo Notion (#90 slice 3): one page, and a tree with two pages under its root, answered in the shape the
+/// claude.ai Notion connector's `notion-fetch` answered on 2026-12-28.
+fn notion_answer(input: &Value) -> Result<String, String> {
+    let id = input["id"].as_str().unwrap_or_default().replace('-', "");
+    let dashed = |h: &str| format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]);
+    let page = |title: &str, content: &str| {
+        let url = format!("https://app.notion.com/p/{id}");
+        json!({
+            "metadata": { "type": "page" }, "title": title, "url": format!("{url}?pvs=204"),
+            "text": format!("Here is the result of \"fetch\" for the Page with URL {url} as of 2026-12-28T06:47:09.785Z:\n<page url=\"{url}\">\n<ancestor-path></ancestor-path>\n<properties>\n{{\"title\":\"{title}\"}}\n</properties>\n<iconMetadata>null</iconMetadata>\n<content>\n{content}\n</content>\n</page>"),
+            "cover": null, "icon": null, "full_width": false, "small_text": false,
+            "verification": { "state": "unverified" }, "page_last_edited_at": "2026-12-28T06:47:09.763Z"
+        })
+        .to_string()
+    };
+    let child = |h: &str, title: &str| format!("<page url=\"https://app.notion.com/p/{h}\">\n{title}\n</page>");
+    match id.as_str() {
+        "1f2e3d4c5b6a47989a0b1c2d3e4f5a6b" => {
+            Ok(page("Product plan", "## Goals\n\nShip the retry change in 3.3 and keep the **queue rename** for 3.4."))
+        }
+        "9a8b7c6d5e4f43218a9b0c1d2e3f4a5b" => Ok(page(
+            "Team handbook",
+            &format!(
+                "How the team works.\n\n{}\n{}",
+                child("11111111111141118111111111111111", "On-call rotation"),
+                child("22222222222242228222222222222222", "Code review rules")
+            ),
+        )),
+        "11111111111141118111111111111111" => Ok(page("On-call rotation", "## This quarter\n\nWho is on call, and who backs them up.")),
+        "22222222222242228222222222222222" => {
+            Ok(page("Code review rules", "## Approvals\n\nA review stays open at least 72 hours; two maintainer approvals merge it."))
+        }
+        _ => Err(format!(
+            "{{\"code\":\"object_not_found\",\"message\":\"Could not find page with ID: {}. Check that you have access.\"}}",
+            if id.len() == 32 { dashed(&id) } else { id.clone() }
+        )),
+    }
+}
+
 /// The demo Drive (#15 slice 3b): one Google Doc and a folder of runbooks;
-/// and the demo Confluence.
+/// and the demo Confluence and Notion.
 fn drive_answer(tool: &str, input: &Value) -> Result<String, String> {
+    if tool.rsplit("__").next() == Some("notion-fetch") {
+        return notion_answer(input);
+    }
     if let Some(name) = tool.rsplit("__").next().filter(|n| n.starts_with("getConfluence")) {
         return confluence_answer(name, input);
     }
@@ -1689,6 +1731,16 @@ mod tests {
         assert_eq!(hangar_core::kconfluence::parse_listing(&l, site).expect("parsed").pages.len(), 2);
         let gone = drive_answer("x__getConfluencePage", &json!({ "pageId": "9" })).expect_err("gone");
         assert!(hangar_core::kconfluence::gone(&gone, "9"));
+        // The demo Notion answers as the connector does, and Hangar reads it.
+        for (id, children) in
+            [("1f2e3d4c5b6a47989a0b1c2d3e4f5a6b", 0), ("9a8b7c6d5e4f43218a9b0c1d2e3f4a5b", 2), ("11111111111141118111111111111111", 0)]
+        {
+            let a = drive_answer("x__notion-fetch", &json!({ "id": id })).expect("page");
+            let f = hangar_core::knotion::parse_fetch(&a).expect("parsed");
+            assert_eq!((hangar_core::knotion::plain(&f.id).as_str(), f.converted.children.len()), (id, children));
+        }
+        let gone = drive_answer("x__notion-fetch", &json!({ "id": "aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa" })).expect_err("gone");
+        assert!(hangar_core::knotion::gone(&gone, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
     }
 
     #[test]

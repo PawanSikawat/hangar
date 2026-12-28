@@ -72,7 +72,7 @@ impl KnowledgeSpec {
             d.validate(&mut p);
         }
         if self.access == Access::Paths {
-            for kind in ["github", "gdoc", "gdrive", "confluence"] {
+            for kind in ["github", "gdoc", "gdrive", "confluence", "notion"] {
                 if self.sources.iter().any(|s| s.kind() == kind) {
                     p.push(format!("a `{kind}` source is read only through Hangar's index: set `access: lookup` or `both`"));
                 }
@@ -130,6 +130,19 @@ pub enum SourceSpec {
         page: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tree: bool,
+    },
+    /// One Notion page, or with `tree` the page and the pages under it, read through the owner's Notion
+    /// connector, every call pinned by Hangar (#90 slice 3). A tree is served at trust low.
+    Notion {
+        /// An entry of `connectors.yaml` whose `read` level lists `notion-fetch`.
+        connector: String,
+        /// The page's id (dashed or not) or its address (`app.notion.com/p/…`, `notion.so`, `*.notion.site`).
+        page: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tree: bool,
+        /// The workspace, when the connection covers several (passed on every call).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
     },
 }
 
@@ -245,7 +258,8 @@ impl SourceSpec {
             | SourceSpec::Github { .. }
             | SourceSpec::Gdoc { .. }
             | SourceSpec::Gdrive { .. }
-            | SourceSpec::Confluence { .. } => None,
+            | SourceSpec::Confluence { .. }
+            | SourceSpec::Notion { .. } => None,
         }
     }
 
@@ -258,6 +272,7 @@ impl SourceSpec {
             SourceSpec::Gdoc { .. } => "gdoc",
             SourceSpec::Gdrive { .. } => "gdrive",
             SourceSpec::Confluence { .. } => "confluence",
+            SourceSpec::Notion { .. } => "notion",
         }
     }
 
@@ -270,15 +285,16 @@ impl SourceSpec {
     /// Drive folder, a Confluence page tree. Its documents are served at
     /// trust low, whatever the pack says.
     pub fn shared(&self) -> bool {
-        matches!(self, SourceSpec::Gdrive { .. } | SourceSpec::Confluence { tree: true, .. })
+        matches!(self, SourceSpec::Gdrive { .. } | SourceSpec::Confluence { tree: true, .. } | SourceSpec::Notion { tree: true, .. })
     }
 
     /// The connector it is read through (#15 slice 3b).
     pub fn connector(&self) -> Option<&str> {
         match self {
-            SourceSpec::Gdoc { connector, .. } | SourceSpec::Gdrive { connector, .. } | SourceSpec::Confluence { connector, .. } => {
-                Some(connector)
-            }
+            SourceSpec::Gdoc { connector, .. }
+            | SourceSpec::Gdrive { connector, .. }
+            | SourceSpec::Confluence { connector, .. }
+            | SourceSpec::Notion { connector, .. } => Some(connector),
             _ => None,
         }
     }
@@ -296,6 +312,12 @@ impl SourceSpec {
             SourceSpec::Gdrive { folder, .. } => format!("Drive folder {folder}"),
             SourceSpec::Confluence { site, page, tree: false, .. } => format!("Confluence page {page} on {site}"),
             SourceSpec::Confluence { site, page, tree: true, .. } => format!("Confluence page {page} and the pages under it on {site}"),
+            SourceSpec::Notion { page, tree: false, .. } => {
+                format!("Notion page {}", crate::knotion::page_id(page).unwrap_or_else(|_| page.clone()))
+            }
+            SourceSpec::Notion { page, tree: true, .. } => {
+                format!("Notion page {} and the pages under it", crate::knotion::page_id(page).unwrap_or_else(|_| page.clone()))
+            }
         }
     }
 
@@ -339,6 +361,17 @@ impl SourceSpec {
                 }
                 for e in [crate::kconfluence::site(site).err(), crate::kconfluence::page_id(page).err()].into_iter().flatten() {
                     p.push(format!("{field}: {e}"));
+                }
+            }
+            SourceSpec::Notion { connector, page, workspace, .. } => {
+                if connector.trim().is_empty() {
+                    p.push(format!("{field}: `connector` is empty; name the Notion connector in connectors.yaml"));
+                }
+                if let Err(e) = crate::knotion::page_id(page) {
+                    p.push(format!("{field}: {e}"));
+                }
+                if workspace.as_deref().is_some_and(|w| w.trim().is_empty() || w.chars().any(|c| c.is_whitespace() || c.is_control())) {
+                    p.push(format!("{field}: `workspace` must be a workspace id, without spaces"));
                 }
             }
             _ => {}
@@ -397,6 +430,39 @@ trust: high
             "is not a Confluence site",
             "is not a Confluence page id",
             "`confluence` source is read only through Hangar's index",
+        ] {
+            assert!(v.contains(needle), "{needle}: {v}");
+        }
+    }
+
+    #[test]
+    fn notion_sources_name_a_connector_and_a_page_by_id_or_address() {
+        let k: KnowledgeSpec = yaml::from_str(
+            "name: K\nsources:\n  - { type: notion, connector: notion, page: 44440290af6c815aa744c4ba7d8a3e5e }\n  - { type: notion, connector: notion, page: 'https://app.notion.com/p/44440290af6c818ab5fdf69dacf26563?pvs=204', tree: true, workspace: ws-1 }\naccess: lookup\ntrust: high\n",
+        )
+        .expect("parses");
+        assert!(k.validate().is_empty(), "{:?}", k.validate());
+        assert_eq!(k.served_trust(), Trust::Low, "a tree makes the pack low");
+        assert_eq!((k.sources[0].kind(), k.sources[1].connector(), k.sources[0].path()), ("notion", Some("notion"), None));
+        assert!(k.sources[0].remote() && !k.sources[0].shared() && k.sources[1].shared());
+        assert_eq!(k.sources[0].label(), "Notion page 44440290-af6c-815a-a744-c4ba7d8a3e5e");
+        assert_eq!(k.sources[1].label(), "Notion page 44440290-af6c-818a-b5fd-f69dacf26563 and the pages under it");
+        let one: KnowledgeSpec = yaml::from_str(
+            "name: K\nsources: [{ type: notion, connector: notion, page: 44440290af6c815aa744c4ba7d8a3e5e }]\naccess: lookup\ntrust: medium\n",
+        )
+        .expect("parses");
+        assert_eq!(one.served_trust(), Trust::Medium, "one owner-chosen page keeps the pack's trust");
+        let bad: KnowledgeSpec = yaml::from_str(
+            "name: K\nsources: [{ type: notion, connector: ' ', page: 'https://example.com/x', workspace: 'a b' }, { type: notion, connector: n, page: TQFY }]\n",
+        )
+        .expect("parses");
+        assert_eq!(bad.sources[1].label(), "Notion page TQFY");
+        let v = bad.validate().join("\n");
+        for needle in [
+            "`connector` is empty",
+            "is not a Notion page id",
+            "`workspace` must be a workspace id",
+            "`notion` source is read only through Hangar's index",
         ] {
             assert!(v.contains(needle), "{needle}: {v}");
         }
