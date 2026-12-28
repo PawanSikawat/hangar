@@ -92,15 +92,26 @@ fn show(out: &mut dyn Write, v: &ImportView) -> Result<()> {
     Ok(())
 }
 
-/// `hangar import` in a home: registered as working for as long as it runs, so a `serve` that is starting does not
-/// settle an import this process is in the middle of writing.
+/// `hangar import` in a home. It is registered as working only while it writes (and while it looks again right before),
+/// so a `serve` that is starting is not held up by the questions it asks, and never settles an import in the middle of
+/// its write.
 pub async fn in_home(home: &std::path::Path, input: &mut dyn BufRead, out: &mut dyn Write, args: &Args) -> Result<()> {
-    let _working = hangar_engine::authority::hold_foreground(home).await?;
     let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
-    run(&engine, input, out, args).await
+    run_with(&engine, Some(home), input, out, args).await
 }
 
+#[cfg(test)]
 pub async fn run(engine: &Engine, input: &mut dyn BufRead, out: &mut dyn Write, args: &Args) -> Result<()> {
+    run_with(engine, None, input, out, args).await
+}
+
+async fn run_with(
+    engine: &Engine,
+    home: Option<&std::path::Path>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    args: &Args,
+) -> Result<()> {
     let text = std::fs::read(&args.file).with_context(|| format!("cannot read {}", args.file.display()))?;
     if text.len() > hangar_core::bundle::MAX_FILE_BYTES {
         bail!("{} is larger than a bundle may be", args.file.display());
@@ -182,6 +193,15 @@ pub async fn run(engine: &Engine, input: &mut dyn BufRead, out: &mut dyn Write, 
     {
         writeln!(out, "Nothing was written.")?;
         return Ok(());
+    }
+    // From here to the end of the write the home is registered as working; what was shown must still be what is there.
+    let _working = match home {
+        Some(h) => Some(hangar_engine::authority::hold_foreground(h).await?),
+        None => None,
+    };
+    let fresh = engine.import_preview(&ask_for).await.map_err(|e| anyhow::anyhow!("{}", safe(&e.to_string())))?;
+    if fresh.hash != view.hash {
+        bail!("this home changed while you were deciding; nothing was written: run the import again");
     }
     let done = engine
         .import_apply(&ImportApply {
@@ -358,7 +378,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_import_in_a_home_is_registered_as_working_so_a_starting_serve_leaves_it_alone() {
+    async fn an_import_in_a_home_is_registered_as_working_only_while_it_writes() {
         let t = tempfile::tempdir().expect("tempdir");
         let file = bundle(t.path()).await;
         let _ = target(t.path());
@@ -367,7 +387,7 @@ mod tests {
             Probe { home: home.clone(), saw_it_held: false, asked: false, inner: Cursor::new("n\ny\ny\ny\ny\nn\n".to_string()) };
         let mut out = Vec::new();
         in_home(&home, &mut probe, &mut out, &args(file, true)).await.expect("runs");
-        assert!(probe.asked && probe.saw_it_held, "a recovering serve is refused while the import works");
+        assert!(probe.asked && !probe.saw_it_held, "a starting serve is not held up by the questions");
         // A tool another test starts at this moment may hold a copy of the lock until it has exec'd: wait for that to pass.
         let mut free = false;
         for _ in 0..60_000 {
@@ -378,6 +398,21 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(free, "and the registration ends with it");
+        // Saying yes writes (under the registration), and the registration is over afterwards too.
+        let mut yes = Probe { home: home.clone(), saw_it_held: false, asked: false, inner: Cursor::new("n\ny\ny\ny\ny\ny\n".to_string()) };
+        let file = t.path().join("review.hangar.yaml");
+        let mut out = Vec::new();
+        in_home(&home, &mut yes, &mut out, &args(file, true)).await.expect("imports");
+        assert!(String::from_utf8(out).expect("utf8").contains("Imported `review` paused"));
+        let mut free = false;
+        for _ in 0..60_000 {
+            if hangar_engine::authority::recovery_gate(&home).is_ok() {
+                free = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(free);
     }
 
     #[test]

@@ -433,6 +433,12 @@ async fn a_stop_halfway_is_settled_at_the_next_start() {
     std::fs::write(r.join("automations/edit/b.md"), "x\n").expect("write");
     assert_eq!(e.settle_applying_changes().await, 1);
     assert!(r.join("automations/edit/automation.yaml").exists() && !r.join("automations/edit/b.md").exists());
+    // A file that cannot be read at all (a folder stands where it was) is a changed file: kept and named, and the row settles.
+    std::fs::create_dir_all(r.join("automations/odd/automation.yaml")).expect("mkdir");
+    e.store().add_change(row("c4", vec![file("automations/odd/automation.yaml", "name: Odd\n")])).await.expect("row");
+    assert_eq!(e.settle_applying_changes().await, 1);
+    assert_eq!(e.store().change("c4").await.expect("row").expect("row").state, "rolled_back");
+    assert!(r.join("automations/odd/automation.yaml").is_dir(), "nothing of the owner's is removed");
 }
 
 #[tokio::test]

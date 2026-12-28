@@ -90,6 +90,8 @@ const PREFIXES: &[(&str, usize)] = &[
     ("GOCSPX-", 20),
     ("sntrys_", 30),
     ("figd_", 30),
+    ("pat-", 24),
+    ("pat_", 24),
 ];
 
 fn word_char(c: char) -> bool {
@@ -119,11 +121,6 @@ fn token_shape(w: &str) -> bool {
     {
         return true;
     }
-    // A Twilio key (`SK` and 32 hex digits) and a Mailgun key (`key-` and 32 hex digits).
-    let hex = |r: &str| r.len() >= 32 && r.chars().all(|c| c.is_ascii_hexdigit());
-    if w.strip_prefix("SK").is_some_and(|r| r.len() == 32 && hex(r)) || w.strip_prefix("key-").is_some_and(hex) {
-        return true;
-    }
     // A JSON web token: three dot-separated parts, the first starting `eyJ`. A real one is far shorter than the cap,
     // which keeps the scan of a word of dots linear (the length is checked before anything counts).
     w.starts_with("eyJ") && (40..=4096).contains(&w.len()) && w.matches('.').count() == 2
@@ -135,6 +132,11 @@ fn hex_like(v: &str) -> bool {
     !placeholder(v)
         && v.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, '-' | '_'))
         && v.chars().filter(char::is_ascii_hexdigit).count() >= 16
+}
+
+/// A Mailgun key (`key-` and 32 hex digits). Only read in text: a file may be named like one without being one.
+fn mailgun_key(w: &str) -> bool {
+    w.strip_prefix("key-").is_some_and(|r| r.len() >= 32 && r.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// A placeholder, not a value: a variable, a whole template, an empty or masked word.
@@ -183,8 +185,15 @@ fn variable_reference(v: &str) -> bool {
 
 /// A value that looks like a credential rather than a word: mixed letters and digits, no spaces.
 fn credential_like(v: &str, least: usize) -> bool {
+    credential_like_with(v, least, false)
+}
+
+/// [`credential_like`]; `slugs` also takes a lower-case word joined by `-` or `_` (what a secret's own name gives away).
+fn credential_like_with(v: &str, least: usize, slugs: bool) -> bool {
     // A lower-case word joined by `-` or `_` is a name (`release-2024-notes`, `user_id_2`), not a key.
-    let slug = !v.chars().any(|c| c.is_ascii_uppercase()) && v.contains(['-', '_']);
+    let joined = !v.chars().any(|c| c.is_ascii_uppercase()) && v.contains(['-', '_']);
+    // Under a secret's name only a joined word with many digits in it is a value (`pat-na1-3f25…`, not `refresh-v2-flow`).
+    let slug = joined && !(slugs && v.chars().filter(char::is_ascii_digit).count() >= 6);
     v.len() >= least
         && !placeholder(v)
         && !slug
@@ -216,15 +225,28 @@ fn name_words(name: &str) -> Vec<String> {
     words
 }
 
-/// Whether a name is a secret's (`API_KEY`, `clientSecret`, `accessToken`, `passphrase`), and whether it is a password's.
-fn secret_named(name: &str) -> (bool, bool) {
+/// What a name says about its value: whether it is a secret's (a word of it is `key`, `token`, `secret`, `password`…,
+/// wherever it stands: `GITHUB_TOKEN_PROD`), whether it is a password's, and whether the secret word is its last (the
+/// name is then the secret itself, not a thing about one: `api_key`, not `key_name`).
+struct NameFacts {
+    secret: bool,
+    password: bool,
+    last: bool,
+    /// A bare `key` that something qualifies as an index or a cache (`cache_key`, `sort_key`): its value is soft.
+    keyish: bool,
+}
+
+fn name_facts(name: &str) -> NameFacts {
     let words = name_words(name);
+    let is_pw = |w: &str| matches!(w, "password" | "passwd" | "passphrase" | "pwd");
+    let is_secret = |w: &str| is_pw(w) || matches!(w, "key" | "token" | "secret" | "credential" | "credentials" | "auth" | "apikey");
     let last = words.last().map_or("", String::as_str);
-    let password = matches!(last, "password" | "passwd" | "passphrase" | "pwd");
-    let secret = password
-        || matches!(last, "key" | "token" | "secret" | "credential" | "credentials" | "auth" | "apikey")
-        || words.windows(2).any(|w| w[0] == "secret" && matches!(w[1].as_str(), "key" | "token"));
-    (secret, password)
+    let mut secret = words.iter().any(|w| is_secret(w));
+    secret |= words.windows(2).any(|w| w[0] == "secret" && matches!(w[1].as_str(), "key" | "token"));
+    let strong =
+        ["api", "apikey", "access", "secret", "private", "auth", "client", "license", "signing", "encryption", "master", "service", "app"];
+    let keyish = last == "key" && !words.iter().any(|w| strong.contains(&w.as_str()));
+    NameFacts { secret, password: words.iter().any(|w| is_pw(w)), last: is_secret(last), keyish }
 }
 
 /// A password's value: any word of length, not a placeholder, with a digit, a capital or a separator in it.
@@ -245,8 +267,29 @@ fn assignment() -> &'static regex::Regex {
     })
 }
 
+/// `name:` (or `name=`) with nothing after it, or a block scalar marker: the value is on the next line.
+fn bare_name() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r#"^\s*(?:-\s+)?["']?([A-Za-z][A-Za-z0-9_-]*)["']?\s*[:=]\s*(?:[|>][-+0-9]*)?\s*$"#).expect("a valid pattern")
+    })
+}
+
 fn trim_word(w: &str) -> &str {
     w.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';' | '{' | '}'))
+}
+
+/// At most 256 bytes of a word (a prefix tells whether it is a credential) (cut at a character boundary).
+fn cap_word(w: &str) -> &str {
+    cap_at(w, 256)
+}
+
+fn cap_at(w: &str, n: usize) -> &str {
+    let mut end = w.len().min(n);
+    while !w.is_char_boundary(end) {
+        end -= 1;
+    }
+    &w[..end]
 }
 
 /// An `Authorization` header or a bearer token with a value in it.
@@ -255,8 +298,10 @@ fn authorization_value(line: &str) -> bool {
     let value_after = |marker: &str| -> bool {
         let mut from = 0;
         while let Some(at) = lower[from..].find(marker) {
-            let rest = &line[from + at + marker.len()..];
-            let mut words = rest.split_whitespace().map(trim_word);
+            // Only what a value and its scheme can fill is looked at, so each marker costs a bounded amount.
+            let rest = cap_at(&line[from + at + marker.len()..], 600);
+            // A word longer than any credential is cut once, so a line of repeated markers costs a bounded amount each.
+            let mut words = rest.split_whitespace().map(|w| trim_word(cap_word(w)));
             let mut first = words.next().unwrap_or_default();
             // `Authorization: Bearer abc` / `Basic abc` / `Token abc`: the value is the word after the scheme.
             if ["bearer", "basic", "token", "digest"].contains(&first.to_ascii_lowercase().as_str()) {
@@ -297,7 +342,8 @@ fn random_looking(w: &str) -> bool {
 /// Everything found in one file's `text`.
 pub fn scan_text(file: &str, text: &str) -> Vec<Finding> {
     let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, line) in lines.iter().copied().enumerate() {
         let n = i + 1;
         if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
             out.push(Finding::new(file, n, "a private key block", true, line));
@@ -330,17 +376,39 @@ pub fn scan_text(file: &str, text: &str) -> Vec<Finding> {
         // `NAME=value`, `name: value`, `"name": "value"`, anywhere on the line, as many as it holds: the name tells.
         for cap in assignment().captures_iter(line) {
             let (name, value) = (&cap[1], cap.get(2).or_else(|| cap.get(3)).or_else(|| cap.get(4)).map_or("", |m| m.as_str()));
-            let (secret, password) = secret_named(name);
-            if secret && (credential_like(value, 8) || hex_like(value) || (password && password_like(value))) {
+            let f = name_facts(name);
+            if !f.secret {
+                continue;
+            }
+            // The secret itself (its name ends in the word) gives away a `-`-joined value and a hex one; a name that only
+            // has the word somewhere is judged on the value's own shape.
+            let hard = credential_like_with(value, 8, f.last && !f.keyish) || (f.password && password_like(value));
+            if hard && !(f.keyish && hex_like(value)) {
                 out.push(Finding::new(file, n, "a secret-named setting with a value", true, &cap[0]));
+            } else if f.last && hex_like(value) {
+                // An id under a name like `cache_key` is probably none; one under `api_key` is.
+                out.push(Finding::new(file, n, "a secret-named setting with a value", !f.keyish, &cap[0]));
+            }
+        }
+        // `name:` and nothing else (or a block scalar): the value is the next line.
+        if let Some(cap) = bare_name().captures(line)
+            && name_facts(&cap[1]).secret
+            && let Some(next) = lines.get(i + 1)
+        {
+            let v = trim_word(next.trim());
+            if credential_like(v, 8) || hex_like(v) || (name_facts(&cap[1]).password && password_like(v)) {
+                out.push(Finding::new(file, n + 1, "a secret-named setting with a value", true, v));
             }
         }
         for piece in line.split(|c: char| !word_char(c)).map(|w| w.trim_end_matches(['.', '-'])).filter(|w| !w.is_empty()) {
             // A token may stand glued to a word (`my_ghp_…`, `x.ghp_…`): every start after a separator counts.
-            let glued = piece
-                .char_indices()
-                .any(|(i, c)| i > 0 && matches!(c, '_' | '-' | '.') && token_shape(piece[i + 1..].trim_end_matches(['.', '-'])));
-            if token_shape(piece) || glued {
+            let glued = piece.char_indices().any(|(i, c)| {
+                i > 0 && matches!(c, '_' | '-' | '.') && {
+                    let rest = piece[i + 1..].trim_end_matches(['.', '-']);
+                    token_shape(rest) || mailgun_key(rest)
+                }
+            });
+            if token_shape(piece) || mailgun_key(piece) || glued {
                 out.push(Finding::new(file, n, "a known token shape", true, piece));
             }
         }

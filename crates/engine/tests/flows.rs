@@ -4285,3 +4285,43 @@ async fn nothing_is_written_into_the_files_of_an_automation_imported_and_still_p
     e.describe_pending().await;
     assert_ne!(std::fs::read_to_string(home.join("guidelines/voice.md")).expect("read"), imported);
 }
+
+#[tokio::test]
+async fn nothing_is_written_into_the_files_of_an_import_that_is_still_being_written() {
+    use hangar_store::{ChangeFile, ChangeRecord};
+    let h = harness(|r| {
+        write(r, "guidelines/voice.md", "# Voice\n\nBe direct.\n");
+        write(r, "automations/watch/automation.yaml", "name: Watch\ndescription: Watches.\nguidelines: [voice]\n");
+    });
+    let e = &h.engine;
+    let home = h._home.path().to_path_buf();
+    // The row an import journals before its first file, `applying`, with its automation paused.
+    let files = ["automations/watch/", "automations/watch/automation.yaml", "guidelines/voice.md"]
+        .iter()
+        .map(|f| ChangeFile { file: (*f).into(), before: None, after: String::new() })
+        .collect();
+    e.store()
+        .add_change(ChangeRecord {
+            id: "c1".into(),
+            automation_id: "home:import".into(),
+            applied_at: chrono::Utc::now(),
+            reverted_at: None,
+            state: "applying".into(),
+            sentence: "imported watch".into(),
+            files,
+            included: 0,
+            total: 0,
+            widening_offered: 0,
+            widening_ticked: 0,
+            checked: "import".into(),
+            cost_usd: None,
+        })
+        .await
+        .expect("journal");
+    e.store().set_paused("watch", true).await.expect("paused");
+    for _ in 0..4 {
+        h.exec.push_json(json!({ "description": "Sets the tone of every reply, so they read as one voice." }));
+    }
+    e.describe_pending().await;
+    assert_eq!(std::fs::read_to_string(home.join("guidelines/voice.md")).expect("read"), "# Voice\n\nBe direct.\n");
+}

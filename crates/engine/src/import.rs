@@ -749,15 +749,22 @@ impl Engine {
         Ok(None)
     }
 
-    /// The files of imports that are still open: applied, and their automation still paused. Hangar writes nothing of its
-    /// own into them (no description), so an Undo still finds each file as the import left it.
+    /// The files of imports that are still open: written or being written, and their automation still paused. Hangar
+    /// writes nothing of its own (no description) into them, so an Undo still finds each file as the import left it.
     pub(crate) async fn open_import_files(&self) -> BTreeSet<PathBuf> {
-        let Ok(rows) = self.inner.store.changes_touching(IMPORT_HOME, "", 200).await else { return BTreeSet::new() };
+        let Ok(rows) = self.inner.store.open_change_files(IMPORT_HOME).await else { return BTreeSet::new() };
+        let mut by_change: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (change, file) in rows {
+            by_change.entry(change).or_default().push(file);
+        }
         let mut out = BTreeSet::new();
-        for rec in rows.iter().filter(|r| r.state == "applied") {
-            let Some(id) = automation_of(rec) else { continue };
+        for files in by_change.values() {
+            let id = files.iter().find_map(|f| {
+                f.strip_prefix("automations/")?.strip_suffix("/automation.yaml").filter(|id| !id.contains('/')).map(String::from)
+            });
+            let Some(id) = id else { continue };
             if self.inner.store.trigger_state(&id).await.is_ok_and(|s| s.paused) {
-                out.extend(rec.files.iter().filter(|f| !f.file.ends_with('/')).map(|f| self.layout().root().join(&f.file)));
+                out.extend(files.iter().filter(|f| !f.ends_with('/')).map(|f| self.layout().root().join(f)));
             }
         }
         out
@@ -914,10 +921,12 @@ impl Engine {
         let mut kept = Vec::new();
         for f in rec.files.iter().filter(|f| !f.file.ends_with('/')) {
             let path = self.import_path(&f.file).ok()?;
+            // A file that cannot be read is a file that is not as the import left it (kept and named), never a row that
+            // stays `applying` for good.
             let now = match std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()) {
                 Ok(t) => Some(t),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => return None,
+                Err(_) => Some("\u{0}unreadable".to_string()),
             };
             if now.as_deref() != Some(f.after.as_str()) {
                 all_new = false;
@@ -934,7 +943,7 @@ impl Engine {
         let mut ok = true;
         for f in rec.files.iter().filter(|f| !f.file.ends_with('/')) {
             let Ok(path) = self.import_path(&f.file) else { continue };
-            if std::fs::read_to_string(&path).ok().as_deref() != Some(f.after.as_str()) {
+            if std::fs::read(&path).ok().map(|b| String::from_utf8_lossy(&b).into_owned()).as_deref() != Some(f.after.as_str()) {
                 continue;
             }
             let r = match &f.before {

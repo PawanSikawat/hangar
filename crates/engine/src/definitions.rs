@@ -306,7 +306,10 @@ fn write_new_via_mode(
     if let Some(m) = mode {
         // The process's umask may have taken a bit off the mode the file was made with.
         use std::os::unix::fs::PermissionsExt as _;
-        f.set_permissions(std::fs::Permissions::from_mode(m))?;
+        if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(m)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     // Published by a hard link, which fails if the name is taken: unlike a
     // rename, it never replaces a file that appeared since the check above.

@@ -982,12 +982,15 @@ impl Prepared<'_> {
         };
         for t in out.iter_mut() {
             match &t.effect {
-                Effect::Policy(Some(a), Policy::Approve) => {
-                    if let Some(spec) = self.action_specs.get(a) {
-                        t.detail = describe(spec, "from the bundle");
+                Effect::Policy(Some(a), _) | Effect::Autopilot(a) | Effect::SendAfter(a) => {
+                    let shown = if let Some(spec) = self.action_specs.get(a) {
+                        describe(spec, "from the bundle")
                     } else if let Some(spec) = home_actions.get(a) {
-                        t.detail = describe(spec, "this home's own");
-                    }
+                        describe(spec, "this home's own")
+                    } else {
+                        Vec::new()
+                    };
+                    t.detail.extend(shown);
                 }
                 Effect::Policy(None, Policy::Approve) => {
                     // Which actions the default reaches: every one the automation does not list.
@@ -1033,7 +1036,7 @@ impl Prepared<'_> {
         }
         // Every action this import adds is the home's from then on: other automations whose default is `approve` are
         // offered it. It has its own tick, off until the owner reads what it does.
-        for (aid, a) in &self.action_specs {
+        for (aid, a) in self.action_specs.iter().filter(|(aid, _)| self.bundle_uses(aid)) {
             let mut t = tick(
                 "action",
                 Tier::Grant,
@@ -1083,9 +1086,26 @@ impl Prepared<'_> {
         out
     }
 
+    /// Whether the automation as the bundle wrote it may use an action: a policy above `never`, an autopilot or a
+    /// send-after. Only such an action is offered for adding to the home.
+    fn bundle_uses(&self, aid: &str) -> bool {
+        let p = &self.spec.permissions;
+        p.actions.get(aid).copied().unwrap_or(p.default) != Policy::Never
+            || self.spec.autopilot.contains_key(aid)
+            || self.spec.send_after.contains_key(aid)
+    }
+
     /// Whether a command of the automation names this file (`sh run.txt`, `./poll.sh`): its text is what runs.
     fn named_in_a_command(&self, label: &str) -> bool {
-        let Some(path) = label.strip_prefix("automation/") else { return false };
+        // A file of the automation's folder is named by its path in it; a global skill's by its path in the home or in
+        // the skill's own folder (`skills/verify/scripts/check.sh`, `scripts/check.sh`).
+        let paths: Vec<&str> = if let Some(p) = label.strip_prefix("automation/") {
+            vec![p]
+        } else if let Some(rest) = label.strip_prefix("skills/") {
+            vec![label, rest.split_once('/').map_or(rest, |(_, r)| r)]
+        } else {
+            return false;
+        };
         let mut argv: Vec<&String> = Vec::new();
         if let TriggerSpec::Event { source: crate::spec::automation::EventSourceSpec::Command { command, .. }, .. } = &self.spec.trigger {
             argv.extend(command);
@@ -1102,7 +1122,7 @@ impl Prepared<'_> {
                 argv.extend(command);
             }
         }
-        argv.into_iter().any(|w| w.contains(path))
+        argv.into_iter().any(|w| paths.iter().any(|p| w.contains(p)))
     }
 
     /// The files of the bundle that are not definitions and may be run: scripts, anything executable, anything else

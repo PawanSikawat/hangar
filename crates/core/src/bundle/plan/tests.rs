@@ -748,3 +748,36 @@ fn a_pack_that_pulls_a_long_script_and_an_action_with_limits_are_shown_whole() {
     let plan = p.build(&on).expect("builds");
     assert!(plan.left_out.contains(&"actions/github-comment".to_string()), "{:?}", plan.left_out);
 }
+
+#[test]
+fn only_an_action_the_bundle_may_use_is_offered_for_adding_and_every_policy_step_shows_the_action() {
+    let h = home();
+    // Named only in a step, with nothing above `never`: no tick to add it.
+    let b = with_agent_action("Then use `pester`.", "");
+    let p = prepared(&b, &h);
+    assert!(!p.ticks().iter().any(|t| t.kind == "action"), "no add tick for an action nothing may use");
+    // With a policy it is offered, and the home's action is shown on every step that names it (auto, autopilot, send-after).
+    let b = fixture();
+    let mut h = home();
+    h.actions = Some("notify:\n  name: Home notify\n  type: manual\ngithub-comment:\n  name: Home comment\n  type: manual\n".into());
+    let p = prepared(&b, &h);
+    let ticks = p.ticks();
+    assert!(find(&ticks, "`notify` and goes without waiting").detail.iter().any(|l| l.contains("Home notify")));
+    for kind in ["autopilot", "send_after"] {
+        let t = ticks.iter().find(|t| t.kind == kind).expect(kind);
+        assert!(t.detail.iter().any(|l| l.contains("this home's own")), "{kind}: {t:?}");
+    }
+}
+
+#[test]
+fn a_global_skill_s_script_named_in_a_command_is_a_program() {
+    let mut b = fixture();
+    b.skills.get_mut("verify-sig").expect("skill").insert("scripts/check.txt".into(), "echo hi\n".into());
+    b.automation.insert("automation.yaml".into(), AUTOMATION.replace("command: [gh, auth, status]", "command: [sh, scripts/check.txt]"));
+    let h = home();
+    let p = prepared(&b, &h);
+    assert!(
+        p.ticks().iter().any(|t| t.tier == Tier::RunsAsYou && t.words.contains("skills/verify-sig/scripts/check.txt")),
+        "shown as a program"
+    );
+}

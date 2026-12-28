@@ -493,3 +493,39 @@ fn a_skill_file_that_takes_a_definition_s_name_in_another_case_is_refused() {
     b.skills.get_mut("verify-sig").expect("skill").insert("skill.md".into(), "x\n".into());
     assert_eq!(b.check().expect_err("refused").kind, "bad_path");
 }
+
+#[test]
+fn a_secret_s_name_is_read_anywhere_in_it_and_an_id_under_a_cache_key_is_only_soft() {
+    let uuid = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
+    let hard = |t: &str| scan::scan_text("x.md", t).iter().any(|f| f.hard);
+    let soft = |t: &str| scan::scan_text("x.md", t).iter().any(|f| !f.hard);
+    // A `-`-joined value under a name that ends in the secret word, a `pat-` token, the word anywhere in the name.
+    assert!(hard(&format!("hubspot_token: {}{}\n", "pat-na1-", uuid)));
+    assert!(hard(&format!("api_key: {}\n", "a1b2-c3d4-e5f6-a7b8-c9d0")));
+    assert!(hard(&format!("GITHUB_TOKEN_PROD={}{}\n", "x9f8e7d6c5", "b4a3")));
+    assert!(hard(&format!("use {}{}\n", "pat-na1-", uuid)));
+    // The value on the next line, or in a block scalar.
+    assert!(hard(&format!("password:\n  {}\n", "Hunter2Hunter2")));
+    assert!(hard(&format!("api_key: |\n  {}\n", "abc123def456ghi")));
+    assert!(!hard("password:\n  ${PASSWORD}\n"));
+    // An id under a name like a cache key is only to be confirmed; under an API key it is a secret.
+    for name in ["cache_key", "idempotency_key", "sort_key"] {
+        let t = format!("{name}: {uuid}\n");
+        assert!(soft(&t) && !hard(&t), "{name}");
+    }
+    assert!(!hard("primary_key: user_id_2\n"));
+    // Twilio's shape alone is soft; a name that looks like a key or a Twilio SK is no finding at all.
+    let sk = format!("{}{}", "SK", "0123456789abcdef".repeat(2));
+    assert!(soft(&format!("twilio {sk}\n")) && !hard(&format!("twilio {sk}\n")));
+    assert!(scan::scan_name(&format!("notes/key-{}.md", "0123456789abcdef".repeat(2))).is_none());
+    assert!(scan::scan_name(&format!("{sk}.txt")).is_none());
+}
+
+#[test]
+fn a_line_of_repeated_authorization_markers_is_scanned_in_bounded_time() {
+    let line = "authorization:".repeat(70_000);
+    let _ = scan::scan_text("x.md", &line);
+    let line = format!("{} bearer {}", "authorization:".repeat(10_000), "b".repeat(500_000));
+    let _ = scan::scan_text("x.md", &line);
+    assert!(scan::scan_text("x.md", "Authorization: Bearer abcdef123456\n").iter().any(|f| f.hard), "a real header is still found");
+}
