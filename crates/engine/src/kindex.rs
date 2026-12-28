@@ -540,6 +540,11 @@ impl<S: crate::Scope> Engine<S> {
         }
     }
 
+    /// What a waiting or skipped fetch of `s` keeps of the last one's `version`: a Notion source's walk state, nothing else.
+    fn walk_version(s: &hangar_core::spec::knowledge::SourceSpec, last: Option<hangar_store::Fetch>) -> Option<String> {
+        matches!(s, hangar_core::spec::knowledge::SourceSpec::Notion { .. }).then(|| last.and_then(|f| f.version)).flatten()
+    }
+
     /// Fetch a pack's remote sources, when the owner started them (now or
     /// before, for these exact sources). Returns what each gave, and the
     /// signature to approve when the owner clicked.
@@ -601,7 +606,8 @@ impl<S: crate::Scope> Engine<S> {
                     status: "waiting".into(),
                     at: None,
                     detail: "waiting for Reindex: Hangar fetches a new or changed remote source only when you start it".into(),
-                    version: None,
+                    // A Notion tree's walk is remembered meanwhile: waiting must not make it forget where its pages are.
+                    version: Self::walk_version(s, prev_fetch(i)),
                     title: None,
                 }));
                 continue;
@@ -691,7 +697,7 @@ impl<S: crate::Scope> Engine<S> {
                             i,
                             "skipped",
                             "its connector does not list the Notion tool notion-fetch",
-                            None,
+                            Self::walk_version(s, prev_fetch(i)),
                         )));
                         continue;
                     };
@@ -764,7 +770,15 @@ impl<S: crate::Scope> Engine<S> {
         // The busy flag is read before the stored state: the work stores its result before it clears the flag, so a
         // view that sees it idle also sees that result (read the other way round, it could show idle with the old one).
         let indexing = self.inner.indexing.lock().is_ok_and(|b| b.contains(id));
-        let index = self.inner.kindex.pack(id)?;
+        let mut index = self.inner.kindex.pack(id)?;
+        // A Notion tree's walk state is Hangar's own bookkeeping (a line per page): the view says how many pages it holds.
+        if let Some(p) = index.as_mut() {
+            for f in &mut p.fetches {
+                if k.spec.sources.get(f.source).is_some_and(|s| s.kind() == "notion") {
+                    f.version = f.version.take().map(|v| format!("{} pages tracked", v.lines().filter(|l| l.starts_with("t ")).count()));
+                }
+            }
+        }
         let changes = match &index {
             Some(p) if p.generation > 0 => self.inner.kindex.changed_since(id, p.generation - 1, 50)?,
             _ => vec![],

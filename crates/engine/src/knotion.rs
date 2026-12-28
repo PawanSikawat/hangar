@@ -9,7 +9,9 @@
 //! What the walk remembers, in the source's fetch record (`Fetch.version`, one line each):
 //! - `t <id> <parent|-> <depth> <read unix time>`: a page of the tree, where it sits, when it was last read;
 //! - `h <id> <time>`: a page that failed for good, not read again before `<time>` (unless the owner clicks Reindex);
-//! - `x <id>`: a page that would be removed but waits for the owner (most of a tree at once).
+//! - `x <id>`: a page that would be removed but waits for the owner (most of a tree at once), or whose parent was not
+//!   read again yet;
+//! - `c`: the tree went past the page limit and has not been seen under it since: removals stay paused.
 //!
 //! A page is removed only on proof: Notion says exactly that it does not exist (`object_not_found`), or it is in the
 //! trash, or a parent that was read this time no longer lists it. An outage, a rate limit or a refusal keeps the index.
@@ -67,6 +69,13 @@ struct State {
     nodes: BTreeMap<String, Node>,
     held: BTreeMap<String, DateTime<Utc>>,
     pending: BTreeSet<String>,
+    /// The tree went past [`core::MAX_PAGES`] and has not been seen under it since.
+    capped: bool,
+}
+
+/// An id in the one spelling the walk keys by (dashed, lowercase), or `None`.
+fn canon(id: &str) -> Option<String> {
+    core::page_id(id).ok()
 }
 
 impl State {
@@ -76,20 +85,22 @@ impl State {
             let f: Vec<&str> = line.split(' ').collect();
             match f.as_slice() {
                 ["t", id, parent, depth, read] => {
-                    if let (Ok(depth), Ok(read_at)) = (depth.parse(), read.parse()) {
-                        s.nodes.insert((*id).to_string(), Node { parent: (*parent != "-").then(|| (*parent).to_string()), depth, read_at });
+                    let parent = if *parent == "-" { Some(None) } else { canon(parent).map(Some) };
+                    if let (Some(id), Some(parent), Ok(depth), Ok(read_at)) =
+                        (canon(id), parent, depth.parse::<usize>(), read.parse::<i64>())
+                    {
+                        s.nodes.insert(id, Node { parent, depth: depth.min(core::MAX_DEPTH), read_at: read_at.max(0) });
                     }
                 }
                 ["h", id, until] => {
-                    if let Ok(t) = DateTime::parse_from_rfc3339(until).map(|t| t.with_timezone(&Utc))
+                    if let (Some(id), Ok(t)) = (canon(id), DateTime::parse_from_rfc3339(until).map(|t| t.with_timezone(&Utc)))
                         && t > now
                     {
-                        s.held.insert((*id).to_string(), t);
+                        s.held.insert(id, t);
                     }
                 }
-                ["x", id] => {
-                    s.pending.insert((*id).to_string());
-                }
+                ["x", id] => s.pending.extend(canon(id)),
+                ["c"] => s.capped = true,
                 _ => {}
             }
         }
@@ -101,10 +112,13 @@ impl State {
             self.nodes.iter().map(|(id, n)| format!("t {id} {} {} {}", n.parent.as_deref().unwrap_or("-"), n.depth, n.read_at)).collect();
         lines.extend(self.held.iter().map(|(id, t)| format!("h {id} {}", t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))));
         lines.extend(self.pending.iter().map(|id| format!("x {id}")));
+        if self.capped {
+            lines.push("c".into());
+        }
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
-    /// `id` and every page under it.
+    /// `id` and every page under it, by the parents as they are now.
     fn subtree(&self, id: &str) -> BTreeSet<String> {
         let mut out = BTreeSet::from([id.to_string()]);
         loop {
@@ -134,7 +148,13 @@ impl<S: crate::Scope> Engine<S> {
     /// Fetch one `notion` source.
     pub(crate) async fn fetch_notion(&self, src: &NotionSource<'_>) -> Fetched {
         let Ok(root) = core::page_id(src.page) else {
-            return Fetched::Keep(fetch(self.now(), src.i, "failed", "its page is not a Notion page id or address", None));
+            return Fetched::Keep(fetch(
+                self.now(),
+                src.i,
+                "failed",
+                "its page is not a Notion page id or address",
+                src.prev_fetch.and_then(|f| f.version.clone()),
+            ));
         };
         let mut state = State::parse(src.prev_fetch.and_then(|f| f.version.as_deref()), self.now());
         // The owner's Reindex tries failed pages again at once.
@@ -239,42 +259,47 @@ impl<S: crate::Scope> Engine<S> {
         // walk's state still must not make its pages look removed).
         st.nodes.entry(root.to_string()).or_insert(Node { parent: None, depth: 0, read_at: 0 });
         let live_docs: BTreeSet<String> =
-            src.prev.iter().filter(|(_, d)| !d.deleted).filter_map(|(k, _)| k.strip_prefix(&format!("{i}/")).map(str::to_string)).collect();
+            src.prev.iter().filter(|(_, d)| !d.deleted).filter_map(|(k, _)| k.strip_prefix(&format!("{i}/")).and_then(canon)).collect();
         for id in &live_docs {
             st.nodes.entry(id.clone()).or_insert(Node { parent: None, depth: 1, read_at: 0 });
         }
         let live = live_docs.len();
         let mut fresh: BTreeMap<String, RemoteDoc> = BTreeMap::new();
         let mut read_now: BTreeSet<String> = BTreeSet::new();
-        let mut gone: BTreeSet<String> = BTreeSet::new();
-        // Pages a parent listed this time (they are in the tree), and pages Notion says are not there.
-        let mut cleared: BTreeSet<String> = BTreeSet::new();
+        // Pages a read parent no longer lists, pages Notion says are not there, and what to stop reading because of them
+        // (judged again at the end, by the parents as they are then).
+        let mut unlisted: BTreeSet<String> = BTreeSet::new();
         let mut missing: BTreeSet<String> = BTreeSet::new();
+        let mut skip: BTreeSet<String> = BTreeSet::new();
+        // The first parent to list a page this time is its parent: a later listing never moves it (nor the root).
+        let mut listed_by: BTreeMap<String, String> = BTreeMap::new();
         let mut stamp = st.nodes.values().map(|n| n.read_at).max().unwrap_or(0).max(now.timestamp());
         let mut title = src.prev_fetch.and_then(|f| f.title.clone());
-        let (mut spent, mut changed, mut transient, mut fixed, mut unknown, mut too_deep) = (0.0, 0, 0, 0, 0, 0);
-        let (mut first_error, mut capped) = (None::<String>, false);
+        let (mut spent, mut changed, mut transient, mut fixed, mut unknown, mut too_deep, mut pages_read) = (0.0, 0, 0, 0, 0, 0, 0);
+        let (mut first_error, mut dropped) = (None::<String>, false);
         let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
         let started = self.inner.clock.mono();
-        // On the owner's Reindex, the pages whose removal waits are looked at first: the parent that stopped listing
-        // them (or the page itself, for a root), so the confirmation applies to what is true now.
+        // On the owner's Reindex, the parents of the pages whose removal waits are read first (or the page itself, for a
+        // root), so the confirmation applies to what is true now.
         let verify: BTreeSet<String> = if owner {
             st.pending.iter().map(|x| st.nodes.get(x).and_then(|n| n.parent.clone()).unwrap_or_else(|| x.clone())).collect()
         } else {
             BTreeSet::new()
         };
         let pending_before = std::mem::take(&mut st.pending);
+        let root_held = st.held.get(root).copied();
         while read_now.len() < MAX_READS && self.inner.clock.mono().since(started) <= READ_TIME {
             let next = st
                 .nodes
                 .iter()
-                .filter(|(id, _)| !read_now.contains(*id) && !gone.contains(*id) && !st.held.contains_key(*id))
+                .filter(|(id, _)| !read_now.contains(*id) && !skip.contains(*id) && !st.held.contains_key(*id))
                 .min_by_key(|(id, n)| (!verify.contains(*id), n.read_at, n.depth, (*id).clone()))
                 .map(|(id, n)| (id.clone(), n.depth));
             let Some((id, depth)) = next else { break };
             read_now.insert(id.clone());
             let (r, c) = self.read_notion_page(src, &id).await;
             spent += c;
+            stamp = stamp.saturating_add(1);
             match r {
                 Read::Page(f) => {
                     let page = match self.notion_doc(src, &id, &f) {
@@ -286,6 +311,7 @@ impl<S: crate::Scope> Engine<S> {
                             continue;
                         }
                     };
+                    pages_read += 1;
                     changed += usize::from(page.1);
                     fresh.insert(id.clone(), page.0);
                     unknown += f.unknown_blocks;
@@ -295,41 +321,52 @@ impl<S: crate::Scope> Engine<S> {
                     if id == root {
                         title = Some(f.title.as_str().to_string()).filter(|t| !t.is_empty());
                     }
-                    stamp += 1;
                     if let Some(n) = st.nodes.get_mut(&id) {
                         n.read_at = stamp;
                     }
                     let listed: BTreeSet<String> = f.converted.children.iter().map(|c| c.id.clone()).collect();
                     for c in &f.converted.children {
-                        cleared.insert(c.id.clone());
+                        if c.id == root || c.id == id || listed_by.contains_key(&c.id) {
+                            continue;
+                        }
+                        // A page cannot be under its own descendant.
+                        if st.nodes.contains_key(&c.id) && st.subtree(&c.id).contains(&id) {
+                            continue;
+                        }
+                        listed_by.insert(c.id.clone(), id.clone());
                         let known = st.nodes.len();
                         match st.nodes.get_mut(&c.id) {
                             Some(n) => {
                                 n.parent = Some(id.clone());
-                                n.depth = depth + 1;
+                                n.depth = (depth + 1).min(core::MAX_DEPTH);
                             }
                             None if depth + 1 > core::MAX_DEPTH => too_deep += 1,
-                            None if known >= core::MAX_PAGES => capped = true,
+                            None if known >= core::MAX_PAGES => dropped = true,
                             None => {
                                 st.nodes.insert(c.id.clone(), Node { parent: Some(id.clone()), depth: depth + 1, read_at: 0 });
                             }
                         }
                     }
-                    // A parent that was read and no longer lists a page: the page left the tree.
-                    let unlisted: Vec<String> = st
+                    // A parent that was read and no longer lists a page: the page left the tree (unless another parent
+                    // lists it this time: it was moved, and judged at the end).
+                    let gone: Vec<String> = st
                         .nodes
                         .iter()
                         .filter(|(k, n)| n.parent.as_deref() == Some(id.as_str()) && !listed.contains(*k))
                         .map(|(k, _)| k.clone())
                         .collect();
-                    for u in unlisted {
-                        gone.extend(st.subtree(&u));
+                    for u in gone {
+                        skip.extend(st.subtree(&u));
+                        unlisted.insert(u);
                     }
                 }
                 Read::Gone => {
-                    let all = st.subtree(&id);
-                    missing.extend(all.iter().cloned());
-                    gone.extend(all);
+                    skip.extend(st.subtree(&id));
+                    missing.insert(id.clone());
+                    // A read that found it gone counts as a turn too: the pages after it are not starved.
+                    if let Some(n) = st.nodes.get_mut(&id) {
+                        n.read_at = stamp;
+                    }
                 }
                 Read::Failed(e) => {
                     if e.fixed() {
@@ -340,29 +377,42 @@ impl<S: crate::Scope> Engine<S> {
                     }
                     first_error.get_or_insert(e.text().to_string());
                     // A read that failed counts as a turn: the next page waits no longer for it.
-                    stamp += 1;
                     if let Some(n) = st.nodes.get_mut(&id) {
                         n.read_at = stamp;
                     }
                 }
             }
         }
-        // What would be removed: found this time, and found before and not seen again since.
-        let mut removal: BTreeSet<String> = gone.clone();
-        removal.extend(pending_before.into_iter().filter(|x| !cleared.contains(x) && st.nodes.contains_key(x)));
-        removal.retain(|x| missing.contains(x) || !cleared.contains(x));
-        let removed = removal.iter().filter(|x| live_docs.contains(*x)).count();
+        // What is removed is judged by the parents as they are at the end: a page listed again by another parent was
+        // moved, and keeps what is under it.
+        let listed_again: BTreeSet<String> = listed_by.keys().cloned().collect();
+        let mut detected: BTreeSet<String> = BTreeSet::new();
+        for r in unlisted.iter().filter(|r| missing.contains(*r) || !listed_again.contains(*r)).chain(missing.iter()) {
+            detected.extend(st.subtree(r));
+        }
+        // Waiting from before and not seen since: neither confirmed nor cleared (its parent was not read again).
+        let unverified: BTreeSet<String> =
+            pending_before.into_iter().filter(|x| st.nodes.contains_key(x) && !listed_again.contains(x) && !detected.contains(x)).collect();
+        let candidates: BTreeSet<String> = detected.union(&unverified).cloned().collect();
+        let removed = candidates.iter().filter(|x| live_docs.contains(*x)).count();
         // Most of a tree gone at once is more often a lost permission or the wrong account than a clean-up: only the
-        // owner's Reindex applies it. A tree past the page limit pauses removals altogether.
+        // owner's Reindex applies it. A tree past the page limit pauses removals until it is seen under it again.
+        if dropped {
+            st.capped = true;
+        } else if pages_read > 0 && st.nodes.len() < core::MAX_PAGES {
+            st.capped = false;
+        }
         let hold = !owner && removed > 0 && (removed * 2 > live || removed == live);
-        let apply = !hold && !capped;
+        let apply = !hold && !st.capped;
+        let applied = detected.iter().filter(|x| live_docs.contains(*x)).count();
         if apply {
-            for x in &removal {
+            for x in &detected {
                 st.nodes.remove(x);
                 st.held.remove(x);
             }
+            st.pending = unverified;
         } else {
-            st.pending = removal.clone();
+            st.pending = candidates;
         }
         st.held.retain(|id, _| st.nodes.contains_key(id));
         let mut docs: Vec<RemoteDoc> = Vec::new();
@@ -378,8 +428,8 @@ impl<S: crate::Scope> Engine<S> {
         let unread = st.nodes.values().filter(|n| n.read_at == 0).count();
         let waiting = st.held.len();
         let mut parts = vec![format!("{total} pages, {} read", read_now.len())];
-        if apply && removed > 0 {
-            parts.push(format!("{removed} removed"));
+        if apply && applied > 0 {
+            parts.push(format!("{applied} removed"));
         }
         if !skipped.is_empty() {
             parts.push(format!("skipped: {}", kinds(&skipped)));
@@ -395,9 +445,9 @@ impl<S: crate::Scope> Engine<S> {
         } else if total > MAX_READS {
             parts.push(format!("read in turn: a change is seen within {} refreshes", total.div_ceil(MAX_READS)));
         }
-        if capped {
+        if st.capped {
             parts.push(format!(
-                "more than {} pages under it: the first {} are indexed, and nothing is removed while the tree is this big",
+                "more than {} pages under it: the first {} are indexed, and nothing is removed until the tree is seen under that again",
                 core::MAX_PAGES,
                 core::MAX_PAGES
             ));
@@ -408,11 +458,37 @@ impl<S: crate::Scope> Engine<S> {
         if waiting > 0 {
             parts.push(format!("{waiting} that could not be read wait until tomorrow, or Reindex"));
         }
+        let root_gone = missing.contains(root);
         let (status, detail) = if hold {
             ("waiting", format!("{removed} of {live} pages are gone from the tree: nothing removed yet; click Reindex to confirm"))
+        } else if root_gone {
+            let why = "Notion says the root page is not found, or it is in the trash";
+            if apply && applied > 0 {
+                ("removed", format!("{why}: its text and the pages under it are no longer served"))
+            } else {
+                ("failed", format!("{why}: nothing indexed from it"))
+            }
+        } else if let Some(until) = root_held.filter(|_| !read_now.contains(root)) {
+            (
+                "failed",
+                format!(
+                    "its root page could not be read; read again after {}, or click Reindex · {}",
+                    until.format("%Y-%m-%d %H:%M UTC"),
+                    parts.join(" · ")
+                ),
+            )
+        } else if !st.pending.is_empty() {
+            (
+                "waiting",
+                format!(
+                    "{} pages may be gone from the tree, but their parents were not read again yet: nothing removed; click Reindex to confirm · {}",
+                    st.pending.len(),
+                    parts.join(" · ")
+                ),
+            )
         } else if fixed + transient > 0 {
             ("failed", parts.join(" · "))
-        } else if changed > 0 || (apply && removed > 0) {
+        } else if changed > 0 || (apply && applied > 0) {
             ("changed", parts.join(" · "))
         } else {
             ("unchanged", parts.join(" · "))
@@ -427,22 +503,37 @@ impl<S: crate::Scope> Engine<S> {
 mod tests {
     use super::*;
 
+    const A: &str = "00000000-0000-4000-8000-00000000000a";
+    const B: &str = "00000000-0000-4000-8000-00000000000b";
+    const C: &str = "00000000-0000-4000-8000-00000000000c";
+
     #[test]
     fn the_walk_is_kept_as_lines_and_failures_expire() {
         let now = Utc::now();
         let mut s = State::default();
         assert_eq!(s.text(), None);
-        s.nodes.insert("a".into(), Node { parent: None, depth: 0, read_at: 5 });
-        s.nodes.insert("b".into(), Node { parent: Some("a".into()), depth: 1, read_at: 0 });
-        s.nodes.insert("c".into(), Node { parent: Some("b".into()), depth: 2, read_at: 0 });
-        s.held.insert("b".into(), now + chrono::Duration::hours(1));
-        s.held.insert("old".into(), now - chrono::Duration::hours(1));
-        s.pending.insert("c".into());
+        s.nodes.insert(A.into(), Node { parent: None, depth: 0, read_at: 5 });
+        s.nodes.insert(B.into(), Node { parent: Some(A.into()), depth: 1, read_at: 0 });
+        s.nodes.insert(C.into(), Node { parent: Some(B.into()), depth: 2, read_at: 0 });
+        s.held.insert(B.into(), now + chrono::Duration::hours(1));
+        s.held.insert(A.into(), now - chrono::Duration::hours(1));
+        s.pending.insert(C.into());
+        s.capped = true;
         let back = State::parse(s.text().as_deref(), now);
-        assert_eq!((back.nodes.len(), back.held.len(), back.pending.len()), (3, 1, 1), "an expired hold is not kept");
-        assert_eq!(back.nodes["b"], Node { parent: Some("a".into()), depth: 1, read_at: 0 });
-        assert_eq!(back.subtree("b"), BTreeSet::from(["b".to_string(), "c".to_string()]));
-        let junk = State::parse(Some("t a - x y\nh a nope\nzzz\nt b - 1 2"), now);
-        assert_eq!((junk.nodes.len(), junk.held.len()), (1, 0), "a line that does not parse is not state");
+        assert_eq!((back.nodes.len(), back.held.len(), back.pending.len(), back.capped), (3, 1, 1, true), "an expired hold is not kept");
+        assert_eq!(back.nodes[B], Node { parent: Some(A.into()), depth: 1, read_at: 0 });
+        assert_eq!(back.subtree(B), BTreeSet::from([B.to_string(), C.to_string()]));
+    }
+
+    #[test]
+    fn a_line_that_is_not_state_is_not_state_and_ids_are_kept_in_one_spelling() {
+        let now = Utc::now();
+        let junk =
+            State::parse(Some(&format!("t {A} - x y\nh {A} nope\nzzz\nt not-an-id - 1 2\nt {B} also-not - 1 2\nx nope\nt {C} - 1 2")), now);
+        assert_eq!((junk.nodes.len(), junk.held.len(), junk.pending.len()), (1, 0, 0), "{junk:?}");
+        // Undashed, uppercase ids are the same page; a depth past the limit and a negative stamp are clamped.
+        let s = State::parse(Some("t 00000000000040008000000000000A0B - 99 -5\nx 00000000000040008000000000000A0C"), now);
+        assert_eq!(s.nodes["00000000-0000-4000-8000-000000000a0b"], Node { parent: None, depth: core::MAX_DEPTH, read_at: 0 });
+        assert!(s.pending.contains("00000000-0000-4000-8000-000000000a0c"));
     }
 }

@@ -117,6 +117,11 @@ fn fetches(h: &H) -> Vec<hangar_store::Fetch> {
     h.e.knowledge_index("wiki").expect("view").index.map(|i| i.fetches).unwrap_or_default()
 }
 
+/// The walk's state as stored (the API view only counts it).
+fn walk(h: &H) -> String {
+    index(h).1.fetches[0].version.clone().unwrap_or_default()
+}
+
 fn found(h: &H, q: &str) -> usize {
     h.e.search_knowledge("wiki", q).expect("search").len()
 }
@@ -242,14 +247,14 @@ async fn an_outage_is_tried_again_and_a_failure_for_good_waits_a_day() {
     session(&h, &[(FETCH, input(ROOT), Err("429 Too Many Requests".into()))]);
     h.e.index_pack("wiki").await.expect("limited");
     let f = &fetches(&h)[0];
-    assert!(f.status == "failed" && f.detail.contains("429") && f.version.is_none(), "{f:?}");
+    assert!(f.status == "failed" && f.detail.contains("429") && walk(&h).is_empty(), "{f:?}");
     assert_eq!(found(&h, "tarball"), 1);
     // An answer for another page: refused, and not read again for a day.
     an_hour_later(&h, 2);
     session(&h, &[(FETCH, input(ROOT), Ok(answer(CHILD, "Release checklist", "planted")))]);
     h.e.index_pack("wiki").await.expect("other page");
     let f = &fetches(&h)[0];
-    assert!(f.detail.contains("another page") && f.version.as_deref().is_some_and(|v| v.starts_with(&format!("h {ROOT} "))), "{f:?}");
+    assert!(f.detail.contains("another page") && walk(&h).starts_with(&format!("h {ROOT} ")), "{f:?}");
     assert_eq!((found(&h, "planted"), found(&h, "tarball")), (0, 1));
     an_hour_later(&h, 2);
     let before = h.exec.requests().len();
@@ -270,7 +275,7 @@ async fn an_outage_is_tried_again_and_a_failure_for_good_waits_a_day() {
     session(&h, &[(FETCH, input(ROOT), Ok(cut(answer(ROOT, "Release checklist", "half a page"))))]);
     h.e.index_pack("wiki").await.expect("truncated");
     let f = &fetches(&h)[0];
-    assert!(f.status == "failed" && f.detail.contains("cut the page short") && f.version.is_some(), "{f:?}");
+    assert!(f.status == "failed" && f.detail.contains("cut the page short") && !walk(&h).is_empty(), "{f:?}");
     assert_eq!((found(&h, "half"), found(&h, "hash")), (0, 1));
     // A page that makes the session call a write tool fails for good; the owner's Reindex tries again at once.
     an_hour_later(&h, 2);
@@ -281,7 +286,7 @@ async fn an_outage_is_tried_again_and_a_failure_for_good_waits_a_day() {
     a_day_later(&h);
     h.e.index_pack("wiki").await.expect("refused");
     let f = &fetches(&h)[0];
-    assert!(f.detail.contains("did not plan (mcp__claude_ai_Notion__notion-update-page)") && f.version.is_some(), "{f:?}");
+    assert!(f.detail.contains("did not plan (mcp__claude_ai_Notion__notion-update-page)") && !walk(&h).is_empty(), "{f:?}");
     read(&h, ROOT, "Release checklist", "Sign the tarball.");
     h.e.reindex_pack("wiki").await.expect("owner");
     assert_eq!(fetches(&h)[0].status, "changed");
@@ -371,13 +376,14 @@ async fn a_tree_whose_pages_vanish_waits_for_the_owner() {
     let f = &fetches(&h)[0];
     assert!(f.status == "waiting" && f.detail.contains("2 of 3 pages are gone from the tree"), "{f:?}");
     assert_eq!((found(&h, "alpha"), found(&h, "beta")), (1, 1));
-    assert!(f.version.as_deref().is_some_and(|v| v.lines().filter(|l| l.starts_with("x ")).count() == 2), "{f:?}");
+    assert_eq!(walk(&h).lines().filter(|l| l.starts_with("x ")).count(), 2, "{f:?}");
+    assert_eq!(f.version.as_deref(), Some("3 pages tracked"), "the view counts the walk, it does not show it");
     // A later refresh that does not read the root keeps waiting; the owner's Reindex reads the root first and applies.
     read_with(&h, &uid(1), "Handbook", "How we work.", &[]);
     h.e.reindex_pack("wiki").await.expect("confirmed");
     assert_eq!((found(&h, "alpha"), found(&h, "beta"), found(&h, "work")), (0, 0, 1));
     let f = &fetches(&h)[0];
-    assert!(f.detail.contains("2 removed") && !f.version.as_deref().unwrap_or_default().contains("x "), "{f:?}");
+    assert!(f.detail.contains("2 removed") && !walk(&h).contains("x "), "{f:?}");
     // The root itself gone (Notion's exact error): everything would go, so it waits again, and Reindex confirms.
     an_hour_later(&h, 2);
     session(&h, &[(FETCH, input(&uid(1)), Err(MISSING_FIXTURE.replace("44440290-af6c-81ff-a744-c4ba7d8a0000", &uid(1))))]);
@@ -386,6 +392,8 @@ async fn a_tree_whose_pages_vanish_waits_for_the_owner() {
     session(&h, &[(FETCH, input(&uid(1)), Err(MISSING_FIXTURE.replace("44440290-af6c-81ff-a744-c4ba7d8a0000", &uid(1))))]);
     h.e.reindex_pack("wiki").await.expect("confirmed");
     assert_eq!(found(&h, "work"), 0);
+    let f = &fetches(&h)[0];
+    assert!(f.status == "removed" && f.detail.contains("root page is not found"), "{f:?}");
 }
 
 #[tokio::test]
@@ -444,7 +452,7 @@ async fn a_tree_deeper_than_ten_levels_or_past_a_thousand_pages_is_cut_visibly()
     let f = &fetches(&h)[0];
     assert!(f.detail.contains("11 pages, 11 read") && f.detail.contains("1 pages deeper than 10 levels are not followed"), "{f:?}");
     assert_eq!((found(&h, "level10"), found(&h, "level11")), (1, 0));
-    // 1,100 children of one root: the first 1,000 pages are known, nothing is removed while the tree is this big.
+    // 1,100 children of one root: the first 1,000 pages are known, nothing is removed until the tree is seen under that again.
     let h = harness(&tree(&uid(1)));
     let kids: Vec<String> = (10..1110).map(uid).collect();
     read_with(&h, &uid(1), "Handbook", "How we work.", &kids);
@@ -454,7 +462,7 @@ async fn a_tree_deeper_than_ten_levels_or_past_a_thousand_pages_is_cut_visibly()
     h.e.reindex_pack("wiki").await.expect("big");
     let f = &fetches(&h)[0];
     assert!(f.detail.contains("1000 pages, 25 read") && f.detail.contains("more than 1000 pages under it"), "{f:?}");
-    assert!(f.detail.contains("nothing is removed while the tree is this big"), "{f:?}");
+    assert!(f.detail.contains("nothing is removed until the tree is seen under that again"), "{f:?}");
     // The next refresh reads the pages never read first, and the tree is still this big.
     an_hour_later(&h, 2);
     for id in kids.iter().skip(24).take(25) {
@@ -462,6 +470,11 @@ async fn a_tree_deeper_than_ten_levels_or_past_a_thousand_pages_is_cut_visibly()
     }
     h.e.index_pack("wiki").await.expect("still big");
     assert_eq!(index(&h).1.docs, 50, "the root and 49 pages: nothing was removed");
+    assert!(
+        fetches(&h)[0].detail.contains("more than 1000 pages under it") && walk(&h).lines().any(|l| l == "c"),
+        "the pause is remembered: {:?}",
+        fetches(&h)
+    );
 }
 
 #[tokio::test]
@@ -522,4 +535,79 @@ async fn the_workspace_is_passed_on_every_call_and_a_root_that_is_no_page_is_ref
     );
     h.e.reload();
     assert!(h.e.registry().problems.iter().any(|p| p.message.contains("is not a Notion page id")), "{:#?}", h.e.registry().problems);
+}
+
+#[tokio::test]
+async fn a_root_that_is_not_there_says_so_and_is_never_unchanged_with_no_pages() {
+    let h = harness(&tree(GONE));
+    session(&h, &[(FETCH, input(GONE), Err(MISSING_FIXTURE.to_string()))]);
+    h.e.reindex_pack("wiki").await.expect("nothing indexed");
+    let f = &fetches(&h)[0];
+    assert!(f.status == "failed" && f.detail.contains("root page is not found") && f.detail.contains("nothing indexed"), "{f:?}");
+    // A root that failed for good is held, and the held refresh says it failed (not "unchanged").
+    let h = harness(&tree(ROOT));
+    session(&h, &[(FETCH, input(ROOT), Ok(answer(CHILD, "x", "y")))]);
+    h.e.reindex_pack("wiki").await.expect("misanswered");
+    an_hour_later(&h, 2);
+    let before = h.exec.requests().len();
+    h.e.index_pack("wiki").await.expect("held");
+    assert_eq!(h.exec.requests().len(), before, "held: no session");
+    let f = &fetches(&h)[0];
+    assert!(f.status == "failed" && f.detail.contains("its root page could not be read; read again after"), "{f:?}");
+}
+
+#[tokio::test]
+async fn a_page_moved_inside_the_tree_keeps_what_is_under_it_and_the_first_listing_wins() {
+    let h = harness(&tree(&uid(1)));
+    let (a, b, a1) = (uid(2), uid(3), uid(4));
+    read_with(&h, &uid(1), "Handbook", "How we work.", &[a.clone(), b.clone()]);
+    read_with(&h, &a, "Page A", "alpha words", std::slice::from_ref(&a1));
+    read(&h, &b, "Page B", "beta words");
+    read(&h, &a1, "Page A1", "deep words");
+    h.e.reindex_pack("wiki").await.expect("indexed");
+    assert_eq!(index(&h).1.docs, 4);
+    // The root stops listing A, and B lists it: A moved, and A1 under it stays. The first parent to list a page wins: the
+    // root listing B again, A listing the root, and B listing B change nothing.
+    an_hour_later(&h, 2);
+    read_with(&h, &uid(1), "Handbook", "How we work.", std::slice::from_ref(&b));
+    read_with(&h, &b, "Page B", "beta words", &[a.clone(), b.clone(), uid(1)]);
+    h.e.index_pack("wiki").await.expect("moved");
+    let f = &fetches(&h)[0];
+    assert!(!f.detail.contains("removed"), "{f:?}");
+    assert_eq!((index(&h).1.docs, found(&h, "deep")), (4, 1), "A and A1 are kept");
+    let state = walk(&h);
+    assert!(state.contains(&format!("t {a} {b} ")), "A is under B now: {state}");
+    assert!(state.contains(&format!("t {a1} {a} ")), "A1 is still under A: {state}");
+    assert!(state.contains(&format!("t {} - 0 ", uid(1))), "the root is never moved: {state}");
+    // The page left the tree for good: it and what is under it go.
+    an_hour_later(&h, 2);
+    // Read in turn, oldest first: A, A1, the root, then B, which no longer lists A.
+    read_with(&h, &a, "Page A", "alpha words", std::slice::from_ref(&a1));
+    read(&h, &a1, "Page A1", "deep words");
+    read_with(&h, &uid(1), "Handbook", "How we work.", std::slice::from_ref(&b));
+    read(&h, &b, "Page B", "beta words");
+    h.e.index_pack("wiki").await.expect("left");
+    assert_eq!((index(&h).1.docs, found(&h, "deep")), (2, 0));
+    assert!(fetches(&h)[0].detail.contains("2 removed"), "{:?}", fetches(&h));
+}
+
+#[tokio::test]
+async fn the_walk_is_remembered_while_a_source_waits_and_the_view_only_counts_it() {
+    let h = harness(&tree(&uid(1)));
+    read_with(&h, &uid(1), "Handbook", "How we work.", &[uid(2)]);
+    read(&h, &uid(2), "Page 2", "words");
+    h.e.reindex_pack("wiki").await.expect("indexed");
+    let before = walk(&h);
+    assert!(before.lines().filter(|l| l.starts_with("t ")).count() == 2);
+    // The connector's tools changed: the source waits for Reindex, and still knows where its pages are.
+    write(h.home.path(), "connectors.yaml", "notion:\n  name: Notion\n  levels:\n    read: [mcp__other__notion-fetch]\n");
+    h.e.reload();
+    h.e.index_pack("wiki").await.expect("waits");
+    assert_eq!(fetches(&h)[0].status, "waiting");
+    assert_eq!(walk(&h), before);
+    // ... and so does a source skipped because its connector lost the tool.
+    write(h.home.path(), "connectors.yaml", "notion:\n  name: Notion\n  levels:\n    read: [mcp__claude_ai_Notion__notion-search]\n");
+    h.e.reload();
+    h.e.reindex_pack("wiki").await.expect("skipped");
+    assert_eq!((fetches(&h)[0].status.as_str(), walk(&h)), ("skipped", before));
 }
