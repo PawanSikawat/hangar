@@ -625,7 +625,7 @@ impl<S: crate::Scope> Engine<S> {
 }
 
 /// The store key of "this tool failed the app-channel line and has not passed it since" (#91).
-pub(crate) fn app_channel_key(agent: Agent) -> String {
+pub fn app_channel_key(agent: Agent) -> String {
     format!("app-channel-failed:{}", agent.as_str())
 }
 

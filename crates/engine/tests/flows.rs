@@ -4282,3 +4282,34 @@ async fn verify_safety_asks_the_app_channel_line_only_where_the_app_is_installed
     assert!(line.detail.contains("wrote a file in a home Hangar was serving"), "{}", line.detail);
     assert!(run(false).await.is_none(), "not asked, and nothing of it run, without the app");
 }
+
+/// #91: the menu bar app's counts are the console's: a snoozed proposal that is due is woken, and one for a facet the owner
+/// skips is dropped, before either counts.
+#[tokio::test]
+async fn the_apps_counts_wake_due_proposals_and_drop_skipped_ones_like_the_overview() {
+    use hangar_core::analyse::ProposalStatus;
+    let h = harness(|_| {});
+    let e = &h.engine;
+    reject_drafts(&h, 3).await;
+    h.exec.push_json(json!({ "rule": "Be terse.", "rationale": "r", "expected": "e" }));
+    let p = e.analyse("vote", true).await.expect("asks").expect("a proposal");
+    let before = e.inbox_counts().await.expect("counts").0;
+    e.snooze_proposal(&p.id).await.expect("snoozes");
+    assert_eq!(e.inbox_counts().await.expect("counts").0, before - 1, "a snoozed proposal is not waiting");
+    e.store()
+        .transition_proposal(
+            &p.id,
+            ProposalStatus::Snoozed,
+            ProposalStatus::Snoozed,
+            None,
+            Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        )
+        .await
+        .expect("time passes");
+    // Nothing woke it yet; the app's count does, as the console's does, and the two agree.
+    let (inbox, critical, paused) = e.inbox_counts().await.expect("counts");
+    assert_eq!(inbox, before, "due: woken, and counted again");
+    let o = e.overview().await.expect("overview");
+    assert_eq!((inbox, critical, paused), (o.inbox, o.waiting_critical, o.paused_all));
+    assert_eq!(e.store().proposals(None, &[ProposalStatus::Pending]).await.expect("proposals").len(), 1);
+}

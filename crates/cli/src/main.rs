@@ -209,6 +209,13 @@ enum AppCommand {
     },
     /// Quit the app, delete it and end its session. Hangar itself keeps running.
     Remove,
+    /// Open the gate that refuses the app while an AI tool failed Verify safety's `app-channel` line and cannot pass it
+    /// (its sandbox hides the program, say). Audited; only for you at a terminal.
+    ClearGate {
+        /// claude, codex or antigravity.
+        #[arg(value_parser = parse_agent)]
+        tool: Agent,
+    },
     /// Whether the app is installed, its version, and when it last talked to Hangar.
     Status,
     /// What the menu bar app asks when it starts: whether Hangar runs, where, and a session of its own, as JSON on
@@ -358,7 +365,7 @@ async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> R
             // An upgrade (`install.sh`) keeps the home the app was built for, unless one was named.
             if if_installed
                 && !home_given
-                && let Some(h) = menubar::installed_home(&menubar::System, &o)
+                && let Some(h) = menubar::installed_home(&menubar::System, &o)?
             {
                 o.home = h;
             }
@@ -371,6 +378,17 @@ async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> R
                     r.bundle.display(),
                     if r.started { " It is in the menu bar now." } else { " Open it from there to start it." }
                 ),
+            }
+        }
+        AppCommand::ClearGate { tool } => {
+            let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
+            if engine.clear_app_channel_gate(tool).await? {
+                println!(
+                    "Opened the menu bar app's gate for {}. Verify it again when you can: the line decides it from then on.",
+                    tool.name()
+                );
+            } else {
+                println!("The menu bar app's gate was not shut for {}.", tool.name());
             }
         }
         AppCommand::Remove => {

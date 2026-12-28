@@ -7,8 +7,10 @@ enum Mode {
     case stopped
     case notFound
     case refused([String])
-    /// Hangar is running but did not answer the app's request: an older version without the app's routes, say.
-    case unanswered
+    /// The Hangar program is there but may not be run (why).
+    case untrusted(String)
+    /// Hangar is running but the app could not use its answer (why, in words).
+    case unanswered(String)
     case running(Status)
 }
 
@@ -41,7 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Hotkey.onPress = { [weak self] in
             guard let self = self else { return }
             switch self.mode {
-            case .connecting, .notFound, .refused: return
+            case .connecting, .notFound, .refused, .unanswered, .untrusted: return
             default: self.box.toggle()
             }
         }
@@ -89,13 +91,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async { self.versionNote = other }
         } catch ClientError.notFound {
             next = .notFound
+        } catch ClientError.untrusted(let why) {
+            next = .untrusted(why)
         } catch ClientError.refused(let tools) {
             next = .refused(tools)
         } catch ClientError.stopped {
             next = .stopped
+        } catch ClientError.server(let why) {
+            // Connect said Hangar runs, and then it could not be used: said in its own words.
+            if why.hasPrefix("Hangar listens on") {
+                next = .unanswered("\(why).")
+            } else if why == "unreadable answer" {
+                next = .unanswered("Its answer could not be read.")
+            } else {
+                next = .unanswered("It did not answer the app (\(why)). Restart it (an older version?) or run `hangar app install`.")
+            }
         } catch {
-            // Connect said Hangar runs, and then it would not answer (404 from an older version, a 5xx, a 403 that is no refusal).
-            next = .unanswered
+            next = .stopped
         }
         DispatchQueue.main.async { self.set(next, hotkey: hot) }
     }
@@ -153,7 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var off = false
         switch mode {
         case .running(let s): paused = s.paused; count = s.waiting; critical = s.critical > 0
-        case .connecting, .stopped, .notFound, .refused, .unanswered: off = true
+        case .connecting, .stopped, .notFound, .refused, .unanswered, .untrusted: off = true
         }
         button.image = Icon.image(paused: paused)
         button.appearsDisabled = off
@@ -194,9 +206,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch mode {
         case .connecting:
             menu.addItem(line("Connecting to Hangar…"))
-        case .unanswered:
+        case .unanswered(let why):
             menu.addItem(line("Hangar is running"))
-            menu.addItem(note("It did not answer the app. Restart it (an older version?) or run `hangar app install`.", warn: true))
+            menu.addItem(note(why, warn: true))
+        case .untrusted(let why):
+            menu.addItem(line("Hangar was found, but not run"))
+            menu.addItem(note("Its program may not be run: \(why). Fix that, or run `hangar app install` from the right place.", warn: true))
         case .stopped:
             menu.addItem(line("Hangar is not running"))
             menu.addItem(note("Your text is kept if you capture now."))
@@ -242,11 +257,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch mode {
         case .stopped:
             menu.addItem(action("Start Hangar", #selector(startHangar)))
-        case .notFound: break
+        case .notFound, .untrusted: break
         case .connecting: menu.addItem(action("Open Inbox", #selector(openInbox), enabled: false))
         default: menu.addItem(action(inbox, #selector(openInbox), enabled: true))
         }
-        let capture = action("Capture…", #selector(showCapture), enabled: { if case .notFound = mode { return false }; if case .connecting = mode { return false }; if case .refused = mode { return false }; if case .unanswered = mode { return false }; return true }())
+        let capture = action("Capture…", #selector(showCapture), enabled: { if case .notFound = mode { return false }; if case .connecting = mode { return false }; if case .refused = mode { return false }; if case .unanswered = mode { return false }; if case .untrusted = mode { return false }; return true }())
         menu.addItem(capture)
         if let k = keys, hotkeyResult != .taken, hotkeyResult != .invalid { capture.title = "Capture…   \(k)" }
         if running {
@@ -254,10 +269,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(action(paused ? "Resume everything" : "Pause everything", #selector(togglePause)))
             if paused { menu.addItem(note("Schedules and event sources are paused. Manual runs still work.")) }
         }
-        if case .notFound = mode {
+        switch mode {
+        case .notFound, .untrusted:
             menu.addItem(sep())
             menu.addItem(action("Quit menu bar app", #selector(quit)))
             return
+        default: break
         }
         menu.addItem(sep())
         let login = action("Start Hangar at login", #selector(toggleLogin))

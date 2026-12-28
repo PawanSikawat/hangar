@@ -158,13 +158,19 @@ impl<S: crate::Scope> Engine<S> {
                     "too many captures from the menu bar app: at most {MAX_APP_CAPTURES_PER_MINUTE} a minute"
                 )));
             }
-            recent.push_back(now);
         }
         let (title, detail) = match text.split_once('\n') {
             Some((t, d)) => (t.trim().to_string(), d.trim().to_string()),
             None => (text.to_string(), String::new()),
         };
-        self.create_item_via(NewItem { title, detail, triage: true, ..NewItem::default() }, via).await
+        let made = self.create_item_via(NewItem { title, detail, triage: true, ..NewItem::default() }, via).await?;
+        // The slot is taken by a capture that was made, never by one that was refused.
+        if via.is_some()
+            && let Ok(mut recent) = self.inner.app_captures.lock()
+        {
+            recent.push_back(self.now());
+        }
+        Ok(made)
     }
 
     /// Change an item. Compare-and-set: a triage landing at the same moment

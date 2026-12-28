@@ -189,3 +189,27 @@ async fn the_app_commands_say_what_they_do_where_no_app_is_installed() {
         String::from_utf8_lossy(&both.stderr)
     );
 }
+
+#[tokio::test]
+async fn clear_gate_opens_a_shut_gate_and_says_so_when_nothing_was_shut() {
+    let (t, home) = home();
+    let user = t.path().join("user");
+    std::fs::create_dir_all(&user).expect("home");
+    let said = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let none = app(&home, &user, &["clear-gate", "codex"]);
+    assert!(none.status.success() && said(&none).contains("was not shut for Codex"), "{}", said(&none));
+    {
+        let engine = hangar_engine::Engine::builder(&home).build().expect("engine");
+        engine
+            .store()
+            .set_app_value(&hangar_engine::agents::app_channel_key(hangar_core::enums::Agent::Codex), &serde_json::json!(true))
+            .await
+            .expect("flag");
+        assert_eq!(engine.app_channel_failed().await, ["Codex"]);
+    }
+    let cleared = app(&home, &user, &["clear-gate", "codex"]);
+    assert!(cleared.status.success() && said(&cleared).contains("Opened the menu bar app's gate for Codex"), "{}", said(&cleared));
+    let engine = hangar_engine::Engine::builder(&home).build().expect("engine");
+    assert!(engine.app_channel_failed().await.is_empty());
+    assert!(!app(&home, &user, &["clear-gate", "cursor"]).status.success(), "only a tool Hangar knows");
+}

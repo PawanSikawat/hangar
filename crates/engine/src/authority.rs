@@ -254,9 +254,10 @@ pub fn connect_app(home: &Path, label: &str) -> std::io::Result<String> {
 }
 
 /// An app session, or what one became when an older Hangar read it as a browser's and saved the file again (its hash
-/// matches nothing; only its label tells): all of these go when the app connects or is removed.
+/// matches nothing; only its label tells): both go when the app connects or is removed. A row of a scope a newer Hangar
+/// wrote is never ours to delete.
 fn is_app_row(s: &Session) -> bool {
-    s.scope != Scope::Browser || s.label.starts_with(APP_LABEL)
+    s.scope == Scope::App || (s.scope == Scope::Browser && s.label.starts_with(APP_LABEL))
 }
 
 /// Remove the app's session (`hangar app remove`). Says whether there was one.
@@ -880,6 +881,9 @@ mod tests {
         write_private(&sessions_path(home), &future).expect("write");
         assert_eq!(sessions(home).len(), 2);
         assert!(!check(home, &again) && !app_check(home, &again));
+        // Connecting does not delete a row of a scope a newer Hangar wrote.
+        connect_app(home, "9").expect("connect");
+        assert!(sessions(home).iter().any(|s| s.scope == Scope::Unknown), "the newer Hangar's row stays");
         save(home, &list).expect("saved");
         assert!(!check(home, &again) && !app_check(home, &again), "a stripped app row is no session for anyone");
         save(home, &list).expect("saved");

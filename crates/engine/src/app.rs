@@ -45,28 +45,21 @@ impl<S: crate::Scope> Engine<S> {
         })
     }
 
-    /// The installed AI tools that failed Verify safety's `app-channel` line (a run could mint the menu bar app's session)
-    /// and have not passed it since. While any did, the app's session is refused and `hangar app connect` mints none. The
-    /// gate stays shut across the tool's upgrades, a changed machine and a re-check that only warned ("could not run"):
-    /// only a recorded pass opens it. A tool that was never checked, or whose check could not run, does not block: the
-    /// required `net-loopback` line already keeps a run off the API, so this line is a second proof, not the only one.
+    /// The AI tools that failed Verify safety's `app-channel` line (a run could mint the menu bar app's session) and have
+    /// not passed it since. While any did, the app's session is refused and `hangar app connect` mints none. The gate
+    /// goes by the flag alone: it stays shut across the tool's upgrades, a changed machine, a re-check that only warned and
+    /// a tool that cannot be found right now. A flag that cannot be read (a store error, a value that is not a yes or a no)
+    /// counts as set. Only a recorded pass, or the owner's `hangar app clear-gate <tool>`, opens it. A tool never checked,
+    /// or whose check could not run, does not block: the required `net-loopback` line already keeps a run off the API.
     pub async fn app_channel_failed(&self) -> Vec<String> {
         let mut out = Vec::new();
         for agent in Agent::ALL {
-            // The flags first: only a tool that failed is looked at (which may start it), so the usual answer, none,
-            // starts nothing: the app asks on every connect and the guard on every request.
-            let failed = self
-                .store()
-                .app_value(&crate::agents::app_channel_key(*agent))
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|v| v.as_bool() == Some(true));
-            if !failed {
-                continue;
-            }
-            let info = self.detect_agent(*agent, false).await;
-            if info.path.is_some() && info.unrunnable.is_none() {
+            let flag = self.store().app_value(&crate::agents::app_channel_key(*agent)).await;
+            let failed = match flag {
+                Ok(None) | Ok(Some(serde_json::Value::Null)) | Ok(Some(serde_json::Value::Bool(false))) => false,
+                Ok(Some(serde_json::Value::Bool(true))) | Ok(Some(_)) | Err(_) => true,
+            };
+            if failed {
                 out.push(agent.name().to_string());
             }
         }
@@ -94,6 +87,22 @@ pub struct MenuBarView {
     pub hotkey_problem: Option<String>,
 }
 
+/// The text of an `Info.plist`: as written when it is XML; a binary one (`bplist`, which some tools save) is read through
+/// `plutil -convert xml1`, which macOS has.
+fn read_plist(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(b"bplist") {
+        let out = std::process::Command::new("/usr/bin/plutil")
+            .args(["-convert", "xml1", "-o", "-"])
+            .arg(path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        return String::from_utf8(out.stdout).ok();
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// The value of `<key>name</key><string>…</string>` in an XML property list, unescaped.
 pub fn plist_string(xml: &str, name: &str) -> Option<String> {
     let after = xml.split_once(&format!("<key>{name}</key>"))?.1;
@@ -118,7 +127,7 @@ impl<S: crate::Scope> Engine<S> {
             hotkey,
         };
         let Some(dir) = &self.inner.applications else { return v };
-        let Ok(xml) = std::fs::read_to_string(dir.join("Hangar.app/Contents/Info.plist")) else { return v };
+        let Some(xml) = read_plist(&dir.join("Hangar.app/Contents/Info.plist")) else { return v };
         match plist_string(&xml, "CFBundleIdentifier") {
             Some(id) if id == "io.github.pawansikawat.hangar" => {
                 v.installed = true;
@@ -132,6 +141,17 @@ impl<S: crate::Scope> Engine<S> {
 }
 
 impl Engine {
+    /// The owner's way out of a gate that a tool can never clear on its own (its sandbox hides the program, say): the flag
+    /// is removed and the audit log says so. Only the command line reaches this, never the app's session.
+    pub async fn clear_app_channel_gate(&self, agent: Agent) -> Result<bool> {
+        let key = crate::agents::app_channel_key(agent);
+        let was =
+            !matches!(self.store().app_value(&key).await?, None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)));
+        self.store().set_app_value(&key, &serde_json::Value::Null).await?;
+        self.audit("me", "auth.app_gate_cleared", "session".into(), json!({ "tool": agent.as_str(), "was_set": was })).await;
+        Ok(was)
+    }
+
     /// Say in the audit log that the menu bar app got a session (`hangar app connect`) or that it was removed.
     pub async fn note_app_session(&self, action: &str, label: &str) {
         self.audit("me", action, "session".into(), json!({ "label": label })).await;

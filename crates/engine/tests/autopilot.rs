@@ -1961,3 +1961,45 @@ async fn a_verification_without_the_app_line_names_it_only_where_the_app_is_inst
     let untrusted = hangar_engine::agents::Verification { passed: false, checks: vec![], ..verified(vec![]) };
     assert!(with_app.unchecked_for(Agent::Claude, &untrusted).is_empty(), "an untrusted check lists nothing");
 }
+
+/// #91: a refused capture does not use up one of the app's captures a minute.
+#[tokio::test]
+async fn a_capture_the_app_makes_that_is_refused_does_not_take_a_slot() {
+    let h = harness();
+    let most = hangar_engine::items::MAX_APP_CAPTURES_PER_MINUTE;
+    for _ in 0..most * 2 {
+        assert!(h.e.capture_item_via(&"x".repeat(hangar_engine::items::MAX_CAPTURE_CHARS + 1), Some("menu-bar")).await.is_err());
+    }
+    for i in 0..most {
+        h.e.capture_item_via(&format!("note {i}"), Some("menu-bar")).await.expect("every slot is still there");
+    }
+    assert!(h.e.capture_item_via("one more", Some("menu-bar")).await.is_err());
+}
+
+/// #91: a binary property list (a tool may save one) still reads as an installed app.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_binary_plist_reads_as_installed() {
+    let apps = tempfile::tempdir().expect("apps");
+    let d = apps.path().join("Hangar.app/Contents");
+    std::fs::create_dir_all(&d).expect("mkdir");
+    std::fs::write(d.join("Info.plist"), "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>io.github.pawansikawat.hangar</string><key>CFBundleShortVersionString</key><string>0.0.1</string></dict></plist>").expect("plist");
+    assert!(
+        std::process::Command::new("/usr/bin/plutil")
+            .args(["-convert", "binary1"])
+            .arg(d.join("Info.plist"))
+            .status()
+            .expect("plutil")
+            .success()
+    );
+    assert!(std::fs::read(d.join("Info.plist")).expect("read").starts_with(b"bplist"));
+    let h = harness();
+    let e = Engine::builder(h.home.path())
+        .store(Store::in_memory().expect("store"))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .applications_dir(Some(apps.path().to_path_buf()))
+        .build()
+        .expect("engine");
+    let v = e.menubar_view();
+    assert!(v.installed && v.version.as_deref() == Some("0.0.1"), "{v:?}");
+}

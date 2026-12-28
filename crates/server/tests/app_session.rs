@@ -310,3 +310,32 @@ async fn signing_out_everywhere_ends_the_app_session_and_the_sessions_list_says_
     let (status, v) = f.app("GET", "/api/app/status", None).await;
     assert_eq!((status, v["auth"].clone()), (StatusCode::FORBIDDEN, json!(true)), "the app connects again to get a new one");
 }
+
+#[tokio::test]
+async fn the_gate_goes_by_the_flag_alone_reads_a_corrupt_flag_as_set_and_the_owner_can_clear_it() {
+    let f = fixture();
+    let key = hangar_engine::agents::app_channel_key(Agent::Codex);
+    // Codex is not installed here (its binary points nowhere): the flag still holds the app off, and the answer says how to open it.
+    f.engine.store().set_app_value(&key, &json!(true)).await.expect("flag");
+    let (status, v) = f.app("GET", "/api/app/status", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("Codex") && e.contains("hangar app clear-gate")), "{v}");
+    assert_eq!(v["tools"], json!(["Codex"]));
+    // A value that is neither a yes nor a no is read as set; no value, null and false are not.
+    f.engine.store().set_app_value(&key, &json!("garbage")).await.expect("flag");
+    assert_eq!(f.engine.app_channel_failed().await, ["Codex"], "corrupt: closed");
+    for open in [json!(null), json!(false)] {
+        f.engine.store().set_app_value(&key, &open).await.expect("flag");
+        assert!(f.engine.app_channel_failed().await.is_empty(), "{open}");
+    }
+    // The owner's way out: audited, and the app is served again.
+    f.engine.store().set_app_value(&key, &json!(true)).await.expect("flag");
+    assert!(f.engine.clear_app_channel_gate(Agent::Codex).await.expect("cleared"));
+    assert!(!f.engine.clear_app_channel_gate(Agent::Codex).await.expect("again: nothing was set"));
+    assert_eq!(f.app("GET", "/api/app/status", None).await.0, StatusCode::OK);
+    let (_, audit) = f.browser("GET", "/api/audit?limit=50", None).await;
+    assert!(
+        audit.as_array().expect("audit").iter().any(|a| a["action"] == "auth.app_gate_cleared" && a["detail"]["tool"] == "codex"),
+        "{audit}"
+    );
+}

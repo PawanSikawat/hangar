@@ -105,10 +105,12 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     /// The numbers the menu bar app shows and nothing more: the Inbox's count, how many of it is critical and whether
-    /// everything is paused. The same counting as [`Engine::overview`] (one function), without what only the console
-    /// needs (waking snoozed proposals, the item and run lists, an away return noted), since the app asks every 15 seconds
-    /// with no console open.
+    /// everything is paused. The same counting as [`Engine::overview`] (the same functions, snoozed proposals woken and
+    /// skipped ones dropped first), without what only the console needs (the item and run lists, an away return noted),
+    /// since the app asks every 15 seconds with no console open.
     pub async fn inbox_counts(&self) -> Result<(usize, usize, bool)> {
+        self.wake_snoozed().await;
+        self.stale_skipped_proposals().await;
         let (drafts, suggestions) = self.inbox_waiting().await?;
         let needs = self.needs().await;
         Ok((drafts + suggestions + needs.len(), needs.iter().filter(|n| n.critical).count(), self.store().paused_all().await?))

@@ -156,7 +156,7 @@ async fn app_gate(e: &hangar_engine::Engine) -> Option<Response> {
     let failed = e.app_channel_failed().await;
     (!failed.is_empty()).then(|| {
         let why = format!(
-            "The menu bar app is switched off: Verify safety found a way for {} to get at its session. Verify it again.",
+            "The menu bar app is switched off: Verify safety found a way for {} to get at its session. Verify it again, or run `hangar app clear-gate <tool>` in a terminal.",
             failed.join(" and ")
         );
         refused_with(&why, &failed)

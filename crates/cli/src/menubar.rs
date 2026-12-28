@@ -244,9 +244,9 @@ fn build(host: &dyn Host, o: &Options, work: &Path) -> Result<PathBuf> {
 /// Copy `built` to `stage`, quit the running app, and put the stage in `target`'s place: the old bundle is renamed aside
 /// (and deleted last), put back if the new one cannot be moved in, and checked again at the last moment to be Hangar's, since
 /// the long compile before this left time for something else to be put there. Says whether an app was replaced.
-fn swap_in(host: &dyn Host, o: &Options, built: &Path, stage: &Path, target: &Path) -> Result<bool> {
+fn swap_in(host: &dyn Host, o: &Options, built: &Path, stage: &Path, target: &Path, quit: &mut bool) -> Result<bool> {
     tool(host, "ditto", &[built.display().to_string(), stage.display().to_string()], "copy the menu bar app into place")?;
-    quit_running(host, target);
+    *quit = quit_running(host, target);
     let replaced = target.exists();
     if replaced {
         ours(host, target)?;
@@ -257,15 +257,35 @@ fn swap_in(host: &dyn Host, o: &Options, built: &Path, stage: &Path, target: &Pa
         std::fs::rename(target, &aside).with_context(|| format!("cannot move {} aside", target.display()))?;
     }
     if let Err(e) = std::fs::rename(stage, target) {
-        if replaced {
-            let _ = std::fs::rename(&aside, target);
+        if replaced && let Err(back) = std::fs::rename(&aside, target) {
+            bail!(
+                "cannot move the new app to {} ({e}), and the old one could not be put back ({back}): it is at {}",
+                target.display(),
+                aside.display()
+            );
         }
         return Err(anyhow::Error::new(e).context(format!("cannot move the new app to {}", target.display())));
     }
-    if replaced {
-        let _ = std::fs::remove_dir_all(&aside);
+    if replaced && let Err(e) = std::fs::remove_dir_all(&aside) {
+        eprintln!("note: could not delete the old app at {} ({e}); it is safe to delete by hand", aside.display());
     }
     Ok(replaced)
+}
+
+/// Remove what an earlier install left beside the target when it stopped half way: staged (`.<name>.new.<pid>`) and set-aside
+/// (`.<name>.old.<pid>`) copies, only those that say they are Hangar's, and never this process's own.
+fn sweep_leftovers(host: &dyn Host, o: &Options) {
+    let mine = std::process::id().to_string();
+    let Ok(entries) = std::fs::read_dir(&o.into) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let stale = [".new.", ".old."]
+            .iter()
+            .any(|k| name.strip_prefix(&format!(".{}", o.app_name)).is_some_and(|r| r.starts_with(k) && !r.ends_with(&format!(".{mine}"))));
+        if stale && bundle_id(host, &e.path()).as_deref() == Some(BUNDLE_ID) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// `Ok` only when the folder at `target` says it is Hangar's app.
@@ -321,9 +341,15 @@ pub fn install(host: &dyn Host, o: &Options) -> Result<Option<Report>> {
     std::fs::create_dir_all(&o.into).with_context(|| format!("cannot make {}", o.into.display()))?;
     let stage = o.into.join(format!(".{}.new.{}", o.app_name, std::process::id()));
     let _ = std::fs::remove_dir_all(&stage);
-    let swapped = swap_in(host, o, &built, &stage, &target);
+    sweep_leftovers(host, o);
+    let mut quit = false;
+    let swapped = swap_in(host, o, &built, &stage, &target, &mut quit);
     if swapped.is_err() {
         let _ = std::fs::remove_dir_all(&stage);
+        // The old app was quit for the swap and stays: start it again.
+        if quit && target.exists() {
+            host.run("open", &["-g".into(), target.display().to_string()]).ok();
+        }
     }
     let replaced = swapped?;
     let started = host.run("open", &["-g".into(), target.display().to_string()]).is_ok_and(|r| r.ok);
@@ -348,6 +374,7 @@ pub fn remove(host: &dyn Host, o: &Options) -> Result<bool> {
     check_app_name(&o.app_name)?;
     let target = o.target();
     let existed = target.exists();
+    let mut gone: Option<String> = None;
     if existed {
         match bundle_id(host, &target) {
             Some(id) if id == BUNDLE_ID => {}
@@ -360,19 +387,38 @@ pub fn remove(host: &dyn Host, o: &Options) -> Result<bool> {
         quit_running(host, &target);
         // Again, right before it goes: quitting took a moment.
         ours(host, &target).map_err(|_| anyhow::anyhow!("{} changed while the app quit, so it was left alone", target.display()))?;
-        std::fs::remove_dir_all(&target).with_context(|| format!("cannot remove {}", target.display()))?;
+        // Renamed first, so a delete that stops half way never leaves a bundle that is part of one.
+        let aside = o.into.join(format!(".{}.old.{}", o.app_name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&aside);
+        std::fs::rename(&target, &aside).with_context(|| format!("cannot move {} aside to remove it", target.display()))?;
+        gone = std::fs::remove_dir_all(&aside)
+            .err()
+            .map(|e| format!("the app is removed, but {} could not be deleted ({e}): delete it by hand", aside.display()));
     }
+    // The session goes whether or not the folder could be deleted.
     hangar_engine::authority::disconnect_app(&o.home).with_context(|| format!("cannot end the app's session in {}", o.home.display()))?;
+    if let Some(why) = gone {
+        bail!("{why}");
+    }
     Ok(existed)
 }
 
 /// The home the installed app was built for (its plist's `HangarHome`), so an upgrade keeps pointing at it.
-pub fn installed_home(host: &dyn Host, o: &Options) -> Option<PathBuf> {
-    let plist = o.target().join("Contents/Info.plist");
-    (plist_value(host, &plist, "CFBundleIdentifier").as_deref() == Some(BUNDLE_ID))
-        .then(|| plist_value(host, &plist, "HangarHome").map(PathBuf::from))
-        .flatten()
-        .filter(|h| h.is_absolute())
+pub fn installed_home(host: &dyn Host, o: &Options) -> Result<Option<PathBuf>> {
+    let target = o.target();
+    if !target.exists() {
+        return Ok(None);
+    }
+    let plist = target.join("Contents/Info.plist");
+    match plist_value(host, &plist, "CFBundleIdentifier") {
+        Some(id) if id == BUNDLE_ID => {}
+        Some(_) => return Ok(None), // another app's: install will say so
+        None => bail!("cannot read {}: say which home to keep with --home, or run `hangar app remove` first", plist.display()),
+    }
+    match plist_value(host, &plist, "HangarHome").map(PathBuf::from).filter(|h| h.is_absolute()) {
+        Some(h) => Ok(Some(h)),
+        None => bail!("the installed app does not say which home it was built for: pass --home"),
+    }
 }
 
 /// What `hangar app status` knows.
@@ -632,8 +678,10 @@ mod tests {
         assert_eq!(all.matches("http://").count(), 1);
         assert!(all.contains("\"http://\\(listen)\\(path)\""), "only the listen address Hangar printed");
         assert!(
-            all.contains("(st.st_uid == getuid() || st.st_uid == 0) && (st.st_mode & 0o022) == 0"),
-            "the program is the user's or root's and nobody else can write it"
+            all.contains("st.st_uid != getuid() && st.st_uid != 0")
+                && all.contains("(st.st_mode & 0o022) != 0")
+                && all.contains("(dir.st_mode & 0o002) != 0"),
+            "the program is the user's or root's, nobody else can write it, and its real folder is not writable by everyone"
         );
     }
 
@@ -835,17 +883,102 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_swap_starts_the_old_app_again_and_leftovers_of_ours_are_swept_but_never_others() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let o = opts(t.path());
+        std::fs::create_dir_all(o.target().join("Contents")).expect("old");
+        std::fs::write(o.target().join("Contents/Info.plist"), "old").expect("plist");
+        // Leftovers of earlier installs: ours are removed, another app's under the same pattern, and this process's own stage, are not.
+        let into = &o.into;
+        for (name, ours) in [(".Hangar.app.new.1", true), (".Hangar.app.old.2", true), (".Hangar.app.new.3", false)] {
+            std::fs::create_dir_all(into.join(name).join("Contents")).expect("left");
+            std::fs::write(into.join(name).join("Contents/Info.plist"), if ours { "ours" } else { "theirs" }).expect("plist");
+        }
+        struct Mixed<'a>(&'a Fake);
+        impl Host for Mixed<'_> {
+            fn macos(&self) -> bool {
+                true
+            }
+            fn pause(&self, _: u64) {}
+            fn run(&self, program: &str, args: &[String]) -> std::io::Result<Ran> {
+                // The id of a leftover is read from its own plist text: "ours" says Hangar's.
+                if program == "plutil" && args[0] == "-extract" {
+                    let text = std::fs::read_to_string(args.last().expect("path")).unwrap_or_default();
+                    if text == "ours" {
+                        return Ok(Ran { ok: true, stdout: format!("{BUNDLE_ID}\n"), stderr: String::new() });
+                    }
+                    if text == "theirs" {
+                        return Ok(Ran { ok: true, stdout: "com.example.other\n".into(), stderr: String::new() });
+                    }
+                }
+                if program == "ditto" {
+                    return Ok(Ran { ok: true, stdout: String::new(), stderr: String::new() }); // copies nothing: the move in fails
+                }
+                self.0.run(program, args)
+            }
+        }
+        let f = Fake::new();
+        *f.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+        *f.running.borrow_mut() = Some(format!("\"pid\"=4242\n\"LSBundlePath\"=\"{}\"\n", o.target().display()));
+        assert!(install(&Mixed(&f), &o).is_err());
+        let log = f.log.borrow().join("\n");
+        assert!(log.find("kill -TERM 4242") < log.rfind("open -g"), "the old app, quit for the swap, was opened again: {log}");
+        assert!(o.target().join("Contents/Info.plist").exists(), "and is where it was");
+        assert!(!into.join(".Hangar.app.new.1").exists() && !into.join(".Hangar.app.old.2").exists(), "our leftovers are swept");
+        assert!(into.join(".Hangar.app.new.3").exists(), "another app's folder under the same pattern is left");
+    }
+
+    #[test]
+    fn remove_ends_the_session_even_when_the_folder_cannot_be_deleted_and_never_leaves_half_a_bundle() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let o = opts(t.path());
+        std::fs::create_dir_all(o.home.join("state")).expect("state");
+        let token = hangar_engine::authority::connect_app(&o.home, "1").expect("session");
+        std::fs::create_dir_all(o.target().join("Contents")).expect("app");
+        std::fs::write(o.target().join("Contents/Info.plist"), "x").expect("plist");
+        // A locked folder inside the bundle: the delete fails after the rename.
+        let locked = o.target().join("Contents/locked");
+        std::fs::create_dir_all(&locked).expect("locked");
+        std::fs::write(locked.join("f"), "x").expect("f");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("lock");
+        let f = Fake::new();
+        *f.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+        let r = remove(&f, &o);
+        // The folder was renamed first: the locked part is now under the set-aside name.
+        let aside = std::fs::read_dir(&o.into)
+            .expect("dir")
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".Hangar.app.old.")))
+            .expect("the set-aside copy");
+        std::fs::set_permissions(aside.join("Contents/locked"), std::fs::Permissions::from_mode(0o700)).expect("unlock");
+        std::fs::remove_dir_all(&aside).expect("cleanup");
+        if r.is_ok() {
+            return; // modes are not enforced for this user (root): nothing to show
+        }
+        assert!(r.expect_err("said").to_string().contains("could not be deleted"));
+        assert!(!hangar_engine::authority::app_check(&o.home, &token), "the session ended all the same");
+        assert!(!o.target().exists(), "the bundle is not left under its name, whole or in part");
+    }
+
+    #[test]
     fn an_upgrade_keeps_the_home_the_app_was_built_for() {
         let t = tempfile::tempdir().expect("tempdir");
         let o = opts(t.path());
         let f = Fake::new();
-        assert_eq!(installed_home(&f, &o), None, "nothing installed");
+        assert_eq!(installed_home(&f, &o).expect("fine"), None, "nothing installed");
+        std::fs::create_dir_all(o.target().join("Contents")).expect("bundle");
+        std::fs::write(o.target().join("Contents/Info.plist"), "x").expect("plist");
+        // There, but its plist cannot be read: refused, never a silent fall back to the default home.
+        let e = installed_home(&f, &o).expect_err("unreadable").to_string();
+        assert!(e.contains("cannot read") && e.contains("--home"), "{e}");
         *f.installed.borrow_mut() = Some(format!(r#"{{"CFBundleIdentifier":"{BUNDLE_ID}","HangarHome":"/custom/home"}}"#));
-        assert_eq!(installed_home(&f, &o), Some(PathBuf::from("/custom/home")));
+        assert_eq!(installed_home(&f, &o).expect("fine"), Some(PathBuf::from("/custom/home")));
         *f.installed.borrow_mut() = Some(format!(r#"{{"CFBundleIdentifier":"{BUNDLE_ID}","HangarHome":"relative"}}"#));
-        assert_eq!(installed_home(&f, &o), None, "only an absolute path");
+        assert!(installed_home(&f, &o).expect_err("no home").to_string().contains("--home"), "only an absolute path");
         *f.installed.borrow_mut() = Some(r#"{"CFBundleIdentifier":"com.example.other","HangarHome":"/x"}"#.into());
-        assert_eq!(installed_home(&f, &o), None, "another app's plist says nothing");
+        assert_eq!(installed_home(&f, &o).expect("fine"), None, "another app's plist says nothing: install will say so");
     }
 
     #[test]

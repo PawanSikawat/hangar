@@ -24,6 +24,8 @@ struct Connection {
 }
 
 enum ClientError: Error {
+    /// The Hangar program is there but may not be run (said in words).
+    case untrusted(String)
     /// The Hangar program is missing, not the user's, writable by others, or would not run.
     case notFound
     /// Hangar is not running.
@@ -57,16 +59,25 @@ final class Client {
         self.version = version
     }
 
-    /// The Hangar program, only when it is the user's own and no one else can change it.
-    private func trustedBinary() -> Bool {
+    /// Why the Hangar program may not be run, or nil when it may: it is the user's or root's, not setuid or setgid, not
+    /// writable by group or others; the folder that really holds it (symbolic links followed) is the user's or root's and
+    /// not writable by everyone (a group-writable folder of the user's, such as Homebrew's, is fine).
+    private func untrustedReason() -> String? {
+        let real = URL(fileURLWithPath: binary).resolvingSymlinksInPath().path
         var st = stat()
-        guard stat(binary, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
-        // Not a setuid or setgid program, and the folder it is in is the user's or root's and nobody else can change it.
+        guard stat(real, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, access(real, X_OK) == 0 else { return "missing" }
+        if st.st_uid != getuid() && st.st_uid != 0 { return "it belongs to another user" }
+        if (st.st_mode & 0o022) != 0 { return "other users can write it" }
+        if (st.st_mode & (S_ISUID | S_ISGID)) != 0 { return "it is a setuid or setgid program" }
         var dir = stat()
-        let parent = (binary as NSString).deletingLastPathComponent
-        guard stat(parent, &dir) == 0, (dir.st_uid == getuid() || dir.st_uid == 0), (dir.st_mode & 0o022) == 0 else { return false }
-        return (st.st_uid == getuid() || st.st_uid == 0) && (st.st_mode & 0o022) == 0 && (st.st_mode & (S_ISUID | S_ISGID)) == 0 && access(binary, X_OK) == 0
+        let parent = (real as NSString).deletingLastPathComponent
+        guard stat(parent, &dir) == 0 else { return "its folder cannot be read" }
+        if dir.st_uid != getuid() && dir.st_uid != 0 { return "its folder belongs to another user" }
+        if (dir.st_mode & 0o002) != 0 { return "its folder is writable by everyone" }
+        return nil
     }
+
+    private func trustedBinary() -> Bool { untrustedReason() == nil }
 
     /// Whether `listen` (`host:port`) is a loopback address: 127.x.x.x, `[::1]` or `localhost`, with a numeric port.
     static func isLoopback(_ listen: String) -> Bool {
@@ -81,7 +92,7 @@ final class Client {
 
     /// Run `hangar app connect`: whether Hangar runs, where, and (running) a session, read from the pipe.
     func connect() throws -> Connection {
-        guard trustedBinary() else { throw ClientError.notFound }
+        if let why = untrustedReason() { throw why == "missing" ? ClientError.notFound : ClientError.untrusted(why) }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: binary)
         p.arguments = ["--home", home, "app", "connect", "--app-version", version]
@@ -204,7 +215,7 @@ final class Client {
         let shell = loginShell()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: shell)
-        p.arguments = ["-l", "-c", "mkdir -p \"$1/state\"; exec \"$0\" --home \"$1\" serve >>\"$1/state/serve.log\" 2>&1", binary, home]
+        p.arguments = ["-l", "-c", "(umask 077; mkdir -p \"$1/state\"; : >> \"$1/state/serve.log\"); exec \"$0\" --home \"$1\" serve >>\"$1/state/serve.log\" 2>&1", binary, home]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice
