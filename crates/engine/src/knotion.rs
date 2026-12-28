@@ -9,8 +9,8 @@
 //! What the walk remembers, in the source's fetch record (`Fetch.version`, one line each):
 //! - `t <id> <parent|-> <depth> <read unix time>`: a page of the tree, where it sits, when it was last read;
 //! - `h <id> <time>`: a page that failed for good, not read again before `<time>` (unless the owner clicks Reindex);
-//! - `x <id>`: a page that would be removed but waits for the owner (most of a tree at once), or whose parent was not
-//!   read again yet;
+//! - `x <id> <stamp>`: a page that would be removed but waits: for the owner (most of a tree at once), or until every
+//!   page that could list it has been read since `<stamp>` (a page that left one parent may have a new one not read yet);
 //! - `c`: the tree went past the page limit and has not been seen under it since: removals stay paused.
 //!
 //! A page is removed only on proof: Notion says exactly that it does not exist (`object_not_found`), or it is in the
@@ -68,7 +68,8 @@ struct Node {
 struct State {
     nodes: BTreeMap<String, Node>,
     held: BTreeMap<String, DateTime<Utc>>,
-    pending: BTreeSet<String>,
+    /// Page and the read stamp at which it was first found no longer listed.
+    pending: BTreeMap<String, i64>,
     /// The tree went past [`core::MAX_PAGES`] and has not been seen under it since.
     capped: bool,
 }
@@ -99,7 +100,8 @@ impl State {
                         s.held.insert(id, t);
                     }
                 }
-                ["x", id] => s.pending.extend(canon(id)),
+                ["x", id] => s.pending.extend(canon(id).map(|i| (i, 0))),
+                ["x", id, at] => s.pending.extend(canon(id).zip(at.parse::<i64>().ok()).map(|(i, a)| (i, a.max(0)))),
                 ["c"] => s.capped = true,
                 _ => {}
             }
@@ -111,7 +113,7 @@ impl State {
         let mut lines: Vec<String> =
             self.nodes.iter().map(|(id, n)| format!("t {id} {} {} {}", n.parent.as_deref().unwrap_or("-"), n.depth, n.read_at)).collect();
         lines.extend(self.held.iter().map(|(id, t)| format!("h {id} {}", t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))));
-        lines.extend(self.pending.iter().map(|id| format!("x {id}")));
+        lines.extend(self.pending.iter().map(|(id, at)| format!("x {id} {at}")));
         if self.capped {
             lines.push("c".into());
         }
@@ -268,7 +270,7 @@ impl<S: crate::Scope> Engine<S> {
         let mut read_now: BTreeSet<String> = BTreeSet::new();
         // Pages a read parent no longer lists, pages Notion says are not there, and what to stop reading because of them
         // (judged again at the end, by the parents as they are then).
-        let mut unlisted: BTreeSet<String> = BTreeSet::new();
+        let mut unlisted: BTreeMap<String, i64> = BTreeMap::new();
         let mut missing: BTreeSet<String> = BTreeSet::new();
         let mut skip: BTreeSet<String> = BTreeSet::new();
         // The first parent to list a page this time is its parent: a later listing never moves it (nor the root).
@@ -282,7 +284,7 @@ impl<S: crate::Scope> Engine<S> {
         // On the owner's Reindex, the parents of the pages whose removal waits are read first (or the page itself, for a
         // root), so the confirmation applies to what is true now.
         let verify: BTreeSet<String> = if owner {
-            st.pending.iter().map(|x| st.nodes.get(x).and_then(|n| n.parent.clone()).unwrap_or_else(|| x.clone())).collect()
+            st.pending.keys().map(|x| st.nodes.get(x).and_then(|n| n.parent.clone()).unwrap_or_else(|| x.clone())).collect()
         } else {
             BTreeSet::new()
         };
@@ -357,7 +359,7 @@ impl<S: crate::Scope> Engine<S> {
                         .collect();
                     for u in gone {
                         skip.extend(st.subtree(&u));
-                        unlisted.insert(u);
+                        unlisted.entry(u).or_insert(stamp);
                     }
                 }
                 Read::Gone => {
@@ -387,13 +389,28 @@ impl<S: crate::Scope> Engine<S> {
         // moved, and keeps what is under it.
         let listed_again: BTreeSet<String> = listed_by.keys().cloned().collect();
         let mut detected: BTreeSet<String> = BTreeSet::new();
-        for r in unlisted.iter().filter(|r| missing.contains(*r) || !listed_again.contains(*r)).chain(missing.iter()) {
+        for r in &missing {
             detected.extend(st.subtree(r));
         }
+        // A page its read parent stopped listing may have a new parent that was not read yet: it goes only when every
+        // other page of the tree was read since it was first missed (or on the owner's Reindex, which read its parent
+        // again first); until then it waits.
+        let mut waiting: BTreeMap<String, i64> = BTreeMap::new();
+        for (r, at) in unlisted.iter().filter(|(r, _)| !missing.contains(*r) && !listed_again.contains(*r)) {
+            let first = pending_before.get(r).copied().unwrap_or(*at).min(*at);
+            let sub = st.subtree(r);
+            if owner || st.nodes.iter().filter(|(k, _)| !sub.contains(*k)).all(|(_, n)| n.read_at >= first) {
+                detected.extend(sub);
+            } else {
+                waiting.extend(sub.into_iter().map(|m| (m, first)));
+            }
+        }
         // Waiting from before and not seen since: neither confirmed nor cleared (its parent was not read again).
-        let unverified: BTreeSet<String> =
-            pending_before.into_iter().filter(|x| st.nodes.contains_key(x) && !listed_again.contains(x) && !detected.contains(x)).collect();
-        let candidates: BTreeSet<String> = detected.union(&unverified).cloned().collect();
+        let unverified: BTreeMap<String, i64> = pending_before
+            .into_iter()
+            .filter(|(x, _)| st.nodes.contains_key(x) && !listed_again.contains(x) && !detected.contains(x) && !waiting.contains_key(x))
+            .collect();
+        let candidates: BTreeSet<String> = detected.iter().chain(waiting.keys()).chain(unverified.keys()).cloned().collect();
         let removed = candidates.iter().filter(|x| live_docs.contains(*x)).count();
         // Most of a tree gone at once is more often a lost permission or the wrong account than a clean-up: only the
         // owner's Reindex applies it. A tree past the page limit pauses removals until it is seen under it again.
@@ -405,14 +422,15 @@ impl<S: crate::Scope> Engine<S> {
         let hold = !owner && removed > 0 && (removed * 2 > live || removed == live);
         let apply = !hold && !st.capped;
         let applied = detected.iter().filter(|x| live_docs.contains(*x)).count();
+        st.pending = waiting;
+        st.pending.extend(unverified);
         if apply {
             for x in &detected {
                 st.nodes.remove(x);
                 st.held.remove(x);
             }
-            st.pending = unverified;
         } else {
-            st.pending = candidates;
+            st.pending.extend(detected.iter().map(|x| (x.clone(), stamp)));
         }
         st.held.retain(|id, _| st.nodes.contains_key(id));
         let mut docs: Vec<RemoteDoc> = Vec::new();
@@ -481,7 +499,7 @@ impl<S: crate::Scope> Engine<S> {
             (
                 "waiting",
                 format!(
-                    "{} pages may be gone from the tree, but their parents were not read again yet: nothing removed; click Reindex to confirm · {}",
+                    "{} pages may be gone from the tree, but not every page that could list them was read since: nothing removed yet; checked again at the next refresh, or click Reindex to confirm · {}",
                     st.pending.len(),
                     parts.join(" · ")
                 ),
@@ -517,10 +535,11 @@ mod tests {
         s.nodes.insert(C.into(), Node { parent: Some(B.into()), depth: 2, read_at: 0 });
         s.held.insert(B.into(), now + chrono::Duration::hours(1));
         s.held.insert(A.into(), now - chrono::Duration::hours(1));
-        s.pending.insert(C.into());
+        s.pending.insert(C.into(), 7);
         s.capped = true;
         let back = State::parse(s.text().as_deref(), now);
         assert_eq!((back.nodes.len(), back.held.len(), back.pending.len(), back.capped), (3, 1, 1, true), "an expired hold is not kept");
+        assert_eq!(back.pending[C], 7);
         assert_eq!(back.nodes[B], Node { parent: Some(A.into()), depth: 1, read_at: 0 });
         assert_eq!(back.subtree(B), BTreeSet::from([B.to_string(), C.to_string()]));
     }
@@ -534,6 +553,6 @@ mod tests {
         // Undashed, uppercase ids are the same page; a depth past the limit and a negative stamp are clamped.
         let s = State::parse(Some("t 00000000000040008000000000000A0B - 99 -5\nx 00000000000040008000000000000A0C"), now);
         assert_eq!(s.nodes["00000000-0000-4000-8000-000000000a0b"], Node { parent: None, depth: core::MAX_DEPTH, read_at: 0 });
-        assert!(s.pending.contains("00000000-0000-4000-8000-000000000a0c"));
+        assert_eq!(s.pending.get("00000000-0000-4000-8000-000000000a0c"), Some(&0), "an older line has no stamp");
     }
 }

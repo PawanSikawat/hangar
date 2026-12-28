@@ -72,15 +72,31 @@ fn version_time(base: &hangar_core::page::PageBase) -> std::result::Result<Strin
         .ok_or_else(|| "Notion did not say when the page was last edited when it was read, so its version cannot be named".to_string())
 }
 
-/// Whether text has an address inside Notion (a page, a workspace link): written as a link it would become a
-/// mention, which Hangar cannot read back as text.
+/// Whether a host name (no scheme, userinfo or port) is Notion's.
+fn is_notion_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    ["notion.so", "notion.com", "notion.site"].iter().any(|n| host == *n || host.ends_with(&format!(".{n}")))
+}
+
+/// Whether text has an address inside Notion (a page, a workspace link), with a scheme (`https://user@host:443/…`) or
+/// without one (`www.notion.so/…`): written as a link it would become a mention, which Hangar cannot read back as text.
 fn names_a_notion_address(text: &str) -> bool {
-    text.match_indices("://").any(|(at, _)| {
-        let host: String =
-            text[at + 3..].chars().take_while(|c| !matches!(c, '/' | '?' | '#' | ')' | '>' | '"' | '\'') && !c.is_whitespace()).collect();
-        let host = host.to_ascii_lowercase();
-        ["notion.so", "notion.com", "notion.site"].iter().any(|n| host == *n || host.ends_with(&format!(".{n}")))
-    })
+    let end = |c: char| matches!(c, '/' | '?' | '#' | ')' | '>' | '"' | '\'' | '<' | ']') || c.is_whitespace();
+    let with_scheme = text.match_indices("://").any(|(at, _)| {
+        let authority: String = text[at + 3..].chars().take_while(|c| !end(*c)).collect();
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        is_notion_host(host.split(':').next().unwrap_or_default())
+    });
+    // Without a scheme: a host that is followed by a path, a query or a port, and does not sit in another address's path.
+    let lower = text.to_ascii_lowercase();
+    let bare = ["notion.so", "notion.com", "notion.site"].iter().any(|n| {
+        lower.match_indices(n).any(|(at, _)| {
+            let after = lower[at + n.len()..].chars().next();
+            let before = lower[..at].chars().next_back();
+            matches!(after, Some('/' | '?' | '#' | ':')) && before != Some('/')
+        })
+    });
+    with_scheme || bare
 }
 
 impl PageProvider for NotionPages {
@@ -542,7 +558,24 @@ mod tests {
             let op = WriteOp::Append { page: CHILD.into(), text: text.into() };
             assert!(NotionPages.write_call(cx, &op, None).expect_err("refused").contains("inside Notion"), "{text}");
         }
-        for text in ["https://example.com/notion.so", "notion.so is a word here", "https://notion.so.example.com/x", "plain text"] {
+        for text in [
+            "https://user:pw@www.notion.so:443/x",
+            "https://evil@notion.so/x",
+            "see www.notion.so/team/x",
+            "notion.so/x",
+            "x.notion.site/y",
+            "https://notion.so:8080",
+        ] {
+            assert!(names_a_notion_address(text), "{text}");
+        }
+        for text in [
+            "https://example.com/notion.so",
+            "https://example.com/notion.so/x",
+            "notion.so is a word here",
+            "https://notion.so.example.com/x",
+            "https://notion.so@example.com/x",
+            "plain text",
+        ] {
             assert!(!names_a_notion_address(text), "{text}");
         }
         let parent = "{\"metadata\":{\"type\":\"page\"},\"title\":\"P\",\"url\":\"https://app.notion.com/p/44440290af6c815aa744c4ba7d8a3e5e\",\"text\":\"As of:\\n<page url=\\\"https://app.notion.com/p/44440290af6c815aa744c4ba7d8a3e5e\\\">\\n<content>\\n<callout>\\n\\tHi\\n</callout>\\n<page url=\\\"https://app.notion.com/p/44440290af6c818ab5fdf69dacf26563\\\">\\nKid\\n</page>\\n</content>\\n</page>\"}";

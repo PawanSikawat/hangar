@@ -355,6 +355,47 @@ fn a_line_of_brackets_cannot_make_the_scans_quadratic() {
     assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
     // A target longer than the window is not a link.
     let long = format!("[a]({})", "x".repeat(MAX_TAG + 10));
-    assert_eq!(md(&long), long, "text, not a link");
+    assert_eq!(md(&long), "[a]", "a target past the window is a link, and it is dropped");
     assert_eq!(md(&format!("{}![alt](https://x.example/p.png)", "é".repeat(MAX_TAG))), format!("{}[image]", "é".repeat(MAX_TAG)));
+}
+
+#[test]
+fn a_target_or_label_past_the_window_is_dropped_never_passed_through() {
+    let long = "x".repeat(MAX_TAG + 500);
+    assert_eq!(md(&format!("[x](javascript:{long}) after")), "[x] after");
+    assert_eq!(md(&format!("![x](data:text/html,{long}) after")), "[image] after");
+    assert_eq!(md(&format!("[x](https://x.example/{long}) after")), "[x] after");
+    // A label longer than the window: no link or image survives, whatever its target.
+    let label = "l".repeat(MAX_TAG + 500);
+    for text in [format!("![{label}](https://x.example/p.png)"), format!("[{label}](https://x.example/p)"), format!("![{label}](data:x)")] {
+        let out = md(&text);
+        assert!(!out.contains("](") && !out.contains("x.example") && !out.contains("data:"), "{}", &out[out.len().saturating_sub(40)..]);
+    }
+    // Several in a row are each dropped, and the text between stays.
+    assert_eq!(md(&format!("[a](javascript:{long}) mid [b](https://ok.example/)")), "[a] mid [b](https://ok.example/)");
+}
+
+#[test]
+fn a_known_tag_that_cannot_be_read_makes_the_page_unwritable_instead_of_text() {
+    let long = "x".repeat(MAX_TAG + 100);
+    for content in [
+        format!("<image source=\"{long}\">cap</image>"),
+        "<file source=\"x\nmore\">".to_string(),
+        "<video source=bad>".to_string(),
+        "<embed>".to_string() + "<pdf",
+        format!("<database url=\"{long}\">T</database>"),
+    ] {
+        let c = convert(&content).expect("converts");
+        assert!(c.lossy.contains("a tag Hangar could not read"), "{}: {:?}", &content[..20], c.lossy);
+    }
+    // A `<` that is not the start of a tag name is only text.
+    assert!(convert("a < b <3 <<< <unknown-thing> </x").expect("converts").lossy.is_empty());
+}
+
+#[test]
+fn a_version_time_must_be_a_time() {
+    let with = |t: &str| parse_fetch(&answer("x", json!({ "page_last_edited_at": t }))).expect("page").edited_at;
+    assert_eq!(with("2026-12-28T06:47:36.246Z").as_deref(), Some("2026-12-28T06:47:36.246Z"));
+    assert_eq!(with("yesterday"), None);
+    assert_eq!(with(""), None);
 }

@@ -587,6 +587,17 @@ async fn a_page_moved_inside_the_tree_keeps_what_is_under_it_and_the_first_listi
     read_with(&h, &uid(1), "Handbook", "How we work.", std::slice::from_ref(&b));
     read(&h, &b, "Page B", "beta words");
     h.e.index_pack("wiki").await.expect("left");
+    // A page that left a parent may have a new one that was not read yet: it waits until the whole tree was read since.
+    let f = &fetches(&h)[0];
+    assert!(f.status == "waiting" && f.detail.contains("may be gone from the tree"), "{f:?}");
+    assert_eq!((index(&h).1.docs, found(&h, "deep")), (4, 1));
+    assert!(walk(&h).lines().filter(|l| l.starts_with("x ")).count() == 2, "{}", walk(&h));
+    an_hour_later(&h, 2);
+    read_with(&h, &a, "Page A", "alpha words", std::slice::from_ref(&a1));
+    read(&h, &a1, "Page A1", "deep words");
+    read_with(&h, &uid(1), "Handbook", "How we work.", std::slice::from_ref(&b));
+    read(&h, &b, "Page B", "beta words");
+    h.e.index_pack("wiki").await.expect("confirmed");
     assert_eq!((index(&h).1.docs, found(&h, "deep")), (2, 0));
     assert!(fetches(&h)[0].detail.contains("2 removed"), "{:?}", fetches(&h));
 }

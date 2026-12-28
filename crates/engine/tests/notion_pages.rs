@@ -587,3 +587,30 @@ async fn make_created(h: &H) -> Draft {
     read(h, CHILD, page("04"));
     d
 }
+
+/// A child's `path` that is a breadcrumb names its parent by its last element.
+#[tokio::test]
+async fn a_path_that_is_a_breadcrumb_names_the_parent_by_its_last_element() {
+    let h = harness_with(
+        &format!("    read: [{READ}]\n    write: [{CREATE}, {UPDATE}]\n    destructive: [{DELETE}, {RESTORE}, {VIEW}]\n"),
+        &[ROOT],
+    );
+    let d = propose(
+        &h,
+        "Weekly notes",
+        WEEKLY_TEXT,
+        json!({ "mode": "create", "parent": ROOT }),
+        vec![vec![(READ, read_input(ROOT), page("03"))]],
+    )
+    .await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("approved");
+    read(&h, ROOT, page("03"));
+    session(&h, &[(CREATE, create_input(), output("02"))]);
+    let mut child = fx("04");
+    child["path"] = json!("Workspace / Test Hangar");
+    read(&h, CHILD, Ok(child.to_string()));
+    read(&h, ROOT, page("03"));
+    let done = after_window(&h, &d.id).await;
+    assert_eq!(done.status, DraftStatus::Sent, "{:?}", done.outcome);
+    assert!(h.e.store().is_own_page("weekly", "notion", CHILD).await.expect("own"));
+}

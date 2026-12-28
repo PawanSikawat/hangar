@@ -269,7 +269,12 @@ pub fn parse_fetch(answer: &str) -> Result<Fetched, String> {
     };
     let converted = convert(content)?;
     let parent_title = v.get("path").and_then(Value::as_str).map(|p| Title::parse(p).as_str().to_string()).filter(|p| !p.is_empty());
-    let edited_at = v.get("page_last_edited_at").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
+    // Kept as written (to the millisecond); it must be an RFC 3339 time, or no version can be named from it.
+    let edited_at = v
+        .get("page_last_edited_at")
+        .and_then(Value::as_str)
+        .filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok())
+        .map(str::to_string);
     Ok(Fetched { id, title, deleted, url: Some(url), edited_at, parent_title, converted, unknown_blocks })
 }
 
@@ -367,6 +372,13 @@ fn tag_at(s: &str) -> Option<(Tag, usize)> {
     Some((t, end + 1))
 }
 
+/// Whether `s` (what follows a `<`) begins with the name of one of [`TAGS`].
+fn starts_a_tag_name(s: &str) -> bool {
+    let s = s.strip_prefix('/').unwrap_or(s);
+    let n = s.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))).unwrap_or(s.len());
+    TAGS.contains(&&s[..n])
+}
+
 fn parse_tag(s: &str) -> Option<Tag> {
     let inner = s.strip_prefix('<')?.strip_suffix('>')?;
     if inner.contains('\n') {
@@ -424,6 +436,9 @@ fn window(s: &str, n: usize) -> usize {
 }
 
 enum Ev<'a> {
+    /// A `<` that starts the name of a Notion tag but is no tag Hangar could read (no `>` within the window, on the line, or
+    /// attributes it does not know): the block it is part of must not be taken for plain text.
+    Odd,
     Text(&'a str),
     /// Verbatim: code, never read for tags or links.
     Code(&'a str),
@@ -498,6 +513,11 @@ fn tokenize(s: &str) -> Vec<Ev<'_>> {
                     text_from = i;
                 }
                 None => {
+                    if starts_a_tag_name(&s[i + 1..]) {
+                        flush!(i);
+                        out.push(Ev::Odd);
+                        text_from = i;
+                    }
                     i += 1;
                     line_start = false;
                 }
@@ -568,7 +588,8 @@ fn clean_links(s: &str) -> String {
         let (head, tail) = rest.split_at(at);
         // The target ends at the parenthesis that closes it; a space or a line end first means it is no link.
         let mut depth = 0;
-        let target_end = tail[2..window(&tail[2..], MAX_TAG) + 2].find(|c: char| match c {
+        let wend = window(&tail[2..], MAX_TAG);
+        let target_end = tail[2..2 + wend].find(|c: char| match c {
             '(' => {
                 depth += 1;
                 false
@@ -580,16 +601,23 @@ fn clean_links(s: &str) -> String {
             ')' => true,
             c => c.is_whitespace(),
         });
-        let Some(end) = target_end.filter(|e| tail[2 + e..].starts_with(')')) else {
+        // Where the label opens: within the window before, or (a label longer than that) not found.
+        let from = head.len() - window_back(head, MAX_TAG);
+        let open = head[from..].rfind('[').map(|o| o + from);
+        let long_label = open.is_none() && from > 0;
+        // A target that goes on past the window is a link all the same, with an address Hangar will not keep: it is
+        // dropped, and so is the window's worth of it, so a long one is never passed through unread.
+        let overlong = target_end.is_none() && 2 + wend < tail.len();
+        let Some(end) = target_end.filter(|e| tail[2 + e..].starts_with(')')).or(overlong.then_some(wend)) else {
             out.push_str(head);
             out.push_str("](");
             rest = &tail[2..];
             continue;
         };
         let target = &tail[2..2 + end];
-        let allowed = ["https://", "http://", "mailto:", "#", "/"].iter().any(|p| target.starts_with(p)) || !target.contains(':');
-        let from = head.len() - window_back(head, MAX_TAG);
-        let open = head[from..].rfind('[').map(|o| o + from);
+        let allowed = !overlong
+            && !long_label
+            && (["https://", "http://", "mailto:", "#", "/"].iter().any(|p| target.starts_with(p)) || !target.contains(':'));
         let bang = open.is_some_and(|o| head[..o].ends_with('!'));
         if bang {
             let o = open.unwrap_or(1);
@@ -604,7 +632,15 @@ fn clean_links(s: &str) -> String {
             out.push_str(head);
             out.push(']');
         }
-        rest = &tail[2 + end + 1..];
+        rest = if overlong {
+            // The rest of the address goes too, up to its closing parenthesis (or the blank that ends it).
+            let more = &tail[2 + end..];
+            let stop =
+                more.find(|c: char| c == ')' || c.is_whitespace()).map_or(more.len(), |e| e + usize::from(more[e..].starts_with(')')));
+            &more[stop..]
+        } else {
+            &tail[2 + end + 1..]
+        };
     }
     out.push_str(rest);
     out
@@ -762,6 +798,9 @@ pub fn convert(content: &str) -> Result<Converted, String> {
                     let t = if top.buf.ends_with("\n\n") { t.trim_start_matches('\n') } else { t };
                     top.buf.push_str(&plain_text(t));
                 }
+            }
+            Ev::Odd => {
+                c.lossy.insert("a tag Hangar could not read".into());
             }
             Ev::Code(t) => {
                 if let Some(top) = stack.last_mut() {
