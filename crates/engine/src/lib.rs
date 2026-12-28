@@ -27,6 +27,7 @@ pub mod autoverify;
 pub mod away;
 pub mod batch;
 pub mod budget;
+pub mod bundle;
 pub mod bus;
 pub mod cap_tune;
 pub mod cases;
