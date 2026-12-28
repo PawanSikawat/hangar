@@ -704,7 +704,7 @@ impl Engine {
             Err(e) => (vec![], Some(e), vec![]),
         };
         let mut made = vec![];
-        for r in self.inner.store.page_writes_of(id).await.unwrap_or_default() {
+        for r in self.inner.store.page_writes_of(id).await.unwrap_or_default().into_iter().take(20) {
             let d = self.inner.store.get_draft(&r.draft_id).await.ok();
             let w = d.as_ref().and_then(|d| d.page.as_ref());
             let until = r.at + chrono::Duration::days(page::UNDO_DAYS);
@@ -736,7 +736,6 @@ impl Engine {
                 wide_grants.push(a.clone());
             }
         }
-        made.truncate(20);
         Some(PageActionView {
             provider: *provider,
             site: site.clone(),

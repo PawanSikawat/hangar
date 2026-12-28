@@ -687,3 +687,158 @@ async fn a_draft_whose_provider_or_connector_is_gone_writes_nothing() {
     );
     assert!(h.exec.requests().iter().all(|r| !r.prompt.contains(CREATE)));
 }
+
+#[tokio::test]
+async fn an_eval_run_neither_reads_nor_writes_a_page() {
+    let h = harness();
+    write(h.home.path(), "automations/digest/evals/page.yaml", "inputs: {}\nexpect: { status: succeeded }\n");
+    h.e.reload();
+    // The run proposes a new page; nothing of it is kept, so nothing is checked and nothing is written.
+    h.exec
+        .push_json(json!({ "summary": "s", "drafts": [{ "action": "notes", "subject": "T", "body": "x", "page": create_page(PARENT) }] }));
+    let set = h.e.start_evals("digest", &[], "me").await.expect("starts");
+    let done = tokio::time::timeout(Duration::from_secs(60), h.e.wait_for_evals(&set.id)).await.expect("in time").expect("set");
+    assert_eq!(done.results.len(), 1);
+    assert!(h.e.store().list_drafts(DraftFilter::default()).await.expect("drafts").is_empty(), "an eval keeps no draft");
+    let reqs = h.exec.requests();
+    assert_eq!(reqs.len(), 1, "only the run itself: no session read the parent");
+    assert!(reqs.iter().all(|r| !r.prompt.contains(READ) && !r.prompt.contains(CREATE)));
+    assert!(h.e.store().own_pages("notes", "notion").await.expect("pages").is_empty());
+}
+
+#[tokio::test]
+async fn a_page_left_unchecked_by_a_stop_is_checked_again_at_startup() {
+    let h = harness();
+    let d = propose(&h, "T", "x", create_page(PARENT), vec![vec![]]).await;
+    let mut w = d.page.clone().expect("page");
+    assert!(w.unchecked.is_some(), "the first check got no answer");
+    // As a stop in the middle of a check leaves it: not read, and not said why.
+    (w.unchecked, w.resolved) = (None, None);
+    h.e.store().set_page(&d.id, &w).await.expect("set");
+    read(&h, PARENT, "Team", "");
+    h.e.recover().await.expect("recovers");
+    for _ in 0..60_000 {
+        let now = get(&h, &d.id).await;
+        if now.page.as_ref().is_some_and(|p| !p.checking()) {
+            assert_eq!(now.page.and_then(|p| p.resolved).map(|r| r.title).as_deref(), Some("Team"));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the page was not checked again");
+}
+
+/// A new page written and read back: the draft, as `Sent`.
+async fn sent_page(h: &H) -> Draft {
+    let d = propose(h, "T", "body", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    read(h, PARENT, "Team", "");
+    session(
+        h,
+        &[(CREATE, create_input(PARENT, "T", "body"), Ok(json!({ "id": NEW_ID, "url": "https://wiki.example.org/n" }).to_string()))],
+    );
+    read(h, NEW_ID, "T", "body");
+    let done = after_window(h, &d.id).await;
+    assert_eq!(done.status, DraftStatus::Sent, "{:?}", done.outcome);
+    done
+}
+
+#[tokio::test]
+async fn undo_is_offered_for_seven_days_and_the_page_text_is_dropped_when_they_are_over() {
+    let h = harness();
+    let d = sent_page(&h).await;
+    assert!(h.e.page_undo_view(&d).await.expect("view").available);
+    h.clock.advance(Duration::from_secs(6 * 86_400));
+    assert!(h.e.page_undo_view(&get(&h, &d.id).await).await.expect("view").available, "day six");
+    h.clock.advance(Duration::from_secs(86_400 + 1));
+    let view = h.e.page_undo_view(&get(&h, &d.id).await).await.expect("view");
+    assert!(!view.available && view.reason.as_deref().is_some_and(|r| r.contains("7 days")), "{view:?}");
+    let e = h.e.undo_page(&d.id).await.expect_err("over");
+    assert!(matches!(e, EngineError::Conflict(_)) && e.to_string().contains("7 days"), "{e}");
+    assert!(h.exec.requests().iter().all(|r| !r.prompt.contains(TRASH)), "no call was planned");
+    // A change's kept text goes once its time is over, and the hash stays.
+    let r = propose(
+        &h,
+        "Plan",
+        "# Plan\nnew",
+        json!({ "mode": "replace", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "Plan", "# Plan\nold")))]],
+    )
+    .await;
+    h.e.reject_draft(&r.id, None).await.expect("rejected");
+    assert!(get(&h, &r.id).await.page.and_then(|p| p.base).is_some_and(|b| b.text.is_some()));
+    h.clock.advance(Duration::from_secs(8 * 86_400));
+    h.e.tick().await;
+    let base = get(&h, &r.id).await.page.and_then(|p| p.base).expect("base");
+    assert!(base.text.is_none() && !base.hash.is_empty(), "{base:?}");
+}
+
+#[tokio::test]
+async fn undo_of_a_replace_writes_the_page_back_as_it_was() {
+    let h = harness();
+    let old = "# Plan\none\ntwo";
+    let new = "# Plan\none\n2";
+    let d = propose(
+        &h,
+        "Plan",
+        new,
+        json!({ "mode": "replace", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "Plan", old)))]],
+    )
+    .await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    read(&h, LISTED, "Plan", old);
+    session(&h, &[(UPDATE, json!({ "id": LISTED, "title": "Plan", "content": new }), Ok(json!({ "id": LISTED }).to_string()))]);
+    read(&h, LISTED, "Plan", new);
+    assert_eq!(after_window(&h, &d.id).await.status, DraftStatus::Sent);
+    // Someone else's later edit: Undo would undo it too, so it is refused and nothing is planned.
+    read(&h, LISTED, "Plan", "# Plan\none\n2\nand theirs");
+    assert!(h.e.undo_page(&d.id).await.is_err());
+    // As Hangar left it: the page goes back to what was read before the write.
+    read(&h, LISTED, "Plan", new);
+    session(&h, &[(UPDATE, json!({ "id": LISTED, "title": "Plan", "content": old }), Ok("{}".into()))]);
+    h.e.undo_page(&d.id).await.expect("undone");
+    assert!(h.e.page_undo_view(&get(&h, &d.id).await).await.expect("view").done);
+    assert!(get(&h, &d.id).await.outcome.is_some_and(|o| o.contains("Undone")));
+}
+
+#[tokio::test]
+async fn what_the_owner_edits_is_written_as_rendered_and_a_hidden_character_is_not_written_at_all() {
+    let h = harness();
+    // In the run's own text: a hidden character refuses the draft; in the title it is simply not in the title.
+    let bad = propose(&h, "T", "pay\u{202e}ment", create_page(PARENT), vec![]).await;
+    assert_eq!(bad.status, DraftStatus::Rejected);
+    assert!(bad.outcome.as_deref().is_some_and(|o| o.contains("hidden or reordering character")), "{:?}", bad.outcome);
+    let d = propose(
+        &h,
+        "Weekly\u{200b}  notes",
+        "x",
+        create_page(PARENT),
+        vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]],
+    )
+    .await;
+    assert_eq!(d.subject.as_deref(), Some("Weekly notes"));
+    // The owner's edit is judged as the run's text was.
+    let e =
+        h.e.decide_draft(&d.id, DraftEdit { body: Some("pay\u{202e}ment".into()), ..Default::default() }, Deliver::Send)
+            .await
+            .expect_err("hidden");
+    assert!(e.to_string().contains("contract") || e.to_string().contains("hidden"), "{e}");
+    h.e.decide_draft(
+        &d.id,
+        DraftEdit { body: Some("a < b".into()), subject: Some("  Edited\u{200b}\n title ".into()), target: None },
+        Deliver::Send,
+    )
+    .await
+    .expect("window");
+    let sent = get(&h, &d.id).await;
+    assert_eq!((sent.body.as_str(), sent.subject.as_deref()), ("a \\< b", Some("Edited title")));
+    read(&h, PARENT, "Team", "");
+    session(&h, &[(CREATE, create_input(PARENT, "Edited title", "a \\< b"), Ok(json!({ "id": NEW_ID }).to_string()))]);
+    read(&h, NEW_ID, "Edited title", "a \\< b");
+    let done = after_window(&h, &d.id).await;
+    assert_eq!(done.status, DraftStatus::Sent, "{:?}", done.outcome);
+    let reqs = h.exec.requests();
+    let planned = &reqs.iter().rev().nth(1).expect("write session").prompt;
+    assert!(planned.contains(&create_input(PARENT, "Edited title", "a \\< b").to_string()), "{planned}");
+}

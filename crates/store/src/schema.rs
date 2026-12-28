@@ -1061,6 +1061,37 @@ mod tests {
         }
     }
 
+    /// #90: a home from before pages keeps its drafts, and gains the `page` column and the `page_writes` table with the
+    /// rule that a created page is recorded once per action.
+    #[test]
+    fn a_home_from_before_pages_gains_the_column_and_the_table_and_keeps_its_drafts() {
+        let mut c = Connection::open_in_memory().expect("open");
+        c.pragma_update(None, "foreign_keys", false).expect("no foreign keys: the draft's run is not the test");
+        let before = 59;
+        assert!(MIGRATIONS[before].contains("page_writes"), "migration 60 is the one for pages: renumber this test if it moves");
+        for sql in &MIGRATIONS[..before] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", before as i64).expect("version");
+        assert!(c.prepare("SELECT page FROM drafts").is_err(), "no page column yet");
+        c.execute(
+            "INSERT INTO drafts (id, run_id, automation_id, action, body, policy, status, created_at) VALUES ('d', 'r', 'a', 'reply', 'hello', 'approve', 'pending', '2026-12-01T10:00:00Z')",
+            [],
+        )
+        .expect("draft");
+        migrate(&mut c).expect("migrates");
+        migrate(&mut c).expect("again");
+        let (body, page): (String, Option<String>) =
+            c.query_row("SELECT body, page FROM drafts WHERE id = 'd'", [], |r| Ok((r.get(0)?, r.get(1)?))).expect("kept");
+        assert_eq!((body.as_str(), page), ("hello", None));
+        let row = "INSERT OR IGNORE INTO page_writes (draft_id, action, provider, page_id, created, at) VALUES (?1, 'notes', 'notion', 'P', ?2, '2026-12-01T10:00:00Z')";
+        assert_eq!(c.execute(row, rusqlite::params!["d1", 1]).expect("recorded"), 1);
+        assert_eq!(c.execute(row, rusqlite::params!["d2", 1]).expect("again"), 0, "a created page once per action");
+        assert_eq!(c.execute(row, rusqlite::params!["d3", 0]).expect("a change"), 1, "a change to it is its own row");
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
+        assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
     /// #88 mcr-7: a home that already holds the same machine-wide item twice keeps the earliest open one and migrates.
     #[test]
     fn homes_with_duplicate_blind_sweep_items_keep_the_earliest_and_migrate() {
