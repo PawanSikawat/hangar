@@ -199,12 +199,15 @@ async fn a_capture_and_a_pause_from_the_app_are_audited_as_the_menu_bar_and_a_ca
     let most = hangar_engine::items::MAX_CAPTURE_CHARS;
     let (status, _) = f.app("POST", "/api/items/capture", Some(json!({ "text": format!("  {}  ", "é".repeat(most)) }))).await;
     assert_eq!(status, StatusCode::OK, "exactly the most is fine");
-    for who in [true, false] {
-        let body = Some(json!({ "text": "x".repeat(most + 1) }));
-        let (status, v) =
-            if who { f.app("POST", "/api/items/capture", body).await } else { f.browser("POST", "/api/items/capture", body).await };
-        assert!(status.is_client_error() && v["error"].as_str().is_some_and(|e| e.contains("at most 4000")), "{status} {v}");
-    }
+    // Browser asks do not make the app look connected; the app's own do.
+    f.browser("GET", "/api/app/status", None).await;
+    assert!(f.engine.menubar_view().last_seen.is_none());
+    f.app("GET", "/api/app/status", None).await;
+    assert!(f.engine.menubar_view().last_seen.is_some());
+    let body = Some(json!({ "text": "x".repeat(most + 1) }));
+    let (status, v) = f.app("POST", "/api/items/capture", body.clone()).await;
+    assert!(status.is_client_error() && v["error"].as_str().is_some_and(|e| e.contains("at most 4000")), "{status} {v}");
+    assert_eq!(f.browser("POST", "/api/items/capture", body).await.0, StatusCode::OK, "the console's capture is as it was");
     assert_eq!(f.app("POST", "/api/items/capture", Some(json!({ "text": "  \n " }))).await.0, StatusCode::BAD_REQUEST);
 }
 
@@ -267,11 +270,18 @@ async fn the_app_session_is_switched_off_while_a_tool_failed_the_app_channel_lin
     }
     assert_eq!(f.browser("GET", "/api/app/status", None).await.0, StatusCode::OK);
     assert_eq!(f.engine.app_channel_failed().await, ["Claude Code"]);
-    // A failure recorded for another version of the tool is not this one's.
-    record(Some(CheckStatus::Fail), "9.8.6").await;
-    assert_eq!(f.app("GET", "/api/app/status", None).await.0, StatusCode::OK);
+    // Sticky: another version of the tool, or a re-check that only warned, does not open it; only a recorded pass does.
+    for (line, version, label) in [
+        (Some(CheckStatus::Fail), "9.8.6", "another version"),
+        (Some(CheckStatus::Warn), "9.8.7", "a re-check that could not run"),
+        (None, "9.8.7", "a re-check without the line"),
+    ] {
+        record(line, version).await;
+        assert_eq!(f.app("GET", "/api/app/status", None).await.0, StatusCode::FORBIDDEN, "{label}");
+    }
     record(Some(CheckStatus::Pass), "9.8.7").await;
     assert_eq!(f.app("GET", "/api/app/status", None).await.0, StatusCode::OK, "verified again");
+    assert!(f.engine.app_channel_failed().await.is_empty());
 }
 
 #[tokio::test]

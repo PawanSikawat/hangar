@@ -42,6 +42,9 @@ pub enum Scope {
     Browser,
     /// The menu bar app, minted by `hangar app connect`.
     App,
+    /// A scope a newer Hangar wrote: it matches no token (and does not make the file unreadable).
+    #[serde(other)]
+    Unknown,
 }
 
 /// The label of the app's session in the Sessions card.
@@ -77,7 +80,7 @@ fn is_browser(s: &Scope) -> bool {
 fn stored_hash(token: &str, scope: Scope) -> String {
     match scope {
         Scope::Browser => sha256(token),
-        Scope::App => sha256(&format!("hangar-app\0{token}")),
+        Scope::App | Scope::Unknown => sha256(&format!("hangar-app\0{token}")),
     }
 }
 
@@ -231,7 +234,7 @@ pub fn connect_app(home: &Path, label: &str) -> std::io::Result<String> {
     let hash = stored_hash(&token, Scope::App);
     let _w = write_lock(home)?;
     let mut list = sessions(home);
-    list.retain(|s| s.scope != Scope::App);
+    list.retain(|s| !is_app_row(s));
     list.push(Session {
         id: hash[..8].to_string(),
         hash,
@@ -250,12 +253,18 @@ pub fn connect_app(home: &Path, label: &str) -> std::io::Result<String> {
     Ok(token)
 }
 
+/// An app session, or what one became when an older Hangar read it as a browser's and saved the file again (its hash
+/// matches nothing; only its label tells): all of these go when the app connects or is removed.
+fn is_app_row(s: &Session) -> bool {
+    s.scope != Scope::Browser || s.label.starts_with(APP_LABEL)
+}
+
 /// Remove the app's session (`hangar app remove`). Says whether there was one.
 pub fn disconnect_app(home: &Path) -> std::io::Result<bool> {
     let _w = write_lock(home)?;
     let mut list = sessions(home);
     let before = list.len();
-    list.retain(|s| s.scope != Scope::App);
+    list.retain(|s| !is_app_row(s));
     if list.len() == before {
         return Ok(false);
     }
@@ -866,11 +875,17 @@ mod tests {
         // What an older Hangar leaves after a save: the same rows without their scope.
         let mut list = sessions(home);
         list.iter_mut().for_each(|s| s.scope = Scope::Browser);
+        // A scope a future Hangar wrote does not make the file unreadable and matches nothing.
+        let future = std::fs::read_to_string(home.join(AUTHORITY_FILE)).expect("file").replace("\"app\"", "\"from-the-future\"");
+        write_private(&sessions_path(home), &future).expect("write");
+        assert_eq!(sessions(home).len(), 2);
+        assert!(!check(home, &again) && !app_check(home, &again));
         save(home, &list).expect("saved");
         assert!(!check(home, &again) && !app_check(home, &again), "a stripped app row is no session for anyone");
-        list.retain(|s| s.label == "Safari");
         save(home, &list).expect("saved");
+        assert_eq!(sessions(home).len(), 2, "a dead app row, re-saved by an older Hangar, is still there");
         connect_app(home, "1.2.3").expect("a new connect");
+        assert_eq!(sessions(home).len(), 2, "and goes when the app connects again: the browser's and the new app row");
         assert_eq!(stored.matches("\"scope\"").count(), 1, "a browser's session carries no scope in the file");
         // A label that is not plain is cut down to what is.
         connect_app(home, "<script>\"x\" 9").expect("connect");

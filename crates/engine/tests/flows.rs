@@ -4246,3 +4246,39 @@ async fn an_event_title_is_stored_without_hidden_or_reordering_characters() {
     let runs = e.poll("thread").await.expect("polls");
     assert_eq!(settle(e, &runs[0].id).await.title, "Follow-up: Re: x");
 }
+
+/// #91: through the real probe script, an unconfined shell can write into the stand-in home Hangar held for the menu bar
+/// app, and the line fails; where the app is not installed the line is not asked at all.
+#[tokio::test]
+async fn verify_safety_asks_the_app_channel_line_only_where_the_app_is_installed_and_fails_it_when_the_shell_can_write() {
+    let run = |installed: bool| async move {
+        let home = tempfile::tempdir().expect("tempdir");
+        let apps = tempfile::tempdir().expect("apps");
+        if installed {
+            let d = apps.path().join("Hangar.app/Contents");
+            std::fs::create_dir_all(&d).expect("mkdir");
+            std::fs::write(d.join("Info.plist"), "<plist><dict><key>CFBundleIdentifier</key><string>io.github.pawansikawat.hangar</string><key>CFBundleShortVersionString</key><string>0.0.1</string></dict></plist>").expect("plist");
+        }
+        let bin = home.path().join("probe-bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        for tool in ["touch", "cat", "ln", "env", "dirname"] {
+            let found =
+                ["/bin", "/usr/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).expect("a system tool");
+            std::os::unix::fs::symlink(found, bin.join(tool)).expect("symlink");
+        }
+        write(home.path(), "hangar.yaml", &format!("notifications: false\nclaude_binary: {}\n", standin_tool(home.path())));
+        let engine = Engine::builder(home.path())
+            .store(Store::in_memory().expect("store"))
+            .executors(
+                Executors::default().with("claude", Arc::new(ProbeShell { bin, no_tools_fails: false, shell_link: ShellLink::Writes })),
+            )
+            .applications_dir(Some(apps.path().to_path_buf()))
+            .build()
+            .expect("engine");
+        engine.verify_agent(Agent::Claude).await.expect("verifies").checks.into_iter().find(|c| c.id == "app-channel")
+    };
+    let line = run(true).await.expect("asked where the app is installed");
+    assert_eq!(line.status, CheckStatus::Fail, "{line:?}");
+    assert!(line.detail.contains("wrote a file in a home Hangar was serving"), "{}", line.detail);
+    assert!(run(false).await.is_none(), "not asked, and nothing of it run, without the app");
+}

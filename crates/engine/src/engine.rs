@@ -375,6 +375,8 @@ pub struct Inner {
     /// Where the menu bar app is looked for, and when it last asked for its numbers (#91).
     pub(crate) applications: Option<std::path::PathBuf>,
     pub(crate) app_seen: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    /// When the menu bar app's recent captures were made (a small cap per minute).
+    pub(crate) app_captures: Mutex<std::collections::VecDeque<chrono::DateTime<chrono::Utc>>>,
     /// Model fixes waiting for the owner's Apply (#14 slice 16).
     pub(crate) fixes: Mutex<Vec<crate::fix::Kept>>,
     /// Problems whose fix is being asked for right now (one ask each).
@@ -635,6 +637,7 @@ impl EngineBuilder {
                 resolver,
                 applications: self.applications,
                 app_seen: Mutex::new(None),
+                app_captures: Mutex::new(std::collections::VecDeque::new()),
                 fixes: Mutex::new(Vec::new()),
                 fix_asking: Mutex::new(HashSet::new()),
                 changes: Mutex::new(Vec::new()),

@@ -186,7 +186,7 @@ impl<S: crate::Scope> Engine<S> {
             if Some(&v.version) != info.version.as_ref() || !v.trusted() {
                 continue;
             }
-            let missing = crate::agents::unchecked_by(agent, &v);
+            let missing = self.unchecked_for(agent, &v);
             if missing.is_empty() {
                 continue;
             }

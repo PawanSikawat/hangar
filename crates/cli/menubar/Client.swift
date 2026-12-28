@@ -59,7 +59,22 @@ final class Client {
     private func trustedBinary() -> Bool {
         var st = stat()
         guard stat(binary, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
-        return (st.st_uid == getuid() || st.st_uid == 0) && (st.st_mode & 0o022) == 0 && access(binary, X_OK) == 0
+        // Not a setuid or setgid program, and the folder it is in is the user's or root's and nobody else can change it.
+        var dir = stat()
+        let parent = (binary as NSString).deletingLastPathComponent
+        guard stat(parent, &dir) == 0, (dir.st_uid == getuid() || dir.st_uid == 0), (dir.st_mode & 0o022) == 0 else { return false }
+        return (st.st_uid == getuid() || st.st_uid == 0) && (st.st_mode & 0o022) == 0 && (st.st_mode & (S_ISUID | S_ISGID)) == 0 && access(binary, X_OK) == 0
+    }
+
+    /// Whether `listen` (`host:port`) is a loopback address: 127.x.x.x, `[::1]` or `localhost`, with a numeric port.
+    static func isLoopback(_ listen: String) -> Bool {
+        guard let colon = listen.lastIndex(of: ":") else { return false }
+        let host = String(listen[..<colon])
+        let port = String(listen[listen.index(after: colon)...])
+        guard !port.isEmpty, port.count <= 5, port.allSatisfy({ $0.isNumber && $0.isASCII }) else { return false }
+        if host == "localhost" || host == "[::1]" { return true }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts[0] == "127" && parts.allSatisfy { !$0.isEmpty && $0.count <= 3 && $0.allSatisfy { $0.isNumber && $0.isASCII } && Int($0)! <= 255 }
     }
 
     /// Run `hangar app connect`: whether Hangar runs, where, and (running) a session, read from the pipe.
@@ -93,6 +108,8 @@ final class Client {
 
     private func request(_ method: String, _ path: String, body: [String: Any]? = nil) throws -> Data {
         guard let listen = listen, let token = token else { throw ClientError.stopped }
+        // The session goes to this computer only: never to a LAN address, a name, or a host hidden in a user-info part.
+        guard Client.isLoopback(listen) else { throw ClientError.server("Hangar listens on an address that is not this computer's; the app will not send its session there") }
         guard let url = URL(string: "http://\(listen)\(path)") else { throw ClientError.stopped }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.httpMethod = method
@@ -184,7 +201,7 @@ final class Client {
         let shell = loginShell()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: shell)
-        p.arguments = ["-l", "-c", "exec \"$0\" --home \"$1\" serve >>\"$1/state/serve.log\" 2>&1", binary, home]
+        p.arguments = ["-l", "-c", "mkdir -p \"$1/state\"; exec \"$0\" --home \"$1\" serve >>\"$1/state/serve.log\" 2>&1", binary, home]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice

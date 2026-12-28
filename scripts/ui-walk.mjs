@@ -5,7 +5,7 @@
 // the `designs` branch (<view>-<state>-<theme>.png) so the two can be compared.
 //
 //   cargo build --release
-//   node scripts/ui-walk.mjs --out /tmp/walk [--bin target/release/hangar] [--only items,inbox] [--port 7879]
+//   node scripts/ui-walk.mjs --out /tmp/walk [--bin target/release/hangar] [--only items,inbox] [--steps settings-menubar] [--port 7879]
 //
 // It starts `hangar test` (a demo home with a fake, offline `claude`, seeded
 // with the same story every time) on 127.0.0.1:7879 (or --port), then walks. Exit status:
@@ -27,6 +27,8 @@ const opt = (name, def) => { const i = args.indexOf(`--${name}`); return i >= 0 
 const out = resolve(opt("out", join(tmpdir(), "hangar-walk")));
 const bin = resolve(opt("bin", join(repo, "target/release/hangar")));
 const only = opt("only", "") ? opt("only", "").split(",") : null;
+// `--steps settings-menubar`: run only the steps named (a step that stands alone, such as the menu bar app's) and the sign-in.
+const stepsOnly = opt("steps", "") ? opt("steps", "").split(",") : null;
 mkdirSync(out, { recursive: true });
 
 // ---- the demo, served ------------------------------------------------------------------
@@ -60,7 +62,7 @@ const ownerEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => 
 const toSlot = () => { const d = new Date(); return ((30 - (d.getMinutes() % 30)) * 60 - d.getSeconds()) * 1000 - d.getMilliseconds(); };
 const untilSlot = toSlot();
 if (untilSlot < 180_000) await sleep(untilSlot + 5_000);
-const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"], env: { ...ownerEnv, HOME: ownerHome, PATH: `${ghDir}:${process.env.PATH}` } });
+const server = spawn(bin, ["test", "--dir", home, "--listen", `127.0.0.1:${port}`, "--no-open"], { stdio: ["ignore", "inherit", "inherit"], env: { ...ownerEnv, HOME: ownerHome, HANGAR_TEST_APPLICATIONS_DIR: join(ownerHome, "Applications"), PATH: `${ghDir}:${process.env.PATH}` } });
 process.on("exit", () => { server.kill(); rmSync(ownerHome, { recursive: true, force: true }); });
 let up = false;
 for (let i = 0; i < 300 && !up; i++) { try { await fetch(`${base}/api/meta`); up = true; } catch { await sleep(100); } }
@@ -164,6 +166,7 @@ async function shoot(name) {
 
 /** Run one step; `expected` matches a problem the step causes on purpose (a refused request). */
 async function step(name, fn, { expected = null } = {}) {
+  if (stepsOnly && !stepsOnly.includes(name) && name !== "shell-signed-in") return;
   b.problems.length = 0;
   try {
     await fn();
@@ -2398,6 +2401,7 @@ await step("settings-menubar", async () => {
     await go("#/settings");
     await expect(() => b.eval(`!${card} && document.getElementById('sessions')?.textContent.includes('Sign out everywhere')`), "no Menu bar app card off a Mac");
     await shoot("settings-linux");
+    await api("POST", "/health");
     await go("#/health");
     await expect(() => b.eval("!document.body.textContent.includes('Menu bar app')"), "no Menu bar app row off a Mac");
     return;
@@ -2413,6 +2417,7 @@ await step("settings-menubar", async () => {
     await expect(() => b.eval(`${card}?.textContent.includes('hangar app install') && ${card}.textContent.includes('not installed')`), "the card with the command to install");
     await b.eval(`${card}.scrollIntoView()`);
     await shoot("settings-none");
+    await api("POST", "/health");
     await go("#/health");
     await expect(() => b.eval("!document.body.textContent.includes('Menu bar app')"), "no Health row without the app");
     await shoot("health-none");
@@ -2422,6 +2427,7 @@ await step("settings-menubar", async () => {
     await expect(() => b.eval("document.getElementById('sessions')?.textContent.includes('Sign out everywhere')"), "the Sessions card");
     await b.eval(`${card}.scrollIntoView()`);
     await shoot("settings-installed");
+    await api("POST", "/health");
     await go("#/health");
     await expect(() => b.eval("document.body.textContent.includes('Menu bar app') && document.body.textContent.includes(`Hangar.app ${" + JSON.stringify(version) + "}`)"), "the Health row, current");
     await shoot("health-current");
@@ -2430,6 +2436,7 @@ await step("settings-menubar", async () => {
     await expect(() => b.eval(`${card}?.textContent.includes('older than Hangar')`), "the older-version warning");
     await b.eval(`${card}.scrollIntoView()`);
     await shoot("settings-old");
+    await api("POST", "/health");
     await go("#/health");
     await expect(() => b.eval("document.body.textContent.includes('Hangar.app is 0.0.1')"), "the Health row warns");
     await shoot("health-old");

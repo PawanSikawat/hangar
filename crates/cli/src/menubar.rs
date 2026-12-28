@@ -37,6 +37,8 @@ pub struct Ran {
 pub trait Host {
     fn macos(&self) -> bool;
     fn run(&self, program: &str, args: &[String]) -> std::io::Result<Ran>;
+    /// Wait a little (polling for an app to quit); tests do not.
+    fn pause(&self, ms: u64);
 }
 
 /// The real thing.
@@ -45,6 +47,10 @@ pub struct System;
 impl Host for System {
     fn macos(&self) -> bool {
         cfg!(target_os = "macos")
+    }
+
+    fn pause(&self, ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 
     fn run(&self, program: &str, args: &[String]) -> std::io::Result<Ran> {
@@ -169,19 +175,32 @@ fn plist_value(host: &dyn Host, plist: &Path, key: &str) -> Option<String> {
     host.run("plutil", &args).ok().filter(|r| r.ok).map(|r| r.stdout.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-/// Quit the app at `bundle` if it is running (SIGTERM to the pid `lsappinfo` names, only when its bundle path is this one:
-/// another copy of the app, or an app of the same id elsewhere, is left alone). Says whether one was asked to quit.
-fn quit_running(host: &dyn Host, bundle: &Path) -> bool {
+/// The pid of the app running from `bundle`, by `lsappinfo` (only when its bundle path is this one: another copy of the app,
+/// or an app of the same id elsewhere, is not it).
+fn running_pid(host: &dyn Host, bundle: &Path) -> Option<i32> {
     let args = ["info", "-only", "pid", "-only", "bundlepath", "-app", BUNDLE_ID].map(String::from);
-    let Some((pid, path)) = host.run("lsappinfo", &args).ok().filter(|r| r.ok).and_then(|r| parse_lsappinfo(&r.stdout)) else {
-        return false;
-    };
+    let (pid, path) = host.run("lsappinfo", &args).ok().filter(|r| r.ok).and_then(|r| parse_lsappinfo(&r.stdout))?;
     // Both must exist and be the same folder: "neither exists" is no match.
     match (path.canonicalize(), bundle.canonicalize()) {
-        (Ok(a), Ok(b)) if a == b => {}
-        _ => return false,
+        (Ok(a), Ok(b)) if a == b => Some(pid),
+        _ => None,
     }
-    host.run("kill", &["-TERM".to_string(), pid.to_string()]).is_ok_and(|r| r.ok)
+}
+
+/// Quit the app at `bundle` if it is running (SIGTERM), then wait, polling for about three seconds, until it is gone, so a
+/// later `open` starts the new app instead of finding the dying one. Says whether one was asked to quit.
+fn quit_running(host: &dyn Host, bundle: &Path) -> bool {
+    let Some(pid) = running_pid(host, bundle) else { return false };
+    if !host.run("kill", &["-TERM".to_string(), pid.to_string()]).is_ok_and(|r| r.ok) {
+        return false;
+    }
+    for _ in 0..30 {
+        if running_pid(host, bundle) != Some(pid) {
+            break;
+        }
+        host.pause(100);
+    }
+    true
 }
 
 fn private_dir(p: &Path) -> Result<()> {
@@ -191,12 +210,21 @@ fn private_dir(p: &Path) -> Result<()> {
 
 /// Compile, bundle and sign the app in `work`, and return the bundle's path.
 fn build(host: &dyn Host, o: &Options, work: &Path) -> Result<PathBuf> {
-    // A fresh folder each time: nothing of an earlier build is kept or reused.
-    let _ = std::fs::remove_dir_all(work);
-    private_dir(work)?;
+    let src = if o.out.is_some() {
+        // A folder the caller gave is never removed or re-moded: the sources go in a folder of ours inside it.
+        std::fs::create_dir_all(work).with_context(|| format!("cannot make {}", work.display()))?;
+        let src = work.join("hangar-menubar-src");
+        private_dir(&src)?;
+        src
+    } else {
+        // A fresh private folder each time: nothing of an earlier build is kept or reused.
+        let _ = std::fs::remove_dir_all(work);
+        private_dir(work)?;
+        work.to_path_buf()
+    };
     let mut files = Vec::new();
     for (name, text) in SOURCES {
-        let p = work.join(name);
+        let p = src.join(name);
         std::fs::write(&p, text).with_context(|| format!("cannot write {}", p.display()))?;
         files.push(p);
     }
@@ -211,6 +239,45 @@ fn build(host: &dyn Host, o: &Options, work: &Path) -> Result<PathBuf> {
     tool(host, "codesign", &codesign_args(&bundle), "sign the menu bar app")?;
     tool(host, "codesign", &verify_args(&bundle), "verify the menu bar app's signature")?;
     Ok(bundle)
+}
+
+/// Copy `built` to `stage`, quit the running app, and put the stage in `target`'s place: the old bundle is renamed aside
+/// (and deleted last), put back if the new one cannot be moved in, and checked again at the last moment to be Hangar's, since
+/// the long compile before this left time for something else to be put there. Says whether an app was replaced.
+fn swap_in(host: &dyn Host, o: &Options, built: &Path, stage: &Path, target: &Path) -> Result<bool> {
+    tool(host, "ditto", &[built.display().to_string(), stage.display().to_string()], "copy the menu bar app into place")?;
+    quit_running(host, target);
+    let replaced = target.exists();
+    if replaced {
+        ours(host, target)?;
+    }
+    let aside = o.into.join(format!(".{}.old.{}", o.app_name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&aside);
+    if replaced {
+        std::fs::rename(target, &aside).with_context(|| format!("cannot move {} aside", target.display()))?;
+    }
+    if let Err(e) = std::fs::rename(stage, target) {
+        if replaced {
+            let _ = std::fs::rename(&aside, target);
+        }
+        return Err(anyhow::Error::new(e).context(format!("cannot move the new app to {}", target.display())));
+    }
+    if replaced {
+        let _ = std::fs::remove_dir_all(&aside);
+    }
+    Ok(replaced)
+}
+
+/// `Ok` only when the folder at `target` says it is Hangar's app.
+fn ours(host: &dyn Host, target: &Path) -> Result<()> {
+    match bundle_id(host, target) {
+        Some(id) if id == BUNDLE_ID => Ok(()),
+        other => bail!(
+            "{} is another app (bundle id {}), not Hangar's: move it away or remove it first, nothing was changed",
+            target.display(),
+            other.unwrap_or_else(|| "none".into())
+        ),
+    }
 }
 
 /// `hangar app install`. Returns `None` for `--if-installed` when the app is not there.
@@ -250,17 +317,15 @@ pub fn install(host: &dyn Host, o: &Options) -> Result<Option<Report>> {
     if o.out.is_some() {
         return Ok(Some(Report { bundle: built, replaced: false, started: false }));
     }
-    // Staged beside the target (same disk), so the swap is a rename.
+    // Staged beside the target (same disk), so the swap is renames. Whatever goes wrong, the stage goes and the old app stays.
     std::fs::create_dir_all(&o.into).with_context(|| format!("cannot make {}", o.into.display()))?;
     let stage = o.into.join(format!(".{}.new.{}", o.app_name, std::process::id()));
     let _ = std::fs::remove_dir_all(&stage);
-    tool(host, "ditto", &[built.display().to_string(), stage.display().to_string()], "copy the menu bar app into place")?;
-    let replaced = target.exists();
-    quit_running(host, &target);
-    if replaced {
-        std::fs::remove_dir_all(&target).with_context(|| format!("cannot replace {}", target.display()))?;
+    let swapped = swap_in(host, o, &built, &stage, &target);
+    if swapped.is_err() {
+        let _ = std::fs::remove_dir_all(&stage);
     }
-    std::fs::rename(&stage, &target).with_context(|| format!("cannot move the new app to {}", target.display()))?;
+    let replaced = swapped?;
     let started = host.run("open", &["-g".into(), target.display().to_string()]).is_ok_and(|r| r.ok);
     let _ = std::fs::remove_dir_all(&work);
     Ok(Some(Report { bundle: target, replaced, started }))
@@ -293,10 +358,21 @@ pub fn remove(host: &dyn Host, o: &Options) -> Result<bool> {
             ),
         }
         quit_running(host, &target);
+        // Again, right before it goes: quitting took a moment.
+        ours(host, &target).map_err(|_| anyhow::anyhow!("{} changed while the app quit, so it was left alone", target.display()))?;
         std::fs::remove_dir_all(&target).with_context(|| format!("cannot remove {}", target.display()))?;
     }
     hangar_engine::authority::disconnect_app(&o.home).with_context(|| format!("cannot end the app's session in {}", o.home.display()))?;
     Ok(existed)
+}
+
+/// The home the installed app was built for (its plist's `HangarHome`), so an upgrade keeps pointing at it.
+pub fn installed_home(host: &dyn Host, o: &Options) -> Option<PathBuf> {
+    let plist = o.target().join("Contents/Info.plist");
+    (plist_value(host, &plist, "CFBundleIdentifier").as_deref() == Some(BUNDLE_ID))
+        .then(|| plist_value(host, &plist, "HangarHome").map(PathBuf::from))
+        .flatten()
+        .filter(|h| h.is_absolute())
 }
 
 /// What `hangar app status` knows.
@@ -335,14 +411,24 @@ mod tests {
         /// What `plutil -convert json` says of an installed app.
         installed: RefCell<Option<String>>,
         /// What `lsappinfo` says about a running app.
-        running: Option<String>,
+        running: RefCell<Option<String>>,
+        /// Whether the app is gone once it was sent SIGTERM (else it lingers).
+        dies: bool,
         fail: Option<&'static str>,
         log: RefCell<Vec<String>>,
     }
 
     impl Fake {
         fn new() -> Self {
-            Fake { macos: true, swiftc: true, installed: RefCell::new(None), running: None, fail: None, log: RefCell::new(vec![]) }
+            Fake {
+                macos: true,
+                swiftc: true,
+                installed: RefCell::new(None),
+                running: RefCell::new(None),
+                dies: true,
+                fail: None,
+                log: RefCell::new(vec![]),
+            }
         }
         fn ran(&self, needle: &str) -> bool {
             self.log.borrow().iter().any(|l| l.contains(needle))
@@ -352,6 +438,10 @@ mod tests {
     impl Host for Fake {
         fn macos(&self) -> bool {
             self.macos
+        }
+
+        fn pause(&self, _ms: u64) {
+            self.log.borrow_mut().push("pause".into());
         }
 
         fn run(&self, program: &str, args: &[String]) -> std::io::Result<Ran> {
@@ -385,10 +475,16 @@ mod tests {
                     std::fs::copy(Path::new(&args[0]).join("Contents/Info.plist"), to.join("Contents/Info.plist")).expect("copy plist");
                     done(true, "")
                 }
-                ("lsappinfo", _) => match &self.running {
+                ("lsappinfo", _) => match &*self.running.borrow() {
                     Some(out) => done(true, out),
                     None => done(false, ""),
                 },
+                ("kill", _) => {
+                    if self.dies {
+                        *self.running.borrow_mut() = None;
+                    }
+                    done(true, "")
+                }
                 _ => done(true, ""),
             }
         }
@@ -568,15 +664,15 @@ mod tests {
         // The build folder is private, and a fresh one each time.
         // Updating: the same again over an installed app of ours, quitting the one that runs.
         *fake.installed.borrow_mut() = Some(ids(BUNDLE_ID));
-        let mut running = Fake::new();
+        let running = Fake::new();
         std::fs::create_dir_all(r.bundle.join("Contents")).expect("bundle");
-        running.running = Some(format!("\"pid\"=4242\n\"LSBundlePath\"=\"{}\"\n", r.bundle.display()));
+        *running.running.borrow_mut() = Some(format!("\"pid\"=4242\n\"LSBundlePath\"=\"{}\"\n", r.bundle.display()));
         *running.installed.borrow_mut() = Some(ids(BUNDLE_ID));
         let again = install(&running, &o).expect("updates").expect("report");
         assert!(again.replaced && running.ran("kill -TERM 4242"), "{:?}", running.log.borrow());
         // Another copy of the app, elsewhere, is not quit.
-        let mut elsewhere = Fake::new();
-        elsewhere.running = Some("\"pid\"=77\n\"bundlepath\"=\"/Applications/Hangar.app\"\n".into());
+        let elsewhere = Fake::new();
+        *elsewhere.running.borrow_mut() = Some("\"pid\"=77\n\"bundlepath\"=\"/Applications/Hangar.app\"\n".into());
         *elsewhere.installed.borrow_mut() = Some(ids(BUNDLE_ID));
         install(&elsewhere, &o).expect("updates");
         assert!(!elsewhere.ran("kill"), "{:?}", elsewhere.log.borrow());
@@ -649,6 +745,97 @@ mod tests {
     }
 
     #[test]
+    fn the_swap_waits_for_the_old_app_to_quit_keeps_it_on_failure_and_deletes_the_old_bundle_last() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let o = opts(t.path());
+        std::fs::create_dir_all(o.target().join("Contents")).expect("old");
+        std::fs::write(o.target().join("Contents/Info.plist"), "old").expect("plist");
+        std::fs::write(o.target().join("Contents/marker"), "old").expect("marker");
+        let run = |f: &Fake| {
+            *f.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+            *f.running.borrow_mut() = Some(format!("\"pid\"=4242\n\"LSBundlePath\"=\"{}\"\n", o.target().display()));
+        };
+        // It lingers for a while after SIGTERM: the new app is started only once it is gone (polled, never slept in tests).
+        let f = Fake::new();
+        run(&f);
+        let mut f2 = Fake::new();
+        f2.dies = false;
+        run(&f2);
+        let r = install(&f, &o).expect("installs").expect("report");
+        assert!(r.replaced && !o.target().join("Contents/marker").exists(), "the new bundle is in place");
+        let log = f.log.borrow().join("\n");
+        assert!(log.find("kill -TERM 4242") < log.find("open -g"), "{log}");
+        assert!(std::fs::read_dir(&o.into).expect("dir").flatten().all(|e| e.file_name() == "Hangar.app"), "no stage or old copy is left");
+        // One that never quits: bounded polling, then it goes on.
+        std::fs::create_dir_all(o.target().join("Contents")).expect("old");
+        std::fs::write(o.target().join("Contents/Info.plist"), "old").expect("plist");
+        run(&f2);
+        install(&f2, &o).expect("installs anyway");
+        assert_eq!(f2.log.borrow().iter().filter(|l| *l == "pause").count(), 30);
+        // Something that is not Hangar's put there while the compile ran: refused at the swap, the stage removed.
+        let f3 = Fake::new();
+        *f3.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+        struct Swapper<'a>(&'a Fake);
+        impl Host for Swapper<'_> {
+            fn macos(&self) -> bool {
+                true
+            }
+            fn pause(&self, _: u64) {}
+            fn run(&self, program: &str, args: &[String]) -> std::io::Result<Ran> {
+                if program == "ditto" {
+                    // The copy is made; now the id of what is at the target changes.
+                    *self.0.installed.borrow_mut() = Some(ids("com.example.other"));
+                }
+                self.0.run(program, args)
+            }
+        }
+        let e = install(&Swapper(&f3), &o).expect_err("refused").to_string();
+        assert!(e.contains("com.example.other"), "{e}");
+        assert!(o.target().join("Contents/Info.plist").exists(), "what was there stays");
+        assert!(std::fs::read_dir(&o.into).expect("dir").flatten().all(|e| e.file_name() == "Hangar.app"), "the stage is gone");
+        // A new app that cannot be moved in leaves the old one where it was.
+        let mut o2 = opts(t.path());
+        o2.app_name = "Gone.app".into();
+        std::fs::create_dir_all(o2.target().join("Contents")).expect("old");
+        std::fs::write(o2.target().join("Contents/Info.plist"), "old").expect("plist");
+        struct NoStage<'a>(&'a Fake);
+        impl Host for NoStage<'_> {
+            fn macos(&self) -> bool {
+                true
+            }
+            fn pause(&self, _: u64) {}
+            fn run(&self, program: &str, args: &[String]) -> std::io::Result<Ran> {
+                if program == "ditto" {
+                    return Ok(Ran { ok: true, stdout: String::new(), stderr: String::new() }); // copies nothing: the rename fails
+                }
+                self.0.run(program, args)
+            }
+        }
+        let f4 = Fake::new();
+        *f4.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+        assert!(install(&NoStage(&f4), &o2).is_err());
+        assert_eq!(std::fs::read_to_string(o2.target().join("Contents/Info.plist")).expect("old stays"), "old");
+        // `remove` checks again after the app quit.
+        let f5 = Fake::new();
+        *f5.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+        assert!(remove(&f5, &o).expect("removed"));
+    }
+
+    #[test]
+    fn an_upgrade_keeps_the_home_the_app_was_built_for() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let o = opts(t.path());
+        let f = Fake::new();
+        assert_eq!(installed_home(&f, &o), None, "nothing installed");
+        *f.installed.borrow_mut() = Some(format!(r#"{{"CFBundleIdentifier":"{BUNDLE_ID}","HangarHome":"/custom/home"}}"#));
+        assert_eq!(installed_home(&f, &o), Some(PathBuf::from("/custom/home")));
+        *f.installed.borrow_mut() = Some(format!(r#"{{"CFBundleIdentifier":"{BUNDLE_ID}","HangarHome":"relative"}}"#));
+        assert_eq!(installed_home(&f, &o), None, "only an absolute path");
+        *f.installed.borrow_mut() = Some(r#"{"CFBundleIdentifier":"com.example.other","HangarHome":"/x"}"#.into());
+        assert_eq!(installed_home(&f, &o), None, "another app's plist says nothing");
+    }
+
+    #[test]
     fn if_installed_does_nothing_without_the_app_and_out_builds_without_installing() {
         let t = tempfile::tempdir().expect("tempdir");
         let mut o = opts(t.path());
@@ -661,12 +848,18 @@ mod tests {
         let r = install(&f, &o).expect("builds").expect("report");
         assert_eq!(r.bundle, t.path().join("scratch/Hangar.app"));
         assert!(r.bundle.join("Contents/Info.plist").exists() && r.bundle.join("Contents/MacOS/Hangar").exists());
+        assert!(t.path().join("scratch/hangar-menubar-src/main.swift").exists(), "the sources are in a folder of ours inside it");
         assert!(!o.into.exists() && !f.ran("ditto") && !f.ran("open -g") && !f.ran("lsappinfo"), "{:?}", f.log.borrow());
         for name in SOURCES.iter().map(|(n, _)| n) {
-            assert!(t.path().join("scratch").join(name).exists(), "{name}");
+            assert!(t.path().join("scratch/hangar-menubar-src").join(name).exists(), "{name}");
         }
+        // The folder given is neither removed nor re-moded.
         use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(std::fs::metadata(t.path().join("scratch")).expect("dir").permissions().mode() & 0o777, 0o700);
+        std::fs::set_permissions(t.path().join("scratch"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::remove_dir_all(t.path().join("scratch/Hangar.app")).expect("rm");
+        std::fs::remove_dir_all(t.path().join("scratch/hangar-menubar-src")).expect("rm");
+        install(&f, &o).expect("again into the same empty folder");
+        assert_eq!(std::fs::metadata(t.path().join("scratch")).expect("dir").permissions().mode() & 0o777, 0o755);
     }
 
     #[test]
@@ -690,8 +883,8 @@ mod tests {
         let e = remove(&f, &o).expect_err("no id").to_string();
         assert!(e.contains("bundle id none"), "{e}");
         // Ours: quit and deleted.
-        let mut f = Fake::new();
-        f.running = Some(format!("\"pid\"=99\n\"LSBundlePath\"=\"{}\"\n", o.target().display()));
+        let f = Fake::new();
+        *f.running.borrow_mut() = Some(format!("\"pid\"=99\n\"LSBundlePath\"=\"{}\"\n", o.target().display()));
         *f.installed.borrow_mut() = Some(ids(BUNDLE_ID));
         assert!(remove(&f, &o).expect("removed") && !o.target().exists() && f.ran("kill -TERM 99"));
     }

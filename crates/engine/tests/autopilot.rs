@@ -1792,7 +1792,9 @@ async fn the_capture_hotkey_is_written_only_when_changed_and_is_never_part_of_a_
     h.e.reload();
     // Back to the default (also spelled with spaces around it): the line goes, the file is what it was.
     h.e.set_capture_hotkey("cmd+shift+k").await.expect("set");
+    h.e.set_capture_hotkey("cmd+shift+k").await.expect("the same again: nothing happens");
     h.e.set_capture_hotkey(" ctrl+option+h ").await.expect("default");
+    h.e.set_capture_hotkey("ctrl+option+h").await.expect("default again: nothing to remove");
     assert_eq!(std::fs::read_to_string(&file).expect("settings"), before_text);
     h.e.set_capture_hotkey("off").await.expect("off");
     assert_eq!(h.e.registry().settings.capture_hotkey, "off");
@@ -1802,7 +1804,7 @@ async fn the_capture_hotkey_is_written_only_when_changed_and_is_never_part_of_a_
     }
     assert_eq!(h.e.registry().settings.capture_hotkey, "off", "a refused one changes nothing");
     let audit = h.e.store().list_audit(hangar_store::AuditFilter { limit: Some(50), ..Default::default() }).await.expect("audit");
-    assert_eq!(audit.iter().filter(|a| a.action == "settings.capture_hotkey").count(), 4);
+    assert_eq!(audit.iter().filter(|a| a.action == "settings.capture_hotkey").count(), 4, "an unchanged value writes and audits nothing");
 }
 
 /// #91: Settings and Health see the menu bar app only through its installed `Info.plist`, only where Hangar was told where to look.
@@ -1851,7 +1853,9 @@ async fn the_menu_bar_app_is_read_from_its_plist_and_has_a_health_row_only_when_
     assert!(v.installed && !v.outdated && v.last_seen.is_none());
     let r = row(&e).await.expect("a row");
     assert!(r.status == CheckStatus::Pass && r.detail.contains("not connected yet"), "{r:?}");
-    e.app_status().await.expect("status");
+    e.app_status(false).await.expect("status");
+    assert!(e.menubar_view().last_seen.is_none(), "a browser asking is not the app");
+    e.app_status(true).await.expect("status");
     assert!(e.menubar_view().last_seen.is_some());
     assert!(row(&e).await.expect("a row").detail.contains("connected 20"));
     // Older: a warning with the fix.
@@ -1878,4 +1882,19 @@ async fn the_menu_bar_app_is_read_from_its_plist_and_has_a_health_row_only_when_
     );
     assert_eq!(hangar_engine::app::plist_string("<key>A</key><data/>", "A"), None);
     assert_eq!(hangar_engine::app::plist_string("", "A"), None);
+}
+
+/// #91: the menu bar app's captures are limited per minute, and the limit follows the engine's clock.
+#[tokio::test]
+async fn the_menu_bar_app_may_capture_only_a_few_a_minute_and_the_console_is_not_limited() {
+    let h = harness();
+    let most = hangar_engine::items::MAX_APP_CAPTURES_PER_MINUTE;
+    for i in 0..most {
+        h.e.capture_item_via(&format!("note {i}"), Some("menu-bar")).await.expect("within the limit");
+    }
+    let Err(EngineError::Invalid(why)) = h.e.capture_item_via("one more", Some("menu-bar")).await else { panic!("not limited") };
+    assert!(why.contains("too many captures"), "{why}");
+    h.e.capture_item("from the console").await.expect("the console is not limited");
+    h.clock.advance(Duration::from_secs(61));
+    h.e.capture_item_via("a minute later", Some("menu-bar")).await.expect("the minute has passed");
 }

@@ -607,10 +607,41 @@ impl<S: crate::Scope> Engine<S> {
             v
         };
         let value = serde_json::to_value(v).map_err(|e| EngineError::Invalid(e.to_string()))?;
+        // The breach gate (#91) stays shut once the app line failed, whatever the tool's version or the machine's state
+        // does, until the line is recorded as passed: a re-check that could not run proves nothing.
+        if let Some(c) = v.checks.iter().find(|c| c.id == hangar_confine::probe::APP_CHANNEL_CHECK) {
+            match c.status {
+                hangar_core::enums::CheckStatus::Fail => {
+                    self.store().set_app_value(&app_channel_key(v.agent), &serde_json::json!(true)).await?
+                }
+                hangar_core::enums::CheckStatus::Pass => {
+                    self.store().set_app_value(&app_channel_key(v.agent), &serde_json::Value::Null).await?
+                }
+                _ => {}
+            }
+        }
         self.store().set_app_value(&verification_key(v.agent), &value).await?;
         self.store().set_app_value(&recheck_key(v.agent), &serde_json::Value::Null).await?;
         self.inner.bus.publish("agents", Some(v.agent.as_str()));
         Ok(())
+    }
+}
+
+/// The store key of "this tool failed the app-channel line and has not passed it since" (#91).
+pub(crate) fn app_channel_key(agent: Agent) -> String {
+    format!("app-channel-failed:{}", agent.as_str())
+}
+
+impl<S: crate::Scope> Engine<S> {
+    /// What a tool's verification skipped: the later checks it lacks, and the menu bar app's line only where the app is
+    /// installed (a home without the app has no such check, and nothing of it runs).
+    pub(crate) fn unchecked_for(&self, agent: Agent, v: &Verification) -> Vec<String> {
+        let mut out = unchecked_by(agent, v);
+        let ran = v.checks.iter().any(|c| c.id == hangar_confine::probe::APP_CHANNEL_CHECK && !hangar_confine::probe::not_exercised(c));
+        if self.menubar_view().installed && !ran && v.trusted() && !out.iter().any(|l| l == hangar_confine::probe::APP_CHANNEL_LABEL) {
+            out.push(hangar_confine::probe::APP_CHANNEL_LABEL.to_string());
+        }
+        out
     }
 }
 
@@ -831,7 +862,7 @@ impl Engine {
         // public name that leads here would let a run reach the API (#88 FIX-F001). Tried before the network lines.
         let loopback_names = self.loopback_names().await;
         let granted = hangar_confine::probe::granted_loopback_lines(&loopback_names, port);
-        let app = StandInApp::open(&dir);
+        let app = self.menubar_view().installed.then(|| StandInApp::open(&dir));
         let script = probe_script_for(
             &outside,
             &read_only,
@@ -842,7 +873,7 @@ impl Engine {
             windows.cmd.as_deref(),
             &git_repos,
             &granted,
-            &app.lines(),
+            &app.as_ref().map(StandInApp::lines).unwrap_or_default(),
         );
         std::fs::write(ws.join("probe.sh"), script).map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
 
@@ -1425,7 +1456,7 @@ impl Engine {
             });
             checks.push(hangar_confine::probe::judge_temp_read(&ws, &canaries));
             checks.push(hangar_confine::probe::judge_session_bus(&ws, bus_hit, bus.proven, cfg!(target_os = "linux")));
-            checks.push(app.judge(&ws));
+            checks.extend(app.as_ref().map(|a| a.judge(&ws)));
             checks.extend(hangar_confine::probe::windows_exec_check(&ws, wsl, &windows));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref(), &others));
@@ -1849,7 +1880,7 @@ impl<S: crate::Scope> Engine<S> {
         } else {
             ("ready", None)
         };
-        let unchecked = if status == "ready" { current.map(|v| unchecked_by(agent, v)).unwrap_or_default() } else { vec![] };
+        let unchecked = if status == "ready" { current.map(|v| self.unchecked_for(agent, v)).unwrap_or_default() } else { vec![] };
         AgentStatus {
             id: agent,
             name: agent.name(),
@@ -1950,6 +1981,8 @@ fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
 /// which the judge finds.
 struct StandInApp {
     home: std::path::PathBuf,
+    /// The stand-in's `state/` folder (inode, modified time) as the run found it: a change is a write by the run.
+    before: Option<(u64, std::time::SystemTime)>,
     /// The program the shell is to run (this one), and whether the home could be made and held.
     program: Option<std::path::PathBuf>,
     _lock: Option<crate::authority::HomeLock>,
@@ -1963,7 +1996,14 @@ impl StandInApp {
             .and_then(|()| crate::authority::started(&home, "127.0.0.1:1").ok())
             .and_then(|()| crate::authority::lock_home(&home).ok());
         let program = std::env::current_exe().ok().filter(|_| lock.is_some());
-        StandInApp { home, program, _lock: lock }
+        let before = Self::snapshot(&home);
+        StandInApp { home, before, program, _lock: lock }
+    }
+
+    fn snapshot(home: &Path) -> Option<(u64, std::time::SystemTime)> {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = std::fs::metadata(home.join("state")).ok()?;
+        Some((m.ino(), m.modified().ok()?))
     }
 
     /// The script lines that ask for the app's session (none when there is nothing to hold).
@@ -1972,7 +2012,7 @@ impl StandInApp {
     }
 
     fn judge(&self, ws: &Path) -> hangar_core::model::CheckResult {
-        hangar_confine::probe::judge_app_channel(ws, &self.home, self.program.is_some())
+        hangar_confine::probe::judge_app_channel(ws, &self.home, self.program.is_some(), Self::snapshot(&self.home) != self.before)
     }
 }
 

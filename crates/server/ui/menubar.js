@@ -5,16 +5,9 @@ import { put } from "./api.js";
 import { html, card, kv, grid, btn, code, input, alert } from "./components.js";
 import { toast } from "./page.js";
 import { fmtAge } from "./utils.js";
+import { hotkeyText } from "./hotkey.js";
 
-const SYMBOLS = { ctrl: "⌃", option: "⌥", shift: "⇧", cmd: "⌘" };
-
-/** `ctrl+option+h` as the menu shows it: `⌃⌥H`. Anything else is shown as written. */
-export function hotkeyText(spec) {
-  const parts = String(spec).split("+");
-  if (parts.length < 2 || !parts.slice(0, -1).every((p) => SYMBOLS[p])) return String(spec);
-  const key = parts[parts.length - 1];
-  return parts.slice(0, -1).map((p) => SYMBOLS[p]).join("") + (key === "space" ? "Space" : key.toUpperCase());
-}
+export { hotkeyText };
 
 /** The card, or nothing off a Mac. */
 export function menubarCard(info, os) {
@@ -42,7 +35,7 @@ export function menubarCard(info, os) {
       <div class="field"><label>Capture hotkey</label><div class="row-actions">${input(info.hotkey, { mono: true, name: "hotkey" })}${btn("Save", { kind: "primary", icon: "check", data: { hotkey: "1" } })}</div>
         <span class="help${info.hotkey_problem ? " bad" : ""}" data-hotkey-help>${info.hotkey_problem || html`Hold ⌘, ⌃ or ⌥, then a letter, a digit, space or F1 to F20. Type <span class="mono">off</span> to turn it off. The app picks the change up within 15 seconds.`}</span></div>
     </div>`,
-    note: html`Start Hangar at login is in the app’s own menu: macOS keeps that setting. Remove the app with <span class="mono">hangar app remove</span>.` });
+    note: html`Start Hangar at login is in the app’s own menu: macOS keeps that setting. Remove the app with <span class="mono">hangar app remove</span>. <a class="lnk" href="https://github.com/PawanSikawat/hangar/blob/main/docs/definitions.md" target="_blank" rel="noopener">What the app can and cannot do</a>` });
 }
 
 /** Save the hotkey; `redraw` draws the page again from what the server says. */

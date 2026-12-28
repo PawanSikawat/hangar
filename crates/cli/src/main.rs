@@ -51,7 +51,7 @@ enum Command {
         #[arg(long)]
         rotate: bool,
         /// Open this page: inbox, items or settings.
-        #[arg(long, value_parser = ["inbox", "items", "settings"])]
+        #[arg(long, value_parser = ["inbox", "items", "settings"], conflicts_with = "rotate")]
         page: Option<String>,
     },
     /// The macOS menu bar app (#91): a status item and a global capture shortcut that talk to the running Hangar.
@@ -293,11 +293,13 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
+    // Whether the owner named the home (`--home` or `HANGAR_HOME`): an upgrade of the menu bar app keeps its own otherwise.
+    let home_given = cli.home.is_some();
     let home = hangar_core::layout::absolute(cli.home.unwrap_or_else(hangar_core::layout::default_home));
     match cli.command {
         Command::Serve { listen, open } => serve(home, listen, open).await,
         Command::Open { print, rotate, page } => open(&home, print, rotate, page.as_deref()).await,
-        Command::App { command } => app(&home, command).await,
+        Command::App { command } => app(&home, home_given, command).await,
         Command::Init { yes, no_setup } => init(&home, yes, no_setup).await,
         Command::Check { fix, yes } => check(home, fix, yes).await,
         Command::Verify { tool } => verify(home, tool).await,
@@ -332,7 +334,7 @@ fn applications_dir() -> Option<PathBuf> {
 }
 
 /// `hangar app` (#91).
-async fn app(home: &std::path::Path, command: AppCommand) -> Result<()> {
+async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> Result<()> {
     let options = |into: Option<PathBuf>, out: Option<PathBuf>, app_name: String, if_installed: bool| -> Result<menubar::Options> {
         let into = match into {
             Some(i) => hangar_core::layout::absolute(i),
@@ -352,7 +354,14 @@ async fn app(home: &std::path::Path, command: AppCommand) -> Result<()> {
     match command {
         AppCommand::Connect { app_version } => println!("{}", app_connect(home, &app_version).await?),
         AppCommand::Install { if_installed, out, into, app_name } => {
-            let o = options(into, out, app_name, if_installed)?;
+            let mut o = options(into, out, app_name, if_installed)?;
+            // An upgrade (`install.sh`) keeps the home the app was built for, unless one was named.
+            if if_installed
+                && !home_given
+                && let Some(h) = menubar::installed_home(&menubar::System, &o)
+            {
+                o.home = h;
+            }
             match menubar::install(&menubar::System, &o)? {
                 None => {}
                 Some(r) if o.out.is_some() => println!("Built {} (not installed).", r.bundle.display()),
@@ -367,7 +376,10 @@ async fn app(home: &std::path::Path, command: AppCommand) -> Result<()> {
         AppCommand::Remove => {
             let o = options(None, None, menubar::APP_NAME.to_string(), false)?;
             if menubar::remove(&menubar::System, &o)? {
-                println!("Removed {}. If Start Hangar at login was on, check Login Items in System Settings.", o.target().display());
+                println!(
+                    "Removed {}. Turn off Start Hangar at login in the app's menu before removing it: macOS may keep listing the login item (in System Settings, Login Items) after the app is gone.",
+                    o.target().display()
+                );
             } else {
                 println!("The menu bar app is not installed.");
             }
@@ -417,8 +429,13 @@ async fn app_connect(home: &std::path::Path, app_version: &str) -> Result<Value>
         out["refused"] = serde_json::json!(failed);
         return Ok(out);
     }
+    let before = hangar_engine::authority::app_session(home).map(|s| s.label);
     let token = hangar_engine::authority::connect_app(home, app_version)
         .with_context(|| format!("cannot write the app's session in {}", home.display()))?;
+    // Audited when there was no app session or its label changed (not on every restart of the app).
+    if let Some(now) = hangar_engine::authority::app_session(home).map(|s| s.label).filter(|l| before.as_ref() != Some(l)) {
+        engine.note_app_session("auth.app_connected", &now).await;
+    }
     out["serving"] = Value::Bool(true);
     out["listen"] = Value::String(hangar_engine::authority::serving(home).unwrap_or(settings.listen));
     out["token"] = Value::String(token);
@@ -685,7 +702,9 @@ async fn test(dir: Option<PathBuf>, listen: SocketAddr, open: bool, serve: bool)
         .auto_describe(serve)
         .analyse(serve)
         .evals_on_change(serve)
-        .applications_dir(applications_dir())
+        // The demo is not the owner's Hangar: no menu bar app card or row for whatever is installed, unless the walkthrough points
+        // it at a folder of its own.
+        .applications_dir(std::env::var_os("HANGAR_TEST_APPLICATIONS_DIR").map(PathBuf::from))
         // Offline: alerts to a channel set up in the demo are recorded, never sent (#26).
         .alert_sender(std::sync::Arc::new(hangar_engine::alerts::RecordingSender::answering(200)))
         // The same for Telegram and Slack: offers are recorded in the demo folder, never posted (#43).

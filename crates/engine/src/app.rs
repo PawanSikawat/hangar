@@ -5,8 +5,7 @@
 //! What that session may call is a fixed list in `hangar_server::guard`; this module holds what those
 //! calls answer, so the menu bar's count and the console's badge come from the same function.
 
-use hangar_confine::probe::APP_CHANNEL_CHECK;
-use hangar_core::enums::{Agent, CheckStatus};
+use hangar_core::enums::Agent;
 use hangar_core::spec::settings::{DEFAULT_CAPTURE_HOTKEY, hotkey_problem};
 use serde::Serialize;
 use serde_json::json;
@@ -31,8 +30,8 @@ pub struct AppStatus {
 
 impl<S: crate::Scope> Engine<S> {
     /// The menu bar app's numbers. Asking is how the app is known to be there: the moment is kept for Settings.
-    pub async fn app_status(&self) -> Result<AppStatus> {
-        if let Ok(mut seen) = self.inner.app_seen.lock() {
+    pub async fn app_status(&self, from_app: bool) -> Result<AppStatus> {
+        if from_app && let Ok(mut seen) = self.inner.app_seen.lock() {
             *seen = Some(self.now());
         }
         let o = self.overview().await?;
@@ -46,22 +45,28 @@ impl<S: crate::Scope> Engine<S> {
         })
     }
 
-    /// The installed AI tools whose current version failed Verify safety's `app-channel` line (a run could mint the
-    /// menu bar app's session). While any did, the app's session is refused and `hangar app connect` mints none.
-    /// "Not run yet" and "could not run" do not count: the required `net-loopback` line already keeps a run off the
-    /// API, so the line is a second proof, not the only one.
+    /// The installed AI tools that failed Verify safety's `app-channel` line (a run could mint the menu bar app's session)
+    /// and have not passed it since. While any did, the app's session is refused and `hangar app connect` mints none. The
+    /// gate stays shut across the tool's upgrades, a changed machine and a re-check that only warned ("could not run"):
+    /// only a recorded pass opens it. A tool that was never checked, or whose check could not run, does not block: the
+    /// required `net-loopback` line already keeps a run off the API, so this line is a second proof, not the only one.
     pub async fn app_channel_failed(&self) -> Vec<String> {
         let mut out = Vec::new();
         for agent in Agent::ALL {
-            // The records first: only a tool with a failed line is looked at (which may start it to read its version),
-            // so the usual answer, none, starts nothing: the app asks on every connect and the guard on every request.
+            // The flags first: only a tool that failed is looked at (which may start it), so the usual answer, none,
+            // starts nothing: the app asks on every connect and the guard on every request.
             let failed = self
-                .agent_verification(*agent)
+                .store()
+                .app_value(&crate::agents::app_channel_key(*agent))
                 .await
-                .filter(|v| v.checks.iter().any(|c| c.id == APP_CHANNEL_CHECK && c.status == CheckStatus::Fail));
-            let Some(v) = failed else { continue };
+                .ok()
+                .flatten()
+                .is_some_and(|v| v.as_bool() == Some(true));
+            if !failed {
+                continue;
+            }
             let info = self.detect_agent(*agent, false).await;
-            if info.path.is_some() && info.unrunnable.is_none() && Some(&v.version) == info.version.as_ref() {
+            if info.path.is_some() && info.unrunnable.is_none() {
                 out.push(agent.name().to_string());
             }
         }
@@ -127,6 +132,11 @@ impl<S: crate::Scope> Engine<S> {
 }
 
 impl Engine {
+    /// Say in the audit log that the menu bar app got a session (`hangar app connect`) or that it was removed.
+    pub async fn note_app_session(&self, action: &str, label: &str) {
+        self.audit("me", action, "session".into(), json!({ "label": label })).await;
+    }
+
     /// Change the menu bar app's capture shortcut: the `capture_hotkey` line of `hangar.yaml` (left out when it is the
     /// default). `off` turns it off. Checked first, so a bad one is told apart from a file that would not load.
     pub async fn set_capture_hotkey(&self, hotkey: &str) -> Result<()> {
@@ -134,11 +144,21 @@ impl Engine {
         if let Some(why) = hotkey_problem(hotkey) {
             return Err(EngineError::Invalid(why));
         }
+        // Unchanged: no write, no audit entry.
+        if self.registry().settings.capture_hotkey == hotkey {
+            return Ok(());
+        }
         let line = (hotkey != DEFAULT_CAPTURE_HOTKEY).then(|| format!("capture_hotkey: {hotkey}"));
         let rel = self
             .edit_definition(
                 &self.layout().settings(),
-                |t| Ok(hangar_core::tag_edit::set_top_entry(t, "capture_hotkey", line.as_deref(), &[])),
+                |t| {
+                    // Nothing to remove from a file that has no such line: an empty one stays empty.
+                    if line.is_none() && !t.lines().any(|l| l.starts_with("capture_hotkey:")) {
+                        return Ok(t.to_string());
+                    }
+                    Ok(hangar_core::tag_edit::set_top_entry(t, "capture_hotkey", line.as_deref(), &[]))
+                },
                 "this setting",
             )
             .await?;

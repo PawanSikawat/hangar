@@ -14,8 +14,8 @@ use crate::error::ApiResult;
 
 /// `GET /api/app/status`: the Inbox's count (the one the console's badge shows), the critical ones, whether everything
 /// is paused or away, and the capture shortcut. Never the text of anything.
-pub async fn status(State(e): State<Engine>) -> ApiResult<AppStatus> {
-    Ok(Json(e.app_status().await?))
+pub async fn status(State(e): State<Engine>, from: Option<axum::Extension<crate::guard::FromApp>>) -> ApiResult<AppStatus> {
+    Ok(Json(e.app_status(from.is_some()).await?))
 }
 
 /// `GET /api/app/info`: the menu bar app as Settings shows it (a browser's session only).

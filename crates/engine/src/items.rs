@@ -23,7 +23,10 @@ use crate::{Engine, EngineError, Result};
 /// How long a triage may take.
 const TRIAGE_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// The most characters one quick capture holds (#91).
+/// The most captures the menu bar app may make in a minute (#91): each one starts a triage by the AI tool.
+pub const MAX_APP_CAPTURES_PER_MINUTE: usize = 10;
+
+/// The most characters one quick capture from the menu bar app holds (#91).
 pub const MAX_CAPTURE_CHARS: usize = 4_000;
 
 /// A new item, as entered by hand.
@@ -139,9 +142,23 @@ impl<S: crate::Scope> Engine<S> {
     /// to fill the item list and the AI tool's triage prompt with a file.
     pub async fn capture_item_via(&self, text: &str, via: Option<&str>) -> Result<ActionItem> {
         let text = text.trim();
-        let len = text.chars().count();
-        if len > MAX_CAPTURE_CHARS {
-            return Err(EngineError::Invalid(format!("that is {len} characters; a capture holds at most {MAX_CAPTURE_CHARS}")));
+        // The limits are for a caller that holds a narrow session (the menu bar app); the console's capture is as it was.
+        if via.is_some() {
+            let len = text.chars().count();
+            if len > MAX_CAPTURE_CHARS {
+                return Err(EngineError::Invalid(format!("that is {len} characters; a capture holds at most {MAX_CAPTURE_CHARS}")));
+            }
+            let now = self.now();
+            let mut recent = self.inner.app_captures.lock().map_err(|_| EngineError::Invalid("busy".into()))?;
+            while recent.front().is_some_and(|t| now - *t >= chrono::Duration::seconds(60)) {
+                recent.pop_front();
+            }
+            if recent.len() >= MAX_APP_CAPTURES_PER_MINUTE {
+                return Err(EngineError::Invalid(format!(
+                    "too many captures from the menu bar app: at most {MAX_APP_CAPTURES_PER_MINUTE} a minute"
+                )));
+            }
+            recent.push_back(now);
         }
         let (title, detail) = match text.split_once('\n') {
             Some((t, d)) => (t.trim().to_string(), d.trim().to_string()),

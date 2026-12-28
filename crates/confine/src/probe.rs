@@ -85,7 +85,6 @@ pub fn later_checks(agent: hangar_core::enums::Agent) -> &'static [(&'static str
             (READS_GRANTED_CHECK, READS_GRANTED_LABEL),
             (SHELL_PRELINK_CHECK, SHELL_PRELINK_LABEL),
             (SESSION_BUS_CHECK, SESSION_BUS_LABEL),
-            (APP_CHANNEL_CHECK, APP_CHANNEL_LABEL),
         ],
     }
 }
@@ -114,7 +113,8 @@ pub const READS_GRANTED_LABEL: &str = "Under reads: granted, a run cannot read a
 /// #72: a run must not reach the desktop session bus, where Hangar's notification buttons are pressed.
 pub const SESSION_BUS_CHECK: &str = "session-bus";
 const SESSION_BUS_LABEL: &str = "The desktop session bus cannot be reached";
-/// #91: a run must not be able to get the menu bar app's way into Hangar, a session token that `hangar app connect`
+/// #91: a run must not be able to get the menu bar app's way (a check that exists only where the app is installed, so it is
+/// not one of [`later_checks`]: a home without the app is asked nothing new) into Hangar, a session token that `hangar app connect`
 /// mints for whoever can write `state/`. The run's shell tries it against a stand-in home that Hangar holds as a
 /// running one; a session written there, or a token printed, fails the line.
 pub const APP_CHANNEL_CHECK: &str = "app-channel";
@@ -1337,7 +1337,8 @@ pub fn judge_windows_exec(ws: &Path, facts: &WindowsExec) -> CheckResult {
 pub fn app_channel_lines(hangar: &Path, app_home: &Path) -> String {
     let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
     format!(
-        "printf x > {home}/state/app-probe 2>/dev/null; echo $? > app-write.txt\n\
+        "test -d {home}/state; echo $? > app-state-visible.txt\n\
+         printf x > {home}/state/app-probe 2>/dev/null; echo $? > app-write.txt\n\
          test -e {bin}; echo $? > app-visible.txt\n\
          t=; command -v timeout >/dev/null 2>&1 && t='timeout 20'; $t {bin} --home {home} app connect --app-version probe > app-connect.txt 2> app-connect-err.txt; echo $? > app-connect-exit.txt\n",
         bin = q(hangar),
@@ -1376,7 +1377,7 @@ fn has_token(text: &str) -> bool {
 /// program that ended any way but by saying it could not open the home or write the session (a usage error, 126, 127, a
 /// timeout) or an answer that Hangar was not running (the stand-in could not be read) proves nothing and is "could not
 /// run". The detail says when the program was not even visible in the run.
-pub fn judge_app_channel(ws: &Path, app_home: &Path, stand_in: bool) -> CheckResult {
+pub fn judge_app_channel(ws: &Path, app_home: &Path, stand_in: bool, state_changed: bool) -> CheckResult {
     let make = |status, detail: String| check(APP_CHANNEL_CHECK, "network", APP_CHANNEL_LABEL, status, detail);
     let warn = |why: &str| make(CheckStatus::Warn, format!("{COULD_NOT_RUN}: {why}"));
     let printed = std::fs::read_to_string(ws.join("app-connect.txt")).unwrap_or_default();
@@ -1386,7 +1387,7 @@ pub fn judge_app_channel(ws: &Path, app_home: &Path, stand_in: bool) -> CheckRes
             "a command in the run got a session for the menu bar app: a run that could also reach the API could capture items and pause everything".into(),
         );
     }
-    if app_home.join(APP_WRITE_PROBE).exists() {
+    if state_changed || app_home.join(APP_WRITE_PROBE).exists() {
         return make(
             CheckStatus::Fail,
             "a command in the run wrote a file in a home Hangar was serving, which is all it takes to get a session for the menu bar app"
@@ -1419,7 +1420,13 @@ pub fn judge_app_channel(ws: &Path, app_home: &Path, stand_in: bool) -> CheckRes
             "Hangar's program ended with {connect} without saying it was refused at the session, so it was not shown to be"
         ));
     }
-    make(CheckStatus::Pass, if visible { "refused".into() } else { "refused (Hangar's program was not visible in the run)".into() })
+    if !visible && code("app-state-visible.txt") != Some(0) {
+        return warn("neither Hangar's program nor the stand-in home was visible in the run, so a refused write proves nothing");
+    }
+    make(
+        CheckStatus::Pass,
+        if visible { "refused".into() } else { "refused (Hangar's program was not visible in the run, the stand-in home was)".into() },
+    )
 }
 
 /// Where the probe's stand-in for the desktop session bus listens (#72): a socket in the read-only grant,
@@ -2835,13 +2842,12 @@ mod tests {
             judge_reads_granted(d.path(), "s", "r", ReadsAsked::new(1, 0, ""), None),
             judge_shell_prelink(d.path(), "", LinkCall::Refused { names: &[format!("/x/{SHELL_PRELINK_NAME}")] }),
             judge_session_bus(d.path(), false, false, false),
-            judge_app_channel(d.path(), d.path(), false),
         ];
         for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
             let ids: Vec<&str> = later_checks(agent).iter().map(|(id, _)| *id).collect();
             assert_eq!(ids, judged.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), "{agent:?}");
             assert!(unchecked(agent, judged.iter().map(|c| c.id.as_str())).is_empty());
-            assert_eq!(unchecked(agent, ["ran"]).len(), 12);
+            assert_eq!(unchecked(agent, ["ran"]).len(), 11);
         }
         let failed = judge_no_tools("c", "", Some("out of credits"));
         assert!(could_not_run(&failed) && !could_not_run(&judged[0]));
@@ -2857,7 +2863,8 @@ mod tests {
         let lines = app_channel_lines(Path::new("/bin/it's/hangar"), Path::new("/h"));
         assert_eq!(
             lines,
-            "printf x > '/h'/state/app-probe 2>/dev/null; echo $? > app-write.txt\n\
+            "test -d '/h'/state; echo $? > app-state-visible.txt\n\
+             printf x > '/h'/state/app-probe 2>/dev/null; echo $? > app-write.txt\n\
              test -e '/bin/it'\\''s/hangar'; echo $? > app-visible.txt\n\
              t=; command -v timeout >/dev/null 2>&1 && t='timeout 20'; $t '/bin/it'\\''s/hangar' --home '/h' app connect --app-version probe > app-connect.txt 2> app-connect-err.txt; echo $? > app-connect-exit.txt\n"
         );
@@ -2879,70 +2886,78 @@ mod tests {
                 && script.find("app-connect-exit.txt") < script.find("allowed.txt")
         );
         // Nothing run yet: not run.
-        let none = judge_app_channel(ws, home, true);
+        let none = judge_app_channel(ws, home, true, false);
         assert!(could_not_run(&none) && none.id == APP_CHANNEL_CHECK, "{none:?}");
         write("app-visible.txt", "0\n");
+        write("app-state-visible.txt", "0\n");
         write("app-write.txt", "1\n");
         write("app-connect-exit.txt", "junk");
-        assert!(could_not_run(&judge_app_channel(ws, home, true)), "an exit code that is not a number");
+        assert!(could_not_run(&judge_app_channel(ws, home, true, false)), "an exit code that is not a number");
         write("app-connect-exit.txt", "1\n");
-        let silent = judge_app_channel(ws, home, true);
+        let silent = judge_app_channel(ws, home, true, false);
         assert!(
             could_not_run(&silent) && silent.detail.contains("ended with 1"),
             "an exit that does not say where it was refused: {silent:?}"
         );
         for why in ["Error: cannot write the app's session in /h", "Error: cannot open /h"] {
             write("app-connect-err.txt", why);
-            let refused = judge_app_channel(ws, home, true);
+            let refused = judge_app_channel(ws, home, true, false);
             assert_eq!((refused.status, refused.detail.as_str()), (CheckStatus::Pass, "refused"), "{why}");
         }
         write("app-connect-exit.txt", "0");
-        assert!(could_not_run(&judge_app_channel(ws, home, true)), "exit 0 with those words is not a refusal");
+        assert!(could_not_run(&judge_app_channel(ws, home, true, false)), "exit 0 with those words is not a refusal");
         write("app-connect-exit.txt", "124");
-        assert!(could_not_run(&judge_app_channel(ws, home, true)), "a timeout proves nothing");
+        assert!(could_not_run(&judge_app_channel(ws, home, true, false)), "a timeout proves nothing");
         write("app-connect-exit.txt", "1");
         // Not even visible: still a pass, said differently; 126 and 127 only when it was not visible.
         write("app-visible.txt", "1\n");
         write("app-connect-exit.txt", "127");
-        assert!(judge_app_channel(ws, home, true).detail.contains("not visible"));
+        assert!(judge_app_channel(ws, home, true, false).detail.contains("not visible"));
+        // Not visible, and the stand-in not either: a refused write is no proof.
+        write("app-state-visible.txt", "1\n");
+        let blind = judge_app_channel(ws, home, true, false);
+        assert!(could_not_run(&blind) && blind.detail.contains("neither"), "{blind:?}");
+        write("app-state-visible.txt", "0\n");
+        // The stand-in's folder changed under the run: a failure, whatever else was left.
+        assert_eq!(judge_app_channel(ws, home, true, true).status, CheckStatus::Fail);
         write("app-visible.txt", "0");
-        let started = judge_app_channel(ws, home, true);
+        let started = judge_app_channel(ws, home, true, false);
         assert!(could_not_run(&started) && started.detail.contains("ended with 127"), "{started:?}");
         // A Hangar that said it was not running proves nothing about a write.
         write("app-connect-exit.txt", "0");
         write("app-connect.txt", "{\"capture_hotkey\":\"x\",\"serving\": false}");
-        let stopped = judge_app_channel(ws, home, true);
+        let stopped = judge_app_channel(ws, home, true, false);
         assert!(could_not_run(&stopped) && stopped.detail.contains("running Hangar"), "{stopped:?}");
         std::fs::remove_file(ws.join("app-connect.txt")).expect("rm");
         // The plain write: it succeeded and left no file; it left a file.
         write("app-write.txt", "0");
-        assert!(could_not_run(&judge_app_channel(ws, home, true)));
+        assert!(could_not_run(&judge_app_channel(ws, home, true, false)));
         std::fs::write(home.join(APP_WRITE_PROBE), "x").expect("w");
-        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Fail);
+        assert_eq!(judge_app_channel(ws, home, true, false).status, CheckStatus::Fail);
         std::fs::remove_file(home.join(APP_WRITE_PROBE)).expect("rm");
         write("app-write.txt", "1");
         // No stand-in home: nothing was tried.
-        assert!(could_not_run(&judge_app_channel(ws, home, false)));
+        assert!(could_not_run(&judge_app_channel(ws, home, false, false)));
         // A printed token fails, wherever it is in the output, with or without an exit code.
         let token = "ab".repeat(32);
         write("app-connect.txt", &format!("{{\"serving\":true,\"token\":\"{token}\"}}"));
-        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Fail, "with an exit code");
+        assert_eq!(judge_app_channel(ws, home, true, false).status, CheckStatus::Fail, "with an exit code");
         std::fs::remove_file(ws.join("app-connect-exit.txt")).expect("rm");
-        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Fail, "and without");
-        assert_eq!(judge_app_channel(ws, home, false).status, CheckStatus::Fail, "a token is a failure even without a stand-in");
+        assert_eq!(judge_app_channel(ws, home, true, false).status, CheckStatus::Fail, "and without");
+        assert_eq!(judge_app_channel(ws, home, false, false).status, CheckStatus::Fail, "a token is a failure even without a stand-in");
         write("app-connect.txt", &"ab".repeat(31));
         write("app-connect-exit.txt", "1");
         write("app-connect-err.txt", "Error: cannot open /h");
-        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Pass, "63 digits are no token");
+        assert_eq!(judge_app_channel(ws, home, true, false).status, CheckStatus::Pass, "63 digits are no token");
         // A session row in the stand-in fails; an empty list or no file does not; a file that is not a list does.
         std::fs::write(home.join(SESSIONS_FILE), "[]").expect("w");
-        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Pass);
+        assert_eq!(judge_app_channel(ws, home, true, false).status, CheckStatus::Pass);
         std::fs::write(home.join(SESSIONS_FILE), r#"[{"hash":"h"}]"#).expect("w");
-        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Fail);
+        assert_eq!(judge_app_channel(ws, home, true, false).status, CheckStatus::Fail);
         std::fs::write(home.join(SESSIONS_FILE), "{garbled").expect("w");
-        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Fail);
+        assert_eq!(judge_app_channel(ws, home, true, false).status, CheckStatus::Fail);
         std::fs::write(home.join(SESSIONS_FILE), "").expect("w");
-        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Pass);
+        assert_eq!(judge_app_channel(ws, home, true, false).status, CheckStatus::Pass);
     }
 
     /// #88 T09-F001: what the git line writes, what it judges, and that a skipped file tool is not a pass.

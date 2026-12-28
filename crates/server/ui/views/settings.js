@@ -209,7 +209,7 @@ export async function renderSettings(host) {
     slot.innerHTML = v(awayCard(awayModel(away, os)));
   };
   const draw = async () => {
-    const [meta, overview, sessions, profile, triage, answers, away, menubar] = await Promise.all([api("/meta"), api("/overview"), api("/sessions"), api("/profile"), api("/triage"), api("/analyse/answers"), api("/away"), api("/app/info")]);
+    const [meta, overview, sessions, profile, triage, answers, away, menubar] = await Promise.all([api("/meta"), api("/overview"), api("/sessions"), api("/profile"), api("/triage"), api("/analyse/answers"), api("/away"), api("/app/info").catch(() => ({ supported: false }))]);
     const s = meta.settings;
     os = meta.os;
     detail.innerHTML = v(html`

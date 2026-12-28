@@ -7,6 +7,8 @@ enum Mode {
     case stopped
     case notFound
     case refused([String])
+    /// Hangar is running but did not answer the app's request: an older version without the app's routes, say.
+    case unanswered
     case running(Status)
 }
 
@@ -23,6 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let work = DispatchQueue(label: "hangar.work")
     private var timer: Timer?
     private var lastRefresh = Date.distantPast
+    /// What the last failed action says, shown once in the menu.
+    private var flash: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let info = Bundle.main.infoDictionary ?? [:]
@@ -61,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var next = Mode.stopped
         var hot = spec
         do {
-            if case .running = current {} else {
+            if case .running = current {} else if case .unanswered = current {} else {
                 var c = try client.connect()
                 if !c.serving && startIfLoginItem && SMAppService.mainApp.status == .enabled {
                     // A login item starts Hangar when it is not running.
@@ -86,15 +90,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             next = .notFound
         } catch ClientError.refused(let tools) {
             next = .refused(tools)
-        } catch {
+        } catch ClientError.stopped {
             next = .stopped
+        } catch {
+            // Connect said Hangar runs, and then it would not answer (404 from an older version, a 5xx, a 403 that is no refusal).
+            next = .unanswered
         }
         DispatchQueue.main.async { self.set(next, hotkey: hot) }
     }
 
     private func set(_ next: Mode, hotkey spec: String) {
         mode = next
-        if spec != hotkeySpec || hotkeyResult == .off && spec != "off" {
+        if spec != hotkeySpec || hotkeyResult == .off && spec != "off" || hotkeyResult == .taken {
             hotkeySpec = spec
             hotkeyResult = hotkey.register(spec)
         }
@@ -145,7 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var off = false
         switch mode {
         case .running(let s): paused = s.paused; count = s.waiting; critical = s.critical > 0
-        case .connecting, .stopped, .notFound, .refused: off = true
+        case .connecting, .stopped, .notFound, .refused, .unanswered: off = true
         }
         button.image = Icon.image(paused: paused)
         button.appearsDisabled = off
@@ -186,6 +193,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch mode {
         case .connecting:
             menu.addItem(line("Connecting to Hangar…"))
+        case .unanswered:
+            menu.addItem(line("Hangar is running"))
+            menu.addItem(note("It did not answer the app. Restart it (an older version?) or run `hangar app install`.", warn: true))
         case .stopped:
             menu.addItem(line("Hangar is not running"))
             menu.addItem(note("Your text is kept if you capture now."))
@@ -222,21 +232,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(note("The capture hotkey is not valid: change it in Settings.", warn: true))
         }
         menu.addItem(sep())
+        if let f = flash {
+            menu.addItem(note(f, warn: true))
+            flash = nil
+        }
         var inbox = "Open Inbox"
         if case .running(let s) = mode, s.waiting > 0 { inbox += " (\(s.waiting))" }
         switch mode {
         case .stopped:
             menu.addItem(action("Start Hangar", #selector(startHangar)))
-        case .notFound, .connecting: break
+        case .notFound: break
+        case .connecting: menu.addItem(action("Open Inbox", #selector(openInbox), enabled: false))
         default: menu.addItem(action(inbox, #selector(openInbox), enabled: true))
         }
-        let capture = action("Capture…", #selector(showCapture), enabled: { if case .notFound = mode { return false }; if case .connecting = mode { return false }; if case .refused = mode { return false }; return true }())
+        let capture = action("Capture…", #selector(showCapture), enabled: { if case .notFound = mode { return false }; if case .connecting = mode { return false }; if case .refused = mode { return false }; if case .unanswered = mode { return false }; return true }())
         menu.addItem(capture)
         if let k = keys, hotkeyResult == .registered { capture.title = "Capture…   \(k)" }
         if running {
             menu.addItem(sep())
             menu.addItem(action(paused ? "Resume everything" : "Pause everything", #selector(togglePause)))
             if paused { menu.addItem(note("Schedules and event sources are paused. Manual runs still work.")) }
+        }
+        if case .notFound = mode {
+            menu.addItem(sep())
+            menu.addItem(action("Quit menu bar app", #selector(quit)))
+            return
         }
         menu.addItem(sep())
         let login = action("Start Hangar at login", #selector(toggleLogin))
@@ -258,22 +278,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func changeHotkey() { work.async { self.client.open(page: "settings") } }
     @objc private func showCapture() { box.show() }
     @objc private func startHangar() {
-        work.async { self.client.startHangar() }
         mode = .connecting
         render()
-        work.asyncAfter(deadline: .now() + 3) { [weak self] in self?.refresh(startIfLoginItem: false) }
+        // Hangar takes a while to start: wait for it (up to 20 s) before saying it is not running.
+        work.async {
+            self.client.startHangar()
+            for _ in 0..<40 {
+                Thread.sleep(forTimeInterval: 0.5)
+                if let c = try? self.client.connect(), c.serving { break }
+            }
+            self.refresh(startIfLoginItem: false)
+        }
     }
     @objc private func togglePause() {
         guard case .running(let s) = mode else { return }
         work.async {
-            try? self.client.setPaused(!s.paused)
+            do { try self.client.setPaused(!s.paused) } catch {
+                DispatchQueue.main.async { self.flash = s.paused ? "Could not resume everything." : "Could not pause everything." }
+            }
             self.refresh(startIfLoginItem: false)
         }
     }
     @objc private func toggleLogin() {
         do {
             if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() }
-        } catch {}
+        } catch {
+            flash = "Could not change Start Hangar at login."
+        }
         rebuildMenu()
     }
     /// Quitting the app never stops Hangar.
