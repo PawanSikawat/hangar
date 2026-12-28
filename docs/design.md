@@ -120,3 +120,7 @@ Then check the change in the app:
 
 - `node scripts/ui-smoke.mjs --auth "$(hangar open --print)"` over every affected route. It signs in with the one-time link (every page needs a session), opens each route in headless Chrome in both themes, fails on any JavaScript error or a page stuck loading, and saves screenshots.
 - `node scripts/ui-walk.mjs` walks the whole app against an offline demo home, the way a person uses it. It saves every screen under the same name as its mockup, so the two can be compared side by side.
+
+## Export and import (#89)
+
+Mockups: `console/views/export.js` on the `designs` branch (states `export-*`, `drop`, `reading`, `refused-*`, `review*`, `stale`, `imported*`, `undo-refused`, `undone`); the walkthrough saves the same names. The review is one tall dialog in the order of risk: the id and the paused banner, what it may reach (a tick each, a policy's steps indented), knowledge, then the red "runs as you" block (whole commands and scripts, no tick-all; a required one left off turns Import off with a red line saying why), what this home lacks, names that clash (radios, with a diff), the instructions it brings (folds, shown whole) and what the home would say about it. Everything in it comes from a file and is drawn escaped.

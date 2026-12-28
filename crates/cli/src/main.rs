@@ -173,7 +173,7 @@ enum Command {
     },
     /// Print the reference for a kind of definition (`hangar docs` lists the topics).
     Docs {
-        /// home, automation, connectors, actions, knowledge, skills, guidelines, descriptions, tags, profile, settings, or `all`.
+        /// home, automation, connectors, actions, knowledge, skills, guidelines, descriptions, tags, profile, bundle, settings, or `all`.
         topic: Option<String>,
     },
     /// The agent skills for writing Hangar definitions, for Claude Code, Codex and Antigravity.
