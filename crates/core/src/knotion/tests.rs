@@ -100,7 +100,10 @@ fn a_validation_error_is_a_client_error_the_service_names_as_such() {
 fn a_captured_page_converts_to_plain_markdown_with_its_child_listed() {
     let f = parse_fetch(ROOT).expect("page");
     assert_eq!((f.id.as_str(), f.title.as_str(), f.deleted), (ROOT_ID, "Test Hangar", false));
-    assert!(f.converted.markdown.contains("A short paragraph with **bold** text and a [link](https://example.com)."), "<b> is bold");
+    assert!(
+        f.converted.markdown.contains("A short paragraph with **bold** text and a link (https://example.com)."),
+        "<b> is bold, a link is text"
+    );
     assert!(
         f.converted.markdown.contains("- first point\n- second point")
             && f.converted.markdown.contains("1. Does the read keep numbered lists?")
@@ -190,21 +193,24 @@ fn blocks_the_connector_did_not_return_are_counted_and_marked() {
 #[test]
 fn page_text_cannot_make_markdown_structure_or_tags() {
     // A `<` that is not a Notion tag is text; a tag-shaped name Notion does not have is text; an escaped tag is text.
-    assert_eq!(md("a < b and <script>alert(1)</script> and \\<b>x\\</b>"), "a \\< b and \\<script>alert(1)\\</script> and \\<b>x\\</b>");
-    // Code keeps its text, tags and all.
+    assert_eq!(
+        md("a < b and <script>alert(1)</script> and \\<b>x\\</b>"),
+        "a \\< b and \\<script\\>alert(1)\\</script\\> and \\<b\\>x\\</b\\>"
+    );
+    // Code is text like the rest (escaped, tags in it never read as tags): no fence or span is left to disagree about.
     assert_eq!(
         md("`<b>x</b>` and\n```html\n<page url=\"https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\">x</page>\n```"),
-        "`<b>x</b>` and\n```html\n<page url=\"https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\">x</page>\n```"
+        "\\`\\<b\\>x\\</b\\>\\` and\n\\`\\`\\`html\n\\<page url=\"https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\"\\>x\\</page\\>\n\\`\\`\\`"
     );
     let c = convert("text <page url=\"https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\">victim</page> more").expect("converts");
     assert!(c.children.is_empty(), "a page tag in the middle of a line is text, never a child to follow: {c:?}");
     assert_eq!(c.markdown, "text victim more");
     let c = convert("<page url=\"javascript:alert(1)\">x</page>").expect("converts");
     assert!(c.children.is_empty() && c.lossy.contains("page"), "{c:?}");
-    // Links keep web targets only; images are not loaded.
+    // Links are text: the address only when it is a web or mail address; images are not loaded.
     assert_eq!(
         md("[a](https://x.example/p) [b](javascript:alert(1)) [c](data:text/html,x) [d](/rel) [e](mailto:a@b.c) [f](#top) [g](plain)"),
-        "[a](https://x.example/p) \\[b\\] \\[c\\] [d](/rel) [e](mailto:a@b.c) [f](#top) [g](plain)"
+        "a (https://x.example/p) b c d e (mailto:a@b.c) f g"
     );
     assert_eq!(md("see ![alt](https://x.example/p.png) here"), "see [image] here");
     assert_eq!(md("a [broken](link and](more"), "a \\[broken\\](link and\\](more");
@@ -249,7 +255,7 @@ fn tags_are_mapped_or_flattened_and_their_meaning_is_recorded() {
     .expect("text");
     assert!(doc.contains("[1 databases not indexed]") && doc.contains("[database]"), "{doc}");
     let c = convert("<equation>x^2</equation> <mark>m</mark> <weird>kept</weird>").expect("converts");
-    assert_eq!(c.markdown, "x^2 m \\<weird>kept\\</weird>");
+    assert_eq!(c.markdown, "x^2 m \\<weird\\>kept\\</weird\\>");
 }
 
 #[test]
@@ -267,14 +273,17 @@ fn tables_cut_visibly_and_nesting_past_the_limit_fails_the_page() {
 }
 
 #[test]
-fn code_fences_and_spans_are_kept_whole() {
-    assert_eq!(md("```\ncode <b>\n```\nafter <b>x</b>"), "```\ncode <b>\n```\nafter **x**");
-    assert_eq!(md("```rust\nnever closed <b>"), "```rust\nnever closed <b>");
-    assert_eq!(md("an `unclosed span <b>x</b>"), "an `unclosed span **x**");
-    assert_eq!(md("``a ` b`` <i>x</i>"), "``a ` b`` *x*");
+fn code_is_escaped_text_and_tags_in_it_are_never_read() {
+    assert_eq!(md("```\ncode <b>\n```\nafter <b>x</b>"), "\\`\\`\\`\ncode \\<b\\>\n\\`\\`\\`\nafter **x**");
+    assert_eq!(md("```rust\nnever closed <b>"), "\\`\\`\\`rust\nnever closed \\<b\\>");
+    assert_eq!(md("an `unclosed span <b>x</b>"), "an \\`unclosed span **x**");
+    assert_eq!(md("``a ` b`` <i>x</i>"), "\\`\\`a \\` b\\`\\` *x*");
     assert_eq!(md("é <b>ü</b> \\é"), "é **ü** \\é");
-    assert_eq!(md("<b attr=oops>x</b> <b a=\"1\" b>y</b>"), "\\<b attr=oops>x **y**");
-    assert_eq!(md("<b\nx>"), "\\<b\nx>");
+    assert_eq!(md("<b attr=oops>x</b> <b a=\"1\" b>y</b>"), "\\<b attr=oops\\>x **y**");
+    assert_eq!(md("<b\nx>"), "\\<b\nx\\>");
+    // A quote mark at the start of a line stays; a `>` anywhere else, and a `&` that starts a reference, are escaped.
+    assert_eq!(md("> quoted a > b &amp; c &lt;x"), "> quoted a \\> b \\&amp; c \\&lt;x");
+    assert_eq!(md("a & b &c and R&D;"), "a & b &c and R\\&D;");
 }
 
 const ESCAPED: &str = include_str!("fixtures/20-fetch-escaped.json");
@@ -394,56 +403,132 @@ fn a_target_or_label_past_the_window_is_dropped_never_passed_through() {
     }
     assert_eq!(
         md(&format!("[a](javascript:{long}) mid [b](https://ok.example/)")).rsplit_once(" mid ").map(|x| x.1.to_string()).as_deref(),
-        Some("[b](https://ok.example/)")
+        Some("b (https://ok.example/)")
     );
 }
 
+/// Nothing in converted text can still be Markdown that makes a link, an image, a reference, an autolink, HTML or code:
+/// no `[`, `]`, `<` or backtick that is not escaped (Hangar's own `[image]` marker apart), no `>` but a quote mark at the
+/// start of a line, no `&` that starts a character reference.
+fn is_inert(out: &str) -> bool {
+    let out = out.replace("[image]", "");
+    let mut chars = out.chars().peekable();
+    let mut line_start = true;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+                line_start = false;
+            }
+            '[' | ']' | '<' | '`' => return false,
+            '>' if !line_start => return false,
+            '>' | ' ' | '\t' => {}
+            '&' => {
+                let rest: String = chars.clone().take(33).take_while(|c| c.is_ascii_alphanumeric() || *c == '#').collect();
+                if !rest.is_empty() && chars.clone().nth(rest.len()) == Some(';') {
+                    return false;
+                }
+                line_start = false;
+            }
+            '\n' => line_start = true,
+            _ => line_start = false,
+        }
+    }
+    true
+}
+
 #[test]
-fn a_link_is_kept_only_as_an_allowed_address_in_the_form_hangar_writes() {
+fn a_link_is_text_and_its_address_is_kept_only_when_it_is_a_web_or_mail_address() {
     let cases = [
         // A title, blanks and Unicode blanks around the address, character references and escapes in the scheme.
-        ("[a](javascript:alert(1) \"t\")", "\\[a\\]"),
-        ("[a]( javascript:x)", "\\[a\\]"),
-        ("[a](\u{a0}javascript:x)", "\\[a\\]"),
-        ("[a](\u{200b}javascript:x)", "\\[a\\]"),
-        ("[a](javascript&colon;alert(1))", "\\[a\\]"),
-        ("[a](javascript&#58;x)", "\\[a\\]"),
-        ("[a](javascript&#x3A;x)", "\\[a\\]"),
-        ("[a](java&Tab;script:x)", "\\[a\\]"),
-        ("[a](java\\script:x)", "\\[a\\]"),
-        ("[a](<javascript:x>)", "\\[a\\]"),
-        ("[a](&unknown;x)", "\\[a\\]"),
-        ("[a](//evil.example/x)", "\\[a\\]"),
-        ("[a](data:text/html,x)", "\\[a\\]"),
-        ("[a]()", "\\[a\\]"),
+        ("[a](javascript:alert(1) \"t\")", "a"),
+        ("[a]( javascript:x)", "a"),
+        ("[a](\u{a0}javascript:x)", "a"),
+        ("[a](\u{200b}javascript:x)", "a"),
+        ("[a](javascript&colon;alert(1))", "a"),
+        ("[a](javascript&#58;x)", "a"),
+        ("[a](javascript&#x3A;x)", "a"),
+        ("[a](java&Tab;script:x)", "a"),
+        ("[a](java\\script:x)", "a"),
+        ("[a](<javascript:x>)", "a"),
+        ("[a](&unknown;x)", "a"),
+        ("[a](//evil.example/x)", "a"),
+        ("[a](data:text/html,x)", "a"),
+        ("[a]()", "a"),
+        // A reference that decodes to a scheme only on the second round.
+        ("[a](javascript&amp;#x3A;alert(1))", "a"),
+        ("[a](javascript&amp;amp;#58;x)", "a"),
+        ("[a](https&amp;#x3A;//x.example/p)", "a (https://x.example/p)"),
         // An escaped parenthesis does not close the address; the next link is judged on its own.
-        ("[x](https://a/\\()[q](javascript:z))", "[x](https://a/%28)\\[q\\])"),
+        ("[x](https://a/\\()[q](javascript:z))", "x (https://a/()q)"),
         // Split by a tag, the text still is one text.
-        ("[a](javascript:x<span></span>)", "\\[a\\]"),
+        ("[a](javascript:x<span></span>)", "a"),
         // References and definitions cannot form: every other bracket is escaped.
         ("[a][b]\n\n[b]: javascript:x", "\\[a\\]\\[b\\]\n\n\\[b\\]: javascript:x"),
         ("a ] b [ c", "a \\] b \\[ c"),
-        ("[a [b](javascript:z) c](https://ok.example)", "[a \\[b\\] c](https://ok.example)"),
+        ("[a [b](javascript:z) c](https://ok.example)", "a b c (https://ok.example)"),
         // Images are only `[image]`, whatever the address.
         ("![a](javascript:x)", "[image]"),
         ("![a]( https://x.example/p.png \"t\")", "[image]"),
         ("![a](broken", "!\\[a\\](broken"),
-        // Ordinary links still work, in the form Hangar writes.
-        ("[a](https://x.example/p \"title\") and [b](HTTPS://X.example/Q)", "[a](https://x.example/p) and [b](HTTPS://X.example/Q)"),
+        // Ordinary links still say where they go.
+        ("[a](https://x.example/p \"title\") and [b](HTTPS://X.example/Q)", "a (https://x.example/p) and b (HTTPS://X.example/Q)"),
         (
-            "[c](/p?q=1&amp;r=2) [d](#top) [e](mailto:a@b.c) [f](rel/path) [g](<https://x.example/a>)",
-            "[c](/p?q=1&r=2) [d](#top) [e](mailto:a@b.c) [f](rel/path) \\[g\\]",
+            "[c](https://x.example/p?q=1&amp;r=2) [d](#top) [e](mailto:a@b.c) [f](rel/path)",
+            "c (https://x.example/p?q=1&r=2) d e (mailto:a@b.c) f",
         ),
-        ("[a](https://x.example/a_(b)) [h](https://x.example/\\))", "[a](https://x.example/a_%28b%29) [h](https://x.example/%29)"),
-        ("[**bold**](https://x.example) `[code](javascript:x)`", "[**bold**](https://x.example) `[code](javascript:x)`"),
-        ("```\n[b](javascript:y)\n```\n[c](javascript:z)", "```\n[b](javascript:y)\n```\n\\[c\\]"),
-        ("> ```\n> [b](javascript:y)\n> ```", "> ```\n> [b](javascript:y)\n> ```"),
+        ("[](https://x.example/only)", "https://x.example/only"),
+        ("[**bold**](https://x.example)", "**bold** (https://x.example)"),
     ];
     for (input, want) in cases {
         assert_eq!(md(input), want, "{input:?}");
+        assert!(is_inert(&md(input)), "{input:?} -> {:?}", md(input));
     }
-    // A bracket that is Hangar's own marker is not the text's: a private character in a page is replaced.
+}
+
+/// Every input a review found a live link, HTML or code in: the output of each is inert.
+#[test]
+fn what_reviews_got_through_before_is_inert_now() {
+    let long = "x".repeat(MAX_LINK + 10);
+    let inputs = [
+        // Character references that decode, layer by layer, to a scheme or a marker.
+        "[a](javascript&amp;#x3A;alert(1))",
+        "[a](https://x.example/&#xE000;b) &#xE000;image&#xE001; \u{e000}image\u{e001}",
+        // Fences and code that CommonMark and a scanner can disagree about.
+        "    ```\n[a](javascript:x)\n    ```",
+        "> ```\n> text\n\n[a](javascript:x) <javascript:alert(1)> <b onclick=x>",
+        "- ```\n  code\n\n[a](javascript:x)",
+        "``` `info\n<javascript:alert(1)>\n```\n[a](javascript:x)",
+        "[a](java`script:x`)",
+        "`[a](javascript:x)` `<img src=x onerror=y>` ```\n[b](javascript:y)\n```",
+        // Autolinks, HTML, references and definitions.
+        "<javascript:alert(1)> <https://x.example> <a href=x>y</a> <!-- c --> <?php ?>",
+        "[a]: javascript:x\n\n[a] [a][] ![a][a]",
+        // Brackets and backticks in odd places.
+        "![[a](javascript:x)](https://x.example) ![]() [![i](p)](q)",
+        &format!("[a]({long}) ![i]({long}) [{long}](https://x.example)"),
+    ];
+    for input in inputs {
+        let out = md(input);
+        assert!(is_inert(&out), "{input:?} -> {out:?}");
+        assert!(!out.chars().any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)), "a private character came out of {input:?}");
+    }
+    // A reference that names a private character, or a private character itself, never becomes Hangar's own marker.
     assert_eq!(md("a \u{e000}image\u{e001} b"), "a \u{fffd}image\u{fffd} b");
+    assert!(md("[a](https://x.example/&#xE000;b)").contains("\u{fffd}"));
+    // A bare address is text: nothing makes a link of it here (a renderer may link it; the console validates targets itself).
+    assert_eq!(md("see https://x.example/a, www.example.com and a@b.example"), "see https://x.example/a, www.example.com and a@b.example");
+}
+
+#[test]
+fn decreasing_runs_of_backticks_and_brackets_are_linear() {
+    let t = std::time::Instant::now();
+    let runs: String = (1..=600).rev().map(|n| format!("{} ", "`".repeat(n))).collect();
+    for text in [runs, "[".repeat(60_000), "[a](".repeat(30_000), "]".repeat(60_000), "&".repeat(60_000), "![".repeat(30_000)] {
+        let out = md(&text);
+        assert!(is_inert(&out));
+    }
+    assert!(t.elapsed() < std::time::Duration::from_secs(30), "{:?}", t.elapsed());
 }
 
 #[test]
@@ -478,4 +563,15 @@ fn a_version_time_must_be_a_time() {
     assert_eq!(with("2026-12-28T06:47:36.246Z").as_deref(), Some("2026-12-28T06:47:36.246Z"));
     assert_eq!(with("yesterday"), None);
     assert_eq!(with(""), None);
+}
+
+#[test]
+fn the_text_of_a_page_to_write_to_is_as_notion_has_it() {
+    let f = parse_fetch_raw(ROOT).expect("page");
+    assert!(f.converted.markdown.contains("**bold** text and a [link](https://example.com)."), "{}", f.converted.markdown);
+    assert_eq!(convert_raw("`<b>x</b>` [a](javascript:x)").expect("converts").markdown, "`<b>x</b>` [a](javascript:x)");
+    // Hangar's own markers stay out of it too.
+    assert_eq!(convert_raw("\u{e000}x").expect("converts").markdown, "\u{fffd}x");
+    // The indexed text of the same page has no link or code syntax.
+    assert!(is_inert(&parse_fetch(ROOT).expect("page").converted.markdown));
 }

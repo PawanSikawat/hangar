@@ -140,7 +140,7 @@ impl PageProvider for NotionPages {
     }
 
     fn parse_read(&self, _cx: PageCx<'_>, _page: &str, answer: &str) -> std::result::Result<PageRead, String> {
-        let f = core::parse_fetch(answer)?;
+        let f = core::parse_fetch_raw(answer)?;
         if f.unknown_blocks > 0 {
             return Err(format!("the connector did not return {} blocks of the page, so Hangar cannot show all of it", f.unknown_blocks));
         }
@@ -170,7 +170,7 @@ impl PageProvider for NotionPages {
 
     fn parse_parent(&self, _cx: PageCx<'_>, _page: &str, answer: &str) -> std::result::Result<PageRead, String> {
         // Only the pages listed in it matter: a parent with a callout, a mention or a database is as good a parent.
-        let f = core::parse_fetch(answer)?;
+        let f = core::parse_fetch_raw(answer)?;
         let children: Vec<String> = f.converted.children.iter().map(|c| c.id.clone()).collect();
         Ok(PageRead {
             id: f.id,

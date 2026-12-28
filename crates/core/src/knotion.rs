@@ -106,7 +106,7 @@ pub fn parse_view_version(answer: &str) -> Result<(String, String), String> {
     }
     let content = v.get("content").and_then(Value::as_str).ok_or("the version has no content")?;
     let title = Title::parse(v.pointer("/properties/title").and_then(Value::as_str).unwrap_or_default());
-    let converted = convert(content)?;
+    let converted = convert_raw(content)?;
     Ok((title.as_str().to_string(), crate::page::normalize(&converted.markdown)))
 }
 
@@ -228,6 +228,17 @@ fn attrs_of(tag: &str) -> Vec<(String, String)> {
 
 /// A `notion-fetch` answer for a page.
 pub fn parse_fetch(answer: &str) -> Result<Fetched, String> {
+    parse_fetch_as(answer, true)
+}
+
+/// [`parse_fetch`] with the page's text as Notion has it (links and code as they are, `<b>` as bold): for a page Hangar
+/// writes to, where what is shown, hashed and read back must be what the page holds. That text is for the owner's
+/// diff, never indexed or served to a run.
+pub fn parse_fetch_raw(answer: &str) -> Result<Fetched, String> {
+    parse_fetch_as(answer, false)
+}
+
+fn parse_fetch_as(answer: &str, safe: bool) -> Result<Fetched, String> {
     let v: Value = serde_json::from_str(answer.trim()).map_err(|_| {
         "the connector's answer was not JSON (cut because the page is too large for one read, saved elsewhere, or nested too deep): not indexed"
             .to_string()
@@ -267,7 +278,7 @@ pub fn parse_fetch(answer: &str) -> Result<Fetched, String> {
         _ if rest.contains("<blank-page>") => "",
         _ => return Err("the connector's page has no content section".into()),
     };
-    let converted = convert(content)?;
+    let converted = convert_with(content, safe)?;
     let parent_title = v.get("path").and_then(Value::as_str).map(|p| Title::parse(p).as_str().to_string()).filter(|p| !p.is_empty());
     // Kept as written (to the millisecond); it must be an RFC 3339 time, or no version can be named from it.
     let edited_at = v
@@ -491,7 +502,7 @@ fn tokenize(s: &str) -> Vec<Ev<'_>> {
                     found.or(Some(s.len()))
                 } else {
                     // A span ends on its own line.
-                    let line = s[i + run..].split('\n').next().unwrap_or_default();
+                    let line = s[i + run..i + run + window(&s[i + run..], MAX_TAG)].split('\n').next().unwrap_or_default();
                     line.find(&"`".repeat(run)).map(|p| i + run + p + run)
                 };
                 match close {
@@ -601,7 +612,12 @@ fn is_blank(c: char) -> bool {
     c.is_whitespace() || c.is_control() || crate::kindex::hidden_char(c)
 }
 
-/// The `]` that closes the `[` at `open`, within the window, skipping escaped characters and code.
+/// A character of the private-use range: Hangar's own markers live there, so none may come from a page.
+fn is_private(c: char) -> bool {
+    ('\u{e000}'..='\u{f8ff}').contains(&c)
+}
+
+/// The `]` that closes the `[` at `open`, within the window, skipping escaped characters.
 fn match_bracket(s: &str, open: usize) -> Option<usize> {
     let b = s.as_bytes();
     let limit = open + window(&s[open..], MAX_LINK);
@@ -609,11 +625,6 @@ fn match_bracket(s: &str, open: usize) -> Option<usize> {
     while i < limit {
         match b[i] {
             b'\\' => i += 2,
-            b'`' => {
-                let run = b[i..limit].iter().take_while(|c| **c == b'`').count();
-                let line = s[i + run..limit].split('\n').next().unwrap_or_default();
-                i = line.find(&"`".repeat(run)).map_or(i + run, |p| i + run + p + run);
-            }
             b'[' => {
                 depth += 1;
                 i += 1;
@@ -705,7 +716,7 @@ fn link_tail(s: &str, p: usize) -> Option<(&str, usize)> {
 
 /// An address as it reads once its backslash escapes and character references are decoded (a name or number Hangar
 /// does not know makes it unreadable: `None`).
-fn decoded(raw: &str) -> Option<String> {
+fn decoded_once(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(c) = rest.chars().next() {
@@ -773,69 +784,53 @@ const ENTITIES: &[(&str, char)] = &[
     ("nbsp", '\u{a0}'),
 ];
 
-/// A link address Hangar keeps, in the form it writes itself: `https`, `http`, `mailto`, an anchor or a path, with
-/// nothing in it that could end or change the link. `None`: not kept.
+/// An address with every layer of backslash escapes and character references taken off (`&amp;#x3A;` is a `:` after two
+/// rounds), no private-use character left; `None` if it never settles or a reference is unknown.
+fn decoded(raw: &str) -> Option<String> {
+    let mut cur = raw.to_string();
+    for _ in 0..4 {
+        let next = decoded_once(&cur)?;
+        if next == cur {
+            return Some(cur.chars().map(|c| if is_private(c) { '\u{fffd}' } else { c }).collect());
+        }
+        cur = next;
+    }
+    None
+}
+
+/// A link address Hangar keeps as text: `https`, `http` or `mailto`, fully decoded, with no blank inside.
 fn kept_address(raw: &str) -> Option<String> {
     let d = decoded(raw)?;
     let d = d.trim_matches(is_blank);
-    if d.is_empty() || d.len() > MAX_LINK || d.chars().any(is_blank) {
-        return None;
-    }
     let lower = d.to_ascii_lowercase();
-    let ok = lower.starts_with("https://") && lower.len() > 8
-        || lower.starts_with("http://") && lower.len() > 7
-        || lower.starts_with("mailto:") && lower.len() > 7
-        || d.starts_with('#')
-        || (d.starts_with('/') && !d.starts_with("//"))
-        // A path with no scheme: no `:` before the first `/`, `?` or `#`.
-        || (!d.starts_with("//") && d.find([':', '/', '?', '#']).is_none_or(|i| d.as_bytes()[i] != b':'));
-    ok.then(|| {
-        let mut o = String::with_capacity(d.len());
-        for c in d.chars() {
-            if matches!(c, '(' | ')' | '<' | '>' | '\\' | '[' | ']' | '"' | '\'' | '`' | '|' | '{' | '}' | '^') {
-                o.push_str(&format!("%{:02X}", c as u32));
-            } else {
-                o.push(c);
-            }
-        }
-        o
-    })
+    let ok = (lower.starts_with("https://") && lower.len() > 8)
+        || (lower.starts_with("http://") && lower.len() > 7)
+        || (lower.starts_with("mailto:") && lower.len() > 7);
+    (ok && d.len() <= MAX_LINK && !d.chars().any(is_blank)).then(|| d.to_string())
 }
 
-/// Whether only blanks and quote marks come before `at` on its line (looking back 16 bytes at most).
-fn at_line_start(s: &str, at: usize) -> bool {
-    let b = s.as_bytes();
-    let mut i = at;
-    while i > 0 && at - i < 16 && matches!(b[i - 1], b' ' | b'\t' | b'>') {
-        i -= 1;
-    }
-    i == 0 || b[i - 1] == b'\n'
+/// Whether what follows a `&` is a character reference (`#58;`, `colon;`).
+fn starts_a_reference(rest: &str) -> bool {
+    let name: String = rest.chars().take(33).take_while(|c| c.is_ascii_alphanumeric() || *c == '#').collect();
+    !name.is_empty() && rest[name.len()..].starts_with(';')
 }
 
-/// A fenced block's end: after the line that closes the fence of `run` backticks that starts at `at` (or the text's end).
-fn fence_end(s: &str, at: usize, run: usize) -> usize {
-    let fence = "`".repeat(run);
-    let mut pos = at + run;
-    while let Some(nl) = s[pos..].find('\n') {
-        let line = pos + nl + 1;
-        if s[line..].trim_start_matches([' ', '\t', '>']).starts_with(&fence) {
-            return s[line..].find('\n').map_or(s.len(), |e| line + e);
-        }
-        pos = line;
-    }
-    s.len()
-}
-
-/// Links, judged on the whole text once it is assembled (never piece by piece, so nothing a tag boundary splits can
-/// join up again): only an inline link whose address is kept ([`kept_address`]) stays one, written as Hangar writes a
-/// link itself; an image is only `[image]`; every other `[` and `]` is escaped, so nothing left over can be a link, a
-/// reference or a definition. Code is left as it is.
-fn sanitize_links(s: &str) -> String {
+/// The text of a page made into index text, once it is all assembled (never piece by piece, so nothing a tag boundary
+/// splits can join up again). No Markdown link, image, reference, autolink, HTML or code can come out of it:
+/// - `[label](address)` is `label (address)`, the address kept only when it is http, https or mailto after every layer of
+///   escapes and references is decoded (otherwise just `label`); an image is only `[image]`;
+/// - every other `[`, `]`, `<`, `` ` `` is escaped (code too: it is index text), a `>` that is not a quote mark at a
+///   line's start is, and a `&` that would start a character reference;
+/// - headings, lists, tables, emphasis and quote marks stay as they are.
+fn plain_links(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let b = s.as_bytes();
     let mut i = 0;
+    // Only blanks and quote marks so far on this line: a `>` is a quote mark.
+    let mut bol = true;
     while i < s.len() {
         let c = s[i..].chars().next().unwrap_or(' ');
+        let was_bol = bol;
+        bol = false;
         match c {
             '\\' => {
                 out.push('\\');
@@ -844,17 +839,6 @@ fn sanitize_links(s: &str) -> String {
                     out.push(n);
                     i += n.len_utf8();
                 }
-            }
-            '`' => {
-                let run = b[i..].iter().take_while(|c| **c == b'`').count();
-                let end = if run >= 3 && at_line_start(s, i) {
-                    fence_end(s, i, run)
-                } else {
-                    let line = s[i + run..].split('\n').next().unwrap_or_default();
-                    line.find(&"`".repeat(run)).map_or(i + run, |p| i + run + p + run)
-                };
-                out.push_str(&s[i..end]);
-                i = end;
             }
             '[' | '!' if c == '[' || s[i + 1..].starts_with('[') => {
                 let image = c == '!';
@@ -865,22 +849,54 @@ fn sanitize_links(s: &str) -> String {
                 });
                 match link {
                     Some((close, raw, end)) => {
-                        let label = sanitize_links(&s[open + 1..close]);
-                        match (image, kept_address(raw)) {
-                            (true, _) => out.push_str(&lit("[image]")),
-                            (false, Some(url)) => out.push_str(&format!("[{label}]({url})")),
-                            (false, None) => out.push_str(&format!("\\[{label}\\]")),
+                        let label = plain_links(&s[open + 1..close]);
+                        let url = kept_address(raw).map(|u| plain_links(&u));
+                        if image {
+                            out.push_str(&lit("[image]"));
+                        } else {
+                            match (label.trim().is_empty(), url) {
+                                (false, Some(u)) => out.push_str(&format!("{label} ({u})")),
+                                (true, Some(u)) => out.push_str(&u),
+                                (_, None) => out.push_str(&label),
+                            }
                         }
                         i = end;
                     }
                     None => {
-                        out.push_str(if image { "!\\[" } else { "\\[" });
+                        if image {
+                            out.push('!');
+                        }
+                        out.push_str("\\[");
                         i = open + 1;
                     }
                 }
             }
-            ']' => {
-                out.push_str("\\]");
+            ']' | '<' | '`' => {
+                out.push('\\');
+                out.push(c);
+                i += 1;
+            }
+            '>' if !was_bol => {
+                out.push_str("\\>");
+                i += 1;
+            }
+            '&' if starts_a_reference(&s[i + 1..]) => {
+                out.push_str("\\&");
+                i += 1;
+            }
+            ' ' | '\t' => {
+                out.push(c);
+                bol = was_bol;
+                i += 1;
+            }
+            '>' => {
+                out.push('>');
+                bol = true;
+                i += 1;
+            }
+            '\n' => {
+                out.push('\n');
+                bol = true;
                 i += 1;
             }
             c => {
@@ -1025,10 +1041,19 @@ fn table(rows: &[Vec<String>], out: &mut String) {
 /// attributes are dropped (except a link's target, when it is a web address), and nothing in the text can make a
 /// tag Hangar would act on: a `<` that is not a Notion tag is written `\<`.
 pub fn convert(content: &str) -> Result<Converted, String> {
+    convert_with(content, true)
+}
+
+/// [`convert`] with the text as Notion has it (see [`parse_fetch_raw`]): no escaping, no link rewriting.
+pub fn convert_raw(content: &str) -> Result<Converted, String> {
+    convert_with(content, false)
+}
+
+fn convert_with(content: &str, safe: bool) -> Result<Converted, String> {
     let mut c = Converted::default();
     let mut stack: Vec<Frame> = vec![Frame::default()];
     // Hangar's own bracket markers are private characters: none can come in with the text.
-    let content = content.replace([LIT_OPEN, LIT_CLOSE], "\u{fffd}");
+    let content: String = content.chars().map(|c| if is_private(c) { '\u{fffd}' } else { c }).collect();
     for ev in tokenize(&content) {
         match ev {
             Ev::Text(t) => {
@@ -1086,7 +1111,9 @@ pub fn convert(content: &str) -> Result<Converted, String> {
         stack.push(parent);
     }
     let root = stack.pop().unwrap_or_default();
-    let text = sanitize_links(&crate::kindex::normalize(root.buf.trim())).replace(LIT_OPEN, "[").replace(LIT_CLOSE, "]");
+    let text = crate::kindex::normalize(root.buf.trim());
+    let text = if safe { plain_links(&text) } else { text };
+    let text = text.replace(LIT_OPEN, "[").replace(LIT_CLOSE, "]");
     c.markdown = crate::kindex::normalize(&text);
     Ok(c)
 }
