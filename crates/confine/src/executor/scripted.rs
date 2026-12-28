@@ -29,6 +29,8 @@ pub struct ScriptedExecutor {
     /// would: Hangar's own rule decides, the log it keeps is written, and a call it denies gets the denial as its
     /// result whatever the script says it returned.
     through_approver: bool,
+    /// Remove the approver's log when a call ends, as a swept session folder would (to test what a lost log leaves unknown).
+    lose_log: bool,
 }
 
 impl ScriptedExecutor {
@@ -39,6 +41,11 @@ impl ScriptedExecutor {
     /// An executor that runs every scripted tool call through the request's approver (see `through_approver`).
     pub fn through_approver() -> Self {
         Self { through_approver: true, ..Self::default() }
+    }
+
+    /// Like [`through_approver`](Self::through_approver), but the approver's log is gone when the call ends.
+    pub fn losing_the_log() -> Self {
+        Self { through_approver: true, lose_log: true, ..Self::default() }
     }
 
     /// An executor whose calls each wait for a [`release`](Self::release).
@@ -123,6 +130,11 @@ impl Executor for ScriptedExecutor {
                 }
             }
             None => on_line(r#"{"type":"scripted"}"#),
+        }
+        if self.lose_log
+            && let Some(a) = self.requests.lock().ok().and_then(|r| r.last().and_then(|r| r.approver.clone()))
+        {
+            let _ = std::fs::remove_file(&a.log);
         }
         if let Some(d) = self.delay {
             tokio::select! {

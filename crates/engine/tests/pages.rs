@@ -138,6 +138,10 @@ struct H {
 }
 
 fn harness_with(permissions: &str, contract: &str) -> H {
+    harness_on(permissions, contract, ScriptedExecutor::through_approver())
+}
+
+fn harness_on(permissions: &str, contract: &str, exec: ScriptedExecutor) -> H {
     let home = tempfile::tempdir().expect("home");
     let r = home.path();
     write(r, "hangar.yaml", "notifications: false\nclaude_binary: sh\n");
@@ -148,7 +152,6 @@ fn harness_with(permissions: &str, contract: &str) -> H {
     );
     write(r, "actions.yaml", &actions(contract));
     write(r, "automations/digest/automation.yaml", &format!("name: Digest\npermissions: {permissions}\n"));
-    let exec = ScriptedExecutor::through_approver();
     let clock = Clock::manual();
     let e = Engine::builder(r)
         .store(Store::in_memory().expect("store"))
@@ -610,12 +613,6 @@ async fn undo_is_refused_when_the_page_was_edited_since_and_its_claim_is_release
     let e = h.e.undo_page(&d.id).await.expect_err("edited since");
     assert!(e.to_string().contains("edited after Hangar wrote it"), "{e}");
     assert!(h.e.page_undo_view(&get(&h, &d.id).await).await.expect("view").available, "nothing was touched, so Undo is still there");
-    // Two Undos at once: one runs.
-    read(&h, NEW_ID, "T", text);
-    session(&h, &[(TRASH, json!({ "ids": [NEW_ID] }), Ok("{}".into()))]);
-    in_the_trash(&h, NEW_ID);
-    let (a, b) = tokio::join!(h.e.undo_page(&d.id), h.e.undo_page(&d.id));
-    assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|x| **x).count(), 1, "{a:?} {b:?}");
 }
 
 #[tokio::test]
@@ -1002,8 +999,10 @@ async fn a_page_the_contract_no_longer_allows_is_not_read_again() {
 }
 
 #[tokio::test]
-async fn checking_again_while_a_check_runs_is_refused_and_a_reopened_change_without_its_text_says_so() {
-    let h = harness();
+async fn a_check_that_was_lost_is_asked_again_and_one_that_runs_is_not_asked_twice() {
+    let mut slow = ScriptedExecutor::through_approver();
+    slow.delay = Some(Duration::from_millis(300));
+    let h = harness_on("{ default: approve }", CONTRACT, slow);
     let d = propose(
         &h,
         "x",
@@ -1012,11 +1011,39 @@ async fn checking_again_while_a_check_runs_is_refused_and_a_reopened_change_with
         vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "P", "old")))]],
     )
     .await;
+    // The store says "checking" but no check runs in this process (a lost task, a store error): Check again reads it.
     let mut w = d.page.clone().expect("page");
     (w.base, w.resolved) = (None, None);
     h.e.store().set_page(&d.id, &w).await.expect("set");
+    assert!(get(&h, &d.id).await.page.expect("page").checking());
+    read(&h, LISTED, "P", "old");
+    let back = h.e.recheck_page(&d.id).await.expect("checked again");
+    assert!(back.page.expect("page").approvable(), "read again");
+    // A request that is dropped half way does not stop the check, and leaves nothing "checking".
+    read(&h, LISTED, "P", "old");
+    let dropped = tokio::time::timeout(Duration::from_millis(30), h.e.recheck_page(&d.id)).await;
+    assert!(dropped.is_err(), "the request was dropped while the page was being read");
+    // While it runs, a second Check again is refused; it must not read the page twice.
     let e = h.e.recheck_page(&d.id).await.expect_err("already reading");
     assert!(e.to_string().contains("already reading"), "{e}");
+    for _ in 0..2_000 {
+        if get(&h, &d.id).await.page.is_some_and(|p| !p.checking()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(get(&h, &d.id).await.page.expect("page").approvable(), "the detached check finished and recorded");
+    // The check records, then ends: once it has, it may be asked again.
+    read(&h, LISTED, "P", "old");
+    let mut again = h.e.recheck_page(&d.id).await;
+    for _ in 0..500 {
+        if again.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        again = h.e.recheck_page(&d.id).await;
+    }
+    again.expect("and may be asked again once it is over");
     // A failed change reopened after its kept text was dropped: Send is off and it says why, with Check again.
     let f = propose(
         &h,
@@ -1059,6 +1086,11 @@ async fn what_a_sent_page_draft_leaves_in_the_audit_is_counts_not_page_text() {
     let audit = h.e.store().list_audit(Default::default()).await.expect("audit");
     let sent = audit.iter().find(|a| a.action == "draft.sent").expect("sent");
     assert_eq!(sent.detail["changed"], 1, "{}", sent.detail);
+    // The permanent follow-up says how many parts differ, never the owner's page text.
+    let items = h.e.store().list_items(Default::default()).await.expect("items");
+    let item = items.iter().find(|i| i.title.contains("reads differently")).expect("a follow-up");
+    assert!(item.detail.contains("1 part of the page"), "{}", item.detail);
+    assert!(!item.detail.contains("three") && !item.detail.contains("two"), "no page text in an item: {}", item.detail);
     // And the page text the read-back differed by goes with the rest of it after its time.
     h.clock.advance(Duration::from_secs(8 * 86_400));
     h.e.tick().await;
@@ -1409,4 +1441,148 @@ async fn a_page_action_with_an_autopilot_entry_still_waits_for_the_owner() {
     let d = propose(&h, "T", "x", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
     assert_eq!(d.status, DraftStatus::Pending, "{:?}", d.outcome);
     assert!(d.outcome.as_deref().is_some_and(|o| o.contains("only ever written once you approve it")), "{:?}", d.outcome);
+}
+
+/// A replace of `LISTED` that was written, read back, and recorded: the page as Hangar left it is `new`.
+async fn sent_replace(h: &H, old: &str, new: &str) -> Draft {
+    let d = propose(
+        h,
+        "Plan",
+        new,
+        json!({ "mode": "replace", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "Plan", old)))]],
+    )
+    .await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    read(h, LISTED, "Plan", old);
+    session(h, &[(UPDATE, json!({ "id": LISTED, "title": "Plan", "content": new }), Ok(json!({ "id": LISTED }).to_string()))]);
+    read(h, LISTED, "Plan", new);
+    assert_eq!(after_window(h, &d.id).await.status, DraftStatus::Sent);
+    d
+}
+
+fn with_children(text: &str) -> String {
+    json!({ "id": LISTED, "title": "Plan", "text": text, "parent_id": PARENT, "has_children": true }).to_string()
+}
+
+#[tokio::test]
+async fn a_replace_of_a_page_with_pages_under_it_is_refused_when_it_is_checked() {
+    let h = harness();
+    let d = propose(
+        &h,
+        "Plan",
+        "new",
+        json!({ "mode": "replace", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(with_children("old")))]],
+    )
+    .await;
+    assert_eq!(d.status, DraftStatus::Rejected, "{:?}", d.outcome);
+    assert!(
+        d.outcome.as_deref().is_some_and(|o| o.contains("delete the pages under it") && o.contains("Nothing was written")),
+        "{:?}",
+        d.outcome
+    );
+    // An append leaves what is under the page alone: it is checked as usual.
+    let a = propose(
+        &h,
+        "x",
+        "more",
+        json!({ "mode": "append", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(with_children("old")))]],
+    )
+    .await;
+    assert_eq!(a.status, DraftStatus::Pending, "{:?}", a.outcome);
+}
+
+#[tokio::test]
+async fn undo_of_a_replace_or_an_append_is_refused_when_the_page_has_pages_under_it() {
+    let h = harness();
+    let (old, new) = ("# Plan\none", "# Plan\ntwo");
+    let d = sent_replace(&h, old, new).await;
+    // The page is as Hangar left it, but people added pages under it: putting the old text back could remove them.
+    session(&h, &[(READ, json!({ "id": LISTED }), Ok(with_children(new)))]);
+    let e = h.e.undo_page(&d.id).await.expect_err("has children");
+    assert!(e.to_string().contains("pages under it") && e.to_string().contains("not touched"), "{e}");
+    assert!(!h.exec.requests().iter().any(|r| r.prompt.contains(&json!({ "id": LISTED, "title": "Plan", "content": old }).to_string())));
+    assert!(h.e.page_undo_view(&get(&h, &d.id).await).await.expect("view").available, "released: nothing was touched");
+}
+
+#[tokio::test]
+async fn a_lost_approver_log_means_a_write_or_an_undo_may_have_run() {
+    let h = harness_on("{ default: approve }", CONTRACT, ScriptedExecutor::losing_the_log());
+    let d = propose(&h, "T", "body", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    read(&h, PARENT, "Team", "");
+    // The write session leaves no answer and no log: it is not "nothing was written".
+    h.exec.push_transcript(vec![]);
+    let done = after_window(&h, &d.id).await;
+    assert_eq!((done.status, done.nothing_sent), (DraftStatus::Failed, false), "{:?}", done.outcome);
+    assert!(h.e.reopen_draft(&d.id).await.is_err(), "it may have been written");
+    // The same for an Undo: it is not released as untouched.
+    let row = |id: &str| hangar_store::PageWriteRow {
+        draft_id: id.into(),
+        action: "notes".into(),
+        provider: "notion".into(),
+        page_id: NEW_ID.into(),
+        created: true,
+        at: chrono::Utc::now(),
+        after_hash: Some(hangar_core::page::text_hash("T", "body")),
+        undo: None,
+        undone_at: None,
+    };
+    sent_with(&h, "lost", NEW_ID, Some(written(NEW_ID, None)), None).await;
+    h.e.store().record_page_write(row("lost")).await.expect("row");
+    read(&h, NEW_ID, "T", "body");
+    h.exec.push_transcript(vec![]);
+    let e = h.e.undo_page("lost").await.expect_err("unknown");
+    assert!(e.to_string().contains("could not confirm"), "{e}");
+    assert!(h.e.undo_page("lost").await.is_err(), "the claim stays: never run twice");
+}
+
+#[tokio::test]
+async fn an_undo_of_a_restore_the_page_reads_back_differently_is_not_confirmed() {
+    let h = harness();
+    let (old, new) = ("# Plan\none\ntwo", "# Plan\none\n2");
+    let d = sent_replace(&h, old, new).await;
+    read(&h, LISTED, "Plan", new);
+    session(&h, &[(UPDATE, json!({ "id": LISTED, "title": "Plan", "content": old }), Ok("{}".into()))]);
+    // The wiki stores the old text with another blank line: not the hash Hangar read before the write, so not proof.
+    read(&h, LISTED, "Plan", "# Plan\n\none\ntwo");
+    let e = h.e.undo_page(&d.id).await.expect_err("not proven");
+    assert!(e.to_string().contains("could not confirm"), "{e}");
+    assert!(h.e.undo_page(&d.id).await.is_err(), "the claim stays");
+    let view = h.e.page_undo_view(&get(&h, &d.id).await).await.expect("view");
+    assert!(!view.done && !view.available, "{view:?}");
+}
+
+#[tokio::test]
+async fn an_undo_and_a_write_to_the_same_page_wait_for_each_other() {
+    let mut slow = ScriptedExecutor::through_approver();
+    slow.delay = Some(Duration::from_millis(100));
+    let h = harness_on("{ default: approve }", CONTRACT, slow);
+    let made = sent_page(&h).await;
+    // A change to the page the action made, approved and waiting out its undo window.
+    let c = propose(
+        &h,
+        "T",
+        "changed",
+        json!({ "mode": "replace", "page": NEW_ID }),
+        vec![vec![(READ, json!({ "id": NEW_ID }), Ok(page(NEW_ID, "T", "body")))]],
+    )
+    .await;
+    assert_eq!(c.status, DraftStatus::Pending, "{:?}", c.outcome);
+    h.e.decide_draft(&c.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    // Undo takes the page to the trash; the write that comes while it runs reads the page only after it is over.
+    read(&h, NEW_ID, "T", "body");
+    session(&h, &[(TRASH, json!({ "ids": [NEW_ID] }), Ok("{}".into()))]);
+    in_the_trash(&h, NEW_ID);
+    in_the_trash(&h, NEW_ID);
+    let (e, id) = (h.e.clone(), made.id.clone());
+    let undo = tokio::spawn(async move { e.undo_page(&id).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let done = after_window(&h, &c.id).await;
+    undo.await.expect("joined").expect("undone");
+    assert_eq!((done.status, done.nothing_sent), (DraftStatus::Failed, true), "{:?}", done.outcome);
+    assert!(done.outcome.as_deref().is_some_and(|o| o.contains("in the trash")), "{:?}", done.outcome);
+    assert!(h.exec.requests().iter().all(|r| !r.prompt.contains(&json!({ "id": NEW_ID, "title": "T", "content": "changed" }).to_string())));
 }

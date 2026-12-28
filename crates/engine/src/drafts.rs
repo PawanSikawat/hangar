@@ -1191,15 +1191,35 @@ impl<S: crate::Scope> Engine<S> {
     async fn follow_up_changed_text(&self, d: &Draft) {
         let now = self.now();
         let case_id = self.inner.store.get_run(&d.run_id).await.ok().and_then(|r| r.case_id);
-        let changes = d.changed.iter().map(|c| format!("- {}\n+ {}", c.approved, c.sent)).collect::<Vec<_>>().join("\n");
         let what = d.subject.clone().unwrap_or_else(|| d.action.clone());
+        // A page's text is the owner's document: an action item is kept for good, so it says how many parts differ and
+        // where to see them (the draft, until its text is dropped), never the text itself (#90).
+        let page = d.page.is_some();
+        let changes = if page {
+            let n = d.changed.len();
+            format!(
+                "{n} part{} of the page read back differently. Open the draft in the Inbox to see {}.",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "it" } else { "them" }
+            )
+        } else {
+            d.changed.iter().map(|c| format!("- {}\n+ {}", c.approved, c.sent)).collect::<Vec<_>>().join("\n")
+        };
         let item = ActionItem {
             id: new_id(),
             run_id: Some(d.run_id.clone()),
             case_id,
             automation_id: Some(d.automation_id.clone()),
-            title: format!("The outbox changed the sent text of {what}"),
-            detail: format!("Hangar read the sent message back; it differs from what you approved:\n{changes}"),
+            title: if page {
+                format!("The page written for {what} reads differently from what you approved")
+            } else {
+                format!("The outbox changed the sent text of {what}")
+            },
+            detail: if page {
+                format!("Hangar read the page back after writing it. {changes}")
+            } else {
+                format!("Hangar read the sent message back; it differs from what you approved:\n{changes}")
+            },
             priority: Priority::Recommended,
             owner: Owner::Me,
             status: ItemStatus::Open,
@@ -1220,7 +1240,7 @@ impl<S: crate::Scope> Engine<S> {
         }
         self.alert(
             Alert::new(AlertKind::Delivery, Rules::normal()).of(&d.automation_id).at(format!("inbox/{}", d.id)),
-            "Sent, but the outbox changed the text",
+            if page { "Written, but the page reads differently" } else { "Sent, but the outbox changed the text" },
             &what,
         );
     }

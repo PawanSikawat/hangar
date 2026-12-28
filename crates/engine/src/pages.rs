@@ -181,6 +181,8 @@ pub(crate) fn owner_only(reg: &CurrentPolicy, d: &Draft) -> Option<&'static str>
     hangar_core::batch::send_is_irreversible(action, connector).then_some(PUBLISH_BY_OWNER)
 }
 
+/// Why a replace of a page with pages under it is refused, at the check and again at the write.
+const REPLACE_WITH_CHILDREN: &str = "replacing this page would delete the pages under it, which Hangar never allows";
 /// Why a draft goes back when the page is not the one the owner approved a change to.
 pub const PAGE_CHANGED: &str = "The page changed since Hangar read it: look at the new diff. Nothing was written.";
 
@@ -323,6 +325,9 @@ impl<S: crate::Scope> Engine<S> {
         if !own_still_allowed(&reg, &d.action, &w, &read) {
             return PageChecked::Refused(Box::new(w), NOT_UNDER_PARENT.into());
         }
+        if w.mode == Mode::Replace && read.has_children {
+            return PageChecked::Refused(Box::new(w), REPLACE_WITH_CHILDREN.into());
+        }
         if read.text.chars().count() > page::MAX_TEXT_CHARS && w.mode.changes_existing() {
             return unchecked(w, format!("the page is over {} characters, too long to show a diff of", page::MAX_TEXT_CHARS));
         }
@@ -340,9 +345,12 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Check a draft's page in the background (after ingest, and at startup for drafts a stop left unchecked).
     pub(crate) fn spawn_page_check(&self, id: &str) {
+        // Already being read in this process: that check will record it.
+        let Some(claim) = crate::engine::PageCheck::claim(&self.inner, id) else { return };
         let (e, id) = (self.clone(), id.to_string());
         self.spawn_background(async move {
             e.resolve_page(&id).await;
+            drop(claim);
         });
     }
 
@@ -414,9 +422,11 @@ impl<S: crate::Scope> Engine<S> {
         let Some(mut w) = d.page.clone().filter(|_| d.status == DraftStatus::Pending) else {
             return Err(EngineError::Conflict("only a draft waiting for a decision, for a page, can be checked again".into()));
         };
-        if w.checking() {
+        // One check at a time per draft, in this process: a draft that reads "checking" with no check running here lost
+        // its check, and is read again.
+        let Some(claim) = crate::engine::PageCheck::claim(&self.inner, id) else {
             return Err(EngineError::Conflict("Hangar is already reading this page".into()));
-        }
+        };
         // What the contract does not allow is not read: the draft is judged as it is decided and carried out.
         let reg = self.policy_now();
         let mut judged = d.clone();
@@ -432,7 +442,13 @@ impl<S: crate::Scope> Engine<S> {
             return Err(EngineError::Conflict("the draft was decided meanwhile".into()));
         }
         self.inner.bus.publish("draft", Some(id));
-        self.resolve_page(id).await.ok_or_else(|| EngineError::Conflict("the draft is gone".into()))
+        // Read on a task of the engine: a closed tab or a timed-out request does not stop it half way.
+        let id = id.to_string();
+        self.detached(move |e| async move {
+            let _claim = claim;
+            e.resolve_page(&id).await.ok_or_else(|| EngineError::Conflict("the draft is gone".into()))
+        })
+        .await
     }
 
     /// Carry out an approved page draft: see the module's steps 2 and 3. Everything that decides is read from the
@@ -481,7 +497,7 @@ impl<S: crate::Scope> Engine<S> {
             return failed(format!("Refused: {NOT_UNDER_PARENT}. Nothing was written."), true);
         }
         if w.mode == Mode::Replace && fresh.has_children {
-            return failed("Nothing written: replacing this page would delete the pages under it. Hangar never allows that.", true);
+            return failed(format!("Nothing written: {REPLACE_WITH_CHILDREN}."), true);
         }
         if let Some(base) = &w.base
             && fresh.hash() != base.hash
@@ -526,8 +542,8 @@ impl<S: crate::Scope> Engine<S> {
                 format!("the session asked for calls Hangar did not plan ({})", s.unplanned.join(", "))
             };
             // Nothing was written only when the approver never allowed the call and nothing came back for it: an answer to a
-            // call the log does not show (a lost log, a session folder swept) proves nothing either way.
-            let nothing = answer.is_none();
+            // call the log does not show, or a log that could not be read (a session folder swept), proves nothing either way.
+            let nothing = answer.is_none() && !s.log_lost;
             let tail =
                 if nothing { "Nothing was written." } else { "An answer came back all the same: check the page before writing it again." };
             return failed(format!("Not written: {why}. {tail}"), nothing);
@@ -563,7 +579,6 @@ impl<S: crate::Scope> Engine<S> {
                 }
             },
         };
-        // Recorded before anything else is asked of the connector: the page is Hangar's own from here.
         let now = self.now();
         let created = op.mode() == Mode::Create;
         // The id is the connector's answer: only a page id in Hangar's own spelling, and not the parent itself, may
@@ -982,11 +997,9 @@ impl Engine {
         if fresh.hash() != after {
             return Err(release("the page was edited after Hangar wrote it, so Undo would also undo that: it was not touched".into()).await);
         }
-        if row.created && fresh.has_children {
-            return Err(release(
-                "the page has pages under it that people added, which taking it back would remove too: it was not touched".into(),
-            )
-            .await);
+        // Taking a write back rewrites or removes the whole page, and what sits under a page goes with it.
+        if fresh.has_children {
+            return Err(release("the page has pages under it, which taking it back could remove too: it was not touched".into()).await);
         }
         let op = match (&row.created, &w.base) {
             (true, _) => UndoOp::Remove { page_id: written.page_id.clone() },
@@ -1006,8 +1019,9 @@ impl Engine {
         };
         let s = self.pinned_as(purpose("page-undo", "Undo a page write for Hangar"), vec![planned], 0.5).await;
         let ran = s.approved.first().copied().unwrap_or(false);
+        let log_lost = s.log_lost;
         let answer = s.answers.into_iter().next().flatten();
-        if !ran && answer.is_none() {
+        if !ran && answer.is_none() && !log_lost {
             return Err(release("the session never made the call; the page was not touched".into()).await);
         }
         let unconfirmed = || {
@@ -1057,5 +1071,41 @@ impl Engine {
             tracing::warn!("could not drop old page texts: {e}");
             0
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use hangar_core::page::Provider;
+
+    use crate::Engine;
+
+    fn engine() -> (tempfile::TempDir, Engine) {
+        let home = tempfile::tempdir().expect("home");
+        let e = Engine::builder(home.path()).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        (home, e)
+    }
+
+    #[tokio::test]
+    async fn one_writer_of_a_page_at_a_time_and_a_lock_nobody_holds_is_dropped() {
+        let (_home, e) = engine();
+        let held = e.page_lock(Provider::Notion, "a").await;
+        let waiting = tokio::time::timeout(Duration::from_millis(50), e.page_lock(Provider::Notion, "a")).await;
+        assert!(waiting.is_err(), "the page is held: a second writer waits");
+        // Another page, another provider's page of the same id: not held back.
+        drop(e.page_lock(Provider::Notion, "b").await);
+        drop(e.page_lock(Provider::Confluence, "a").await);
+        assert!(e.inner.page_locks.lock().expect("locks").len() <= 3);
+        drop(held);
+        // Every lock taken after is also a sweep: the entries nobody holds go, so the map does not grow with every page.
+        for n in 0..20 {
+            drop(e.page_lock(Provider::Notion, &format!("p{n}")).await);
+        }
+        let len = e.inner.page_locks.lock().expect("locks").len();
+        assert_eq!(len, 1, "only the last one taken is left");
+        let again = tokio::time::timeout(Duration::from_millis(50), e.page_lock(Provider::Notion, "a")).await;
+        assert!(again.is_ok(), "released: the page can be written again");
     }
 }

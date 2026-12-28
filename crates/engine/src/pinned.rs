@@ -32,6 +32,9 @@ pub struct Session {
     /// Per planned call: Hangar's approver allowed it to run, at least once. A planned call that was never allowed
     /// certainly did not run, whatever the connector or the model says.
     pub approved: Vec<bool>,
+    /// The approver's log could not be read after the session (swept, or never made): which planned calls were allowed is
+    /// then unknown, so a call without an answer may still have run.
+    pub log_lost: bool,
     /// Calls the agent asked for that Hangar did not plan (all refused).
     pub unplanned: Vec<String>,
     pub cost: f64,
@@ -208,6 +211,8 @@ impl<S: crate::Scope> Engine<S> {
             no_tools: false,
             approver: Some(crate::executor::Approver { program, expect, log: log.clone() }),
         };
+        // Made now, so that a log missing afterwards was lost, and not merely never needed.
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&log);
         let path = dir.join("transcript.jsonl");
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
         let sink: crate::executor::LineSink = Box::new(move |line: &str| {
@@ -219,6 +224,7 @@ impl<S: crate::Scope> Engine<S> {
         let out = self.metered(purpose.meter, &executor, req, CancellationToken::new(), sink).await;
         // The transcript holds the owner's document text: read, then gone.
         let transcript = crate::workspace::read_transcript_text(&path);
+        let log_lost = std::fs::read_to_string(&log).is_err();
         let approved = approved_calls(&crate::approver::read_log(&log), &plan);
         let _ = std::fs::remove_dir_all(&dir);
         let (answers, unplanned) = planned_answers(&transcript, &plan);
@@ -226,7 +232,7 @@ impl<S: crate::Scope> Engine<S> {
             Ok(o) => (o.cost_usd.unwrap_or(0.0), None),
             Err(e) => (0.0, Some(e.to_string())),
         };
-        Session { answers, approved, unplanned, cost, error }
+        Session { answers, approved, log_lost, unplanned, cost, error }
     }
 }
 

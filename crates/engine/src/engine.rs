@@ -285,6 +285,9 @@ pub struct Inner {
     pub(crate) delivering: Mutex<HashMap<String, usize>>,
     /// One write to a page at a time (#90), by provider and page.
     pub(crate) page_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Page checks this process runs (#90), by draft: a draft that reads "checking" in the store but is not in here lost
+    /// its check (a dropped task, a store error), and may be checked again.
+    pub(crate) page_checks: Mutex<HashSet<String>>,
     /// Eval sets this process runs, from before the set is saved until its task ends: a running set not in here belongs to
     /// a process that is gone.
     pub(crate) evaluating: Mutex<HashSet<String>>,
@@ -592,6 +595,7 @@ impl EngineBuilder {
                 starting: std::sync::atomic::AtomicUsize::new(0),
                 delivering: Mutex::new(HashMap::new()),
                 page_locks: Mutex::new(HashMap::new()),
+                page_checks: Mutex::new(HashSet::new()),
                 evaluating: Mutex::new(HashSet::new()),
                 slots,
                 free_slots,
@@ -1449,6 +1453,24 @@ impl Drop for OwnSet {
         if let Ok(mut s) = self.0.evaluating.lock() {
             s.remove(&self.1);
         }
+    }
+}
+
+/// A page check this process runs (see `Inner::page_checks`), registered until this is dropped: when the check ends,
+/// also by a panic or a store error.
+pub(crate) struct PageCheck(Arc<Inner>, String);
+
+impl PageCheck {
+    /// Claim the check of one draft; `None` when this process is already reading its page. Atomic.
+    pub(crate) fn claim(inner: &Arc<Inner>, id: &str) -> Option<Self> {
+        let mut s = inner.page_checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.insert(id.to_string()).then(|| Self(Arc::clone(inner), id.to_string()))
+    }
+}
+
+impl Drop for PageCheck {
+    fn drop(&mut self) {
+        self.0.page_checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.1);
     }
 }
 
