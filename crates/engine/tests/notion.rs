@@ -622,3 +622,19 @@ async fn the_walk_is_remembered_while_a_source_waits_and_the_view_only_counts_it
     h.e.reindex_pack("wiki").await.expect("skipped");
     assert_eq!((fetches(&h)[0].status.as_str(), walk(&h)), ("skipped", before));
 }
+
+#[tokio::test]
+async fn a_page_that_cannot_be_converted_has_had_its_turn_and_is_not_read_again_for_a_day() {
+    let h = harness(&tree(&uid(1)));
+    read_with(&h, &uid(1), "Handbook", "How we work.", &[uid(2), uid(3)]);
+    // Too large to index (400 KB of text): a failure for good, whatever else is read.
+    session(&h, &[(FETCH, input(&uid(2)), Ok(answer(&uid(2), "Big", &"words ".repeat(80_000))))]);
+    read(&h, &uid(3), "Page 3", "small words");
+    h.e.reindex_pack("wiki").await.expect("indexed");
+    let f = &fetches(&h)[0];
+    assert!(f.status == "failed" && f.detail.contains("larger than 400 KB") && f.detail.contains("1 that could not be read wait"), "{f:?}");
+    assert_eq!(found(&h, "small"), 1);
+    let big = walk(&h).lines().find(|l| l.starts_with(&format!("t {} ", uid(2)))).map(str::to_string).expect("tracked");
+    assert!(!big.ends_with(" 0"), "its turn counted: {big}");
+    assert!(walk(&h).lines().any(|l| l.starts_with(&format!("h {} ", uid(2)))));
+}

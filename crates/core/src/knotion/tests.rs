@@ -204,10 +204,10 @@ fn page_text_cannot_make_markdown_structure_or_tags() {
     // Links keep web targets only; images are not loaded.
     assert_eq!(
         md("[a](https://x.example/p) [b](javascript:alert(1)) [c](data:text/html,x) [d](/rel) [e](mailto:a@b.c) [f](#top) [g](plain)"),
-        "[a](https://x.example/p) [b] [c] [d](/rel) [e](mailto:a@b.c) [f](#top) [g](plain)"
+        "[a](https://x.example/p) \\[b\\] \\[c\\] [d](/rel) [e](mailto:a@b.c) [f](#top) [g](plain)"
     );
     assert_eq!(md("see ![alt](https://x.example/p.png) here"), "see [image] here");
-    assert_eq!(md("a [broken](link and](more"), "a [broken](link and](more");
+    assert_eq!(md("a [broken](link and](more"), "a \\[broken\\](link and\\](more");
     // An unclosed or stray tag changes nothing else.
     assert_eq!(md("one </b> two <b>three"), "one  two **three**");
 }
@@ -355,24 +355,104 @@ fn a_line_of_brackets_cannot_make_the_scans_quadratic() {
     assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
     // A target longer than the window is not a link.
     let long = format!("[a]({})", "x".repeat(MAX_TAG + 10));
-    assert_eq!(md(&long), "[a]", "a target past the window is a link, and it is dropped");
+    assert_eq!(links_left(&md(&long)), 0, "a target past the window is no link");
     assert_eq!(md(&format!("{}![alt](https://x.example/p.png)", "é".repeat(MAX_TAG))), format!("{}[image]", "é".repeat(MAX_TAG)));
+}
+
+/// How many unescaped `[`, `]` or `](` are left in converted text outside code: what could still be a link or a reference.
+fn links_left(out: &str) -> usize {
+    let mut n = 0;
+    let mut chars = out.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '[' | ']' => n += 1,
+            _ => {}
+        }
+    }
+    n
 }
 
 #[test]
 fn a_target_or_label_past_the_window_is_dropped_never_passed_through() {
-    let long = "x".repeat(MAX_TAG + 500);
-    assert_eq!(md(&format!("[x](javascript:{long}) after")), "[x] after");
-    assert_eq!(md(&format!("![x](data:text/html,{long}) after")), "[image] after");
-    assert_eq!(md(&format!("[x](https://x.example/{long}) after")), "[x] after");
+    let long = "x".repeat(MAX_LINK + 500);
+    for text in [
+        format!("[x](javascript:{long}) after"),
+        format!("![x](data:text/html,{long}) after"),
+        format!("[x](https://x.example/{long}) after"),
+    ] {
+        let out = md(&text);
+        assert_eq!(links_left(&out.replace("[image]", "")), 0, "{}", &out[..40.min(out.len())]);
+    }
     // A label longer than the window: no link or image survives, whatever its target.
-    let label = "l".repeat(MAX_TAG + 500);
+    let label = "l".repeat(MAX_LINK + 500);
     for text in [format!("![{label}](https://x.example/p.png)"), format!("[{label}](https://x.example/p)"), format!("![{label}](data:x)")] {
         let out = md(&text);
-        assert!(!out.contains("](") && !out.contains("x.example") && !out.contains("data:"), "{}", &out[out.len().saturating_sub(40)..]);
+        assert_eq!(links_left(&out), 0, "{}", &out[out.len().saturating_sub(40)..]);
     }
-    // Several in a row are each dropped, and the text between stays.
-    assert_eq!(md(&format!("[a](javascript:{long}) mid [b](https://ok.example/)")), "[a] mid [b](https://ok.example/)");
+    assert_eq!(
+        md(&format!("[a](javascript:{long}) mid [b](https://ok.example/)")).rsplit_once(" mid ").map(|x| x.1.to_string()).as_deref(),
+        Some("[b](https://ok.example/)")
+    );
+}
+
+#[test]
+fn a_link_is_kept_only_as_an_allowed_address_in_the_form_hangar_writes() {
+    let cases = [
+        // A title, blanks and Unicode blanks around the address, character references and escapes in the scheme.
+        ("[a](javascript:alert(1) \"t\")", "\\[a\\]"),
+        ("[a]( javascript:x)", "\\[a\\]"),
+        ("[a](\u{a0}javascript:x)", "\\[a\\]"),
+        ("[a](\u{200b}javascript:x)", "\\[a\\]"),
+        ("[a](javascript&colon;alert(1))", "\\[a\\]"),
+        ("[a](javascript&#58;x)", "\\[a\\]"),
+        ("[a](javascript&#x3A;x)", "\\[a\\]"),
+        ("[a](java&Tab;script:x)", "\\[a\\]"),
+        ("[a](java\\script:x)", "\\[a\\]"),
+        ("[a](<javascript:x>)", "\\[a\\]"),
+        ("[a](&unknown;x)", "\\[a\\]"),
+        ("[a](//evil.example/x)", "\\[a\\]"),
+        ("[a](data:text/html,x)", "\\[a\\]"),
+        ("[a]()", "\\[a\\]"),
+        // An escaped parenthesis does not close the address; the next link is judged on its own.
+        ("[x](https://a/\\()[q](javascript:z))", "[x](https://a/%28)\\[q\\])"),
+        // Split by a tag, the text still is one text.
+        ("[a](javascript:x<span></span>)", "\\[a\\]"),
+        // References and definitions cannot form: every other bracket is escaped.
+        ("[a][b]\n\n[b]: javascript:x", "\\[a\\]\\[b\\]\n\n\\[b\\]: javascript:x"),
+        ("a ] b [ c", "a \\] b \\[ c"),
+        ("[a [b](javascript:z) c](https://ok.example)", "[a \\[b\\] c](https://ok.example)"),
+        // Images are only `[image]`, whatever the address.
+        ("![a](javascript:x)", "[image]"),
+        ("![a]( https://x.example/p.png \"t\")", "[image]"),
+        ("![a](broken", "!\\[a\\](broken"),
+        // Ordinary links still work, in the form Hangar writes.
+        ("[a](https://x.example/p \"title\") and [b](HTTPS://X.example/Q)", "[a](https://x.example/p) and [b](HTTPS://X.example/Q)"),
+        (
+            "[c](/p?q=1&amp;r=2) [d](#top) [e](mailto:a@b.c) [f](rel/path) [g](<https://x.example/a>)",
+            "[c](/p?q=1&r=2) [d](#top) [e](mailto:a@b.c) [f](rel/path) \\[g\\]",
+        ),
+        ("[a](https://x.example/a_(b)) [h](https://x.example/\\))", "[a](https://x.example/a_%28b%29) [h](https://x.example/%29)"),
+        ("[**bold**](https://x.example) `[code](javascript:x)`", "[**bold**](https://x.example) `[code](javascript:x)`"),
+        ("```\n[b](javascript:y)\n```\n[c](javascript:z)", "```\n[b](javascript:y)\n```\n\\[c\\]"),
+        ("> ```\n> [b](javascript:y)\n> ```", "> ```\n> [b](javascript:y)\n> ```"),
+    ];
+    for (input, want) in cases {
+        assert_eq!(md(input), want, "{input:?}");
+    }
+    // A bracket that is Hangar's own marker is not the text's: a private character in a page is replaced.
+    assert_eq!(md("a \u{e000}image\u{e001} b"), "a \u{fffd}image\u{fffd} b");
+}
+
+#[test]
+fn what_an_equation_holds_is_text_and_not_an_unreadable_tag() {
+    let c = convert("<equation>x<b+1 and a<y</equation> after <b>bold</b>").expect("converts");
+    assert_eq!(c.markdown, "x\\<b+1 and a\\<y after **bold**");
+    assert!(c.lossy.contains("equation") && !c.lossy.contains("a tag Hangar could not read"), "{:?}", c.lossy);
+    // Not closed: the rest is read as it comes.
+    assert!(convert("<equation>x").is_ok());
 }
 
 #[test]

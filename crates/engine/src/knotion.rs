@@ -310,6 +310,10 @@ impl<S: crate::Scope> Engine<S> {
                             fixed += 1;
                             st.held.insert(id.clone(), now + HOLD_FAILED);
                             first_error.get_or_insert(e.text().to_string());
+                            // A page that fails conversion has had its turn: it must not stall the pages after it.
+                            if let Some(n) = st.nodes.get_mut(&id) {
+                                n.read_at = stamp;
+                            }
                             continue;
                         }
                     };
@@ -396,13 +400,19 @@ impl<S: crate::Scope> Engine<S> {
         // other page of the tree was read since it was first missed (or on the owner's Reindex, which read its parent
         // again first); until then it waits.
         let mut waiting: BTreeMap<String, i64> = BTreeMap::new();
-        for (r, at) in unlisted.iter().filter(|(r, _)| !missing.contains(*r) && !listed_again.contains(*r)) {
+        let leavers: Vec<(&String, &i64)> = unlisted.iter().filter(|(r, _)| !missing.contains(*r) && !listed_again.contains(*r)).collect();
+        // The pages that are out of the tree (or about to be) cannot be where another page went: only the rest must be read.
+        let mut out_of_tree: BTreeSet<String> = detected.clone();
+        out_of_tree.extend(pending_before.keys().cloned());
+        for (r, _) in &leavers {
+            out_of_tree.extend(st.subtree(r));
+        }
+        for (r, at) in leavers {
             let first = pending_before.get(r).copied().unwrap_or(*at).min(*at);
-            let sub = st.subtree(r);
-            if owner || st.nodes.iter().filter(|(k, _)| !sub.contains(*k)).all(|(_, n)| n.read_at >= first) {
-                detected.extend(sub);
+            if st.nodes.iter().filter(|(k, _)| !out_of_tree.contains(*k)).all(|(_, n)| n.read_at >= first) {
+                detected.extend(st.subtree(r));
             } else {
-                waiting.extend(sub.into_iter().map(|m| (m, first)));
+                waiting.extend(st.subtree(r).into_iter().map(|m| (m, first)));
             }
         }
         // Waiting from before and not seen since: neither confirmed nor cleared (its parent was not read again).

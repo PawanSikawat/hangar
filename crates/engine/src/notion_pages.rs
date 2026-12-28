@@ -72,31 +72,38 @@ fn version_time(base: &hangar_core::page::PageBase) -> std::result::Result<Strin
         .ok_or_else(|| "Notion did not say when the page was last edited when it was read, so its version cannot be named".to_string())
 }
 
-/// Whether a host name (no scheme, userinfo or port) is Notion's.
+/// Whether a host name (no scheme, userinfo or port; a trailing dot allowed) is Notion's.
 fn is_notion_host(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
     ["notion.so", "notion.com", "notion.site"].iter().any(|n| host == *n || host.ends_with(&format!(".{n}")))
 }
 
-/// Whether text has an address inside Notion (a page, a workspace link), with a scheme (`https://user@host:443/…`) or
-/// without one (`www.notion.so/…`): written as a link it would become a mention, which Hangar cannot read back as text.
+/// The host of an authority (`user:pw@host:443`).
+fn authority_host(authority: &str) -> &str {
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    host.split(':').next().unwrap_or_default()
+}
+
+/// Whether text has an address inside Notion (a page, a workspace link): after `scheme://` or `//`, or as a word of its own
+/// followed by a path, a query or a port (`www.notion.so/…`). Written as a link it would become a mention, which Hangar
+/// cannot read back as text. Prose that merely names the site ("notion.com: pricing") is not an address.
 fn names_a_notion_address(text: &str) -> bool {
-    let end = |c: char| matches!(c, '/' | '?' | '#' | ')' | '>' | '"' | '\'' | '<' | ']') || c.is_whitespace();
-    let with_scheme = text.match_indices("://").any(|(at, _)| {
-        let authority: String = text[at + 3..].chars().take_while(|c| !end(*c)).collect();
-        let host = authority.rsplit('@').next().unwrap_or_default();
-        is_notion_host(host.split(':').next().unwrap_or_default())
+    let end = |c: char| matches!(c, '/' | '?' | '#' | ')' | '>' | '"' | '\'' | '<' | ']' | '\\') || c.is_whitespace();
+    let after_slashes = text.match_indices("//").any(|(at, _)| {
+        let authority: String = text[at + 2..].chars().take_while(|c| !end(*c)).collect();
+        is_notion_host(authority_host(&authority))
     });
-    // Without a scheme: a host that is followed by a path, a query or a port, and does not sit in another address's path.
-    let lower = text.to_ascii_lowercase();
-    let bare = ["notion.so", "notion.com", "notion.site"].iter().any(|n| {
-        lower.match_indices(n).any(|(at, _)| {
-            let after = lower[at + n.len()..].chars().next();
-            let before = lower[..at].chars().next_back();
-            matches!(after, Some('/' | '?' | '#' | ':')) && before != Some('/')
-        })
+    let as_a_word = text.split_whitespace().any(|word| {
+        let word = word.trim_start_matches(['(', '<', '[', '"', '\'']);
+        let host_end = word.find(['/', '?', '#', ':']).unwrap_or(word.len());
+        let path_or_port = match word[host_end..].chars().next() {
+            Some('/' | '?' | '#') => true,
+            Some(':') => word[host_end + 1..].chars().next().is_some_and(|c| c.is_ascii_digit()),
+            _ => false,
+        };
+        path_or_port && is_notion_host(&word[..host_end])
     });
-    with_scheme || bare
+    after_slashes || as_a_word
 }
 
 impl PageProvider for NotionPages {
@@ -565,6 +572,10 @@ mod tests {
             "notion.so/x",
             "x.notion.site/y",
             "https://notion.so:8080",
+            "https://notion.so./x",
+            "(www.notion.so/x)",
+            "//www.notion.so/x",
+            "<https://www.notion.so/x>",
         ] {
             assert!(names_a_notion_address(text), "{text}");
         }
@@ -572,6 +583,9 @@ mod tests {
             "https://example.com/notion.so",
             "https://example.com/notion.so/x",
             "notion.so is a word here",
+            "notion.com: pricing",
+            "see notion.com. Then more",
+            "notion.so:abc",
             "https://notion.so.example.com/x",
             "https://notion.so@example.com/x",
             "plain text",

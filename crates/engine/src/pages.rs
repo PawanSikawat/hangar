@@ -282,12 +282,13 @@ impl<S: crate::Scope> Engine<S> {
             // parent by its title (the most a child's answer says), so a block that merely points at a page is not enough.
             None => match self.read_wiki_page_as(t, parent, purpose, true).await {
                 Read::Page(p) => {
-                    // `path` is the parent's title; if it turns out to be a breadcrumb (not seen yet), its last element is.
-                    let named = child
-                        .parent_title
-                        .as_deref()
-                        .map(|t| [" / ", " > ", " › ", " → "].iter().fold(t, |last, sep| last.rsplit(sep).next().unwrap_or(last)));
-                    p.children.iter().any(|c| page::canon(c) == page::canon(&child.id)) && named == Some(p.title.as_str())
+                    // `path` is the parent's title; if it turns out to be a breadcrumb (not seen), its last element is: either
+                    // may equal the title (a title can itself hold a separator).
+                    let path = child.parent_title.as_deref();
+                    let last =
+                        path.map(|t| [" / ", " > ", " › ", " → "].iter().fold(t, |last, sep| last.rsplit(sep).next().unwrap_or(last)));
+                    let named = path == Some(p.title.as_str()) || last == Some(p.title.as_str());
+                    p.children.iter().any(|c| page::canon(c) == page::canon(&child.id)) && named
                 }
                 _ => false,
             },

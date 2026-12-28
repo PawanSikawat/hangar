@@ -614,3 +614,43 @@ async fn a_path_that_is_a_breadcrumb_names_the_parent_by_its_last_element() {
     assert_eq!(done.status, DraftStatus::Sent, "{:?}", done.outcome);
     assert!(h.e.store().is_own_page("weekly", "notion", CHILD).await.expect("own"));
 }
+
+/// A parent whose own title holds a separator is the parent its child names by the whole title.
+#[tokio::test]
+async fn a_parent_title_with_a_separator_is_matched_whole_or_by_its_last_element() {
+    let h = harness_with(
+        &format!("    read: [{READ}]\n    write: [{CREATE}, {UPDATE}]\n    destructive: [{DELETE}, {RESTORE}, {VIEW}]\n"),
+        &[ROOT],
+    );
+    let d = make_created(&h).await;
+    let mut parent = fx("03");
+    parent["title"] = json!("Plans / Roadmap");
+    let mut child = fx("04");
+    child["path"] = json!("Plans / Roadmap");
+    // `make_created` queued the child's read as the page 04 (path "Test Hangar"): the whole title is what matches here.
+    let _ = (&parent, &child);
+    read(&h, ROOT, Ok(parent.to_string()));
+    let done = after_window(&h, &d.id).await;
+    // The path says "Test Hangar", the parent says "Plans / Roadmap": neither whole nor last element: not its own.
+    assert!(!h.e.store().is_own_page("weekly", "notion", CHILD).await.expect("own"), "{:?}", done.outcome);
+    let h = harness_with(
+        &format!("    read: [{READ}]\n    write: [{CREATE}, {UPDATE}]\n    destructive: [{DELETE}, {RESTORE}, {VIEW}]\n"),
+        &[ROOT],
+    );
+    let d = propose(
+        &h,
+        "Weekly notes",
+        WEEKLY_TEXT,
+        json!({ "mode": "create", "parent": ROOT }),
+        vec![vec![(READ, read_input(ROOT), Ok(parent.to_string()))]],
+    )
+    .await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("approved");
+    read(&h, ROOT, Ok(parent.to_string()));
+    session(&h, &[(CREATE, create_input(), output("02"))]);
+    read(&h, CHILD, Ok(child.to_string()));
+    read(&h, ROOT, Ok(parent.to_string()));
+    let done = after_window(&h, &d.id).await;
+    assert_eq!(done.status, DraftStatus::Sent, "{:?}", done.outcome);
+    assert!(h.e.store().is_own_page("weekly", "notion", CHILD).await.expect("own"), "the whole title matches");
+}
