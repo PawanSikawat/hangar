@@ -50,7 +50,7 @@ pub struct SentReach {
     pub delivery: Option<hangar_core::model::DeliveryTarget>,
 }
 
-const COLUMNS: &str = "id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at, send_at, nothing_sent, changed, delivery, shadow";
+const COLUMNS: &str = "id, run_id, automation_id, action, target, subject, body, rationale, policy, status, outcome, created_at, decided_at, send_at, nothing_sent, changed, delivery, shadow, page";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
     Ok(Draft {
@@ -72,6 +72,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Draft> {
         changed: r.get::<_, Option<String>>("changed")?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         delivery: r.get::<_, Option<String>>("delivery")?.and_then(|s| serde_json::from_str(&s).ok()),
         shadow: r.get("shadow")?,
+        page: r.get::<_, Option<String>>("page")?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -80,7 +81,7 @@ impl Store {
         self.call(move |c| {
             c.execute(
                 &format!(
-                    "INSERT INTO drafts ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                    "INSERT INTO drafts ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                      ON CONFLICT(id) DO UPDATE SET target = excluded.target, subject = excluded.subject,
                        body = excluded.body, status = excluded.status, outcome = excluded.outcome,
                        decided_at = excluded.decided_at, send_at = excluded.send_at, nothing_sent = excluded.nothing_sent, changed = excluded.changed"
@@ -103,7 +104,8 @@ impl Store {
                     d.nothing_sent,
                     (!d.changed.is_empty()).then(|| serde_json::to_string(&d.changed).unwrap_or_default()),
                     d.delivery.as_ref().map(|x| serde_json::to_string(x).unwrap_or_default()),
-                    d.shadow
+                    d.shadow,
+                    d.page.as_ref().map(|x| serde_json::to_string(x).unwrap_or_default())
                 ],
             )?;
             Ok(())

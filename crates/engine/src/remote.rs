@@ -383,10 +383,10 @@ impl<S: crate::Scope> Engine<S> {
         let reg = self.policy_now();
         let action = reg.action(&d.action);
         let connector = action.and_then(|a| match &a.kind {
-            ActionKind::Agent { connector, .. } => reg.connector(connector),
+            ActionKind::Agent { connector, .. } | ActionKind::Page { connector, .. } => reg.connector(connector),
             _ => None,
         });
-        if let Some(r) = remote::action_refusal(action, connector) {
+        if let Some(r) = remote::action_refusal(action, connector).or_else(|| remote::draft_refusal(d)) {
             return Some(r);
         }
         let Ok(run) = self.inner.store.get_run(&d.run_id).await else { return Some(Refusal::Held) };
@@ -396,7 +396,9 @@ impl<S: crate::Scope> Engine<S> {
         if !crate::drafts::contract_violations(&reg, d).is_empty() {
             return Some(Refusal::Contract);
         }
-        if d.delivery.as_ref().is_some_and(|x| x.checking() || x.unchecked.is_some()) {
+        if d.delivery.as_ref().is_some_and(|x| x.checking() || x.unchecked.is_some())
+            || d.page.as_ref().is_some_and(|w| !w.approvable() || w.unchecked.is_some())
+        {
             return Some(Refusal::Unchecked);
         }
         None
@@ -2307,6 +2309,7 @@ mod tests {
             changed: vec![],
             delivery: None,
             shadow: false,
+            page: None,
         };
         let run = hangar_core::model::Run {
             id: "r1".into(),

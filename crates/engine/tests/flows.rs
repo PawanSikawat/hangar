@@ -3690,6 +3690,7 @@ async fn reply_draft_unmetered(e: &Engine, run_id: &str, body: &str) -> hangar_c
         changed: vec![],
         delivery: None,
         shadow: false,
+        page: None,
     };
     e.store().save_draft(d.clone()).await.expect("draft");
     d

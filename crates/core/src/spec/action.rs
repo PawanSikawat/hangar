@@ -29,6 +29,14 @@
 //!   contract:                   # optional, on any kind: see `crate::contract`
 //!     to: [dev@example.org]
 //!     links: [github.com]
+//! weekly-notes:
+//!   name: Weekly notes in Notion
+//!   type: page                  # kept as a page in Notion or Confluence (#90)
+//!   provider: notion
+//!   connector: notion
+//!   undo_secs: 60
+//!   contract:
+//!     parents: [1f2e3d4c5b6a47989a0b1c2d3e4f5a6b]   # new pages directly under these only
 //! ```
 //!
 //! Command arguments may use `{target}`, `{subject}`, `{body}`, `{run_id}` and
@@ -130,6 +138,30 @@ pub enum ActionKind {
         #[serde(default = "default_undo_secs")]
         undo_secs: u64,
     },
+    /// A page in Notion or Confluence (#90): a draft creates one under a parent, replaces a page's text or
+    /// appends to it, written by Hangar itself through the owner's connector once approved. Where it may write is
+    /// the contract's `parents` and `pages`.
+    Page {
+        provider: crate::page::Provider,
+        /// The connector whose tools read and write the pages (named in `connectors.yaml`).
+        connector: String,
+        /// Notion: the workspace, when the connector's sign-in covers several.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        /// Confluence: the site (`<name>.atlassian.net`) every page is on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site: Option<String>,
+        /// Confluence: the numeric id of the space a new page goes in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<String>,
+        /// Confluence: publish a new page (`current`, the default, which cannot be taken back through the
+        /// connector) or leave it as an unpublished `draft`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        publish: Option<crate::page::Publish>,
+        /// Seconds between Send and the write, during which Undo works.
+        #[serde(default = "default_undo_secs")]
+        undo_secs: u64,
+    },
 }
 
 fn default_undo_secs() -> u64 {
@@ -184,6 +216,13 @@ impl ActionSpec {
                 p.push("`undo_secs` must be at most 3600".into());
             }
         }
+        if let ActionKind::Page { provider, connector, workspace, site, space, publish, undo_secs } = &self.kind {
+            self.validate_page(*provider, connector, (workspace, site, space), *publish, *undo_secs, &mut p);
+        } else if let Some(c) = &self.contract
+            && (!c.parents.is_empty() || !c.pages.is_empty())
+        {
+            p.push("`contract.parents` and `contract.pages` belong to a page action (`type: page`)".into());
+        }
         if let ActionKind::Command { command, .. } = &self.kind {
             if command.first().is_none_or(|c| c.trim().is_empty()) {
                 p.push("`command` needs a program".into());
@@ -202,6 +241,80 @@ impl ActionSpec {
             }
         }
         p
+    }
+}
+
+impl ActionSpec {
+    fn validate_page(
+        &self,
+        provider: crate::page::Provider,
+        connector: &str,
+        (workspace, site, space): (&Option<String>, &Option<String>, &Option<String>),
+        publish: Option<crate::page::Publish>,
+        undo_secs: u64,
+        p: &mut Vec<String>,
+    ) {
+        use crate::page::Provider;
+        if connector.trim().is_empty() {
+            p.push("a page action needs `connector`".into());
+        }
+        if undo_secs > 3600 {
+            p.push("`undo_secs` must be at most 3600".into());
+        }
+        match provider {
+            Provider::Notion => {
+                for (field, v) in [("site", site), ("space", space)] {
+                    if v.is_some() {
+                        p.push(format!("`{field}` is for Confluence; a Notion action has no {field}"));
+                    }
+                }
+                if publish.is_some() {
+                    p.push("`publish` is for Confluence".into());
+                }
+                if workspace.as_deref().is_some_and(|w| w.trim().is_empty() || w.chars().any(|c| c.is_control() || c.is_whitespace())) {
+                    p.push("`workspace` is a workspace id, without spaces".into());
+                }
+            }
+            Provider::Confluence => {
+                if workspace.is_some() {
+                    p.push("`workspace` is for Notion".into());
+                }
+                match site {
+                    None => p.push("a Confluence page action needs `site` (<name>.atlassian.net)".into()),
+                    Some(s) => p.extend(crate::kconfluence::site(s).err()),
+                }
+                match space {
+                    None => p.push("a Confluence page action needs `space` (the numeric id of the space)".into()),
+                    Some(s) => p.extend(crate::kconfluence::page_id(s).err().map(|_| format!("`space` `{s}` must be a numeric space id"))),
+                }
+            }
+        }
+        match &self.contract {
+            None => p.push("a page action needs a `contract` with `parents` (where new pages go) or `pages` (which may be changed): nothing else pins where a page goes".into()),
+            Some(c) => {
+                if c.parents.is_empty() && c.pages.is_empty() {
+                    p.push("a page action's contract needs `parents` or `pages`: nothing else pins where a page goes".into());
+                }
+                if !c.to.is_empty() || !c.targets.is_empty() {
+                    p.push("`contract.to` and `contract.targets` do not apply to a page action: use `parents` and `pages`".into());
+                }
+                for (field, ids) in [("parents", &c.parents), ("pages", &c.pages)] {
+                    for id in ids {
+                        if let Err(e) = crate::page::parse_id(provider, id) {
+                            p.push(format!("contract.{field}: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// For a page action, the provider, else `None`.
+    pub fn page_provider(&self) -> Option<crate::page::Provider> {
+        match &self.kind {
+            ActionKind::Page { provider, .. } => Some(*provider),
+            _ => None,
+        }
     }
 }
 
@@ -328,5 +441,56 @@ mod tests {
         assert!(render_arg("{subject}", &long).expect_err("too long").contains("stdin: subject"));
         assert_eq!(render_arg("{target}", &long).map(|t| t.len()), Ok(MAX_ARGV_VALUE), "a short value goes");
         assert!(render_arg("-m {subject}", &long).is_err(), "inside a longer argument too");
+    }
+
+    fn page(yaml: &str) -> ActionSpec {
+        yaml::from_str(yaml).expect("parses")
+    }
+
+    #[test]
+    fn a_page_action_must_pin_where_pages_go_and_name_what_its_provider_needs() {
+        let ok = page(
+            "name: N\ntype: page\nprovider: notion\nconnector: n\ncontract: { parents: ['1f2e3d4c5b6a47989a0b1c2d3e4f5a6b'], pages: ['https://www.notion.so/x-9a8b7c6d5e4f43218a9b0c1d2e3f4a5b'] }",
+        );
+        assert!(ok.validate().is_empty(), "{:?}", ok.validate());
+        assert_eq!(ok.page_provider(), Some(crate::page::Provider::Notion));
+        assert_eq!(page("name: M\ntype: manual").page_provider(), None);
+        let problems = |y: &str| page(y).validate().join(" | ");
+        assert!(problems("name: N\ntype: page\nprovider: notion\nconnector: n").contains("nothing else pins where a page goes"));
+        assert!(
+            problems("name: N\ntype: page\nprovider: notion\nconnector: n\ncontract: { links: [] }").contains("needs `parents` or `pages`")
+        );
+        assert!(
+            problems("name: N\ntype: page\nprovider: notion\nconnector: n\ncontract: { parents: [abc] }").contains("not a Notion page id")
+        );
+        let mixed = problems(
+            "name: N\ntype: page\nprovider: notion\nconnector: ' '\nundo_secs: 9999\nsite: x.atlassian.net\nspace: '1'\npublish: draft\nworkspace: 'a b'\ncontract: { parents: ['1f2e3d4c5b6a47989a0b1c2d3e4f5a6b'], to: [a@x.org] }",
+        );
+        for want in [
+            "needs `connector`",
+            "at most 3600",
+            "no site",
+            "no space",
+            "`publish` is for Confluence",
+            "workspace id",
+            "do not apply to a page action",
+        ] {
+            assert!(mixed.contains(want), "{want}: {mixed}");
+        }
+        let wiki = |extra: &str| {
+            problems(&format!("name: C\ntype: page\nprovider: confluence\nconnector: a\ncontract: {{ parents: ['5767501'] }}\n{extra}"))
+        };
+        assert!(wiki("").contains("needs `site`") && wiki("").contains("needs `space`"));
+        assert!(wiki("site: bad\nspace: x").contains("not a Confluence site") && wiki("site: bad\nspace: x").contains("numeric space id"));
+        assert!(wiki("site: example.atlassian.net\nspace: '131073'\npublish: draft").is_empty());
+        assert!(wiki("site: example.atlassian.net\nspace: '1'\nworkspace: w").contains("`workspace` is for Notion"));
+        // The page rules belong to a page action.
+        assert!(problems("name: M\ntype: manual\ncontract: { parents: ['1'] }").contains("belong to a page action"));
+        assert_eq!(
+            page("name: N\ntype: page\nprovider: notion\nconnector: n\ncontract: { parents: ['1f2e3d4c5b6a47989a0b1c2d3e4f5a6b'] }")
+                .fingerprint()
+                .len(),
+            64
+        );
     }
 }

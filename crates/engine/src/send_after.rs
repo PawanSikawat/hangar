@@ -180,6 +180,7 @@ impl<S: crate::Scope> Engine<S> {
                 subject: d.subject.as_deref(),
                 body: &d.body,
                 recipients: &to,
+                page: None,
             },
             d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::pinned),
         );
@@ -1355,6 +1356,7 @@ impl<S: crate::Scope> Engine<S> {
                 subject: r.subject.as_deref(),
                 body: &r.body,
                 recipients: &r.recipients,
+                page: None,
             };
             !spec.outside(&t, r.pinned).is_empty()
         });

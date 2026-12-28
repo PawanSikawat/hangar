@@ -472,6 +472,21 @@ pub struct Draft {
     /// has not yet earned it, so it waits for the owner.
     #[serde(default)]
     pub shadow: bool,
+    /// A page action (#90): where the page goes, what Hangar read of it and what it wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<crate::page::PageWrite>,
+}
+
+impl Draft {
+    /// The draft without the page as Hangar read it (its text, and the connector's raw answer): what an API answer carries
+    /// when it is not the view that draws the diff. The text of an owner's page is sent only where it is shown.
+    pub fn without_page_text(mut self) -> Draft {
+        if let Some(b) = self.page.as_mut().and_then(|p| p.base.as_mut()) {
+            b.text = None;
+            b.raw = None;
+        }
+        self
+    }
 }
 
 /// Where an agent action's message goes, named by the run that proposed it
@@ -837,5 +852,49 @@ mod tests {
         assert!(!run_of(RunKind::Real, Some("trial:1")).is_eval());
         assert_eq!("shadow".parse::<RunKind>().expect("parses"), RunKind::Shadow);
         assert!("probe".parse::<RunKind>().is_err());
+    }
+
+    #[test]
+    fn a_draft_without_its_page_text_keeps_the_hash_and_nothing_else_of_the_page_as_read() {
+        use crate::page::{Mode, PageBase, PageWrite};
+        let mut d = Draft {
+            id: "d".into(),
+            run_id: "r".into(),
+            automation_id: "a".into(),
+            action: "x".into(),
+            target: None,
+            subject: None,
+            body: "b".into(),
+            rationale: None,
+            policy: crate::enums::Policy::Approve,
+            status: DraftStatus::Pending,
+            outcome: None,
+            created_at: Utc::now(),
+            decided_at: None,
+            send_at: None,
+            nothing_sent: false,
+            changed: vec![],
+            delivery: None,
+            shadow: false,
+            page: None,
+        };
+        assert!(d.clone().without_page_text().page.is_none(), "a draft with no page is as it was");
+        d.page = Some(PageWrite {
+            mode: Mode::Replace,
+            page: "p".into(),
+            own: false,
+            resolved: None,
+            base: Some(PageBase {
+                hash: "h".into(),
+                read_at: Utc::now(),
+                title: "T".into(),
+                text: Some("page".into()),
+                raw: Some(serde_json::json!("raw")),
+            }),
+            unchecked: None,
+            written: None,
+        });
+        let bare = d.without_page_text().page.and_then(|p| p.base).expect("base");
+        assert_eq!((bare.hash.as_str(), bare.text, bare.raw), ("h", None, None));
     }
 }

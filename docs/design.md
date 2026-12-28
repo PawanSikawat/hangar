@@ -35,6 +35,8 @@ All colours, sizes, spaces and radii are custom properties in `styles.css`. Dark
 - **A tab strip under the top bar** (`#subnav`, from `shell.js` `LIBRARY`) switches between them, with counts from `Overview.library`.
 - **The sidebar's Library** reopens the last tab used (`#/library` redirects to it), and the crumbs read "Build / Library / <tab>".
 
+- **A draft for a page** (#90, `ui/pagedraft.js`): the Inbox draft's text card becomes the changes card (a diff with tabs, an append's end of the page, or a new page rendered), its delivery card the where-it-goes card, and its states (checking, could not be read, page changed, failed unsure, read back differs, Undo) alerts above them, as the mockups' `pages` view draws them. Not built yet, waiting for a provider's answers: the "It is there / It is not there" buttons on a write that may or may not have happened, and the Notion knowledge-source states. A page action needs Claude Code and, in this build, has no provider.
+
 Without a session (a browser not opened with `hangar open`, a used link, or after Sign out everywhere) every page shows one card instead: "Open Hangar from your terminal", with `hangar open` to copy. The sidebar says "signed out".
 
 At 1100 px and below, the sidebar becomes icons and a split page shows one pane at a time.

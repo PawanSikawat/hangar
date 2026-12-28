@@ -1325,7 +1325,7 @@ impl RunEngine {
         }
         for p in result.drafts.into_iter().take(hangar_core::model::MAX_DRAFTS_PER_RUN) {
             let known = reg.has_action(&p.action);
-            let policy = if known { permissions.policy_for(&p.action) } else { Policy::Never };
+            let mut policy = if known { permissions.policy_for(&p.action) } else { Policy::Never };
             let mut d = Draft {
                 id: new_id(),
                 run_id: run.id.clone(),
@@ -1345,6 +1345,7 @@ impl RunEngine {
                 changed: vec![],
                 delivery: None,
                 shadow: false,
+                page: None,
             };
             // Where an agent action's message goes: named by the run, checked
             // by Hangar before it can be sent (`resolve.rs`).
@@ -1364,6 +1365,27 @@ impl RunEngine {
                     Err(e) => refusal = Some(format!("Refused: its delivery details are not valid: {e}. Nothing was sent.")),
                 }
             }
+            // A page action: where it writes, named by the run and checked by Hangar before anything can be written
+            // (`pages.rs`). The text is Hangar's rendering of the run's, so what the owner approves is what is written.
+            if let Some(provider) = reg.action(&p.action).and_then(|a| a.page_provider()) {
+                match p.page.map(|x| x.into_write(provider)) {
+                    None => refusal = Some("Refused: it names no page. Nothing was written.".into()),
+                    Some(Err(e)) => refusal = Some(format!("Refused: its page details are not valid: {e}. Nothing was written.")),
+                    Some(Ok(w)) => {
+                        d.target = Some(w.page.clone());
+                        d.subject = d.subject.take().map(|s| hangar_core::page::title(&s)).filter(|s| !s.is_empty());
+                        match hangar_core::page::render(&d.body) {
+                            Ok(body) => d.body = body,
+                            Err(e) => refusal = Some(format!("Refused: {e}. Nothing was written.")),
+                        }
+                        if w.mode == hangar_core::page::Mode::Create && d.subject.is_none() {
+                            refusal = Some("Refused: a new page needs a title (its subject). Nothing was written.".into());
+                        }
+                        d.page = Some(w);
+                        self.refresh_own(&reg, &mut d).await;
+                    }
+                }
+            }
             if d.body.chars().count() > hangar_core::model::MAX_BODY_CHARS {
                 over.push(format!("a draft for `{}` had a body over {} characters", d.action, hangar_core::model::MAX_BODY_CHARS));
                 refusal = Some(format!("Refused: its body is over {} characters. Nothing was sent.", hangar_core::model::MAX_BODY_CHARS));
@@ -1377,9 +1399,17 @@ impl RunEngine {
                 d.decided_at = Some(now);
                 d.outcome = Some(refusal.unwrap_or_else(|| crate::drafts::contract_outcome(&broken)));
             }
+            // A change to a page that exists, or a publish that cannot be taken back, waits for the owner whatever the policy.
+            if policy == Policy::Auto
+                && !refused
+                && let Some(why) = crate::pages::owner_only(&reg, &d)
+            {
+                policy = Policy::Approve;
+                d.policy = Policy::Approve;
+                d.outcome = Some(why.into());
+            }
             // An action with an autopilot sends on its own only inside its
             // contract, and after its undo window; otherwise it waits (#44).
-            let mut policy = policy;
             if policy == Policy::Auto && !refused {
                 match self.autopilot_gate(&reg, &d, run.context.print.as_deref(), run.context.print_note.as_deref()).await {
                     crate::autopilot::Gate::Plain => {}
@@ -1533,6 +1563,9 @@ impl RunEngine {
                 Policy::Approve | Policy::Auto => {
                     if d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::checking) {
                         self.spawn_resolve(&d.id);
+                    }
+                    if d.page.as_ref().is_some_and(hangar_core::page::PageWrite::checking) {
+                        self.spawn_page_check(&d.id);
                     }
                     // Send unless you stop it (#75): the countdown exists before the notification that can start it.
                     self.register_countdown(&d).await;

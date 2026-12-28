@@ -2412,6 +2412,7 @@ async fn an_earned_autopilot_is_offered_accepted_and_switched_back_through_the_a
             changed: vec![],
             delivery: None,
             shadow: false,
+            page: None,
         };
         a.engine.store().save_draft(d).await.expect("draft");
         let s = Signal {
@@ -2626,6 +2627,7 @@ async fn pending_log(a: &App, body: &str) -> hangar_core::model::Draft {
         changed: vec![],
         delivery: None,
         shadow: false,
+        page: None,
     };
     let hash = a.engine.registry().actions.get("log").map(|x| x.fingerprint());
     a.engine.store().save_draft_for(d.clone(), hash).await.expect("draft");
@@ -3710,4 +3712,185 @@ fn app_empty() -> App {
     let code = hangar_engine::authority::new_code(home.path()).expect("code");
     let token = hangar_engine::authority::claim(home.path(), &code, "test").expect("session");
     App { router: hangar_server::router(engine.clone()), exec: ScriptedExecutor::new(), _home: home, engine, token }
+}
+
+/// A run and a draft of the page action `notes` (pages kept in a wiki, #90), as Hangar leaves them after its own reads.
+async fn page_draft(a: &App, id: &str, status: hangar_core::enums::DraftStatus, page: hangar_core::page::PageWrite) {
+    use hangar_core::enums::{Closure, DraftStatus, Policy, RunStatus, TriggerKind};
+    let at = chrono::Utc::now();
+    let run = hangar_core::model::Run {
+        id: format!("run-{id}"),
+        automation_id: "vote".into(),
+        case_id: None,
+        trigger: TriggerKind::Manual,
+        title: "Vote".into(),
+        status: RunStatus::Succeeded,
+        closure: Closure::Closed,
+        summary: None,
+        error: None,
+        inputs: json!({}),
+        event: None,
+        findings: vec![],
+        cost_usd: None,
+        agent: None,
+        model: None,
+        tokens: None,
+        steps: vec![],
+        deadline: None,
+        context: Default::default(),
+        created_at: at,
+        started_at: Some(at),
+        finished_at: Some(at),
+        kind: hangar_core::model::RunKind::Real,
+        eval: None,
+        stop: None,
+    };
+    a.engine.store().save_run(run).await.expect("run");
+    let d = hangar_core::model::Draft {
+        id: id.into(),
+        run_id: format!("run-{id}"),
+        automation_id: "vote".into(),
+        action: "notes".into(),
+        target: Some(page.page.clone()),
+        subject: Some("Plan".into()),
+        body: "# Plan\none\n2\n".into(),
+        rationale: None,
+        policy: Policy::Approve,
+        status,
+        outcome: None,
+        created_at: at,
+        decided_at: (status != DraftStatus::Pending).then_some(at),
+        send_at: None,
+        nothing_sent: false,
+        changed: vec![],
+        delivery: None,
+        shadow: false,
+        page: Some(page),
+    };
+    a.engine.store().save_draft(d).await.expect("draft");
+}
+
+const PAGE_ACTIONS: &str = "notes:\n  name: Notes\n  type: page\n  provider: notion\n  connector: gmail\n  contract:\n    parents: ['1f2e3d4c5b6a47989a0b1c2d3e4f5a6b']\n    pages: ['9a8b7c6d5e4f43218a9b0c1d2e3f4a5b']\nreply:\n  name: Reply\n  type: manual\n";
+const LISTED_PAGE: &str = "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b";
+
+fn replace_of(base_text: &str) -> hangar_core::page::PageWrite {
+    hangar_core::page::PageWrite {
+        mode: hangar_core::page::Mode::Replace,
+        page: LISTED_PAGE.into(),
+        own: false,
+        resolved: Some(hangar_core::page::PageResolved { title: "Plan".into(), parent_title: None, url: None }),
+        base: Some(hangar_core::page::PageBase {
+            hash: "h1".into(),
+            read_at: chrono::Utc::now(),
+            title: "Plan".into(),
+            text: Some(base_text.into()),
+            raw: None,
+        }),
+        unchecked: None,
+        written: None,
+    }
+}
+
+#[tokio::test]
+async fn a_page_draft_is_served_once_with_its_diff_and_its_routes_refuse_what_is_not_theirs() {
+    use hangar_core::enums::DraftStatus;
+    let a = app_with(PAGE_ACTIONS);
+    assert!(a.engine.registry().problems.iter().all(|p| p.id.as_deref() != Some("notes")), "{:#?}", a.engine.registry().problems);
+    page_draft(&a, "pd1", DraftStatus::Pending, replace_of("# Plan\none\ntwo\n")).await;
+    let one = a.get("/api/drafts/pd1").await;
+    assert_eq!(
+        (one["action_kind"].as_str(), one["page"]["mode"].as_str(), one["page"]["approvable"].as_bool()),
+        (Some("page"), Some("replace"), Some(true)),
+        "{one}"
+    );
+    assert_eq!((one["page"]["diff"]["added"].as_u64(), one["page"]["diff"]["removed"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(one["page"]["current_text"], "# Plan\none\ntwo\n");
+    // One `page` in the body: the page text is not sent twice, and the raw record is not beside the view.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/drafts/pd1")
+        .header("host", "127.0.0.1:7878")
+        .header("x-hangar-token", &a.token)
+        .body(Body::empty())
+        .expect("request");
+    let bytes = a.router.clone().oneshot(req).await.expect("response").into_body().collect().await.expect("body").to_bytes();
+    let raw = String::from_utf8(bytes.to_vec()).expect("utf8");
+    assert_eq!(raw.matches("\"page\":{").count(), 1, "{raw}");
+    // The Actions page names the action's provider, and says this build cannot write yet.
+    let actions = a.get("/api/actions").await;
+    let notes = actions.as_array().and_then(|l| l.iter().find(|x| x["id"] == "notes")).expect("notes");
+    assert_eq!((notes["kind"].as_str(), notes["page"]["provider"].as_str()), (Some("page"), Some("notion")));
+    assert!(notes["page"]["problem"].as_str().is_some_and(|p| p.contains("cannot keep pages in Notion yet")), "{notes}");
+    let reply = actions.as_array().and_then(|l| l.iter().find(|x| x["id"] == "reply")).expect("reply");
+    assert!(reply.get("page").is_none(), "only a page action has a page");
+    // The routes: a draft with no write to take back, a decided one, and one that is not there.
+    let (s, _) = a.send("POST", "/api/drafts/pd1/page-undo", None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "nothing was written for a draft waiting for a decision");
+    page_draft(&a, "pd0", DraftStatus::Sent, replace_of("old")).await;
+    let (s, _) = a.send("POST", "/api/drafts/pd0/page-check", None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "only a draft waiting for a decision is read again");
+    for route in ["page-undo", "page-check"] {
+        let (s, _) = a.send("POST", &format!("/api/drafts/nope/{route}"), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{route} on no draft");
+    }
+    // Reading it again clears what was read and asks again: here no provider can, and the draft says why.
+    let (s, v) = a.send("POST", "/api/drafts/pd1/page-check", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["page"]["base"].get("text").is_none() && v["page"]["base"].get("raw").is_none(),
+        "the page as read is only in the Inbox view: {v}"
+    );
+    let run = a.get("/api/runs/run-pd1").await;
+    assert!(run["drafts"][0]["page"]["base"].get("text").is_none(), "nor in the run's page: {run}");
+    let again = a.get("/api/drafts/pd1").await;
+    assert!(again["page"]["unchecked"].as_str().is_some_and(|u| u.contains("cannot keep pages in Notion yet")), "{again}");
+    assert_eq!(again["page"]["approvable"], false, "a change to a page that was not read has no diff to approve");
+}
+
+#[tokio::test]
+async fn an_approval_drawn_before_the_page_was_read_again_is_refused() {
+    use hangar_core::enums::DraftStatus;
+    let a = app_with(PAGE_ACTIONS);
+    page_draft(&a, "pd2", DraftStatus::Pending, replace_of("# Plan\none\ntwo\n")).await;
+    let drawn = the_seen(&a, "/api/drafts/pd2").await;
+    // Hangar read the page again and it is different: the diff the owner looked at is not the draft's now.
+    let mut moved = replace_of("# Plan\none\ntwo\nthree\n");
+    moved.base.as_mut().expect("base").hash = "h2".into();
+    a.engine.store().set_page("pd2", &moved).await.expect("set");
+    let (s, v) = a.send_seen("POST", "/api/drafts/pd2/approve", Some(json!({})), Some(&drawn)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(a.engine.store().get_draft("pd2").await.expect("draft").status, DraftStatus::Pending, "decided nothing");
+    // A sent page draft with a record of its write offers Undo only through its own route, and says why when it cannot.
+    let mut sent = replace_of("# Plan\none\ntwo\n");
+    sent.written = Some(hangar_core::page::PageWritten {
+        page_id: LISTED_PAGE.into(),
+        url: None,
+        at: chrono::Utc::now(),
+        after_hash: None,
+        no_undo: Some("not read back".into()),
+    });
+    page_draft(&a, "pd3", DraftStatus::Sent, sent).await;
+    a.engine
+        .store()
+        .record_page_write(hangar_store::PageWriteRow {
+            draft_id: "pd3".into(),
+            action: "notes".into(),
+            provider: "notion".into(),
+            page_id: LISTED_PAGE.into(),
+            created: false,
+            at: chrono::Utc::now(),
+            after_hash: Some("h2".into()),
+            undo: None,
+            undone_at: None,
+        })
+        .await
+        .expect("recorded");
+    let (s, v) = a.send("POST", "/api/drafts/pd3/page-undo", None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["error"].as_str().is_some_and(|e| e.contains("Undo is not available: not read back")), "the write's own reason: {v}");
+    let view = a.get("/api/drafts/pd3").await;
+    assert_eq!(
+        (view["page"]["undo"]["available"].as_bool(), view["page"]["undo"]["reason"].as_str()),
+        (Some(false), Some("not read back"))
+    );
 }

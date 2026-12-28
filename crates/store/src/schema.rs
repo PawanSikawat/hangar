@@ -967,7 +967,27 @@ const MIGRATIONS: &[&str] = &[
          ORDER BY a.at LIMIT 1)
      WHERE new_run_id IS NULL;
     "#,
-    // 60: A knowledge pack that arrived with an imported automation (#89) waits for the owner's Reindex: nothing indexes,
+    // 60: Pages kept in Notion or Confluence (#90). A draft for a page action keeps what Hangar read and wrote (`page`, JSON).
+    // `page_writes` is Hangar's own record of every page it wrote: a page an action created is one it may change again,
+    // and that is known from this table only, never from a run's words. A created page is recorded once per action
+    // (the unique index), and an Undo is claimed once (`undo`: NULL available, `claimed` in progress, `done`).
+    r#"
+    ALTER TABLE drafts ADD COLUMN page TEXT;
+    CREATE TABLE page_writes (
+        draft_id TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        page_id TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        at TEXT NOT NULL,
+        after_hash TEXT,
+        undo TEXT,
+        undone_at TEXT
+    );
+    CREATE UNIQUE INDEX page_writes_created ON page_writes (action, provider, page_id) WHERE created = 1;
+    CREATE INDEX page_writes_page ON page_writes (provider, page_id);
+    "#,
+    // 61: A knowledge pack that arrived with an imported automation (#89) waits for the owner's Reindex: nothing indexes,
     // pulls or serves it until then. The row is the hold, written before the pack's file exists; only the owner's
     // Reindex deletes it, and the delete's row count says who did.
     r#"
@@ -1048,6 +1068,63 @@ mod tests {
                 .expect("collect");
             assert!(plan.iter().any(|p| p.contains(index)), "{sql}: {plan:?}");
         }
+    }
+
+    /// #90: a home from before pages keeps its drafts, and gains the `page` column and the `page_writes` table with the
+    /// rule that a created page is recorded once per action.
+    #[test]
+    fn a_home_from_before_pages_gains_the_column_and_the_table_and_keeps_its_drafts() {
+        let mut c = Connection::open_in_memory().expect("open");
+        c.pragma_update(None, "foreign_keys", false).expect("no foreign keys: the draft's run is not the test");
+        let before = 59;
+        assert!(MIGRATIONS[before].contains("page_writes"), "migration 60 is the one for pages: renumber this test if it moves");
+        for sql in &MIGRATIONS[..before] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", before as i64).expect("version");
+        assert!(c.prepare("SELECT page FROM drafts").is_err(), "no page column yet");
+        c.execute(
+            "INSERT INTO drafts (id, run_id, automation_id, action, body, policy, status, created_at) VALUES ('d', 'r', 'a', 'reply', 'hello', 'approve', 'pending', '2026-12-01T10:00:00Z')",
+            [],
+        )
+        .expect("draft");
+        migrate(&mut c).expect("migrates");
+        migrate(&mut c).expect("again");
+        let (body, page): (String, Option<String>) =
+            c.query_row("SELECT body, page FROM drafts WHERE id = 'd'", [], |r| Ok((r.get(0)?, r.get(1)?))).expect("kept");
+        assert_eq!((body.as_str(), page), ("hello", None));
+        let row = "INSERT OR IGNORE INTO page_writes (draft_id, action, provider, page_id, created, at) VALUES (?1, 'notes', 'notion', 'P', ?2, '2026-12-01T10:00:00Z')";
+        assert_eq!(c.execute(row, rusqlite::params!["d1", 1]).expect("recorded"), 1);
+        assert_eq!(c.execute(row, rusqlite::params!["d2", 1]).expect("again"), 0, "a created page once per action");
+        assert_eq!(c.execute(row, rusqlite::params!["d3", 0]).expect("a change"), 1, "a change to it is its own row");
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
+        assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    /// #89: a home from before imports (at migration 60, with pages) gains the hold table and keeps what it had.
+    #[test]
+    fn a_home_with_pages_gains_the_knowledge_hold_table_and_keeps_its_page_writes() {
+        let mut c = Connection::open_in_memory().expect("open");
+        c.pragma_update(None, "foreign_keys", false).expect("no foreign keys");
+        let before = 60;
+        assert!(MIGRATIONS[before].contains("knowledge_hold"), "migration 61 is the one for holds: renumber this test if it moves");
+        for sql in &MIGRATIONS[..before] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", before as i64).expect("version");
+        c.execute(
+            "INSERT INTO page_writes (draft_id, action, provider, page_id, created, at) VALUES ('d', 'notes', 'notion', 'P', 1, '2026-12-01T10:00:00Z')",
+            [],
+        )
+        .expect("a page write");
+        assert!(c.prepare("SELECT * FROM knowledge_hold").is_err(), "no hold table yet");
+        migrate(&mut c).expect("migrates");
+        migrate(&mut c).expect("again");
+        let kept: i64 = c.query_row("SELECT count(*) FROM page_writes", [], |r| r.get(0)).expect("kept");
+        assert_eq!(kept, 1);
+        assert_eq!(c.execute("INSERT INTO knowledge_hold (knowledge_id, held_at) VALUES ('docs', '2026-12-01T10:00:00Z')", []).expect("held"), 1);
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
+        assert_eq!(v as usize, MIGRATIONS.len());
     }
 
     /// #88 mcr-7: a home that already holds the same machine-wide item twice keeps the earliest open one and migrates.

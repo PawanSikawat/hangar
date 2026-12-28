@@ -184,6 +184,9 @@ pub struct ProposedDraft {
     /// Agent actions: the message it replies to and who it goes to.
     #[serde(default)]
     pub delivery: Option<ProposedDelivery>,
+    /// A page action: what it does and which page.
+    #[serde(default)]
+    pub page: Option<crate::page::ProposedPage>,
 }
 
 /// What a run names about where an agent action's message goes.
@@ -305,6 +308,15 @@ pub fn run_result_schema() -> Value {
                             "thread_id": { "type": "string" },
                             "to": { "type": "array", "items": { "type": "string" } },
                             "cc": { "type": "array", "items": { "type": "string" } }
+                        }
+                    },
+                    "page": {
+                        "type": "object", "additionalProperties": false,
+                        "description": "For a page action: `mode` create (a new page, `parent` is the id of the page it goes directly under; `subject` is its title), replace (the whole text of `page`) or append (new text at the end of `page`). Hangar reads the page itself and the owner sees what changes before anything is written.",
+                        "properties": {
+                            "mode": { "enum": ["create", "replace", "append"] },
+                            "parent": { "type": "string" },
+                            "page": { "type": "string" }
                         }
                     }
                 }

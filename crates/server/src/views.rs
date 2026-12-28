@@ -408,6 +408,7 @@ pub fn action_kind(k: &ActionKind) -> &'static str {
         ActionKind::Manual => "manual",
         ActionKind::Command { .. } => "command",
         ActionKind::Agent { .. } => "agent",
+        ActionKind::Page { .. } => "page",
     }
 }
 
@@ -564,6 +565,9 @@ pub struct ActionView {
     pub policies: BTreeMap<String, Policy>,
     /// The action's contract, rule by rule in words (empty: none).
     pub contract: Vec<String>,
+    /// A page action (#90): its provider, tools, pages it made and grants that would let a run write without a draft.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<hangar_engine::pages::PageActionView>,
 }
 
 pub fn action_view(reg: &Registry, id: &str, s: &hangar_core::spec::ActionSpec) -> ActionView {
@@ -575,7 +579,7 @@ pub fn action_view(reg: &Registry, id: &str, s: &hangar_core::spec::ActionSpec) 
         contract: s.contract.as_ref().map(|c| c.describe()).unwrap_or_default(),
         command: match &s.kind {
             ActionKind::Command { command, .. } => Some(command.clone()),
-            ActionKind::Manual | ActionKind::Agent { .. } => None,
+            ActionKind::Manual | ActionKind::Agent { .. } | ActionKind::Page { .. } => None,
         },
         delivery: match &s.kind {
             ActionKind::Agent { connector, send, draft, verify, html, undo_secs, .. } => {
@@ -593,8 +597,16 @@ pub fn action_view(reg: &Registry, id: &str, s: &hangar_core::spec::ActionSpec) 
                     } + &check,
                 )
             }
+            ActionKind::Page { provider, connector, undo_secs, .. } => {
+                let via = reg.connectors.get(connector).map_or(connector.as_str(), |c| c.name.as_str());
+                Some(format!(
+                    "Claude Code writes the page in {provider} through {via} once you approve it; {undo_secs} s to undo before, and an Undo for {} days after where {provider} allows it",
+                    hangar_core::page::UNDO_DAYS
+                ))
+            }
             _ => None,
         },
         policies: reg.automations.values().map(|a| (a.id.clone(), a.spec.permissions.policy_for(id))).collect(),
+        page: None,
     }
 }

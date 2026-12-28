@@ -47,6 +47,7 @@ impl Kept {
             subject: self.subject.as_deref(),
             body: &self.body,
             recipients: &self.recipients,
+            page: None,
         }
     }
 

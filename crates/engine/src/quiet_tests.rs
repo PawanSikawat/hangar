@@ -111,6 +111,7 @@ pub(crate) fn draft(id: &str, status: hangar_core::enums::DraftStatus) -> hangar
         changed: vec![],
         delivery: None,
         shadow: false,
+        page: None,
     }
 }
 

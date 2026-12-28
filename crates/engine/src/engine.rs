@@ -236,6 +236,8 @@ pub struct Inner {
     pub(crate) clock: crate::Clock,
     pub(crate) bus: Bus,
     pub(crate) executors: Executors,
+    /// The wikis Hangar can keep pages in (#90).
+    pub(crate) page_providers: crate::pages::PageProviders,
     pub(crate) notifier: Arc<dyn Notifier>,
     /// What sends alerts to channels (#26): `curl`, or a recorder in tests.
     pub(crate) alert_sender: Arc<dyn crate::alerts::AlertSender>,
@@ -283,6 +285,11 @@ pub struct Inner {
     /// Drafts this process is carrying out (claimed, or about to be): the sweep for runs whose process is gone leaves them
     /// alone, however old their run is. A count, since a send and its window's timer may both hold one.
     pub(crate) delivering: Mutex<HashMap<String, usize>>,
+    /// One write to a page at a time (#90), by provider and page.
+    pub(crate) page_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Page checks this process runs (#90), by draft: a draft that reads "checking" in the store but is not in here lost
+    /// its check (a dropped task, a store error), and may be checked again.
+    pub(crate) page_checks: Mutex<HashSet<String>>,
     /// Eval sets this process runs, from before the set is saved until its task ends: a running set not in here belongs to
     /// a process that is gone.
     pub(crate) evaluating: Mutex<HashSet<String>>,
@@ -399,6 +406,7 @@ pub struct EngineBuilder {
     store: Option<Store>,
     clock: Option<crate::Clock>,
     executors: Executors,
+    page_providers: crate::pages::PageProviders,
     notifier: Option<Arc<dyn Notifier>>,
     alert_sender: Option<Arc<dyn crate::alerts::AlertSender>>,
     chat: Option<crate::chat::ChatKit>,
@@ -451,6 +459,12 @@ impl EngineBuilder {
 
     pub fn executors(mut self, executors: Executors) -> Self {
         self.executors = executors;
+        self
+    }
+
+    /// The wikis pages can be kept in (#90).
+    pub fn page_providers(mut self, providers: crate::pages::PageProviders) -> Self {
+        self.page_providers = providers;
         self
     }
 
@@ -561,6 +575,7 @@ impl EngineBuilder {
                 clock: clock.clone(),
                 bus: Bus::default(),
                 executors: self.executors,
+                page_providers: self.page_providers,
                 notifier,
                 alert_sender,
                 fast_alerts,
@@ -582,6 +597,8 @@ impl EngineBuilder {
                 active: Mutex::new(HashMap::new()),
                 starting: std::sync::atomic::AtomicUsize::new(0),
                 delivering: Mutex::new(HashMap::new()),
+                page_locks: Mutex::new(HashMap::new()),
+                page_checks: Mutex::new(HashSet::new()),
                 evaluating: Mutex::new(HashSet::new()),
                 slots,
                 free_slots,
@@ -647,6 +664,7 @@ impl Engine {
             store: None,
             clock: None,
             executors: Executors::default(),
+            page_providers: Default::default(),
             notifier: None,
             alert_sender: None,
             chat: None,
@@ -1031,7 +1049,7 @@ impl Engine {
             tracing::warn!("{restored} draft(s) were in their undo window when Hangar stopped; they are back in the Inbox, unsent");
         }
         self.fail_interrupted_deliveries().await;
-        let checks = self.resume_delivery_checks().await;
+        let checks = self.resume_delivery_checks().await + self.resume_page_checks().await;
         if checks > 0 {
             tracing::info!("checking where {checks} draft(s) go again; a stop interrupted it");
         }
@@ -1438,6 +1456,24 @@ impl Drop for OwnSet {
         if let Ok(mut s) = self.0.evaluating.lock() {
             s.remove(&self.1);
         }
+    }
+}
+
+/// A page check this process runs (see `Inner::page_checks`), registered until this is dropped: when the check ends,
+/// also by a panic or a store error.
+pub(crate) struct PageCheck(Arc<Inner>, String);
+
+impl PageCheck {
+    /// Claim the check of one draft; `None` when this process is already reading its page. Atomic.
+    pub(crate) fn claim(inner: &Arc<Inner>, id: &str) -> Option<Self> {
+        let mut s = inner.page_checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.insert(id.to_string()).then(|| Self(Arc::clone(inner), id.to_string()))
+    }
+}
+
+impl Drop for PageCheck {
+    fn drop(&mut self) {
+        self.0.page_checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.1);
     }
 }
 

@@ -60,6 +60,7 @@ fn draft(run_id: &str, policy: Policy, status: DraftStatus, shadow: bool, decide
         changed: vec![],
         delivery: None,
         shadow,
+        page: None,
     }
 }
 

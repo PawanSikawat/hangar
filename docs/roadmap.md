@@ -420,6 +420,12 @@ Asked for by the owner (2026-12-19): five features that make Hangar simpler, not
 - **Alerts in a daily digest (#31, done):** per channel, now or one summary a day; critical kinds always at once.
 - **Describe it (#32, done):** a new automation from one sentence, drafted with the safest defaults that Hangar enforces after the model, previewed, saved paused.
 
+### Notion and Confluence as places to read from and write to (#90)
+
+- **Slice 1, the page action (built):** `type: page` in `actions.yaml`, provider-neutral: the contract's `parents` and `pages`, the base and changed-page flow with a diff, Undo for 7 days, policy arms, the Inbox and Actions views, tested through a stand-in provider. Writes go through the owner's connector in pinned sessions (Claude Code only; the docs say so).
+- **Slices 2 to 4 wait for a capture session with the owner's connectors:** Confluence page writes, the Notion knowledge source (depth 10, 1,000 pages, 25 reads a refresh, read in turn), Notion page writes. No connector answer is invented before then.
+- **Later:** a direct API with its own token (reads and writes without Claude Code, a real compare-and-set for Confluence versions), only if an owner without Claude Code asks.
+
 ### Frictionless (#41–#50)
 
 Asked for by the owner (2026-12-21): Hangar must be as intuitive as possible, and every human-in-the-loop step as frictionless as possible, without weakening the primary goal. Measured first, locally only:

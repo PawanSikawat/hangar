@@ -50,6 +50,8 @@ pub mod model;
 pub mod names;
 pub mod needs;
 pub mod outside;
+pub mod page;
+pub mod page_diff;
 pub mod paths;
 pub mod profile;
 pub mod question;

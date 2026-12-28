@@ -285,6 +285,8 @@ pub fn action_barred(a: &crate::spec::action::ActionSpec, connector: Option<&cra
         ActionKind::Manual => Some("its action is carried out by hand".into()),
         ActionKind::Agent { send: None, .. } => Some("its action can only create a draft in an outbox".into()),
         ActionKind::Agent { undo_secs, .. } if *undo_secs > 0 => None,
+        // A page write is decided and written by Hangar, one at a time (#90): never after a countdown nobody stopped.
+        ActionKind::Page { .. } => Some("its action keeps a page, which is only ever written once you approve it".into()),
         // A send nobody can take back is never sent after a countdown nobody pressed Stop on.
         _ => Some("its action has no undo window".into()),
     }
@@ -337,7 +339,14 @@ mod tests {
     #[test]
     fn what_goes_this_way_is_only_what_the_record_used() {
         let s = spec();
-        let ok = DraftText { automation: "a", target: None, subject: None, body: "hi", recipients: &["team@example.org".to_string()] };
+        let ok = DraftText {
+            automation: "a",
+            target: None,
+            subject: None,
+            body: "hi",
+            recipients: &["team@example.org".to_string()],
+            page: None,
+        };
         assert!(s.outside(&ok, true).is_empty());
         let new = DraftText { recipients: &["other@example.org".to_string()], ..ok };
         assert!(!s.outside(&new, false).is_empty());
@@ -448,5 +457,15 @@ mod tests {
         assert!(add_entry(wide, "note", &spec()).is_err_and(|e| e.contains("indented") && e.contains("by hand")));
         assert!(remove_entry(wide, "other").is_err_and(|e| e.contains("indented")));
         assert!(set_delay(wide, "other", 600).is_err_and(|e| e.contains("indented")));
+    }
+
+    #[test]
+    fn a_page_action_is_never_sent_after_a_countdown() {
+        let a: crate::spec::action::ActionSpec = crate::yaml::from_str(
+            "name: N\ntype: page\nprovider: notion\nconnector: n\ncontract: { parents: ['1f2e3d4c5b6a47989a0b1c2d3e4f5a6b'] }",
+        )
+        .expect("action");
+        let c: crate::spec::connector::ConnectorSpec = crate::yaml::from_str("name: C\nlevels:\n  read: [x]\n").expect("connector");
+        assert!(action_barred(&a, Some(&c)).is_some_and(|w| w.contains("only ever written once you approve it")));
     }
 }

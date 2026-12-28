@@ -168,6 +168,7 @@ impl Row {
             subject: self.subject.as_deref(),
             body: &self.body,
             recipients: &self.recipients,
+            page: None,
         }
     }
 }
@@ -585,7 +586,7 @@ mod tests {
         assert_eq!(AutopilotSpec { undo_secs: 90, ..spec() }.window_words(), "90 seconds");
         assert_eq!(AutopilotSpec::from_json(&spec().to_json()), Some(spec()));
         assert_eq!(AutopilotSpec::from_json("nope"), None);
-        let d = DraftText { automation: "x", target: None, subject: None, body: &"y".repeat(200), recipients: &[] };
+        let d = DraftText { automation: "x", target: None, subject: None, body: &"y".repeat(200), recipients: &[], page: None };
         assert_eq!(spec().outside(&d, false).len(), 1);
     }
 
@@ -634,7 +635,7 @@ mod tests {
     }
 
     fn dt<'a>(recipients: &'a [String], target: Option<&'a str>) -> DraftText<'a> {
-        DraftText { automation: "a", target, subject: None, body: "hi", recipients }
+        DraftText { automation: "a", target, subject: None, body: "hi", recipients, page: None }
     }
 
     #[test]

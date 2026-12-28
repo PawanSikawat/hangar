@@ -412,6 +412,8 @@ Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `remin
 - Lookup serves a folder's documents at trust low (`LookupPack.low`).
 - Read failures are `ReadError::Fixed` (remembered at that version) or `Transient` (tried again at the next refresh).
 
+**Pages kept in a wiki (#90, `hangar_engine::pages`, pure parts in `hangar_core::page` and `page_diff`):** a `page` action's draft is checked when the run proposes it (the parent or page is read through a pinned session; what was read is the base the diff is against), carried out by Hangar after Send (the page is read again; a page that differs sends the draft back with a new diff; then one planned write, a read-back and a record in `page_writes`), and taken back by Undo (once, 7 days, while the page reads as Hangar left it). A page's reads and writes run on Claude Code only, and no real provider is registered yet. What differs per wiki is a `PageProvider` (tools, call shapes, answers); the flow, the contract, the diff and the records are shared. The session is `pinned::pinned_as`, the knowledge reads' pinned session made general, with the approver's own log (`approved_calls`) telling which planned calls were ever allowed to run.
+
 **Confluence (`hangar_engine::kconfluence`, pure parts in `hangar_core::kconfluence`):**
 - `fetch_remote` calls `fetch_confluence` for `confluence` sources, with `getConfluencePage` (and `getConfluencePageDescendants` for a tree) from the connector's `read` level.
 - It uses the same `pinned_session`. A tree's listing follows `_links.next` up to four answers, with the cursor validated. Then each changed page is read in its own session.

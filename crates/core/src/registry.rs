@@ -382,6 +382,17 @@ impl Registry {
         // An agent action's connector must exist and own every tool it names.
         let actions_file = self.layout.relative(&self.layout.actions());
         for (id, a) in &self.actions {
+            // A page action's connector must exist; which of its tools the provider needs is judged by the provider (#90).
+            if let crate::spec::action::ActionKind::Page { connector, .. } = &a.kind
+                && !self.connectors.contains_key(connector)
+            {
+                found.push(Problem {
+                    file: actions_file.clone(),
+                    kind: Some("action"),
+                    id: Some(id.clone()),
+                    message: format!("keeps pages through connector `{connector}`, which is not in connectors.yaml"),
+                });
+            }
             let crate::spec::action::ActionKind::Agent { connector, send, draft, find, verify, .. } = &a.kind else { continue };
             let mut push =
                 |message: String| found.push(Problem { file: actions_file.clone(), kind: Some("action"), id: Some(id.clone()), message });
