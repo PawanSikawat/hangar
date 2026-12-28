@@ -77,18 +77,9 @@ impl LibraryCounts {
 pub const INBOX_DRAFTS: usize = 1000;
 
 impl<S: crate::Scope> Engine<S> {
-    pub async fn overview(&self) -> Result<Overview> {
-        // Counted as the Inbox lists them (#28): snoozed proposals that are
-        // due wake and offers for a facet the owner now skips are not
-        // waiting (both cheap). Suggestions are counted as stored: the
-        // Inbox's own fetch re-checks them, and one that went stale publishes
-        // `suggestion`, which recounts.
-        self.wake_snoozed().await;
-        self.stale_skipped_proposals().await;
+    /// The drafts and the suggestions that wait for the owner, counted as the Inbox lists them.
+    async fn inbox_waiting(&self) -> Result<(usize, usize)> {
         let store = self.store();
-        let reg = self.registry();
-        let items = store.list_items(ItemFilter { limit: Some(5000), ..ItemFilter::unresolved() }).await?;
-        let today = self.inner.clock.today();
         // Drafts that need a decision: pending, sending (Undo is still open),
         // and deliveries that failed without sending anything.
         let away = self.snoozed_keys().await;
@@ -110,6 +101,32 @@ impl<S: crate::Scope> Engine<S> {
                 .iter()
                 .filter(|s| !away.contains(&crate::snooze::key("suggestion", &s.id)))
                 .count();
+        Ok((waiting_drafts, waiting_suggestions))
+    }
+
+    /// The numbers the menu bar app shows and nothing more: the Inbox's count, how many of it is critical and whether
+    /// everything is paused. The same counting as [`Engine::overview`] (one function), without what only the console
+    /// needs (waking snoozed proposals, the item and run lists, an away return noted), since the app asks every 15 seconds
+    /// with no console open.
+    pub async fn inbox_counts(&self) -> Result<(usize, usize, bool)> {
+        let (drafts, suggestions) = self.inbox_waiting().await?;
+        let needs = self.needs().await;
+        Ok((drafts + suggestions + needs.len(), needs.iter().filter(|n| n.critical).count(), self.store().paused_all().await?))
+    }
+
+    pub async fn overview(&self) -> Result<Overview> {
+        // Counted as the Inbox lists them (#28): snoozed proposals that are
+        // due wake and offers for a facet the owner now skips are not
+        // waiting (both cheap). Suggestions are counted as stored: the
+        // Inbox's own fetch re-checks them, and one that went stale publishes
+        // `suggestion`, which recounts.
+        self.wake_snoozed().await;
+        self.stale_skipped_proposals().await;
+        let store = self.store();
+        let reg = self.registry();
+        let items = store.list_items(ItemFilter { limit: Some(5000), ..ItemFilter::unresolved() }).await?;
+        let today = self.inner.clock.today();
+        let (waiting_drafts, waiting_suggestions) = self.inbox_waiting().await?;
         let needs = self.needs().await;
         let waiting_critical = needs.iter().filter(|n| n.critical).count();
         let runs_active = store

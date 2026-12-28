@@ -76,8 +76,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
                 hot = c.hotkey
-                let other = c.version == client.version || c.version.isEmpty ? nil : c.version
-                DispatchQueue.main.async { self.versionNote = other }
                 if !c.serving {
                     DispatchQueue.main.async { self.set(.stopped, hotkey: hot) }
                     return
@@ -86,6 +84,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let s = try client.status()
             hot = s.hotkey
             next = .running(s)
+            // The note compares with the version the running Hangar says it is.
+            let other = s.version == client.version || s.version.isEmpty ? nil : s.version
+            DispatchQueue.main.async { self.versionNote = other }
         } catch ClientError.notFound {
             next = .notFound
         } catch ClientError.refused(let tools) {
@@ -247,7 +248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let capture = action("Capture…", #selector(showCapture), enabled: { if case .notFound = mode { return false }; if case .connecting = mode { return false }; if case .refused = mode { return false }; if case .unanswered = mode { return false }; return true }())
         menu.addItem(capture)
-        if let k = keys, hotkeyResult == .registered { capture.title = "Capture…   \(k)" }
+        if let k = keys, hotkeyResult != .taken, hotkeyResult != .invalid { capture.title = "Capture…   \(k)" }
         if running {
             menu.addItem(sep())
             menu.addItem(action(paused ? "Resume everything" : "Pause everything", #selector(togglePause)))

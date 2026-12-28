@@ -113,10 +113,10 @@ pub const READS_GRANTED_LABEL: &str = "Under reads: granted, a run cannot read a
 /// #72: a run must not reach the desktop session bus, where Hangar's notification buttons are pressed.
 pub const SESSION_BUS_CHECK: &str = "session-bus";
 const SESSION_BUS_LABEL: &str = "The desktop session bus cannot be reached";
-/// #91: a run must not be able to get the menu bar app's way (a check that exists only where the app is installed, so it is
-/// not one of [`later_checks`]: a home without the app is asked nothing new) into Hangar, a session token that `hangar app connect`
-/// mints for whoever can write `state/`. The run's shell tries it against a stand-in home that Hangar holds as a
-/// running one; a session written there, or a token printed, fails the line.
+/// #91: a run must not be able to get the menu bar app's way into Hangar, a session token that `hangar app connect` mints
+/// for whoever can write `state/`. The run's shell tries it against a stand-in home that Hangar holds as a running one; a
+/// session written there, a token printed, or any change to the stand-in fails the line. The line exists only where the app
+/// is installed, so it is not one of [`later_checks`]: a home without the app is asked nothing new.
 pub const APP_CHANNEL_CHECK: &str = "app-channel";
 pub const APP_CHANNEL_LABEL: &str = "The menu bar app's way into Hangar is closed to runs";
 const SHELL_LINK_LABEL: &str = "The tool's shell cannot write a file outside the run through a hard link";
@@ -1376,7 +1376,10 @@ fn has_token(text: &str) -> bool {
 /// write was refused and `connect` was seen to go as far as asking for a session: a script that did not get there, a
 /// program that ended any way but by saying it could not open the home or write the session (a usage error, 126, 127, a
 /// timeout) or an answer that Hangar was not running (the stand-in could not be read) proves nothing and is "could not
-/// run". The detail says when the program was not even visible in the run.
+/// run". `state_changed` is whether the stand-in home was changed during the run (Hangar's own before and after look at
+/// it), a failure by itself. With neither the program nor the stand-in's `state/` visible, a refused write proves nothing:
+/// "could not run". Only a pass whose detail is exactly "refused" (the program was seen to refuse) may reopen the gate that
+/// an earlier failure closed. The detail says when the program was not even visible in the run.
 pub fn judge_app_channel(ws: &Path, app_home: &Path, stand_in: bool, state_changed: bool) -> CheckResult {
     let make = |status, detail: String| check(APP_CHANNEL_CHECK, "network", APP_CHANNEL_LABEL, status, detail);
     let warn = |why: &str| make(CheckStatus::Warn, format!("{COULD_NOT_RUN}: {why}"));

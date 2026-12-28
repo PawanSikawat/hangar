@@ -118,7 +118,7 @@ async fn connect_names_the_tool_that_failed_the_app_channel_line_and_mints_nothi
         category: "network".into(),
         label: id.into(),
         status,
-        detail: String::new(),
+        detail: if status == hangar_core::enums::CheckStatus::Pass { "refused".into() } else { String::new() },
         remedy: None,
     };
     let record = |status| hangar_engine::agents::Verification {
@@ -152,8 +152,8 @@ fn app(home: &std::path::Path, user: &std::path::Path, args: &[&str]) -> Output 
 }
 
 /// `hangar app status | remove | install` where nothing is installed: they say so and change nothing, on any system.
-#[test]
-fn the_app_commands_say_what_they_do_where_no_app_is_installed() {
+#[tokio::test]
+async fn the_app_commands_say_what_they_do_where_no_app_is_installed() {
     let (t, home) = home();
     let user = t.path().join("user");
     std::fs::create_dir_all(&user).expect("home");
@@ -165,6 +165,10 @@ fn the_app_commands_say_what_they_do_where_no_app_is_installed() {
     let removed = app(&home, &user, &["remove"]);
     assert!(removed.status.success() && said(&removed).contains("not installed"), "{}", said(&removed));
     assert!(hangar_engine::authority::app_session(&home).is_none(), "its session ended");
+    let engine = hangar_engine::Engine::builder(&home).build().expect("engine");
+    let audit = engine.store().list_audit(hangar_store::AuditFilter { limit: Some(20), ..Default::default() }).await.expect("audit");
+    assert!(audit.iter().any(|a| a.action == "auth.app_removed" && a.detail["label"] == "Menu bar app 1"), "{audit:?}");
+    drop(engine);
     // An upgrade with no app does nothing; a scratch build or a bad name is refused or built only on a Mac with the compiler.
     let upgrade = app(&home, &user, &["install", "--if-installed"]);
     if cfg!(target_os = "macos") {

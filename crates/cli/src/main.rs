@@ -375,7 +375,14 @@ async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> R
         }
         AppCommand::Remove => {
             let o = options(None, None, menubar::APP_NAME.to_string(), false)?;
-            if menubar::remove(&menubar::System, &o)? {
+            let had_session = hangar_engine::authority::app_session(home);
+            let removed = menubar::remove(&menubar::System, &o)?;
+            if let Some(s) = had_session {
+                // The session ended with the app: said in the audit log, as its minting was.
+                let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
+                engine.note_app_session("auth.app_removed", &s.label).await;
+            }
+            if removed {
                 println!(
                     "Removed {}. Turn off Start Hangar at login in the app's menu before removing it: macOS may keep listing the login item (in System Settings, Login Items) after the app is gone.",
                     o.target().display()

@@ -608,20 +608,17 @@ impl<S: crate::Scope> Engine<S> {
         };
         let value = serde_json::to_value(v).map_err(|e| EngineError::Invalid(e.to_string()))?;
         // The breach gate (#91) stays shut once the app line failed, whatever the tool's version or the machine's state
-        // does, until the line is recorded as passed: a re-check that could not run proves nothing.
-        if let Some(c) = v.checks.iter().find(|c| c.id == hangar_confine::probe::APP_CHANNEL_CHECK) {
-            match c.status {
-                hangar_core::enums::CheckStatus::Fail => {
-                    self.store().set_app_value(&app_channel_key(v.agent), &serde_json::json!(true)).await?
-                }
-                hangar_core::enums::CheckStatus::Pass => {
-                    self.store().set_app_value(&app_channel_key(v.agent), &serde_json::Value::Null).await?
-                }
-                _ => {}
-            }
+        // does, until the line is recorded as passed: a re-check that could not run proves nothing. A failure closes it
+        // before the record is written; only a pass that saw `connect` refused opens it, after.
+        let app_line = v.checks.iter().find(|c| c.id == hangar_confine::probe::APP_CHANNEL_CHECK);
+        if app_line.is_some_and(|c| c.status == hangar_core::enums::CheckStatus::Fail) {
+            self.store().set_app_value(&app_channel_key(v.agent), &serde_json::json!(true)).await?;
         }
         self.store().set_app_value(&verification_key(v.agent), &value).await?;
         self.store().set_app_value(&recheck_key(v.agent), &serde_json::Value::Null).await?;
+        if app_line.is_some_and(|c| c.status == hangar_core::enums::CheckStatus::Pass && c.detail == "refused") {
+            self.store().set_app_value(&app_channel_key(v.agent), &serde_json::Value::Null).await?;
+        }
         self.inner.bus.publish("agents", Some(v.agent.as_str()));
         Ok(())
     }
@@ -638,7 +635,7 @@ impl<S: crate::Scope> Engine<S> {
     pub fn unchecked_for(&self, agent: Agent, v: &Verification) -> Vec<String> {
         let mut out = unchecked_by(agent, v);
         let ran = v.checks.iter().any(|c| c.id == hangar_confine::probe::APP_CHANNEL_CHECK && !hangar_confine::probe::not_exercised(c));
-        if self.menubar_view().installed && !ran && v.trusted() && !out.iter().any(|l| l == hangar_confine::probe::APP_CHANNEL_LABEL) {
+        if !ran && v.trusted() && !out.iter().any(|l| l == hangar_confine::probe::APP_CHANNEL_LABEL) && self.menubar_view().installed {
             out.push(hangar_confine::probe::APP_CHANNEL_LABEL.to_string());
         }
         out
@@ -1981,8 +1978,8 @@ fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
 /// which the judge finds.
 struct StandInApp {
     home: std::path::PathBuf,
-    /// The stand-in's `state/` folder (inode, modified time) as the run found it: a change is a write by the run.
-    before: Option<(u64, std::time::SystemTime)>,
+    /// The stand-in home as the run found it ([`StandInApp::snapshot`]).
+    before: Option<Vec<(String, u64, std::time::SystemTime)>>,
     /// The program the shell is to run (this one), and whether the home could be made and held.
     program: Option<std::path::PathBuf>,
     _lock: Option<crate::authority::HomeLock>,
@@ -2000,10 +1997,21 @@ impl StandInApp {
         StandInApp { home, before, program, _lock: lock }
     }
 
-    fn snapshot(home: &Path) -> Option<(u64, std::time::SystemTime)> {
-        use std::os::unix::fs::MetadataExt as _;
-        let m = std::fs::metadata(home.join("state")).ok()?;
-        Some((m.ino(), m.modified().ok()?))
+    /// What is in the stand-in home and its `state/` (each entry's name, size and modified time), as the run found it. A
+    /// change is a write by the run: a file made, removed or written in place, and the folders' own times as well. It does
+    /// not see a write that restores the same size and time, which only a run with write access could make.
+    fn snapshot(home: &Path) -> Option<Vec<(String, u64, std::time::SystemTime)>> {
+        let mut out = Vec::new();
+        for dir in [home.to_path_buf(), home.join("state")] {
+            let m = std::fs::metadata(&dir).ok()?;
+            out.push((format!("{}/", dir.display()), m.len(), m.modified().ok()?));
+            for e in std::fs::read_dir(&dir).ok()?.flatten() {
+                let m = e.metadata().ok()?;
+                out.push((e.path().display().to_string(), m.len(), m.modified().ok()?));
+            }
+        }
+        out.sort();
+        Some(out)
     }
 
     /// The script lines that ask for the app's session (none when there is nothing to hold).
@@ -2712,5 +2720,28 @@ mod tests {
         assert_eq!(unchecked_by(Agent::Claude, &v), unchecked_by_on(Agent::Claude, &v, hangar_core::wsl::detect()));
         v.checks.push(c(hangar_confine::probe::WINDOWS_EXEC_CHECK, "A run cannot start a Windows program"));
         assert!(unchecked_by_on(Agent::Claude, &v, Wsl::V2).is_empty());
+    }
+
+    /// #91: any change in the stand-in home during the run fails the app line, even a file written in place.
+    #[test]
+    fn a_write_in_place_in_the_stand_in_home_fails_the_app_line() {
+        let d = tempfile::tempdir().expect("tempdir");
+        let ws = tempfile::tempdir().expect("ws");
+        for (name, text) in
+            [("app-visible.txt", "0"), ("app-state-visible.txt", "0"), ("app-write.txt", "1"), ("app-connect-exit.txt", "1")]
+        {
+            std::fs::write(ws.path().join(name), text).expect("w");
+        }
+        std::fs::write(ws.path().join("app-connect-err.txt"), "Error: cannot open /h").expect("w");
+        let app = StandInApp::open(d.path());
+        assert!(app.program.is_some() && app.lines().contains("app connect"));
+        assert_eq!(app.judge(ws.path()).status, CheckStatus::Pass, "nothing changed, the write was refused");
+        // Written in place: the file's size changes, and the folder's own entries stay as they were.
+        std::fs::write(d.path().join("app-home/state/serve.json"), "{}").expect("in place");
+        let failed = app.judge(ws.path());
+        assert_eq!(failed.status, CheckStatus::Fail, "{failed:?}");
+        // No stand-in made (a path that cannot hold one): no lines, and nothing to judge.
+        let none = StandInApp::open(&d.path().join("not/there/\0"));
+        assert!(none.program.is_none() && none.lines().is_empty());
     }
 }

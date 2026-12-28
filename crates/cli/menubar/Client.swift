@@ -8,6 +8,8 @@ struct Status {
     var awayUntil: Date? = nil
     var awayCriticalThrough = false
     var hotkey = "ctrl+option+h"
+    /// The running Hangar's own version (not the program on disk's).
+    var version = ""
 }
 
 /// What `hangar app connect` said.
@@ -155,6 +157,7 @@ final class Client {
         s.critical = j["critical"] as? Int ?? 0
         s.paused = j["paused"] as? Bool ?? false
         s.hotkey = j["capture_hotkey"] as? String ?? s.hotkey
+        s.version = j["version"] as? String ?? ""
         if let away = j["away"] as? [String: Any] {
             let f = ISO8601DateFormatter()
             f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

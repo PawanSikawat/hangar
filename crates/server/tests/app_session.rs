@@ -231,7 +231,7 @@ async fn the_app_session_is_switched_off_while_a_tool_failed_the_app_channel_lin
                 category: "network".into(),
                 label: "x".into(),
                 status,
-                detail: String::new(),
+                detail: if status == CheckStatus::Pass { "refused".into() } else { String::new() },
                 remedy: None,
             }));
             checks.push(hangar_engine::agents::standin_hard_link_check("refused"));
@@ -279,6 +279,20 @@ async fn the_app_session_is_switched_off_while_a_tool_failed_the_app_channel_lin
         record(line, version).await;
         assert_eq!(f.app("GET", "/api/app/status", None).await.0, StatusCode::FORBIDDEN, "{label}");
     }
+    // A pass in which the program was not even visible proves less: it keeps the line green but does not reopen the gate.
+    let mut weak =
+        hangar_engine::agents::Verification { checks: vec![], ..f.engine.agent_verification(Agent::Claude).await.expect("recorded") };
+    weak.checks.push(hangar_core::model::CheckResult {
+        id: hangar_engine::probe::APP_CHANNEL_CHECK.into(),
+        category: "network".into(),
+        label: "x".into(),
+        status: CheckStatus::Pass,
+        detail: "refused (Hangar's program was not visible in the run, the stand-in home was)".into(),
+        remedy: None,
+    });
+    weak.checks.push(hangar_engine::agents::standin_hard_link_check("refused"));
+    f.engine.save_agent_verification(&weak).await.expect("saved");
+    assert_eq!(f.app("GET", "/api/app/status", None).await.0, StatusCode::FORBIDDEN, "a weaker pass leaves the gate shut");
     record(Some(CheckStatus::Pass), "9.8.7").await;
     assert_eq!(f.app("GET", "/api/app/status", None).await.0, StatusCode::OK, "verified again");
     assert!(f.engine.app_channel_failed().await.is_empty());

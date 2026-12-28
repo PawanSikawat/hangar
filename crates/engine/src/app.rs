@@ -34,13 +34,13 @@ impl<S: crate::Scope> Engine<S> {
         if from_app && let Ok(mut seen) = self.inner.app_seen.lock() {
             *seen = Some(self.now());
         }
-        let o = self.overview().await?;
+        let (waiting, critical, paused) = self.inbox_counts().await?;
         Ok(AppStatus {
             version: env!("CARGO_PKG_VERSION"),
-            waiting: o.inbox,
-            critical: o.waiting_critical,
-            paused: o.paused_all,
-            away: o.away,
+            waiting,
+            critical,
+            paused,
+            away: self.away_on(self.now()).map(|a| AwayBrief { episode: a.episode, until: a.until, critical_through: a.critical_through }),
             capture_hotkey: self.registry().settings.capture_hotkey.clone(),
         })
     }
