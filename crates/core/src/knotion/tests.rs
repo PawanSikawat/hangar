@@ -117,7 +117,7 @@ fn a_captured_page_converts_to_plain_markdown_with_its_child_listed() {
     );
     let doc = page_markdown(&f).expect("document");
     assert!(doc.starts_with("# Test Hangar\n\nThrowaway page"), "{doc}");
-    assert!(doc.contains("- [page: Weekly notes]"), "{doc}");
+    assert!(doc.contains("- \\[page: Weekly notes\\]"), "{doc}");
     assert!(!doc.contains("as of") && !doc.contains("2026-12-28"), "the time of the read is never part of the text");
 }
 
@@ -183,7 +183,7 @@ fn blocks_the_connector_did_not_return_are_counted_and_marked() {
     // Not yet seen on a real page: from the tool's documented fields.
     let f = parse_fetch(&answer("Text.", json!({ "unknown_block_count": 3 }))).expect("page");
     assert_eq!(f.unknown_blocks, 3);
-    assert!(page_markdown(&f).expect("text").contains("[3 blocks the connector did not return]"));
+    assert!(page_markdown(&f).expect("text").contains("\\[3 blocks the connector did not return\\]"));
     let ids = parse_fetch(&answer("Text.", json!({ "unknown_block_ids": ["a", "b"] }))).expect("page");
     assert_eq!(ids.unknown_blocks, 2);
     let big = Fetched { converted: Converted { markdown: "x".repeat(crate::kdrive::MAX_TEXT + 1), ..Default::default() }, ..f };
@@ -212,7 +212,7 @@ fn page_text_cannot_make_markdown_structure_or_tags() {
         md("[a](https://x.example/p) [b](javascript:alert(1)) [c](data:text/html,x) [d](/rel) [e](mailto:a@b.c) [f](#top) [g](plain)"),
         "a (https://x.example/p) b c d e (mailto:a@b.c) f g"
     );
-    assert_eq!(md("see ![alt](https://x.example/p.png) here"), "see [image] here");
+    assert_eq!(md("see ![alt](https://x.example/p.png) here"), "see \\[image\\] here");
     assert_eq!(md("a [broken](link and](more"), "a \\[broken\\](link and\\](more");
     // An unclosed or stray tag changes nothing else.
     assert_eq!(md("one </b> two <b>three"), "one  two **three**");
@@ -237,7 +237,7 @@ fn tags_are_mapped_or_flattened_and_their_meaning_is_recorded() {
         .expect("converts");
     assert_eq!(c.markdown, "Hi @Ana on 2026-12-28 in Plan");
     let c = convert("<image source=\"https://x.example/a.png\">cap</image>\n<pdf source=\"x\"/>\n<empty-block/>\n<toc/>\n<synced_block>\n\tShared\n</synced_block>").expect("converts");
-    assert_eq!(c.markdown, "[image]\n\n[file]\n\nShared");
+    assert_eq!(c.markdown, "\\[image\\]\n\n\\[file\\]\n\nShared");
     let c = convert("<database url=\"https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\">Tasks</database>\n<unknown url=\"x\"/>")
         .expect("converts");
     assert_eq!(c.skipped.get("databases"), Some(&1));
@@ -253,7 +253,7 @@ fn tags_are_mapped_or_flattened_and_their_meaning_is_recorded() {
         unknown_blocks: 0,
     })
     .expect("text");
-    assert!(doc.contains("[1 databases not indexed]") && doc.contains("[database]"), "{doc}");
+    assert!(doc.contains("\\[1 databases not indexed\\]") && doc.contains("\\[database\\]"), "{doc}");
     let c = convert("<equation>x^2</equation> <mark>m</mark> <weird>kept</weird>").expect("converts");
     assert_eq!(c.markdown, "x^2 m \\<weird\\>kept\\</weird\\>");
 }
@@ -262,10 +262,14 @@ fn tags_are_mapped_or_flattened_and_their_meaning_is_recorded() {
 fn tables_cut_visibly_and_nesting_past_the_limit_fails_the_page() {
     let rows: String = (0..MAX_ROWS + 3).map(|r| format!("<tr><td>{r}</td></tr>")).collect();
     let c = convert(&format!("<table>{rows}</table>")).expect("converts");
-    assert!(c.markdown.contains("[table cut: 3 more rows]") && !c.markdown.contains(&format!("| {} |", MAX_ROWS + 1)), "{}", c.markdown);
+    assert!(
+        c.markdown.contains("\\[table cut: 3 more rows\\]") && !c.markdown.contains(&format!("| {} |", MAX_ROWS + 1)),
+        "{}",
+        c.markdown
+    );
     let cells: String = (0..MAX_COLUMNS + 2).map(|r| format!("<td>{r}</td>")).collect();
     let c = convert(&format!("<table><tr>{cells}</tr></table>")).expect("converts");
-    assert!(c.markdown.contains("[table cut: 2 more columns]"), "{}", c.markdown);
+    assert!(c.markdown.contains("\\[table cut: 2 more columns\\]"), "{}", c.markdown);
     assert_eq!(convert("<table></table><table><tr></tr></table>").expect("empty").markdown, "");
     let deep = "<callout>".repeat(MAX_NESTING + 5);
     assert!(convert(&deep).expect_err("deep").contains("nests deeper"));
@@ -365,7 +369,7 @@ fn a_line_of_brackets_cannot_make_the_scans_quadratic() {
     // A target longer than the window is not a link.
     let long = format!("[a]({})", "x".repeat(MAX_TAG + 10));
     assert_eq!(links_left(&md(&long)), 0, "a target past the window is no link");
-    assert_eq!(md(&format!("{}![alt](https://x.example/p.png)", "é".repeat(MAX_TAG))), format!("{}[image]", "é".repeat(MAX_TAG)));
+    assert_eq!(md(&format!("{}![alt](https://x.example/p.png)", "é".repeat(MAX_TAG))), format!("{}\\[image\\]", "é".repeat(MAX_TAG)));
 }
 
 /// How many unescaped `[`, `]` or `](` are left in converted text outside code: what could still be a link or a reference.
@@ -393,7 +397,7 @@ fn a_target_or_label_past_the_window_is_dropped_never_passed_through() {
         format!("[x](https://x.example/{long}) after"),
     ] {
         let out = md(&text);
-        assert_eq!(links_left(&out.replace("[image]", "")), 0, "{}", &out[..40.min(out.len())]);
+        assert_eq!(links_left(&out), 0, "{}", &out[..40.min(out.len())]);
     }
     // A label longer than the window: no link or image survives, whatever its target.
     let label = "l".repeat(MAX_LINK + 500);
@@ -408,10 +412,9 @@ fn a_target_or_label_past_the_window_is_dropped_never_passed_through() {
 }
 
 /// Nothing in converted text can still be Markdown that makes a link, an image, a reference, an autolink, HTML or code:
-/// no `[`, `]`, `<` or backtick that is not escaped (Hangar's own `[image]` marker apart), no `>` but a quote mark at the
+/// no `[`, `]`, `<` or backtick that is not escaped, no `>` but a quote mark at the
 /// start of a line, no `&` that starts a character reference.
 fn is_inert(out: &str) -> bool {
-    let out = out.replace("[image]", "");
     let mut chars = out.chars().peekable();
     let mut line_start = true;
     while let Some(c) = chars.next() {
@@ -467,9 +470,9 @@ fn a_link_is_text_and_its_address_is_kept_only_when_it_is_a_web_or_mail_address(
         ("[a][b]\n\n[b]: javascript:x", "\\[a\\]\\[b\\]\n\n\\[b\\]: javascript:x"),
         ("a ] b [ c", "a \\] b \\[ c"),
         ("[a [b](javascript:z) c](https://ok.example)", "a b c (https://ok.example)"),
-        // Images are only `[image]`, whatever the address.
-        ("![a](javascript:x)", "[image]"),
-        ("![a]( https://x.example/p.png \"t\")", "[image]"),
+        // Images are only the escaped marker `\\[image\\]`, whatever the address.
+        ("![a](javascript:x)", "\\[image\\]"),
+        ("![a]( https://x.example/p.png \"t\")", "\\[image\\]"),
         ("![a](broken", "!\\[a\\](broken"),
         // Ordinary links still say where they go.
         ("[a](https://x.example/p \"title\") and [b](HTTPS://X.example/Q)", "a (https://x.example/p) and b (HTTPS://X.example/Q)"),
@@ -513,7 +516,24 @@ fn what_reviews_got_through_before_is_inert_now() {
         assert!(is_inert(&out), "{input:?} -> {out:?}");
         assert!(!out.chars().any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)), "a private character came out of {input:?}");
     }
-    // A reference that names a private character, or a private character itself, never becomes Hangar's own marker.
+    // A marker Hangar writes never joins what follows it into a link, an image or a definition.
+    assert_eq!(md("![a](x)(https://evil.example/)"), "\\[image\\](https://evil.example/)");
+    assert_eq!(md("!![a](x)(https://evil.example/p.png)"), "!\\[image\\](https://evil.example/p.png)");
+    assert_eq!(md("![a](x): https://evil.example/"), "\\[image\\]: https://evil.example/");
+    assert_eq!(
+        md("text\n![a](x): https://evil.example/\n\n<image source=\"x\">c</image>(https://evil.example/)"),
+        "text\n\\[image\\]: https://evil.example/\n\n\\[image\\]\n\n(https://evil.example/)"
+    );
+    for input in [
+        "![a](x)(https://evil.example/)",
+        "!![a](x)(https://evil.example/p.png)",
+        "![a](x): https://evil.example/",
+        "<file source=\"x\"/>(https://x.example/)",
+        "<database url=\"https://app.notion.com/p/aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa\">T</database>(https://x.example/)",
+    ] {
+        assert!(is_inert(&md(input)), "{input:?} -> {:?}", md(input));
+    }
+    // A reference that names a private character, or a private character itself, is replaced.
     assert_eq!(md("a \u{e000}image\u{e001} b"), "a \u{fffd}image\u{fffd} b");
     assert!(md("[a](https://x.example/&#xE000;b)").contains("\u{fffd}"));
     // A bare address is text: nothing makes a link of it here (a renderer may link it; the console validates targets itself).

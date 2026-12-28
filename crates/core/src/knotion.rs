@@ -297,14 +297,14 @@ pub fn page_markdown(f: &Fetched) -> Result<String, String> {
     if !f.converted.children.is_empty() {
         text.push('\n');
         for c in &f.converted.children {
-            text.push_str(&format!("- [page: {}]\n", escape(c.title.as_str())));
+            text.push_str(&format!("- \\[page: {}\\]\n", escape(c.title.as_str())));
         }
     }
     for (kind, n) in &f.converted.skipped {
-        text.push_str(&format!("\n[{n} {kind} not indexed]\n"));
+        text.push_str(&format!("\n\\[{n} {kind} not indexed\\]\n"));
     }
     if f.unknown_blocks > 0 {
-        text.push_str(&format!("\n[{} blocks the connector did not return]\n", f.unknown_blocks));
+        text.push_str(&format!("\n\\[{} blocks the connector did not return\\]\n", f.unknown_blocks));
     }
     if text.len() > crate::kdrive::MAX_TEXT {
         return Err(format!("the page is larger than {} KB: not indexed", crate::kdrive::MAX_TEXT / 1024));
@@ -596,13 +596,10 @@ fn plain_text(s: &str) -> String {
     o
 }
 
-/// A bracket Hangar writes itself in a marker (`[image]`), kept apart from text's own brackets until links are judged.
-const LIT_OPEN: char = '\u{e000}';
-const LIT_CLOSE: char = '\u{e001}';
-
-/// `s` with its `[` and `]` as Hangar's own markers' brackets (see [`LIT_OPEN`]).
+/// A marker Hangar writes itself (`[image]`), with its brackets escaped like any other: no marker can ever join what
+/// follows it into link syntax (`\[image\](…)` is text).
 fn lit(s: &str) -> String {
-    s.replace('[', "\u{e000}").replace(']', "\u{e001}")
+    s.replace('[', "\\[").replace(']', "\\]")
 }
 
 /// The longest link label, address or title Hangar reads; a longer one is no link.
@@ -612,7 +609,7 @@ fn is_blank(c: char) -> bool {
     c.is_whitespace() || c.is_control() || crate::kindex::hidden_char(c)
 }
 
-/// A character of the private-use range: Hangar's own markers live there, so none may come from a page.
+/// A character of the private-use range: it has no text of its own and a renderer may do anything with it, so none is kept.
 fn is_private(c: char) -> bool {
     ('\u{e000}'..='\u{f8ff}').contains(&c)
 }
@@ -1052,7 +1049,7 @@ pub fn convert_raw(content: &str) -> Result<Converted, String> {
 fn convert_with(content: &str, safe: bool) -> Result<Converted, String> {
     let mut c = Converted::default();
     let mut stack: Vec<Frame> = vec![Frame::default()];
-    // Hangar's own bracket markers are private characters: none can come in with the text.
+    // No private-use character comes in with the text.
     let content: String = content.chars().map(|c| if is_private(c) { '\u{fffd}' } else { c }).collect();
     for ev in tokenize(&content) {
         match ev {
@@ -1113,7 +1110,6 @@ fn convert_with(content: &str, safe: bool) -> Result<Converted, String> {
     let root = stack.pop().unwrap_or_default();
     let text = crate::kindex::normalize(root.buf.trim());
     let text = if safe { plain_links(&text) } else { text };
-    let text = text.replace(LIT_OPEN, "[").replace(LIT_CLOSE, "]");
     c.markdown = crate::kindex::normalize(&text);
     Ok(c)
 }
