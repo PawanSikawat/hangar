@@ -535,3 +535,20 @@ fn padding_after_an_authorization_marker_does_not_hide_the_value() {
     let line = format!("authorization:{}Bearer abcdef123456\n", " ".repeat(5_000));
     assert!(scan::scan_text("x.md", &line).iter().any(|f| f.hard));
 }
+
+#[test]
+fn the_segments_of_a_filesystem_path_are_names_and_a_token_in_a_link_is_still_found() {
+    // macOS's temporary folders have random-looking segments.
+    let soft = |t: &str| scan::scan_text("x.md", t).iter().any(|f| !f.hard);
+    for path in [
+        "/var/folders/k9/2shcrt8s1t76bh8j22sbwqr0000gp/T/.tmpAb3dEf9Gh1/notes",
+        "~/Library/Caches/2shcrt8s1t76bh8j22sbwqr0000gp/x",
+        "sources: [{ type: dir, path: /var/folders/k9/2shcrt8s1t76bh8j22sbwqr0000gp/T/notes }]",
+    ] {
+        assert!(!soft(&format!("{path}\n")), "{path}");
+    }
+    // The same string on its own, or in a link's path, is still to be confirmed or refused.
+    assert!(soft("2shcrt8s1t76bh8j22sbwqr0000gp\n"));
+    assert!(soft("see https://hooks.example.org/services/2shcrt8s1t76bh8j22sbwqr0000gp/more\n"));
+    assert!(scan::scan_text("x.md", &format!("post to https://hooks.example.org/t?token={}\n", "abc123def456")).iter().any(|f| f.hard));
+}

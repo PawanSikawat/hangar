@@ -412,9 +412,18 @@ pub fn scan_text(file: &str, text: &str) -> Vec<Finding> {
                 out.push(Finding::new(file, n, "a known token shape", true, piece));
             }
         }
-        for piece in line.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '=' | '_' | '-'))).filter(|w| !w.is_empty()) {
-            if random_looking(piece) && !token_shape(piece) {
-                out.push(Finding::new(file, n, "a long random-looking string", false, piece));
+        // The segments of a filesystem path are names, not keys (`/var/folders/k9/2shcrt8s1t76bh/T/...` is a temporary
+        // folder). A link is not a path, and keeps its own checks above.
+        let not_a_path = |w: &&str| {
+            let w = trim_word(w);
+            !((w.starts_with('/') || w.starts_with("~/")) && !w.contains("://"))
+        };
+        for word in line.split_whitespace().filter(not_a_path) {
+            for piece in word.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '=' | '_' | '-'))).filter(|w| !w.is_empty())
+            {
+                if random_looking(piece) && !token_shape(piece) {
+                    out.push(Finding::new(file, n, "a long random-looking string", false, piece));
+                }
             }
         }
         for piece in line.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '=' | '/'))).filter(|w| !w.is_empty()) {
