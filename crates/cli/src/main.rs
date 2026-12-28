@@ -362,20 +362,17 @@ fn confirm_clear_gate(tool: Agent, terminal: bool, input: &mut dyn std::io::BufR
 /// `hangar app` (#91).
 async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> Result<()> {
     let options = |into: Option<PathBuf>, out: Option<PathBuf>, app_name: String, if_installed: bool| -> Result<menubar::Options> {
-        let into = match into {
-            Some(i) => hangar_core::layout::absolute(i),
-            None => std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?.join("Applications"),
-        };
-        Ok(menubar::Options {
-            home: home.to_path_buf(),
-            binary: std::env::current_exe().and_then(std::fs::canonicalize).context("cannot find this program's own path")?,
-            version: env!("CARGO_PKG_VERSION").to_string(),
+        let exe = std::env::current_exe().and_then(std::fs::canonicalize).context("cannot find this program's own path")?;
+        menubar::Options::build(
+            home,
+            std::env::var_os("HOME").map(PathBuf::from),
+            exe,
             into,
+            out,
             app_name,
-            out: out.map(hangar_core::layout::absolute),
             if_installed,
-            arch: std::env::consts::ARCH.to_string(),
-        })
+            hangar_core::layout::absolute,
+        )
     };
     match command {
         AppCommand::Connect { app_version } => println!("{}", app_connect(home, &app_version).await?),
@@ -388,15 +385,9 @@ async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> R
             {
                 o.home = h;
             }
-            match menubar::install(&menubar::System, &o)? {
-                None => {}
-                Some(r) if o.out.is_some() => println!("Built {} (not installed).", r.bundle.display()),
-                Some(r) => println!(
-                    "{} {}.{}",
-                    if r.replaced { "Updated" } else { "Installed" },
-                    r.bundle.display(),
-                    if r.started { " It is in the menu bar now." } else { " Open it from there to start it." }
-                ),
+            let report = menubar::install(&menubar::System, &o)?;
+            if let Some(line) = menubar::install_report(report.as_ref(), o.out.is_some()) {
+                println!("{line}");
             }
         }
         AppCommand::ClearGate { tool } => {
@@ -420,37 +411,12 @@ async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> R
                 let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
                 engine.note_app_session("auth.app_removed", &s.label).await;
             }
-            let removed = outcome?;
-            if removed {
-                println!(
-                    "Removed {}. Turn off Start Hangar at login in the app's menu before removing it: macOS may keep listing the login item (in System Settings, Login Items) after the app is gone.",
-                    o.target().display()
-                );
-            } else {
-                println!("The menu bar app is not installed.");
-            }
+            println!("{}", menubar::remove_report(outcome?, &o.target()));
         }
         AppCommand::Status => {
             let o = options(None, None, menubar::APP_NAME.to_string(), false)?;
-            let s = menubar::status(&menubar::System, &o);
-            if let Some(other) = &s.other_app {
-                println!("{} is another app (bundle id {other}), not Hangar's.", o.target().display());
-            } else if !s.installed {
-                println!("The menu bar app is not installed. Install it with `hangar app install`.");
-            } else {
-                let v = s.version.unwrap_or_default();
-                println!(
-                    "Installed: {} (version {v}{})",
-                    o.target().display(),
-                    if v == env!("CARGO_PKG_VERSION") { "" } else { ", not this Hangar's: run `hangar app install`" }
-                );
-                if let Some(b) = &s.binary {
-                    println!("Runs: {b}");
-                }
-                match s.last_used {
-                    Some(t) => println!("Last talked to Hangar: {}", t.format("%Y-%m-%d %H:%M UTC")),
-                    None => println!("Has not connected to this Hangar yet."),
-                }
+            for line in menubar::status_report(&menubar::status(&menubar::System, &o), &o.target()) {
+                println!("{line}");
             }
         }
     }

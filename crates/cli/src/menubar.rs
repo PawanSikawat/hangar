@@ -80,6 +80,35 @@ pub struct Options {
 }
 
 impl Options {
+    /// The options for a command: the install folder is `into`, else `user_home/Applications`; `exe` is the Hangar program
+    /// the app will run (already resolved).
+    #[allow(clippy::too_many_arguments)] // one value each, from the command line and the environment
+    pub fn build(
+        home: &Path,
+        user_home: Option<PathBuf>,
+        exe: PathBuf,
+        into: Option<PathBuf>,
+        out: Option<PathBuf>,
+        app_name: String,
+        if_installed: bool,
+        absolute: impl Fn(PathBuf) -> PathBuf,
+    ) -> Result<Options> {
+        let into = match into {
+            Some(i) => absolute(i),
+            None => user_home.context("HOME is not set")?.join("Applications"),
+        };
+        Ok(Options {
+            home: home.to_path_buf(),
+            binary: exe,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            into,
+            app_name,
+            out: out.map(absolute),
+            if_installed,
+            arch: std::env::consts::ARCH.to_string(),
+        })
+    }
+
     pub fn target(&self) -> PathBuf {
         self.into.join(&self.app_name)
     }
@@ -447,6 +476,57 @@ pub fn installed_home(host: &dyn Host, o: &Options) -> Result<Option<PathBuf>> {
         Some(h) => Ok(Some(h)),
         None => bail!("the installed app does not say which home it was built for: pass --home"),
     }
+}
+
+/// What `hangar app install` says it did: nothing (an upgrade with no app), a scratch build, or an install.
+pub fn install_report(report: Option<&Report>, built_only: bool) -> Option<String> {
+    let r = report?;
+    Some(if built_only {
+        format!("Built {} (not installed).", r.bundle.display())
+    } else {
+        format!(
+            "{} {}.{}",
+            if r.replaced { "Updated" } else { "Installed" },
+            r.bundle.display(),
+            if r.started { " It is in the menu bar now." } else { " Open it from there to start it." }
+        )
+    })
+}
+
+/// What `hangar app remove` says.
+pub fn remove_report(removed: bool, target: &Path) -> String {
+    if removed {
+        format!(
+            "Removed {}. Turn off Start Hangar at login in the app's menu before removing it: macOS may keep listing the login item (in System Settings, Login Items) after the app is gone.",
+            target.display()
+        )
+    } else {
+        "The menu bar app is not installed.".to_string()
+    }
+}
+
+/// The lines `hangar app status` prints.
+pub fn status_report(s: &Status, target: &Path) -> Vec<String> {
+    if let Some(other) = &s.other_app {
+        return vec![format!("{} is another app (bundle id {other}), not Hangar's.", target.display())];
+    }
+    if !s.installed {
+        return vec!["The menu bar app is not installed. Install it with `hangar app install`.".to_string()];
+    }
+    let v = s.version.clone().unwrap_or_default();
+    let mut out = vec![format!(
+        "Installed: {} (version {v}{})",
+        target.display(),
+        if v == env!("CARGO_PKG_VERSION") { "" } else { ", not this Hangar's: run `hangar app install`" }
+    )];
+    if let Some(b) = &s.binary {
+        out.push(format!("Runs: {b}"));
+    }
+    out.push(match s.last_used {
+        Some(t) => format!("Last talked to Hangar: {}", t.format("%Y-%m-%d %H:%M UTC")),
+        None => "Has not connected to this Hangar yet.".to_string(),
+    });
+    out
 }
 
 /// What `hangar app status` knows.
@@ -928,6 +1008,72 @@ mod tests {
             got = other.try_lock().is_ok();
         }
         assert!(got, "and may go once the first is done");
+    }
+
+    #[test]
+    fn the_commands_words_and_options_are_built_without_a_mac() {
+        let abs = |p: PathBuf| if p.is_absolute() { p } else { PathBuf::from("/cwd").join(p) };
+        let o = Options::build(Path::new("/h"), Some("/Users/x".into()), "/bin/hangar".into(), None, None, "Hangar.app".into(), false, abs)
+            .expect("options");
+        assert_eq!(
+            (o.into.as_path(), o.binary.as_path(), o.out.as_ref()),
+            (Path::new("/Users/x/Applications"), Path::new("/bin/hangar"), None)
+        );
+        let o = Options::build(Path::new("/h"), None, "/b".into(), Some("apps".into()), Some("out".into()), "H.app".into(), true, abs)
+            .expect("options");
+        assert_eq!((o.into.as_path(), o.out.as_deref(), o.if_installed), (Path::new("/cwd/apps"), Some(Path::new("/cwd/out")), true));
+        assert!(Options::build(Path::new("/h"), None, "/b".into(), None, None, "H.app".into(), false, abs).is_err(), "no HOME, no folder");
+
+        let report = |replaced, started| Report { bundle: "/A/Hangar.app".into(), replaced, started };
+        assert_eq!(install_report(None, false), None, "an upgrade with no app says nothing");
+        assert_eq!(install_report(Some(&report(false, false)), true).as_deref(), Some("Built /A/Hangar.app (not installed)."));
+        assert_eq!(
+            install_report(Some(&report(false, true)), false).as_deref(),
+            Some("Installed /A/Hangar.app. It is in the menu bar now.")
+        );
+        assert_eq!(
+            install_report(Some(&report(true, false)), false).as_deref(),
+            Some("Updated /A/Hangar.app. Open it from there to start it.")
+        );
+        assert!(remove_report(true, Path::new("/A/Hangar.app")).starts_with("Removed /A/Hangar.app."));
+        assert_eq!(remove_report(false, Path::new("/A/Hangar.app")), "The menu bar app is not installed.");
+
+        let target = Path::new("/A/Hangar.app");
+        let none = Status { installed: false, version: None, binary: None, other_app: None, last_used: None };
+        assert!(status_report(&none, target)[0].contains("not installed"));
+        let other = Status { other_app: Some("com.example.other".into()), ..none_clone(&none) };
+        assert!(status_report(&other, target)[0].contains("another app (bundle id com.example.other)"));
+        let now = chrono::Utc::now();
+        let ours = Status {
+            installed: true,
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            binary: Some("/b/hangar".into()),
+            other_app: None,
+            last_used: Some(now),
+        };
+        let lines = status_report(&ours, target);
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[0].ends_with(&format!("(version {})", env!("CARGO_PKG_VERSION")))
+                && lines[1] == "Runs: /b/hangar"
+                && lines[2].starts_with("Last talked to Hangar: ")
+        );
+        let old = Status { version: Some("0.0.1".into()), binary: None, last_used: None, ..none_clone(&ours) };
+        let lines = status_report(&old, target);
+        assert!(
+            lines[0].contains("not this Hangar's") && lines[1] == "Has not connected to this Hangar yet." && lines.len() == 2,
+            "{lines:?}"
+        );
+    }
+
+    fn none_clone(s: &Status) -> Status {
+        Status {
+            installed: s.installed,
+            version: s.version.clone(),
+            binary: s.binary.clone(),
+            other_app: s.other_app.clone(),
+            last_used: s.last_used,
+        }
     }
 
     #[test]
