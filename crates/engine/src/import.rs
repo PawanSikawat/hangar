@@ -99,6 +99,9 @@ pub struct ImportView {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// The Hangar version that wrote the file and when (the file's own words: outside text, shown escaped).
+    pub hangar_version: String,
+    pub exported_at: String,
     /// What would start it, in words (it arrives paused either way).
     pub starts: String,
     pub analysis: Analysis,
@@ -343,6 +346,8 @@ impl Engine {
             id,
             name: hangar_core::kindex::strip_hidden(&spec.name),
             description: hangar_core::kindex::strip_hidden(&spec.description),
+            hangar_version: hangar_core::kindex::strip_hidden(&bundle.hangar_version),
+            exported_at: hangar_core::kindex::strip_hidden(&bundle.exported_at),
             starts: starts_words(&spec),
             analysis,
             files: bundle.labelled().into_iter().map(|(label, text)| FileText { label, text: text.to_string() }).collect(),

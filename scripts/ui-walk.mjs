@@ -5072,6 +5072,7 @@ await step("review", async () => {
   await reviewOpen();
   await expect(() => b.eval("!!document.querySelector('.dialog .imp-run') && document.querySelector('.dialog').textContent.includes('arrives paused')"), "the programs that run as you are red, and it arrives paused");
   await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Earned on the other')"), "what was earned elsewhere is noted");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('made by Hangar 0.1.2 on') && document.querySelector('.dialog').textContent.includes('Nothing has been written.')"), "the header says who made the file and when");
   await expect(() => b.eval("[...document.querySelectorAll('.dialog .imp-rung input')].every((c) => !c.checked)"), "an earned auto arrives unticked");
   await shoot("review");
   await tickRuns(true);

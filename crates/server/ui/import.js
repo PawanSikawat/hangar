@@ -153,6 +153,14 @@ const imp = (t, { disabled = false, on = true, right = "", sub = null } = {}) =>
 
 const sec = (title, note, body) => html`<div class="imp-sec"><h4>${title} <span class="muted">${note}</span></h4>${body}</div>`;
 
+/** " · made by Hangar 0.1.2 on 28 Dec 2026, 10:15" from the file's own (outside) words; html escapes them. */
+const madeBy = (view) => {
+  if (!view.hangar_version) return "";
+  const d = new Date(view.exported_at);
+  const when = Number.isNaN(d.getTime()) ? view.exported_at : d.toLocaleString([], { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  return html` · made by Hangar ${view.hangar_version}${when ? html` on ${when}` : ""}`;
+};
+
 const choice = (name, opts) => html`<div class="imp-choice">${opts.map(([val, label, note, on]) => html`<label class="radio${on ? " on" : ""}"><input type="radio" name="${name}" value="${val}"${on ? html` checked` : ""}><i></i><span><b>${label}</b>${note ? html`<div class="sub2 muted">${note}</div>` : ""}</span></label>`)}</div>`;
 
 const PICK_LABEL = {
@@ -179,7 +187,7 @@ function reviewBody(view, st) {
   const needsHome = view.needs_home.map((n) => html`<div class="imp-row">${checkRing("fail")}<div class="imp-what"><b>${n.kind === "connector" ? "Connector" : "Profile key"} ${mono(n.id)} is not set up here</b><div class="sub2">${n.message}. ${n.kind === "connector" ? "The grant above is still offered. The automation arrives with a problem until you add the connector in Connectors." : "Add it in Settings before it runs."}</div></div></div>`);
   const files = view.files.filter((f) => /SKILL\.md$|^guidelines\/|\/guidelines\/|runbook|automation\.yaml$/.test(f.label) || f.label.startsWith("automation/"));
   return html`<div class="stack">
-    <div class="muted">${mono(st.name)} · nothing has been written.</div>
+    <div class="muted">From ${mono(st.name)}${madeBy(view)}. Nothing has been written.</div>
     <div class="imp-id">${field("Its id here", input(st.id, { mono: true, name: "id" }), { help: st.idTaken ? html`${mono(st.suggested)} was already used here, so Hangar suggests ${mono(st.id)}. Nothing is overwritten; you can change it.` : html`Hangar picks the folder: automations/${st.id}/. You can change the id.` })}</div>
     ${alert("It arrives paused. Nothing starts until you resume it.", html`${view.starts} Resuming is a separate click, after you have read this.`, "info")}
     ${sec("What it may reach", "tick each one; one left unticked is left out of the file", html`<div class="stack tight">${grants.map((t) => html`<div class="${t.needs.length ? "imp-rung" : ""}">${imp(t, { on: on(t) })}</div>`)}${grants.length ? "" : html`<div class="muted">Nothing: it only reads its own workspace.</div>`}</div>`)}

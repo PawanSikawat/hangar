@@ -89,6 +89,8 @@ async fn a_round_trip_lands_paused_with_identical_definitions() {
         write(dst.path(), "hangar.yaml", "min_free_disk_gb: 0\n");
         let e = engine(dst.path());
         let v = preview(&e, &text).await;
+        assert_eq!(v.hangar_version, hangar_core::bundle::parse(&text).expect("parses").hangar_version);
+        assert!(v.exported_at.ends_with('Z') && v.exported_at.len() == 20, "{}", v.exported_at);
         assert_eq!(v.id, "review");
         assert!(v.blocked.is_none(), "{:?}", v.blocked);
         // Programs Hangar runs are off, grants are on, until the owner says.
