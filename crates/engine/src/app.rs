@@ -92,46 +92,60 @@ pub fn flag_set(raw: Option<&str>) -> bool {
 /// The text of an `Info.plist`: as written when it is XML; a binary one (`bplist`, which some tools save) is read through
 /// `plutil -convert xml1`, which macOS has.
 fn read_plist(path: &std::path::Path) -> Option<String> {
+    read_plist_with(path, plutil_to_xml)
+}
+
+/// [`read_plist`] with the converter given: a binary list is converted at most once for as long as the file is as it was.
+fn read_plist_with(path: &std::path::Path, convert: impl Fn(&std::path::Path) -> Option<String>) -> Option<String> {
     use std::sync::{Mutex, OnceLock};
-    type Converted = Option<(std::path::PathBuf, std::time::SystemTime, u64, String)>;
+    type Converted = Vec<(std::path::PathBuf, std::time::SystemTime, u64, String)>;
     static CACHE: OnceLock<Mutex<Converted>> = OnceLock::new();
     let bytes = std::fs::read(path).ok()?;
     if !bytes.starts_with(b"bplist") {
         return String::from_utf8(bytes).ok();
     }
-    // A binary list is converted by `plutil`, at most once for as long as the file is as it was, and never for longer than
-    // two seconds: this runs where Settings and Health are drawn.
     let meta = std::fs::metadata(path).ok()?;
     let (mtime, len) = (meta.modified().ok()?, meta.len());
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Some((p, t, l, text)) = cache.lock().ok()?.as_ref()
-        && p == path
-        && *t == mtime
-        && *l == len
-    {
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some((_, _, _, text)) = cache.lock().ok()?.iter().find(|(p, t, l, _)| p == path && *t == mtime && *l == len) {
         return Some(text.clone());
     }
-    let mut child = std::process::Command::new("/usr/bin/plutil")
-        .args(["-convert", "xml1", "-o", "-"])
-        .arg(path)
+    let text = convert(path)?;
+    let mut cached = cache.lock().ok()?;
+    cached.retain(|(p, ..)| p != path);
+    cached.push((path.to_path_buf(), mtime, len, text.clone()));
+    Some(text)
+}
+
+/// `plutil -convert xml1` of a property list (macOS), for at most two seconds.
+fn plutil_to_xml(path: &std::path::Path) -> Option<String> {
+    run_text(
+        "/usr/bin/plutil",
+        &["-convert".as_ref(), "xml1".as_ref(), "-o".as_ref(), "-".as_ref(), path.as_os_str()],
+        std::time::Duration::from_secs(2),
+    )
+}
+
+/// What `program` prints, when it ends well within `limit`; `None` when it cannot start, fails or runs too long (it is killed).
+fn run_text(program: &str, args: &[&std::ffi::OsStr], limit: std::time::Duration) -> Option<String> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + limit;
     while child.try_wait().ok()?.is_none() {
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let out = child.wait_with_output().ok().filter(|o| o.status.success())?;
-    let text = String::from_utf8(out.stdout).ok()?;
-    *cache.lock().ok()? = Some((path.to_path_buf(), mtime, len, text.clone()));
-    Some(text)
+    String::from_utf8(out.stdout).ok()
 }
 
 /// The value of `<key>name</key><string>…</string>` in an XML property list, unescaped.
@@ -214,7 +228,9 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_set;
+    use super::{flag_set, plutil_to_xml, read_plist_with, run_text};
+    use std::ffi::OsStr;
+    use std::time::Duration;
 
     #[test]
     fn a_gate_flag_is_set_unless_it_plainly_says_it_is_not() {
@@ -224,5 +240,44 @@ mod tests {
         for shut in [Some("true"), Some("garbage"), Some(""), Some("{"), Some("\"false\""), Some("0")] {
             assert!(flag_set(shut), "{shut:?}");
         }
+    }
+
+    #[test]
+    fn a_program_is_read_only_when_it_ends_well_in_time() {
+        let limit = Duration::from_secs(5);
+        assert_eq!(run_text("echo", &[OsStr::new("hi")], limit).as_deref(), Some("hi\n"));
+        assert_eq!(run_text("false", &[], limit), None, "a failure says nothing");
+        assert_eq!(run_text("/no/such/program", &[], limit), None);
+        // Too slow: stopped, not waited for.
+        let started = std::time::Instant::now();
+        assert_eq!(run_text("sleep", &[OsStr::new("30")], Duration::from_millis(50)), None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // The macOS converter on a file that is no property list (or on a system without it) says nothing.
+        assert_eq!(plutil_to_xml(std::path::Path::new("/no/such/file")), None);
+    }
+
+    #[test]
+    fn a_binary_plist_is_converted_once_while_the_file_is_as_it_was() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let path = t.path().join("Info.plist");
+        let calls = std::cell::Cell::new(0);
+        let convert = |_: &std::path::Path| {
+            calls.set(calls.get() + 1);
+            Some(format!("<plist>{}</plist>", calls.get()))
+        };
+        // Text is read as it is, never converted.
+        std::fs::write(&path, "<plist>text</plist>").expect("w");
+        assert_eq!(read_plist_with(&path, convert).as_deref(), Some("<plist>text</plist>"));
+        assert_eq!(calls.get(), 0);
+        std::fs::write(&path, b"bplist00 first").expect("w");
+        assert_eq!(read_plist_with(&path, convert).as_deref(), Some("<plist>1</plist>"));
+        assert_eq!(read_plist_with(&path, convert).as_deref(), Some("<plist>1</plist>"), "kept while the file is as it was");
+        assert_eq!(calls.get(), 1);
+        std::fs::write(&path, b"bplist00 a longer second one").expect("w");
+        assert_eq!(read_plist_with(&path, convert).as_deref(), Some("<plist>2</plist>"), "converted again once it changed");
+        // A converter that fails: nothing, and nothing kept.
+        std::fs::write(&path, b"bplist00 third, different").expect("w");
+        assert_eq!(read_plist_with(&path, |_| None), None);
+        assert_eq!(read_plist_with(&t.path().join("missing"), convert), None);
     }
 }

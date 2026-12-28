@@ -340,6 +340,21 @@ fn applications_dir() -> Option<PathBuf> {
     cfg!(target_os = "macos").then(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Applications"))
 }
 
+/// Open the gate for `tool` (the audit entry is written first) and say whether it was shut.
+async fn clear_gate(home: &std::path::Path, tool: Agent, out: &mut dyn std::io::Write) -> Result<()> {
+    let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
+    if engine.clear_app_channel_gate(tool).await? {
+        writeln!(
+            out,
+            "Opened the menu bar app's gate for {}. Verify it again when you can: the line decides it from then on.",
+            tool.name()
+        )?;
+    } else {
+        writeln!(out, "The menu bar app's gate was not shut for {}.", tool.name())?;
+    }
+    Ok(())
+}
+
 /// What `hangar app clear-gate` asks before it opens a gate: a terminal on stdin (so nothing without one, a program a run
 /// started, say, can open it) and the tool's name typed back.
 fn confirm_clear_gate(tool: Agent, terminal: bool, input: &mut dyn std::io::BufRead) -> Result<()> {
@@ -377,30 +392,12 @@ async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> R
     match command {
         AppCommand::Connect { app_version } => println!("{}", app_connect(home, &app_version).await?),
         AppCommand::Install { if_installed, out, into, app_name } => {
-            let mut o = options(into, out, app_name, if_installed)?;
-            // An upgrade (`install.sh`) keeps the home the app was built for, unless one was named.
-            if if_installed
-                && !home_given
-                && let Some(h) = menubar::installed_home(&menubar::System, &o)?
-            {
-                o.home = h;
-            }
-            let report = menubar::install(&menubar::System, &o)?;
-            if let Some(line) = menubar::install_report(report.as_ref(), o.out.is_some()) {
-                println!("{line}");
-            }
+            let o = options(into, out, app_name, if_installed)?;
+            menubar::run_install(&menubar::System, o, home_given, &mut std::io::stdout())?;
         }
         AppCommand::ClearGate { tool } => {
             confirm_clear_gate(tool, std::io::IsTerminal::is_terminal(&std::io::stdin()), &mut std::io::stdin().lock())?;
-            let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
-            if engine.clear_app_channel_gate(tool).await? {
-                println!(
-                    "Opened the menu bar app's gate for {}. Verify it again when you can: the line decides it from then on.",
-                    tool.name()
-                );
-            } else {
-                println!("The menu bar app's gate was not shut for {}.", tool.name());
-            }
+            clear_gate(home, tool, &mut std::io::stdout()).await?;
         }
         AppCommand::Remove => {
             let o = options(None, None, menubar::APP_NAME.to_string(), false)?;
@@ -415,9 +412,7 @@ async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> R
         }
         AppCommand::Status => {
             let o = options(None, None, menubar::APP_NAME.to_string(), false)?;
-            for line in menubar::status_report(&menubar::status(&menubar::System, &o), &o.target()) {
-                println!("{line}");
-            }
+            menubar::run_status(&menubar::System, &o, &mut std::io::stdout())?;
         }
     }
     Ok(())
@@ -1162,6 +1157,20 @@ mod terminal_tests {
 #[cfg(test)]
 mod clear_gate_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn clearing_the_gate_says_whether_it_was_shut() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let mut said = Vec::new();
+        clear_gate(t.path(), Agent::Codex, &mut said).await.expect("clears");
+        assert!(String::from_utf8(said).expect("utf8").contains("was not shut for Codex"));
+        let engine = Engine::builder(t.path()).build().expect("engine");
+        engine.store().set_app_value(&hangar_engine::agents::app_channel_key(Agent::Codex), &serde_json::json!(true)).await.expect("flag");
+        drop(engine);
+        let mut said = Vec::new();
+        clear_gate(t.path(), Agent::Codex, &mut said).await.expect("clears");
+        assert!(String::from_utf8(said).expect("utf8").contains("Opened the menu bar app's gate for Codex"));
+    }
 
     #[test]
     fn clearing_the_gate_needs_a_terminal_and_the_tools_name_typed() {

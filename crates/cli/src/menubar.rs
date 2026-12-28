@@ -287,18 +287,19 @@ fn swap_in(host: &dyn Host, o: &Options, built: &Path, stage: &Path, target: &Pa
     }
     if let Err(e) = std::fs::rename(stage, target) {
         if replaced && let Err(back) = std::fs::rename(&aside, target) {
-            bail!(
-                "cannot move the new app to {} ({e}), and the old one could not be put back ({back}): it is at {}",
-                target.display(),
-                aside.display()
-            );
+            return Err(restore_failed(&e, &back, target, &aside));
         }
         return Err(anyhow::Error::new(e).context(format!("cannot move the new app to {}", target.display())));
     }
     if replaced && let Err(e) = std::fs::remove_dir_all(&aside) {
-        eprintln!("note: could not delete the old app at {} ({e}); it is safe to delete by hand", aside.display());
+        eprintln!("{}", undeleted_note(&aside, &e));
     }
     Ok(replaced)
+}
+
+/// What is said about a set-aside copy an earlier install left.
+fn leftover_note(path: &Path) -> String {
+    format!("note: an earlier install left {}; delete it once the app works", path.display())
 }
 
 /// What an earlier install left beside the target when it stopped half way: a staged copy (`.<name>.new.<pid>`) that says it
@@ -317,9 +318,47 @@ fn sweep_leftovers(host: &dyn Host, o: &Options) {
             let _ = std::fs::remove_dir_all(e.path());
         } else if rest.starts_with(".old.") {
             // A set-aside copy may be the only one left after a failed restore: never deleted here.
-            eprintln!("note: an earlier install left {}; delete it once the app works", e.path().display());
+            eprintln!("{}", leftover_note(&e.path()));
         }
     }
+}
+
+/// The error when the new app could not be moved in and the old one could not be put back: says where the old one is.
+fn restore_failed(e: &std::io::Error, back: &std::io::Error, target: &Path, aside: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "cannot move the new app to {} ({e}), and the old one could not be put back ({back}): it is at {}",
+        target.display(),
+        aside.display()
+    )
+}
+
+/// What is said when the old app, replaced, could not be deleted.
+fn undeleted_note(aside: &Path, e: &std::io::Error) -> String {
+    format!("note: could not delete the old app at {} ({e}); it is safe to delete by hand", aside.display())
+}
+
+/// `hangar app install` as the command runs it: an upgrade keeps the home the app was built for unless one was named, and
+/// what happened is written to `out`.
+pub fn run_install(host: &dyn Host, mut o: Options, home_given: bool, out: &mut dyn std::io::Write) -> Result<()> {
+    if o.if_installed
+        && !home_given
+        && let Some(h) = installed_home(host, &o)?
+    {
+        o.home = h;
+    }
+    let report = install(host, &o)?;
+    if let Some(line) = install_report(report.as_ref(), o.out.is_some()) {
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
+}
+
+/// `hangar app status` as the command runs it.
+pub fn run_status(host: &dyn Host, o: &Options, out: &mut dyn std::io::Write) -> Result<()> {
+    for line in status_report(&status(host, o), &o.target()) {
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
 }
 
 /// `Ok` only when the folder at `target` says it is Hangar's app.
@@ -1077,6 +1116,63 @@ mod tests {
     }
 
     #[test]
+    fn the_install_and_status_commands_write_what_they_did_and_the_real_host_runs_programs() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let o = opts(t.path());
+        // An upgrade keeps the home the installed app names, and says it updated.
+        std::fs::create_dir_all(o.target().join("Contents")).expect("app");
+        std::fs::write(o.target().join("Contents/Info.plist"), "x").expect("plist");
+        let f = Fake::new();
+        *f.installed.borrow_mut() =
+            Some(format!(r#"{{"CFBundleIdentifier":"{BUNDLE_ID}","HangarHome":"{}"}}"#, t.path().join("kept").display()));
+        let mut o2 = opts(t.path());
+        o2.if_installed = true;
+        let mut said = Vec::new();
+        run_install(&f, o2, false, &mut said).expect("upgrades");
+        let said = String::from_utf8(said).expect("utf8");
+        assert!(said.starts_with("Updated ") && said.contains("Hangar.app"), "{said}");
+        assert!(
+            t.path().join("kept/state/app-build").parent().is_some_and(|p| p.exists()) || t.path().join("kept").exists(),
+            "built for the home it was built for"
+        );
+        // A named home wins; no app and `--if-installed` says nothing.
+        let mut o3 = opts(&t.path().join("none"));
+        o3.if_installed = true;
+        let mut quiet = Vec::new();
+        run_install(&Fake::new(), o3, true, &mut quiet).expect("nothing to do");
+        assert!(quiet.is_empty());
+        // Status.
+        *f.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+        let mut lines = Vec::new();
+        run_status(&f, &o, &mut lines).expect("status");
+        assert!(String::from_utf8(lines).expect("utf8").starts_with("Installed: "));
+        // The real host: a program that exists, one that fails, one that does not exist.
+        let ok = System.run("echo", &["hi".to_string()]).expect("runs");
+        assert!(ok.ok && ok.stdout == "hi\n" && ok.stderr.is_empty());
+        assert!(!System.run("false", &[]).expect("runs").ok);
+        assert!(System.run("/no/such/program", &[]).is_err());
+        // Words that need a failure no test can make happen.
+        let e = std::io::Error::other("busy");
+        let said =
+            restore_failed(&e, &std::io::Error::other("denied"), Path::new("/A/Hangar.app"), Path::new("/A/.Hangar.app.old.1")).to_string();
+        assert!(said.contains("(busy)") && said.contains("(denied)") && said.contains("it is at /A/.Hangar.app.old.1"), "{said}");
+        assert!(
+            undeleted_note(Path::new("/A/.old"), &e).contains("/A/.old") && leftover_note(Path::new("/A/.old.2")).contains("/A/.old.2")
+        );
+    }
+
+    #[test]
+    fn a_bundle_without_a_plist_has_no_id_and_a_lock_that_cannot_be_opened_says_so() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let f = Fake::new();
+        std::fs::create_dir_all(t.path().join("App.app/Contents")).expect("bundle");
+        assert_eq!(bundle_id(&f, &t.path().join("App.app")), None);
+        std::fs::create_dir_all(t.path().join("home/state/app-install.lock")).expect("a folder where the lock file belongs");
+        let e = lock_install(&t.path().join("home")).err().expect("refused").to_string();
+        assert!(e.contains("cannot open") && e.contains("app-install.lock"), "{e}");
+    }
+
+    #[test]
     fn a_kill_that_fails_is_not_a_quit_and_the_real_host_can_wait() {
         let t = tempfile::tempdir().expect("tempdir");
         let o = opts(t.path());
@@ -1158,10 +1254,11 @@ mod tests {
             .expect("dir")
             .flatten()
             .map(|e| e.path())
-            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".Hangar.app.old.")))
-            .expect("the set-aside copy");
-        std::fs::set_permissions(aside.join("Contents/locked"), std::fs::Permissions::from_mode(0o700)).expect("unlock");
-        std::fs::remove_dir_all(&aside).expect("cleanup");
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".Hangar.app.old.")));
+        if let Some(aside) = aside {
+            std::fs::set_permissions(aside.join("Contents/locked"), std::fs::Permissions::from_mode(0o700)).expect("unlock");
+            std::fs::remove_dir_all(&aside).expect("cleanup");
+        }
         if r.is_ok() {
             return; // modes are not enforced for this user (root): nothing to show
         }

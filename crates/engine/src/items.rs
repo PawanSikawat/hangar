@@ -132,6 +132,15 @@ impl<S: crate::Scope> Engine<S> {
         Ok(item)
     }
 
+    /// Give back the slot reserved at `at` for a capture that was not made.
+    fn release_capture_slot(&self, at: chrono::DateTime<chrono::Utc>) {
+        if let Ok(mut recent) = self.inner.app_captures.lock()
+            && let Some(i) = recent.iter().position(|t| *t == at)
+        {
+            recent.remove(i);
+        }
+    }
+
     /// Quick capture: free text becomes an item that the AI tool triages.
     pub async fn capture_item(&self, text: &str) -> Result<ActionItem> {
         self.capture_item_via(text, None).await
@@ -172,10 +181,8 @@ impl<S: crate::Scope> Engine<S> {
         // The slot stays with a capture that was made, and goes back when it was refused.
         if made.is_err()
             && let Some(at) = reserved
-            && let Ok(mut recent) = self.inner.app_captures.lock()
-            && let Some(i) = recent.iter().position(|t| *t == at)
         {
-            recent.remove(i);
+            self.release_capture_slot(at);
         }
         made
     }
@@ -638,5 +645,21 @@ mod tests {
         apply_suggestion(&mut i, suggestion(), chrono::Utc::now());
         assert_eq!(i.priority, Priority::Optional);
         assert_eq!(i.title, "tell sam brief ready");
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+
+    #[test]
+    fn a_reserved_capture_slot_goes_back_only_when_given_back() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let e = crate::Engine::builder(t.path()).store(hangar_store::Store::in_memory().expect("store")).build().expect("engine");
+        let (a, b) = (chrono::Utc::now(), chrono::Utc::now() + chrono::Duration::seconds(1));
+        e.inner.app_captures.lock().expect("lock").extend([a, b]);
+        e.release_capture_slot(a);
+        assert_eq!(e.inner.app_captures.lock().expect("lock").iter().copied().collect::<Vec<_>>(), [b]);
+        e.release_capture_slot(a); // already gone: nothing happens
+        assert_eq!(e.inner.app_captures.lock().expect("lock").len(), 1);
     }
 }
