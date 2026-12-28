@@ -236,6 +236,8 @@ pub struct Inner {
     pub(crate) clock: crate::Clock,
     pub(crate) bus: Bus,
     pub(crate) executors: Executors,
+    /// The wikis Hangar can keep pages in (#90).
+    pub(crate) page_providers: crate::pages::PageProviders,
     pub(crate) notifier: Arc<dyn Notifier>,
     /// What sends alerts to channels (#26): `curl`, or a recorder in tests.
     pub(crate) alert_sender: Arc<dyn crate::alerts::AlertSender>,
@@ -397,6 +399,7 @@ pub struct EngineBuilder {
     store: Option<Store>,
     clock: Option<crate::Clock>,
     executors: Executors,
+    page_providers: crate::pages::PageProviders,
     notifier: Option<Arc<dyn Notifier>>,
     alert_sender: Option<Arc<dyn crate::alerts::AlertSender>>,
     chat: Option<crate::chat::ChatKit>,
@@ -449,6 +452,12 @@ impl EngineBuilder {
 
     pub fn executors(mut self, executors: Executors) -> Self {
         self.executors = executors;
+        self
+    }
+
+    /// The wikis pages can be kept in (#90).
+    pub fn page_providers(mut self, providers: crate::pages::PageProviders) -> Self {
+        self.page_providers = providers;
         self
     }
 
@@ -559,6 +568,7 @@ impl EngineBuilder {
                 clock: clock.clone(),
                 bus: Bus::default(),
                 executors: self.executors,
+                page_providers: self.page_providers,
                 notifier,
                 alert_sender,
                 fast_alerts,
@@ -644,6 +654,7 @@ impl Engine {
             store: None,
             clock: None,
             executors: Executors::default(),
+            page_providers: Default::default(),
             notifier: None,
             alert_sender: None,
             chat: None,
@@ -1028,7 +1039,7 @@ impl Engine {
             tracing::warn!("{restored} draft(s) were in their undo window when Hangar stopped; they are back in the Inbox, unsent");
         }
         self.fail_interrupted_deliveries().await;
-        let checks = self.resume_delivery_checks().await;
+        let checks = self.resume_delivery_checks().await + self.resume_page_checks().await;
         if checks > 0 {
             tracing::info!("checking where {checks} draft(s) go again; a stop interrupted it");
         }

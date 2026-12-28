@@ -35,6 +35,7 @@ str_enum! {
         Contract => "contract",
         ContractEdited => "contract_edited",
         ReviewAlone => "review_alone",
+        PageChange => "page_change",
         NeverAuto => "never_auto",
         Destructive => "destructive",
         Manual => "manual",
@@ -58,6 +59,7 @@ impl Alone {
             Alone::Contract => "it breaks its action's contract",
             Alone::ContractEdited => "its action's definition changed after it was proposed",
             Alone::ReviewAlone => "its action says review_alone: true",
+            Alone::PageChange => "it changes a page that exists, which is decided on its own page with its diff",
             Alone::NeverAuto => "its action says never_auto: true",
             Alone::Destructive => "its action sends with a destructive tool of its connector",
             Alone::Manual => "its action is carried out by hand",
@@ -118,6 +120,9 @@ pub fn alone(f: &Facts) -> Option<Alone> {
     if a.review_alone {
         return Some(Alone::ReviewAlone);
     }
+    if d.page.as_ref().is_some_and(|p| p.mode.changes_existing()) {
+        return Some(Alone::PageChange);
+    }
     if a.never_auto {
         return Some(Alone::NeverAuto);
     }
@@ -130,6 +135,9 @@ pub fn alone(f: &Facts) -> Option<Alone> {
         _ => {}
     }
     if d.delivery.as_ref().is_some_and(|x| x.checking() || x.unchecked.is_some()) {
+        return Some(Alone::Unchecked);
+    }
+    if d.page.as_ref().is_some_and(|p| !p.approvable() || p.unchecked.is_some()) {
         return Some(Alone::Unchecked);
     }
     let to = reaches(d);
@@ -170,6 +178,11 @@ pub fn reaches_of(target: Option<&str>, delivery: Option<&crate::model::Delivery
 /// Whether the action's send (or draft) tool is one its connector files as destructive, or its connector is
 /// not known so that cannot be told. Nothing else decides this: no other flag of the action can end it early.
 pub fn send_is_irreversible(action: &ActionSpec, connector: Option<&ConnectorSpec>) -> bool {
+    // A page that is published and cannot be deleted through the connector is not taken back (#90).
+    if let ActionKind::Page { provider, publish, .. } = &action.kind {
+        return connector.is_none()
+            || (*provider == crate::page::Provider::Confluence && publish.unwrap_or_default() == crate::page::Publish::Current);
+    }
     let ActionKind::Agent { send, draft, .. } = &action.kind else { return false };
     let Some(c) = connector else { return true };
     let destructive = c.levels.get(&AccessLevel::Destructive).map(Vec::as_slice).unwrap_or_default();
@@ -215,6 +228,7 @@ mod tests {
             changed: vec![],
             delivery: None,
             shadow: false,
+            page: None,
         }
     }
 
@@ -278,5 +292,55 @@ mod tests {
         assert!(reaches(&d).is_empty());
         assert_eq!(group_key(&d), "group:a:x");
         assert_eq!(Alone::NewRecipient.to_string(), "new_recipient");
+    }
+
+    #[test]
+    fn a_change_to_a_page_is_alone_and_a_page_with_no_undo_is_irreversible() {
+        use crate::page::{Mode, PageBase, PageWrite};
+        let action = |yaml: &str| -> ActionSpec { crate::yaml::from_str(yaml).expect("action") };
+        let notion =
+            action("name: N\ntype: page\nprovider: notion\nconnector: n\ncontract: { parents: ['1f2e3d4c5b6a47989a0b1c2d3e4f5a6b'] }");
+        let wiki = action(
+            "name: W\ntype: page\nprovider: confluence\nconnector: a\nsite: x.atlassian.net\nspace: '1'\ncontract: { parents: ['1'] }",
+        );
+        let wiki_draft = action(
+            "name: W\ntype: page\nprovider: confluence\nconnector: a\npublish: draft\nsite: x.atlassian.net\nspace: '1'\ncontract: { parents: ['1'] }",
+        );
+        let conn: ConnectorSpec = crate::yaml::from_str("name: C\nlevels:\n  read: [x]\n").expect("connector");
+        assert!(!send_is_irreversible(&notion, Some(&conn)) && !send_is_irreversible(&wiki_draft, Some(&conn)));
+        assert!(send_is_irreversible(&wiki, Some(&conn)), "published, and the connector cannot delete it");
+        assert!(send_is_irreversible(&notion, None), "no connector to judge it by");
+        let mut d = draft();
+        let known = HashSet::from(["p".to_string()]);
+        let write = |mode| PageWrite {
+            mode,
+            page: "P".into(),
+            own: false,
+            resolved: Some(Default::default()),
+            base: Some(PageBase { hash: "h".into(), read_at: chrono::Utc::now(), title: "T".into(), text: None, raw: None }),
+            unchecked: None,
+            written: None,
+        };
+        d.page = Some(write(Mode::Replace));
+        let facts = |d: &Draft| {
+            alone(&Facts {
+                draft: d,
+                action: Some(&notion),
+                connector: Some(&conn),
+                held: false,
+                flagged: false,
+                policy_now: Some(Policy::Approve),
+                contract_broken: false,
+                contract_edited: false,
+                known: &known,
+            })
+        };
+        assert_eq!(facts(&d), Some(Alone::PageChange));
+        d.page = Some(write(Mode::Create));
+        d.target = Some("P".into());
+        assert_eq!(facts(&d), None, "a new page under a parent sent before may be batched");
+        d.page.as_mut().expect("page").unchecked = Some("not read".into());
+        assert_eq!(facts(&d), Some(Alone::Unchecked));
+        assert_eq!(Alone::PageChange.reason().contains("own page"), true);
     }
 }

@@ -967,6 +967,26 @@ const MIGRATIONS: &[&str] = &[
          ORDER BY a.at LIMIT 1)
      WHERE new_run_id IS NULL;
     "#,
+    // 60: Pages kept in Notion or Confluence (#90). A draft for a page action keeps what Hangar read and wrote (`page`, JSON).
+    // `page_writes` is Hangar's own record of every page it wrote: a page an action created is one it may change again,
+    // and that is known from this table only, never from a run's words. A created page is recorded once per action
+    // (the unique index), and an Undo is claimed once (`undo`: NULL available, `claimed` in progress, `done`).
+    r#"
+    ALTER TABLE drafts ADD COLUMN page TEXT;
+    CREATE TABLE page_writes (
+        draft_id TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        page_id TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        at TEXT NOT NULL,
+        after_hash TEXT,
+        undo TEXT,
+        undone_at TEXT
+    );
+    CREATE UNIQUE INDEX page_writes_created ON page_writes (action, provider, page_id) WHERE created = 1;
+    CREATE INDEX page_writes_page ON page_writes (provider, page_id);
+    "#,
 ];
 
 /// Bring the schema up to date. Two processes opening one old home at once: each migration runs in an

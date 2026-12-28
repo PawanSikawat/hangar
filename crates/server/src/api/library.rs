@@ -257,7 +257,13 @@ pub async fn connectors(State(e): State<Engine>) -> Json<Vec<ConnectorView>> {
 
 pub async fn actions(State(e): State<Engine>) -> Json<Vec<ActionView>> {
     let reg = e.registry();
-    Json(reg.actions.iter().map(|(id, a)| views::action_view(&reg, id, a)).collect())
+    let mut out = Vec::new();
+    for (id, a) in &reg.actions {
+        let mut v = views::action_view(&reg, id, a);
+        v.page = e.page_action_view(id).await;
+        out.push(v);
+    }
+    Json(out)
 }
 
 // ---- tags ---------------------------------------------------------------------------

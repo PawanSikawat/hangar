@@ -114,6 +114,7 @@ async fn seed_week(h: &H, at: DateTime<Utc>) {
         changed: vec![],
         delivery: None,
         shadow,
+        page: None,
     };
     for d in [draft(Policy::Approve, false), draft(Policy::Approve, false), draft(Policy::Auto, false)] {
         h.e.store().save_draft(d).await.expect("draft");

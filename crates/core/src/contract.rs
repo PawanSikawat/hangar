@@ -16,6 +16,8 @@
 //!   must_contain: ["(non-binding)"]                # the body; literal, case-sensitive
 //!   must_not_contain: ["(binding)"]                # the target, subject or body
 //!   only_for: [release-vote]                       # automations that may propose it
+//!   parents: [1f2e3d4c5b6a47989a0b1c2d3e4f5a6b]    # a page action: new pages directly under these only
+//!   pages: [9a8b7c6d5e4f43218a9b0c1d2e3f4a5b]      # a page action: replace or append to these (and the pages it created)
 //! ```
 //!
 //! `must_contain` and `must_not_contain` guard against mistakes; they are
@@ -42,6 +44,12 @@ pub struct ContractSpec {
     pub must_not_contain: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub only_for: Vec<String>,
+    /// A page action (#90): a new page may go only directly under one of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<String>,
+    /// A page action (#90): only these pages, and the pages the action itself created, may be replaced or appended to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<String>,
 }
 
 /// The parts of a draft a contract looks at.
@@ -53,6 +61,18 @@ pub struct DraftText<'a> {
     pub body: &'a str,
     /// Addresses the run named for delivery (`to` and `cc`).
     pub recipients: &'a [String],
+    /// A page action's draft: where it writes.
+    pub page: Option<PageRef<'a>>,
+}
+
+/// Where a draft for a page action writes, as the contract judges it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageRef<'a> {
+    pub mode: crate::page::Mode,
+    /// `create`: the parent's id. `replace` and `append`: the page's id. In [`crate::page::parse_id`]'s spelling.
+    pub id: &'a str,
+    /// The page is one this action created: from Hangar's own record of its writes, never from a run's words.
+    pub own: bool,
 }
 
 /// One rule, and what broke it (`None`: it passes).
@@ -115,6 +135,11 @@ impl ContractSpec {
                 p.push(format!("contract.links: `{h}` is not a host name (or `*.domain`)"));
             }
         }
+        for (field, ids) in [("parents", &self.parents), ("pages", &self.pages)] {
+            if ids.iter().any(|i| i.trim().is_empty() || i.chars().any(char::is_whitespace)) {
+                p.push(format!("contract.{field}: each entry is one page id, without spaces"));
+            }
+        }
         if self.max_chars == Some(0) {
             p.push("contract.max_chars must be at least 1".into());
         }
@@ -160,6 +185,9 @@ impl ContractSpec {
         if !self.targets.is_empty() {
             r.push(Rule::Targets(&self.targets));
         }
+        if !self.parents.is_empty() || !self.pages.is_empty() {
+            r.push(Rule::PageTarget { parents: &self.parents, pages: &self.pages });
+        }
         if let Some(l) = &self.links {
             r.push(Rule::Links(l));
         }
@@ -176,6 +204,7 @@ enum Rule<'a> {
     OnlyFor(&'a [String]),
     To(&'a [String]),
     Targets(&'a [String]),
+    PageTarget { parents: &'a [String], pages: &'a [String] },
     Links(&'a [String]),
     MaxChars(usize),
     MustContain(&'a str),
@@ -188,6 +217,20 @@ impl Rule<'_> {
             Rule::OnlyFor(a) => format!("only for {}", a.join(", ")),
             Rule::To(t) => format!("recipients only {}", t.join(", ")),
             Rule::Targets(t) => format!("targets only {}", t.join(", ")),
+            Rule::PageTarget { parents, pages } => {
+                let creates = if parents.is_empty() {
+                    "creates no page".to_string()
+                } else {
+                    format!("new pages only directly under {}", parents.join(", "))
+                };
+                let changes = match (pages.is_empty(), parents.is_empty()) {
+                    (true, true) => String::new(),
+                    (true, false) => "; changes only the pages it created".into(),
+                    (false, true) => format!("; changes only {}", pages.join(", ")),
+                    (false, false) => format!("; changes only {} and the pages it created", pages.join(", ")),
+                };
+                format!("{creates}{changes}")
+            }
             Rule::Links([]) => "no links".into(),
             Rule::Links(l) => format!("links only to {}", l.join(", ")),
             Rule::MaxChars(n) => format!("at most {n} characters"),
@@ -215,6 +258,15 @@ impl Rule<'_> {
                     Some("has no target".into())
                 } else {
                     (!patterns.iter().any(|p| glob(p, t))).then(|| format!("targets {t}"))
+                }
+            }
+            Rule::PageTarget { parents, pages } => {
+                let Some(page) = d.page else { return Some("is not for a page".into()) };
+                let listed = |ids: &[String]| ids.iter().any(|i| crate::page::canon(i) == crate::page::canon(page.id));
+                match page.mode {
+                    crate::page::Mode::Create => (!listed(parents)).then(|| format!("would create a page under {}", page.id)),
+                    _ => (!(page.own || listed(pages)))
+                        .then(|| format!("would change page {}, which is not listed and was not created by this action", page.id)),
                 }
             }
             Rule::Links(allowed) => {
@@ -1521,14 +1573,14 @@ mod tests {
     }
 
     fn draft<'a>(automation: &'a str, target: &'a str, subject: &'a str, body: &'a str) -> DraftText<'a> {
-        DraftText { automation, target: Some(target), subject: Some(subject), body, recipients: &[] }
+        DraftText { automation, target: Some(target), subject: Some(subject), body, recipients: &[], page: None }
     }
 
     #[test]
     fn named_recipients_count_for_to() {
         let c = spec("to: ['*@example.org']");
         let cc = ["dev@example.org".to_string(), "x@evil.example".to_string()];
-        let d = DraftText { automation: "a", target: None, subject: None, body: "hi", recipients: &cc };
+        let d = DraftText { automation: "a", target: None, subject: None, body: "hi", recipients: &cc, page: None };
         assert_eq!(c.violations(&d), ["recipients only *@example.org (names x@evil.example)"]);
     }
 
@@ -1972,5 +2024,35 @@ mod tests {
         for unit in ["[a](http://b/(", "(((", "<a|", "=x.js)", "\u{1}", "](http://a)", "http://a/(x)"] {
             let _ = links_in(&unit.repeat(100_000), true);
         }
+    }
+
+    #[test]
+    fn a_page_goes_only_under_a_listed_parent_and_only_a_listed_or_own_page_changes() {
+        use crate::page::Mode;
+        let c = ContractSpec {
+            parents: vec!["1F2E3D4C5B6A47989A0B1C2D3E4F5A6B".into()],
+            pages: vec!["9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b".into()],
+            ..Default::default()
+        };
+        let at = |mode, id, own| DraftText { page: Some(PageRef { mode, id, own }), body: "x", ..Default::default() };
+        let parent = "1f2e3d4c-5b6a-4798-9a0b-1c2d3e4f5a6b";
+        assert!(c.violations(&at(Mode::Create, parent, false)).is_empty(), "spelled either way");
+        assert!(c.violations(&at(Mode::Replace, "9a8b7c6d5e4f43218a9b0c1d2e3f4a5b", false)).is_empty());
+        assert!(c.violations(&at(Mode::Append, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", true)).is_empty(), "a page the action created");
+        let broken = |d: DraftText<'_>| c.violations(&d).join("|");
+        assert!(broken(at(Mode::Create, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", false)).contains("would create a page under"));
+        assert!(
+            broken(at(Mode::Create, "9a8b7c6d-5e4f-4321-8a9b-0c1d2e3f4a5b", true)).contains("would create a page under"),
+            "a page to change is not a parent, own or not"
+        );
+        assert!(broken(at(Mode::Replace, parent, false)).contains("not listed and was not created"), "a parent is not a page to change");
+        assert!(broken(DraftText::default()).contains("is not for a page"));
+        let words = c.describe().join(";");
+        assert!(words.contains("new pages only directly under") && words.contains("and the pages it created"), "{words}");
+        let only_parents = ContractSpec { parents: vec!["1".into()], ..Default::default() }.describe().join(";");
+        assert!(only_parents.contains("changes only the pages it created"), "{only_parents}");
+        let only_pages = ContractSpec { pages: vec!["2".into()], ..Default::default() }.describe().join(";");
+        assert!(only_pages.contains("creates no page") && only_pages.contains("changes only 2"), "{only_pages}");
+        assert!(ContractSpec { parents: vec!["a b".into()], pages: vec![" ".into()], ..Default::default() }.validate().len() == 2);
     }
 }

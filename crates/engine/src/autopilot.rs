@@ -302,6 +302,9 @@ impl<S: crate::Scope> Engine<S> {
         if a.never_auto {
             return Some("its action says never_auto: true".into());
         }
+        if a.page_provider().is_some() {
+            return Some("its action keeps a page, which is only ever written once you approve it".into());
+        }
         if let Some(r) = hangar_core::remote::action_refusal(Some(a), connector) {
             return Some(r.reason().trim_end_matches('.').to_string());
         }
@@ -482,6 +485,7 @@ impl<S: crate::Scope> Engine<S> {
                 subject: r.subject.as_deref(),
                 body: &r.body,
                 recipients: &r.recipients,
+                page: None,
             };
             !spec.outside(&t, r.pinned).is_empty()
         });
@@ -585,6 +589,9 @@ impl<S: crate::Scope> Engine<S> {
         if reg.action(&d.action).is_some_and(|a| a.never_auto) {
             return Gate::Waits("Waiting for you: its action says never_auto: true.".into());
         }
+        if reg.action(&d.action).is_some_and(|a| a.page_provider().is_some()) {
+            return Gate::Waits("Waiting for you: its action keeps a page, which is only ever written once you approve it.".into());
+        }
         let broken = spec.outside(
             &DraftText {
                 automation: &d.automation_id,
@@ -592,6 +599,7 @@ impl<S: crate::Scope> Engine<S> {
                 subject: d.subject.as_deref(),
                 body: &d.body,
                 recipients: &recipients(d),
+                page: None,
             },
             d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::pinned),
         );

@@ -227,6 +227,8 @@ pub fn routes() -> Router<Engine> {
         .route("/drafts/{id}/approve", post(drafts::approve))
         .route("/drafts/{id}/reject", post(drafts::reject))
         .route("/drafts/{id}/undo", post(drafts::undo))
+        .route("/drafts/{id}/page-undo", post(drafts::page_undo))
+        .route("/drafts/{id}/page-check", post(drafts::page_check))
         .route("/drafts/{id}/stop-countdown", post(drafts::stop_countdown))
         .route("/drafts/{id}/seen", post(drafts::seen))
         .route("/drafts/{id}/send-now", post(drafts::send_now))

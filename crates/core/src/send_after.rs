@@ -285,6 +285,8 @@ pub fn action_barred(a: &crate::spec::action::ActionSpec, connector: Option<&cra
         ActionKind::Manual => Some("its action is carried out by hand".into()),
         ActionKind::Agent { send: None, .. } => Some("its action can only create a draft in an outbox".into()),
         ActionKind::Agent { undo_secs, .. } if *undo_secs > 0 => None,
+        // A page write is decided and written by Hangar, one at a time (#90): never after a countdown nobody stopped.
+        ActionKind::Page { .. } => Some("its action keeps a page, which is only ever written once you approve it".into()),
         // A send nobody can take back is never sent after a countdown nobody pressed Stop on.
         _ => Some("its action has no undo window".into()),
     }
@@ -337,7 +339,14 @@ mod tests {
     #[test]
     fn what_goes_this_way_is_only_what_the_record_used() {
         let s = spec();
-        let ok = DraftText { automation: "a", target: None, subject: None, body: "hi", recipients: &["team@example.org".to_string()] };
+        let ok = DraftText {
+            automation: "a",
+            target: None,
+            subject: None,
+            body: "hi",
+            recipients: &["team@example.org".to_string()],
+            page: None,
+        };
         assert!(s.outside(&ok, true).is_empty());
         let new = DraftText { recipients: &["other@example.org".to_string()], ..ok };
         assert!(!s.outside(&new, false).is_empty());

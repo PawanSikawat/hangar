@@ -209,6 +209,7 @@ async fn make(h: &H, p: P) -> Draft {
         changed: vec![],
         delivery: None,
         shadow: p.shadow,
+        page: None,
     };
     if p.to.is_some() || p.message.is_some() || p.cc.is_some() || p.sender.is_some() {
         d.delivery = Some(DeliveryTarget {

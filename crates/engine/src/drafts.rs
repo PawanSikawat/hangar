@@ -62,6 +62,11 @@ fn with_batch(mut payload: serde_json::Value, together: Option<&Together>) -> se
 /// the message it replies to (or one target, or one subject). `None` when
 /// there is none of them.
 pub(crate) fn same_message(d: &Draft) -> Option<(String, String, String)> {
+    // A page is the same page by what it does and where (and, for a new page, by its title).
+    if let Some(w) = &d.page {
+        let title = if w.mode == hangar_core::page::Mode::Create { d.subject.as_deref().map(str::trim).unwrap_or_default() } else { "" };
+        return Some((d.automation_id.clone(), d.action.clone(), format!("page:{}:{}:{title}", w.mode, w.page)));
+    }
     let message = d.delivery.as_ref().and_then(|x| x.message_id.as_deref()).map(|m| format!("message:{m}"));
     let to = message.or_else(|| d.target.as_deref().filter(|t| !t.trim().is_empty()).map(|t| format!("target:{}", t.trim())));
     let to = to.or_else(|| d.subject.as_deref().filter(|s| !s.trim().is_empty()).map(|s| format!("subject:{}", s.trim())))?;
@@ -72,6 +77,9 @@ pub(crate) fn same_message(d: &Draft) -> Option<(String, String, String)> {
 /// is unknown, or the draft passes.
 pub(crate) fn contract_violations(reg: &crate::engine::CurrentPolicy, d: &Draft) -> Vec<String> {
     let mut out = hidden_text(d);
+    if d.page.is_none() && reg.action(&d.action).is_some_and(|a| a.page_provider().is_some()) {
+        out.push("it names no page".into());
+    }
     let Some(c) = reg.action(&d.action).and_then(|a| a.contract.as_ref()) else { return out };
     let named: Vec<String> = d.delivery.iter().flat_map(|x| x.to.iter().chain(&x.cc)).cloned().collect();
     out.extend(c.violations(&hangar_core::contract::DraftText {
@@ -80,6 +88,7 @@ pub(crate) fn contract_violations(reg: &crate::engine::CurrentPolicy, d: &Draft)
         subject: d.subject.as_deref(),
         body: &d.body,
         recipients: &named,
+        page: d.page.as_ref().map(hangar_core::page::PageWrite::contract_ref),
     }));
     out
 }
@@ -321,14 +330,30 @@ impl<S: crate::Scope> Engine<S> {
             (Some(ActionKind::Agent { send: None, .. }), Deliver::Send) => {
                 return Err(EngineError::Invalid(format!("{} can only create drafts; use Create draft", current.action)));
             }
-            (Some(ActionKind::Agent { undo_secs, .. }), Deliver::Send) => *undo_secs,
+            (Some(ActionKind::Agent { undo_secs, .. } | ActionKind::Page { undo_secs, .. }), Deliver::Send) => *undo_secs,
             (Some(ActionKind::Agent { draft: Some(_), .. }), Deliver::Draft) => 0,
             (_, Deliver::Draft) => return Err(EngineError::Invalid(format!("{} cannot create drafts; Send it instead", current.action))),
             _ => 0,
         };
         // The text as it would go out (with the owner's edits) must pass the
         // action's contract, checked before the draft is claimed.
+        let mut edit = edit;
         let mut edited = current.clone();
+        if current.page.is_some() {
+            // What is written is what the owner sees: their edit is rendered as the run's text was (#90).
+            if let Some(b) = edit.body.as_mut() {
+                *b = hangar_core::page::render(b).map_err(|e| EngineError::Invalid(format!("the page text cannot be written: {e}")))?;
+            }
+            if let Some(s) = edit.subject.as_mut() {
+                *s = hangar_core::page::title(s);
+            }
+            if edit.target.as_ref().is_some_and(|t| Some(t) != current.target.as_ref()) {
+                return Err(EngineError::Invalid(
+                    "the target is fixed: it is the page Hangar read. Reject the draft to write elsewhere".into(),
+                ));
+            }
+            self.refresh_own(&reg, &mut edited).await;
+        }
         if let Some(b) = &edit.body {
             edited.body = b.clone();
         }
@@ -340,6 +365,16 @@ impl<S: crate::Scope> Engine<S> {
         }
         if current.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::checking) {
             return Err(EngineError::Conflict("Hangar is still checking where this goes; try again in a moment".into()));
+        }
+        if let Some(w) = &current.page {
+            if w.checking() {
+                return Err(EngineError::Conflict("Hangar is still reading the page; try again in a moment".into()));
+            }
+            if !w.approvable() {
+                return Err(EngineError::Conflict(
+                    "Hangar could not read the page, so there is no diff to approve. Check it again, or reject the draft".into(),
+                ));
+            }
         }
         if let Some(m) = current.delivery.as_ref().filter(|x| x.pinned()).and_then(|x| x.message_id.as_deref())
             && edited.target != current.target
@@ -967,10 +1002,27 @@ impl<S: crate::Scope> Engine<S> {
                 let _ = self.inner.store.set_delivery(&d.id, t).await;
             }
         }
+        // A page draft that is still being checked is checked now, as a delivery is: nothing is written to a page
+        // nobody has read.
+        if d.page.as_ref().is_some_and(hangar_core::page::PageWrite::checking)
+            && let Some(page) = d.page.clone()
+        {
+            match self.check_page(&d, page).await {
+                crate::pages::PageChecked::Fine(w) | crate::pages::PageChecked::Unchecked(w) => d.page = Some(*w),
+                crate::pages::PageChecked::Refused(w, why) => {
+                    d.page = Some(*w);
+                    misdirected = Some(why);
+                }
+            }
+            if let Some(w) = &d.page {
+                let _ = self.inner.store.set_page(&d.id, w).await;
+            }
+        }
         // The owner's definitions as they are now, read once for this decision and never the run's snapshot
         // (#64): the contract may have been tightened, the action or its connector changed or removed, or the
         // action's policy switched since the draft was proposed or approved.
         let reg = self.policy_now();
+        self.refresh_own(&reg, &mut d).await;
         let broken = contract_violations(&reg, &d);
         // An automatic send is only ever carried out while the action is still `auto` (#64): switched to
         // approve, it waits for the owner; switched to never, it is refused. The owner's own approval stands.
@@ -988,12 +1040,16 @@ impl<S: crate::Scope> Engine<S> {
             if d.delivery.as_ref().is_some_and(|t| t.unchecked.is_some()) {
                 return self.wait_for_owner(d, actor, UNCHECKED_AUTO).await;
             }
+            if d.page.as_ref().is_some_and(|w| w.unchecked.is_some() || !w.approvable()) {
+                return self.wait_for_owner(d, actor, crate::pages::UNCHECKED_PAGE_AUTO).await;
+            }
             // The delivering run would search the mailbox for the message
             // itself: nobody has seen which one (#40 Y6-F04).
             if searches_for_message(&reg, &d) {
                 return self.wait_for_owner(d, actor, SEARCHED_AUTO).await;
             }
         }
+        let mut back: Option<String> = None;
         let outcome: std::result::Result<Delivered, Failure> = match reg.action(&d.action).map(|a| (a.name.as_str(), &a.kind)) {
             _ if !broken.is_empty() => Err(Failure { message: contract_outcome(&broken), nothing_sent: true }),
             _ if misdirected.is_some() => {
@@ -1001,6 +1057,14 @@ impl<S: crate::Scope> Engine<S> {
             }
             None => Err(Failure { message: format!("`{}` is no longer an action in actions.yaml", d.action), nothing_sent: true }),
             Some((_, ActionKind::Manual)) => Ok(String::from("Marked as carried out by hand.").into()),
+            Some((_, ActionKind::Page { .. })) => match self.write_page(&d, &reg, by_owner).await {
+                crate::pages::PageStep::Done(done) => Ok(done),
+                crate::pages::PageStep::Failed(f) => Err(f),
+                crate::pages::PageStep::Back(why) => {
+                    back = Some(why.clone());
+                    Err(Failure { message: why, nothing_sent: true })
+                }
+            },
             // An outbox whose connector is gone sends nothing: the send is never run under a connector the owner removed.
             Some((_, ActionKind::Agent { connector, .. })) if reg.connector(connector).is_none() => Err(Failure {
                 message: format!("Refused: connector `{connector}` is no longer defined. Nothing was sent."),
@@ -1050,6 +1114,16 @@ impl<S: crate::Scope> Engine<S> {
                 }
             }
         };
+        // The page changed since the owner approved a change to it (or could not be read for an automatic send): the
+        // draft is theirs to decide again, on the new diff.
+        if let Some(why) = back {
+            return self.wait_for_owner(d, actor, why).await;
+        }
+        if d.page.is_some()
+            && let Ok(stored) = self.inner.store.get_draft(&d.id).await
+        {
+            d.page = stored.page;
+        }
         match outcome {
             Ok(Delivered { outcome: msg, changed }) => {
                 d.status = if mode == Deliver::Draft { DraftStatus::Drafted } else { DraftStatus::Sent };
@@ -1060,7 +1134,7 @@ impl<S: crate::Scope> Engine<S> {
                     actor,
                     if mode == Deliver::Draft { "draft.drafted" } else { "draft.sent" },
                     format!("draft:{}", d.id),
-                    json!({ "action": d.action, "outcome": d.outcome, "changed": d.changed }),
+                    json!({ "action": d.action, "outcome": d.outcome, "changed": d.changed, "page": d.page.as_ref().map(|w| json!({ "mode": w.mode, "page": w.page, "written": w.written })) }),
                 )
                 .await;
                 if !by_owner && mode == Deliver::Send {
@@ -1220,6 +1294,7 @@ mod tests {
             changed: vec![],
             delivery: None,
             shadow: false,
+            page: None,
         };
         let payload: String = "Looks good to me, thanks".chars().flat_map(|c| [c, '\u{200c}', '\u{200d}']).collect();
         d.body = payload.clone();
@@ -1257,6 +1332,7 @@ mod tests {
             changed: vec![],
             delivery: None,
             shadow: false,
+            page: None,
         };
         d.body = "see you soon \u{2764}\u{fe0f}".into();
         assert!(hidden_text(&d).is_empty());

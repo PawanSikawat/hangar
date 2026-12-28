@@ -396,7 +396,8 @@ pub(crate) fn goes_to_drafted_target(a: &hangar_core::spec::action::ActionSpec) 
             command.iter().any(|arg| arg.contains("{target}")) || *stdin == Some(hangar_core::spec::action::DraftField::Target)
         }
         ActionKind::Agent { destination, .. } => !destination.is_empty(),
-        ActionKind::Manual => false,
+        // Where a page goes is set by Hangar from what it read, and the contract pins it (#90).
+        ActionKind::Manual | ActionKind::Page { .. } => false,
     }
 }
 
@@ -1539,6 +1540,12 @@ impl RunEngine {
             .values()
             .filter_map(|a| match &a.kind {
                 ActionKind::Agent { send, draft, .. } => Some(send.iter().chain(draft).cloned().collect::<Vec<_>>()),
+                // A page action's write and Undo tools are outward too: a run that calls one itself has written
+                // without a draft (#90).
+                ActionKind::Page { provider, connector, .. } => {
+                    let tools = self.inner.page_providers.get(*provider)?.tools(connector, &reg.connectors.get(connector)?.levels).ok()?;
+                    Some(tools.create.into_iter().chain(tools.update).chain(tools.undo).collect::<Vec<_>>())
+                }
                 _ => None,
             })
             .flatten()
@@ -1771,6 +1778,7 @@ mod tests {
             delivery: (!to.is_empty())
                 .then(|| hangar_core::model::DeliveryTarget { to: to.iter().map(|s| s.to_string()).collect(), ..Default::default() }),
             shadow: false,
+            page: None,
         };
         assert!(unexpected_recipients(&reg, &draft("reply", "dev@example.org", &["rm@example.org"])).is_empty());
         assert_eq!(
@@ -1842,6 +1850,7 @@ mod target_tests {
             changed: vec![],
             delivery: None,
             shadow: false,
+            page: None,
         }
     }
 

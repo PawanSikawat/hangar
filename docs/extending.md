@@ -75,3 +75,7 @@ Add the handler to the module for its area under `crates/server/src/api/` and re
 4. Subscribe to the change kinds it shows with `onChange([...], refresh)`.
 5. Register single-key shortcuts with `pageKeys({...})` and show them in the list footer.
 6. Follow [the design rules](design.md), then run `node scripts/ui-smoke.mjs` over its routes in both themes.
+
+## A new wiki for page actions (#90)
+
+A `page` action keeps pages through a `PageProvider` (`crates/engine/src/pages.rs`), registered with `EngineBuilder::page_providers`. A provider is pure: it finds its tools in the connector's levels by their own names, builds the exact call for a read, a write (`WriteOp`: create, replace, append) and Undo (`UndoOp`), and reads the connector's answers as a `PageRead` or a `Written`. It never talks to the connector: the engine plans each call and the approver allows exactly it (`pinned.rs`). Test it on answers captured from the real connector, as `engine/tests/pages.rs` does with a stand-in's own shapes; never invent an answer.

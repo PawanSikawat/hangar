@@ -472,6 +472,9 @@ pub struct Draft {
     /// has not yet earned it, so it waits for the owner.
     #[serde(default)]
     pub shadow: bool,
+    /// A page action (#90): where the page goes, what Hangar read of it and what it wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<crate::page::PageWrite>,
 }
 
 /// Where an agent action's message goes, named by the run that proposed it

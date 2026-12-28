@@ -77,6 +77,8 @@ pub mod opener;
 pub mod oswords;
 pub mod overview;
 pub mod overview_run;
+pub mod pages;
+pub mod pinned;
 pub mod profile;
 pub mod prompt;
 pub mod question;

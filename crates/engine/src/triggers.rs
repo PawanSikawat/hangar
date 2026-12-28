@@ -248,6 +248,8 @@ impl Engine {
         self.countdown_tick().await;
         // Undo windows whose timer died with the process that started them (a foreground `hangar run` that ended).
         self.sweep_lapsed_windows().await;
+        // The text of pages kept for a diff and for Undo, once Undo is over (#90).
+        self.purge_page_texts().await;
         // A tool that updated is checked by Hangar (#42); only `--version`, until one changed.
         self.notice_versions_in_background();
         let stale_due = self.inner.stale_checked.lock().map(|mut t| {

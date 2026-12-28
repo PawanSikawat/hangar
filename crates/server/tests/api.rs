@@ -2412,6 +2412,7 @@ async fn an_earned_autopilot_is_offered_accepted_and_switched_back_through_the_a
             changed: vec![],
             delivery: None,
             shadow: false,
+            page: None,
         };
         a.engine.store().save_draft(d).await.expect("draft");
         let s = Signal {
@@ -2626,6 +2627,7 @@ async fn pending_log(a: &App, body: &str) -> hangar_core::model::Draft {
         changed: vec![],
         delivery: None,
         shadow: false,
+        page: None,
     };
     let hash = a.engine.registry().actions.get("log").map(|x| x.fingerprint());
     a.engine.store().save_draft_for(d.clone(), hash).await.expect("draft");

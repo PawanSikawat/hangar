@@ -53,6 +53,9 @@ pub struct DraftView {
     /// Send unless you stop it (#75): its countdown, when it has one. Not part of `seen`: a countdown that moves
     /// must not make every decision on the draft look stale.
     countdown: Option<hangar_engine::send_after::CountdownView>,
+    /// A page action's draft (#90): where it writes, the diff to approve, Undo. Not part of `seen`: what it adds to
+    /// the draft is already in `seen` (the page, what was read of it).
+    page: Option<hangar_engine::pages::PageView>,
 }
 
 pub async fn list(State(e): State<Engine>, Query(q): Query<DraftQuery>) -> ApiResult<Vec<DraftView>> {
@@ -89,6 +92,7 @@ async fn view(e: &Engine, d: Draft) -> DraftView {
     DraftView {
         snooze_limit,
         countdown: e.countdown_view(&d).await,
+        page: e.page_view(&d).await,
         remote: e.remote_view(&d).await,
         refused: hangar_engine::drafts::refused_by_hangar(d.outcome.as_deref()),
         run_title,
@@ -185,6 +189,16 @@ async fn seen_origin(e: &Engine, id: &str, seen: Seen) -> Result<Origin, ApiErro
 /// Undo a Send during its undo window.
 pub async fn undo(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
     Ok(Json(e.undo_send(&id).await?))
+}
+
+/// Take back a page Hangar wrote (#90): for 7 days, once, and only while the page is as Hangar left it.
+pub async fn page_undo(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
+    Ok(Json(e.undo_page(&id).await?))
+}
+
+/// Read the page of a draft waiting for a decision again (#90): one that could not be read, or one that changed.
+pub async fn page_check(State(e): State<Engine>, Path(id): Path<String>) -> ApiResult<Draft> {
+    Ok(Json(e.recheck_page(&id).await?))
 }
 
 /// Stop a draft's countdown (#75): it waits for the owner as an ordinary draft. Safe by construction (it only

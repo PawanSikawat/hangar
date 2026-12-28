@@ -115,6 +115,7 @@ impl DraftShown {
                     subject: d.subject.as_deref(),
                     body: &d.body,
                     recipients: &named,
+                    page: d.page.as_ref().map(crate::page::PageWrite::contract_ref),
                 })
             })
             .unwrap_or_default();
@@ -126,12 +127,16 @@ impl DraftShown {
                 !find.is_empty(),
                 Some(*undo_secs),
             ),
+            Some(ActionKind::Page { connector, undo_secs, .. }) => {
+                (Some(reg.connectors.get(connector).map_or_else(|| connector.clone(), |c| c.name.clone())), true, false, false, Some(*undo_secs))
+            }
             _ => (None, true, false, false, None),
         };
         let action_kind = action.map(|a| match a.kind {
             ActionKind::Manual => "manual",
             ActionKind::Command { .. } => "command",
             ActionKind::Agent { .. } => "agent",
+            ActionKind::Page { .. } => "page",
         });
         DraftShown {
             contract,
@@ -176,6 +181,13 @@ pub fn draft_as(d: &Draft, status: crate::enums::DraftStatus, shown: &DraftShown
         if let Some(r) = &x.resolved {
             // What the page says the reply answers: its sender, subject and thread.
             p.text("r.sender", &r.sender).text("r.subject", &r.subject).opt("r.thread", r.thread_id.as_deref());
+        }
+    }
+    if let Some(w) = &d.page {
+        p.text("page.mode", w.mode.as_str()).text("page.id", &w.page).flag("page.own", w.own).opt("page.unchecked", w.unchecked.as_deref());
+        p.opt("page.title", w.resolved.as_ref().map(|r| r.title.as_str()));
+        if let Some(b) = &w.base {
+            p.text("page.base", &b.hash).text("page.base_title", &b.title);
         }
     }
     // Every field of what is shown, as the view serializes it.
@@ -316,6 +328,7 @@ mod tests {
                 ..Default::default()
             }),
             shadow: false,
+            page: None,
         }
     }
 

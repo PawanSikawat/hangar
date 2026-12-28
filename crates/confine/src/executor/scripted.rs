@@ -25,11 +25,20 @@ pub struct ScriptedExecutor {
     hold: Option<Arc<tokio::sync::Semaphore>>,
     /// Calls that panic instead of answering (to test what a panic leaves behind).
     panics: Arc<Mutex<usize>>,
+    /// Ask the request's approver about every tool call the transcript makes, as Claude Code's permission prompt
+    /// would: Hangar's own rule decides, the log it keeps is written, and a call it denies gets the denial as its
+    /// result whatever the script says it returned.
+    through_approver: bool,
 }
 
 impl ScriptedExecutor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An executor that runs every scripted tool call through the request's approver (see `through_approver`).
+    pub fn through_approver() -> Self {
+        Self { through_approver: true, ..Self::default() }
     }
 
     /// An executor whose calls each wait for a [`release`](Self::release).
@@ -100,8 +109,19 @@ impl Executor for ScriptedExecutor {
         if panic_now {
             panic!("scripted executor panic");
         }
+        let approver =
+            self.through_approver.then(|| self.requests.lock().ok().and_then(|r| r.last().and_then(|r| r.approver.clone()))).flatten();
         match self.transcripts.lock().ok().and_then(|mut q| q.pop_front()) {
-            Some(lines) => lines.iter().for_each(|l| on_line(l)),
+            Some(lines) => {
+                let mut denied: Vec<String> = vec![];
+                for line in &lines {
+                    let Some(a) = &approver else {
+                        on_line(line);
+                        continue;
+                    };
+                    on_line(&through(a, line, &mut denied));
+                }
+            }
             None => on_line(r#"{"type":"scripted"}"#),
         }
         if let Some(d) = self.delay {
@@ -121,6 +141,30 @@ impl Executor for ScriptedExecutor {
         let next = self.answers.lock().ok().and_then(|mut q| q.pop_front());
         next.unwrap_or_else(|| Ok(ExecOutput { structured: Some(serde_json::json!({"summary": "scripted"})), ..ExecOutput::default() }))
     }
+}
+
+/// One transcript line as it would read after Hangar's approver has been asked about what it calls.
+fn through(a: &super::Approver, line: &str, denied: &mut Vec<String>) -> String {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(line) else { return line.to_string() };
+    let Some(parts) = v.pointer_mut("/message/content").and_then(|c| c.as_array_mut()) else { return line.to_string() };
+    for c in parts {
+        match c.get("type").and_then(|t| t.as_str()) {
+            Some("tool_use") => {
+                let name = c.get("name").and_then(|n| n.as_str()).unwrap_or_default().to_string();
+                let input = c.get("input").cloned().unwrap_or(serde_json::Value::Null);
+                let answer = crate::approver::answer(&a.expect, &a.log, &name, &input);
+                if answer.get("behavior").and_then(|b| b.as_str()) != Some("allow") {
+                    denied.push(c.get("id").and_then(|i| i.as_str()).unwrap_or_default().to_string());
+                }
+            }
+            Some("tool_result") if c.get("tool_use_id").and_then(|i| i.as_str()).is_some_and(|i| denied.iter().any(|d| d == i)) => {
+                c["is_error"] = serde_json::Value::Bool(true);
+                c["content"] = serde_json::json!("Hangar did not approve this call");
+            }
+            _ => {}
+        }
+    }
+    v.to_string()
 }
 
 #[cfg(test)]

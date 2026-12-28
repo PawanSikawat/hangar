@@ -1345,6 +1345,7 @@ impl RunEngine {
                 changed: vec![],
                 delivery: None,
                 shadow: false,
+                page: None,
             };
             // Where an agent action's message goes: named by the run, checked
             // by Hangar before it can be sent (`resolve.rs`).
@@ -1362,6 +1363,27 @@ impl RunEngine {
                 match t.validate() {
                     Ok(t) => d.delivery = Some(t),
                     Err(e) => refusal = Some(format!("Refused: its delivery details are not valid: {e}. Nothing was sent.")),
+                }
+            }
+            // A page action: where it writes, named by the run and checked by Hangar before anything can be written
+            // (`pages.rs`). The text is Hangar's rendering of the run's, so what the owner approves is what is written.
+            if let Some(provider) = reg.action(&p.action).and_then(|a| a.page_provider()) {
+                match p.page.map(|x| x.into_write(provider)) {
+                    None => refusal = Some("Refused: it names no page. Nothing was written.".into()),
+                    Some(Err(e)) => refusal = Some(format!("Refused: its page details are not valid: {e}. Nothing was written.")),
+                    Some(Ok(w)) => {
+                        d.target = Some(w.page.clone());
+                        d.subject = d.subject.take().map(|s| hangar_core::page::title(&s)).filter(|s| !s.is_empty());
+                        match hangar_core::page::render(&d.body) {
+                            Ok(body) => d.body = body,
+                            Err(e) => refusal = Some(format!("Refused: {e}. Nothing was written.")),
+                        }
+                        if w.mode == hangar_core::page::Mode::Create && d.subject.is_none() {
+                            refusal = Some("Refused: a new page needs a title (its subject). Nothing was written.".into());
+                        }
+                        d.page = Some(w);
+                        self.refresh_own(&reg, &mut d).await;
+                    }
                 }
             }
             if d.body.chars().count() > hangar_core::model::MAX_BODY_CHARS {
@@ -1533,6 +1555,9 @@ impl RunEngine {
                 Policy::Approve | Policy::Auto => {
                     if d.delivery.as_ref().is_some_and(hangar_core::model::DeliveryTarget::checking) {
                         self.spawn_resolve(&d.id);
+                    }
+                    if d.page.as_ref().is_some_and(hangar_core::page::PageWrite::checking) {
+                        self.spawn_page_check(&d.id);
                     }
                     // Send unless you stop it (#75): the countdown exists before the notification that can start it.
                     self.register_countdown(&d).await;
