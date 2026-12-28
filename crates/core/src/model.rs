@@ -853,4 +853,48 @@ mod tests {
         assert_eq!("shadow".parse::<RunKind>().expect("parses"), RunKind::Shadow);
         assert!("probe".parse::<RunKind>().is_err());
     }
+
+    #[test]
+    fn a_draft_without_its_page_text_keeps_the_hash_and_nothing_else_of_the_page_as_read() {
+        use crate::page::{Mode, PageBase, PageWrite};
+        let mut d = Draft {
+            id: "d".into(),
+            run_id: "r".into(),
+            automation_id: "a".into(),
+            action: "x".into(),
+            target: None,
+            subject: None,
+            body: "b".into(),
+            rationale: None,
+            policy: crate::enums::Policy::Approve,
+            status: DraftStatus::Pending,
+            outcome: None,
+            created_at: Utc::now(),
+            decided_at: None,
+            send_at: None,
+            nothing_sent: false,
+            changed: vec![],
+            delivery: None,
+            shadow: false,
+            page: None,
+        };
+        assert!(d.clone().without_page_text().page.is_none(), "a draft with no page is as it was");
+        d.page = Some(PageWrite {
+            mode: Mode::Replace,
+            page: "p".into(),
+            own: false,
+            resolved: None,
+            base: Some(PageBase {
+                hash: "h".into(),
+                read_at: Utc::now(),
+                title: "T".into(),
+                text: Some("page".into()),
+                raw: Some(serde_json::json!("raw")),
+            }),
+            unchecked: None,
+            written: None,
+        });
+        let bare = d.without_page_text().page.and_then(|p| p.base).expect("base");
+        assert_eq!((bare.hash.as_str(), bare.text, bare.raw), ("h", None, None));
+    }
 }

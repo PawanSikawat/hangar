@@ -224,8 +224,8 @@ impl Rule<'_> {
                     format!("new pages only directly under {}", parents.join(", "))
                 };
                 let changes = match (pages.is_empty(), parents.is_empty()) {
-                    (true, true) => String::new(),
-                    (true, false) => "; changes only the pages it created".into(),
+                    // Both empty never reaches here: the rule exists only when one of them is set.
+                    (true, _) => "; changes only the pages it created".into(),
                     (false, true) => format!("; changes only {}", pages.join(", ")),
                     (false, false) => format!("; changes only {} and the pages it created", pages.join(", ")),
                 };

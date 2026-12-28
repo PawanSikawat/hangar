@@ -81,10 +81,9 @@ pub trait PageProvider: Send + Sync {
     /// A write's answer: done, or not provably done.
     fn parse_write(&self, cx: PageCx<'_>, op: &WriteOp, answer: &str) -> std::result::Result<Written, String>;
 
-    /// Whether a write's error proves nothing was written (a client error: nothing changed).
-    fn wrote_nothing(&self, _error: &str) -> bool {
-        false
-    }
+    /// Whether a write's error proves nothing was written: a client error the service itself reports as such (a structured
+    /// status, never a substring of text that may echo what the run wrote). When in doubt, `false`.
+    fn wrote_nothing(&self, error: &str) -> bool;
 
     /// The call that takes a write back; `None` when it cannot be taken back.
     fn undo_call(&self, cx: PageCx<'_>, undo: &UndoOp) -> std::result::Result<Option<Planned>, String>;

@@ -458,4 +458,14 @@ mod tests {
         assert!(remove_entry(wide, "other").is_err_and(|e| e.contains("indented")));
         assert!(set_delay(wide, "other", 600).is_err_and(|e| e.contains("indented")));
     }
+
+    #[test]
+    fn a_page_action_is_never_sent_after_a_countdown() {
+        let a: crate::spec::action::ActionSpec = crate::yaml::from_str(
+            "name: N\ntype: page\nprovider: notion\nconnector: n\ncontract: { parents: ['1f2e3d4c5b6a47989a0b1c2d3e4f5a6b'] }",
+        )
+        .expect("action");
+        let c: crate::spec::connector::ConnectorSpec = crate::yaml::from_str("name: C\nlevels:\n  read: [x]\n").expect("connector");
+        assert!(action_barred(&a, Some(&c)).is_some_and(|w| w.contains("only ever written once you approve it")));
+    }
 }

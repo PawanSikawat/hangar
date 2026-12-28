@@ -76,6 +76,9 @@ impl PageProvider for StandIn {
     }
 
     fn write_call(&self, _: PageCx<'_>, op: &WriteOp, _: Option<&PageRead>) -> Result<Planned, String> {
+        if matches!(op, WriteOp::Create { title, .. } if title == "refuse") {
+            return Err("this provider cannot build that call".into());
+        }
         Ok(match op {
             WriteOp::Create { parent, title, text } => Planned {
                 tool: CREATE.into(),
@@ -1082,4 +1085,328 @@ async fn the_actions_card_offers_no_undo_for_a_write_that_was_not_read_back() {
         .expect("recorded");
     let made = h.e.page_action_view("notes").await.expect("view").made;
     assert_eq!(made[0].undo, "no Undo: the write was not read back");
+}
+
+/// A new page, approved, its window over: the draft after the write session's answer is scripted by `write`, the page reads
+/// before it (`before`, the write phase's own read) and after it (`after`).
+async fn failing_write(h: &H, subject: &str, before: &[Calls<'_>], write: Option<Vec<String>>) -> Draft {
+    let d =
+        propose(h, subject, "body", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    for calls in before {
+        session(h, calls);
+    }
+    if let Some(lines) = write {
+        h.exec.push_transcript(lines);
+    }
+    after_window(h, &d.id).await
+}
+
+fn only_call(tool: &str, input: Value) -> Vec<String> {
+    vec![json!({"message": {"content": [{"type": "tool_use", "id": "t0", "name": tool, "input": input}]}}).to_string()]
+}
+
+#[tokio::test]
+async fn every_way_a_write_can_fail_before_it_runs_or_after_says_what_happened_and_whether_to_retry() {
+    let h = harness();
+    let parent_read = |answer: Result<String, String>| -> Calls<'_> { vec![(READ, json!({ "id": PARENT }), answer)] };
+    // The page is gone, cannot be read, is in the trash, or may not be written: nothing is planned, nothing is written.
+    for (answer, why) in [
+        (Err("page not found".to_string()), "does not exist any more"),
+        (Err("503 unavailable".to_string()), "could not read the page before writing it"),
+        (Ok(json!({ "id": PARENT, "title": "T", "text": "", "trashed": true }).to_string()), "in the trash"),
+        (Ok(json!({ "id": PARENT, "title": "T", "text": "", "foreign": true }).to_string()), "another space"),
+    ] {
+        let done = failing_write(&h, "T", &[parent_read(answer)], None).await;
+        assert_eq!((done.status, done.nothing_sent), (DraftStatus::Failed, true), "{why}: {:?}", done.outcome);
+        assert!(done.outcome.as_deref().is_some_and(|o| o.contains(why)), "{why}: {:?}", done.outcome);
+    }
+    assert!(h.exec.requests().iter().all(|r| !r.prompt.contains(CREATE)), "no write was ever planned");
+    // A provider that cannot build the call writes nothing.
+    let done = failing_write(&h, "refuse", &[parent_read(Ok(page(PARENT, "Team", "")))], None).await;
+    assert_eq!((done.status, done.nothing_sent), (DraftStatus::Failed, true));
+    assert!(done.outcome.as_deref().is_some_and(|o| o.contains("cannot build that call")), "{:?}", done.outcome);
+    // The owner clears the title: a new page needs one.
+    let d = propose(&h, "T", "body", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
+    h.e.decide_draft(&d.id, DraftEdit { subject: Some(" ".into()), ..Default::default() }, Deliver::Send).await.expect("window");
+    session(&h, &[(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]);
+    let done = after_window(&h, &d.id).await;
+    assert!(done.outcome.as_deref().is_some_and(|o| o.contains("needs a title")), "{:?}", done.outcome);
+    // The write ran and what came back cannot be trusted: never "nothing sent", never retried.
+    let ok_read = || parent_read(Ok(page(PARENT, "Team", "")));
+    let no_result = failing_write(&h, "T", &[ok_read()], Some(only_call(CREATE, create_input(PARENT, "T", "body")))).await;
+    assert!(
+        !no_result.nothing_sent && no_result.outcome.as_deref().is_some_and(|o| o.contains("no answer came back")),
+        "{:?}",
+        no_result.outcome
+    );
+    for (answer, why) in [
+        ("not json at all".to_string(), "was not understood"),
+        (json!({ "id": "not an id" }).to_string(), "an id Hangar cannot use"),
+        (json!({ "id": PARENT }).to_string(), "an id Hangar cannot use"),
+    ] {
+        let done = failing_write(&h, "T", &[ok_read(), vec![(CREATE, create_input(PARENT, "T", "body"), Ok(answer))]], None).await;
+        assert!(!done.nothing_sent && done.outcome.as_deref().is_some_and(|o| o.contains(why)), "{why}: {:?}", done.outcome);
+    }
+    // It was written, and the page cannot be read back: sent, with no Undo and not the action's own.
+    let sent = failing_write(
+        &h,
+        "T",
+        &[
+            ok_read(),
+            vec![(CREATE, create_input(PARENT, "T", "body"), Ok(json!({ "id": NEW_ID }).to_string()))],
+            vec![(READ, json!({ "id": NEW_ID }), Err("503 unavailable".into()))],
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sent.status, DraftStatus::Sent, "{:?}", sent.outcome);
+    let view = h.e.page_undo_view(&sent).await.expect("view");
+    assert!(!view.available && view.reason.as_deref().is_some_and(|r| r.contains("could not read the page back")), "{view:?}");
+}
+
+#[tokio::test]
+async fn an_append_is_written_after_the_end_and_a_debug_view_names_the_providers() {
+    let h = harness();
+    assert!(format!("{:?}", PageProviders::default().with(Arc::new(StandIn))).contains("Notion"));
+    let d = propose(
+        &h,
+        "x",
+        "added",
+        json!({ "mode": "append", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "Log", "a\nb")))]],
+    )
+    .await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("window");
+    read(&h, LISTED, "Log", "a\nb");
+    session(&h, &[(UPDATE, json!({ "id": LISTED, "append": "added" }), Ok(json!({ "id": LISTED }).to_string()))]);
+    read(&h, LISTED, "Log", "a\nb\n\nadded");
+    let done = after_window(&h, &d.id).await;
+    assert_eq!(done.status, DraftStatus::Sent, "{:?}", done.outcome);
+    assert!(done.outcome.as_deref().is_some_and(|o| o.starts_with("Added to “Log”")), "{:?}", done.outcome);
+    assert!(done.changed.is_empty(), "the read-back is the old text and the new part: {:?}", done.changed);
+}
+
+#[tokio::test]
+async fn a_check_that_cannot_use_what_it_read_says_why_and_leaves_the_draft_unchecked() {
+    let h = harness();
+    let unchecked = |d: &Draft| d.page.as_ref().and_then(|p| p.unchecked.clone()).unwrap_or_default();
+    // The session asks for another call than the one planned.
+    h.exec
+        .push_json(json!({ "summary": "s", "drafts": [{ "action": "notes", "subject": "T", "body": "x", "page": create_page(PARENT) }] }));
+    h.exec.push_transcript(vec![]);
+    h.exec.push_transcript(only_call(UPDATE, json!({ "id": LISTED, "append": "planted" })));
+    let run = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
+    settle(&h, &run.id).await;
+    let d = h.e.store().list_drafts(DraftFilter::default()).await.expect("drafts").into_iter().find(|d| d.run_id == run.id).expect("draft");
+    for _ in 0..60_000 {
+        if !get(&h, &d.id).await.page.is_some_and(|p| p.checking()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(unchecked(&get(&h, &d.id).await).contains("did not plan"), "{:?}", get(&h, &d.id).await.page);
+    // An answer that is not a page, and a page too long to show a diff of.
+    let garbage = propose(&h, "T", "x", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok("not json".into()))]]).await;
+    assert!(!unchecked(&garbage).is_empty(), "{:?}", garbage.page);
+    let long = "x".repeat(hangar_core::page::MAX_TEXT_CHARS + 1);
+    let big = propose(
+        &h,
+        "T",
+        "y",
+        json!({ "mode": "replace", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "P", &long)))]],
+    )
+    .await;
+    assert!(unchecked(&big).contains("too long to show a diff of"), "{:?}", big.page);
+}
+
+/// A draft that is `Sent` with this record, as a test of Undo's own refusals needs it.
+async fn sent_with(
+    h: &H,
+    id: &str,
+    pid: &str,
+    written: Option<hangar_core::page::PageWritten>,
+    row: Option<(bool, Option<&str>)>,
+) -> Draft {
+    let d = propose(h, "T", "body", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
+    let mut sent = d.clone();
+    sent.id = id.into();
+    sent.status = DraftStatus::Sent;
+    sent.decided_at = Some(chrono::Utc::now());
+    sent.page = d.page.clone().map(|mut p| {
+        p.written = written;
+        p
+    });
+    h.e.store().save_draft(sent.clone()).await.expect("saved");
+    h.e.store().set_page(id, sent.page.as_ref().expect("page")).await.expect("page");
+    if let Some((created, after)) = row {
+        h.e.store()
+            .record_page_write(hangar_store::PageWriteRow {
+                draft_id: id.into(),
+                action: "notes".into(),
+                provider: "notion".into(),
+                page_id: pid.into(),
+                created,
+                at: chrono::Utc::now(),
+                after_hash: after.map(Into::into),
+                undo: None,
+                undone_at: None,
+            })
+            .await
+            .expect("recorded");
+    }
+    get(h, id).await
+}
+
+fn written(pid: &str, no_undo: Option<&str>) -> hangar_core::page::PageWritten {
+    hangar_core::page::PageWritten {
+        page_id: pid.into(),
+        url: None,
+        at: chrono::Utc::now(),
+        after_hash: None,
+        no_undo: no_undo.map(Into::into),
+    }
+}
+
+#[tokio::test]
+async fn every_way_an_undo_can_be_refused_or_unproven_says_so_and_keeps_or_releases_its_claim() {
+    let h = harness();
+    let hash = |t: &str| hangar_core::page::text_hash("T", t);
+    let refused = |e: EngineError| e.to_string();
+    // No write, no record, no read-back, a reason the write has none: refused before anything is claimed.
+    let draft = propose(&h, "T", "x", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
+    assert!(refused(h.e.undo_page(&draft.id).await.expect_err("pending")).contains("only a page that Hangar wrote"));
+    sent_with(&h, "no-write", NEW_ID, None, None).await;
+    assert!(refused(h.e.undo_page("no-write").await.expect_err("none")).contains("did not write a page"));
+    sent_with(&h, "no-row", "a0000000-0000-4000-8000-000000000001", Some(written("a0000000-0000-4000-8000-000000000001", None)), None)
+        .await;
+    assert!(refused(h.e.undo_page("no-row").await.expect_err("none")).contains("no record of this write"));
+    let v = h.e.page_undo_view(&get(&h, "no-row").await).await.expect("view");
+    assert_eq!(v.reason.as_deref(), Some("Hangar has no record of this write"));
+    sent_with(
+        &h,
+        "why",
+        "a0000000-0000-4000-8000-000000000002",
+        Some(written("a0000000-0000-4000-8000-000000000002", Some("not read back"))),
+        Some((true, Some("h"))),
+    )
+    .await;
+    assert!(refused(h.e.undo_page("why").await.expect_err("reason")).contains("Undo is not available: not read back"));
+    sent_with(
+        &h,
+        "no-hash",
+        "a0000000-0000-4000-8000-000000000003",
+        Some(written("a0000000-0000-4000-8000-000000000003", None)),
+        Some((true, None)),
+    )
+    .await;
+    assert!(refused(h.e.undo_page("no-hash").await.expect_err("no hash")).contains("did not read the page back"));
+    let v = h.e.page_undo_view(&draft).await;
+    assert!(v.is_none(), "a draft that wrote nothing has no Undo view");
+    // The page is gone or cannot be read: released, nothing touched.
+    sent_with(
+        &h,
+        "gone",
+        "a0000000-0000-4000-8000-000000000004",
+        Some(written("a0000000-0000-4000-8000-000000000004", None)),
+        Some((true, Some("h"))),
+    )
+    .await;
+    session(&h, &[(READ, json!({ "id": "a0000000-0000-4000-8000-000000000004" }), Err("page not found".into()))]);
+    assert!(refused(h.e.undo_page("gone").await.expect_err("gone")).contains("nothing to undo"));
+    session(&h, &[(READ, json!({ "id": "a0000000-0000-4000-8000-000000000004" }), Err("503 unavailable".into()))]);
+    assert!(refused(h.e.undo_page("gone").await.expect_err("unreadable")).contains("could not read the page"));
+    // A change whose earlier text is no longer kept cannot be put back.
+    sent_with(
+        &h,
+        "kept",
+        "a0000000-0000-4000-8000-000000000005",
+        Some(written("a0000000-0000-4000-8000-000000000005", None)),
+        Some((false, Some(&hash("body")))),
+    )
+    .await;
+    read(&h, "a0000000-0000-4000-8000-000000000005", "T", "body");
+    assert!(refused(h.e.undo_page("kept").await.expect_err("not kept")).contains("is not kept any more"));
+    // The session never makes the call; or the service says it refused it: released.
+    sent_with(
+        &h,
+        "idle",
+        "a0000000-0000-4000-8000-000000000006",
+        Some(written("a0000000-0000-4000-8000-000000000006", None)),
+        Some((true, Some(&hash("body")))),
+    )
+    .await;
+    read(&h, "a0000000-0000-4000-8000-000000000006", "T", "body");
+    h.exec.push_transcript(vec![]);
+    assert!(refused(h.e.undo_page("idle").await.expect_err("never called")).contains("never made the call"));
+    read(&h, "a0000000-0000-4000-8000-000000000006", "T", "body");
+    session(&h, &[(TRASH, json!({ "ids": ["a0000000-0000-4000-8000-000000000006"] }), Err("400 bad".into()))]);
+    assert!(refused(h.e.undo_page("idle").await.expect_err("refused")).contains("Notion refused: 400 bad; the page was not touched"));
+    // Called and answered, but the page cannot be read after: not proven, the claim stays; unreadable is not proof either.
+    read(&h, "a0000000-0000-4000-8000-000000000006", "T", "body");
+    session(&h, &[(TRASH, json!({ "ids": ["a0000000-0000-4000-8000-000000000006"] }), Ok("{}".into()))]);
+    session(&h, &[(READ, json!({ "id": "a0000000-0000-4000-8000-000000000006" }), Err("503 unavailable".into()))]);
+    assert!(refused(h.e.undo_page("idle").await.expect_err("unproven")).contains("could not confirm"));
+    // A page that is gone after a Remove is proof; the Actions card tells what each write's Undo is.
+    sent_with(
+        &h,
+        "proven",
+        "a0000000-0000-4000-8000-000000000007",
+        Some(written("a0000000-0000-4000-8000-000000000007", None)),
+        Some((true, Some(&hash("body")))),
+    )
+    .await;
+    read(&h, "a0000000-0000-4000-8000-000000000007", "T", "body");
+    session(&h, &[(TRASH, json!({ "ids": ["a0000000-0000-4000-8000-000000000007"] }), Ok("{}".into()))]);
+    session(&h, &[(READ, json!({ "id": "a0000000-0000-4000-8000-000000000007" }), Err("page not found".into()))]);
+    h.e.undo_page("proven").await.expect("undone: the page is gone");
+    let made = h.e.page_action_view("notes").await.expect("view").made;
+    let says = |id: &str| made.iter().find(|m| m.draft_id == id).map(|m| m.undo.clone()).unwrap_or_default();
+    assert_eq!(says("proven"), "undone");
+    assert!(says("idle").contains("check the page"), "{}", says("idle"));
+    assert_eq!(says("why"), "no Undo: not read back");
+    // The draft's own status is why a rejected one has no Undo.
+    let v = h.e.page_undo_view(&get(&h, "no-row").await).await.expect("view");
+    assert!(!v.available);
+    h.clock.advance(Duration::from_secs(8 * 86_400));
+    assert!(h.e.page_action_view("notes").await.expect("view").made.iter().any(|m| m.undo == "Undo ended after 7 days"));
+}
+
+#[tokio::test]
+async fn a_draft_still_being_read_is_not_approved_and_an_automatic_one_whose_parent_is_gone_is_refused_with_nothing_written() {
+    let h = harness_with("{ default: approve, notes: auto }", CONTRACT);
+    // Approving while the page is being read is refused: there is nothing yet to approve.
+    let d = propose(&h, "T", "x", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Err("503 unavailable".into()))]]).await;
+    let mut w = d.page.clone().expect("page");
+    w.unchecked = None;
+    h.e.store().set_page(&d.id, &w).await.expect("set");
+    let e = h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect_err("still reading");
+    assert!(e.to_string().contains("still reading the page"), "{e}");
+    // An automatic new page whose parent turns out to be in the trash is refused as it is carried out.
+    let trashed = json!({ "id": PARENT, "title": "Team", "text": "", "trashed": true }).to_string();
+    h.exec
+        .push_json(json!({ "summary": "s", "drafts": [{ "action": "notes", "subject": "T", "body": "x", "page": create_page(PARENT) }] }));
+    h.exec.push_transcript(vec![]);
+    session(&h, &[(READ, json!({ "id": PARENT }), Ok(trashed))]);
+    let run = h.e.start_run("digest", StartRun::manual(Map::new())).await.expect("starts");
+    settle(&h, &run.id).await;
+    let auto =
+        h.e.store().list_drafts(DraftFilter::default()).await.expect("drafts").into_iter().find(|d| d.run_id == run.id).expect("draft");
+    assert_eq!(auto.status, DraftStatus::Failed, "{:?}", auto.outcome);
+    assert!(auto.nothing_sent && auto.outcome.as_deref().is_some_and(|o| o.contains("in the trash")), "{:?}", auto.outcome);
+}
+
+#[tokio::test]
+async fn a_page_action_with_an_autopilot_entry_still_waits_for_the_owner() {
+    let h = harness();
+    write(
+        h.home.path(),
+        "automations/digest/automation.yaml",
+        "name: Digest\npermissions: { default: approve, notes: auto }\nautopilot: { notes: { undo_secs: 60 } }\n",
+    );
+    h.e.reload();
+    let d = propose(&h, "T", "x", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
+    assert_eq!(d.status, DraftStatus::Pending, "{:?}", d.outcome);
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("only ever written once you approve it")), "{:?}", d.outcome);
 }

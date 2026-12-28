@@ -156,9 +156,8 @@ fn sections(ops: Vec<Line>) -> Vec<Section> {
         {
             parts.push((Some(h), vec![]));
         }
-        if let Some((_, ls)) = parts.last_mut() {
-            ls.push(l);
-        }
+        let last = parts.len() - 1;
+        parts[last].1.push(l);
     }
     parts
         .into_iter()

@@ -439,6 +439,7 @@ mod tests {
         assert!(render("![a][ref]").is_err());
         assert_eq!(render("not an image\\![x]").as_deref(), Ok("not an image\\![x]"));
         assert_eq!(render("Hello!").as_deref(), Ok("Hello!"));
+        assert_eq!(render("ends with a backslash \\").as_deref(), Ok("ends with a backslash \\"), "a lone backslash is kept");
         for text in ["a < b", "\\<already", "\\\\<two", "<mention-user url=\"u\"/>", "plain\n\n- list\n- <b>x</b>"] {
             let once = render(text).expect("renders");
             assert_eq!(render(&once).as_deref(), Ok(once.as_str()), "{text}");
