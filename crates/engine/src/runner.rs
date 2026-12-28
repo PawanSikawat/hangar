@@ -1026,7 +1026,8 @@ impl RunEngine {
         env.insert(hangar_confine::survivors::RUN_ENV.into(), run.id.clone());
         env.insert("HANGAR_AUTOMATION_DIR".into(), r.automation.dir.display().to_string());
         // An AI tool's run already has its inputs and event in its prompt. A program the owner wrote gets them as files in
-        // the run's records, never in its environment: a process's environment, like its arguments, can be read by
+        // the run's records; every run started by an event (an AI tool's too) is told the event file's path. Never their
+        // contents in the environment: a process's environment, like its arguments, can be read by
         // another run's shell on Codex and Antigravity (checked 2026-12-19, #40 CONF-F05) and by any other process of the
         // owner's, and a command executor is not sandboxed (#88 T11-F003).
         if exec_spec.agent().is_none() {

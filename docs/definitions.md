@@ -575,7 +575,7 @@ Automations read untrusted mail, PRs and web pages, so a run can be steered by t
 - **You are told.** A required item and a notification point to the run, and the audit log records `run.tripped` with the signs.
 - **The run page shows each sign,** with the call that tripped it and the outside text the run read just before (newest first, as plain text). That text, and the refused paths, programs and hosts of the Overview, are shown without invisible or reordering characters.
 
-**Not an attack** on the run page marks its item done, clears the case's flag, and lifts the hold once no other run of the automation is waiting for a look. Drafts stay in the Inbox for you to approve. Nothing is muted: the same sign trips again next time. **Keep held** changes nothing. A re-run of a run that tripped never gets a copy of its workspace.
+**Not an attack** on the run page marks its item done, clears the case's flag, and lifts the hold once no other run of the automation is waiting for a look. Drafts stay in the Inbox for you to approve. Nothing is muted: the same sign trips again next time. To keep the hold, leave it: **Review** on the Inbox question only opens the run, and the automation stays held until you decide. A re-run of a run that tripped never gets a copy of its workspace.
 
 The hold is separate from your own Pause; neither changes the other.
 
