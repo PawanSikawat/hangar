@@ -379,4 +379,57 @@ mod tests {
         }
         assert!(free, "and the registration ends with it");
     }
+
+    #[test]
+    fn every_kind_and_choice_of_a_pick_is_read() {
+        let c = choices_of(&["skill:a=local".into(), "guideline:b=home".into(), "knowledge:c=rename".into(), "action:d=rename".into()])
+            .expect("reads");
+        assert_eq!(
+            (c.skills["a"], c.guidelines["b"], c.knowledge["c"], c.actions["d"]),
+            (Pick::Local, Pick::Home, Pick::Rename, Pick::Rename)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_too_big_for_a_bundle_is_not_read() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let big = t.path().join("big.hangar.yaml");
+        std::fs::write(&big, vec![b'a'; hangar_core::bundle::MAX_FILE_BYTES + 1]).expect("write");
+        let e = target(t.path());
+        let err = run(&e, &mut Cursor::new(""), &mut Vec::new(), &args(big, false)).await.expect_err("refused");
+        assert!(err.to_string().contains("larger than a bundle"), "{err}");
+    }
+
+    /// A bundle that needs a connector this home lacks, with a step earned elsewhere, a pack and a note.
+    async fn demanding(dir: &std::path::Path) -> PathBuf {
+        let src = dir.join("src2");
+        write(&src, "hangar.yaml", "min_free_disk_gb: 0\n");
+        write(&src, "actions.yaml", "notify:\n  name: Notify\n  type: manual\n");
+        write(&src, "knowledge/docs/knowledge.yaml", "name: Docs\nsources: [{ type: dir, path: ~/docs }]\naccess: both\n");
+        write(
+            &src,
+            "automations/watch/automation.yaml",
+            "name: Watch\nknowledge: [docs]\ncapabilities: { connectors: { ghost: read } }\npermissions: { default: never, notify: auto }\nhealth: [{ name: ok, command: [true] }]\n",
+        );
+        let out = dir.join("watch.hangar.yaml");
+        engine(&src).export_automation("watch", &Default::default(), Some(&out)).await.expect("exports");
+        out
+    }
+
+    #[tokio::test]
+    async fn the_listing_names_notes_and_what_the_home_lacks_and_a_step_that_needs_another_is_skipped() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let file = demanding(t.path()).await;
+        let e = target(t.path());
+        let mut out = Vec::new();
+        run(&e, &mut Cursor::new(""), &mut out, &args(file.clone(), false)).await.expect("dry run");
+        let out = String::from_utf8(out).expect("utf8");
+        assert!(out.contains("RUNS AS YOU") && out.contains("note: ") && out.contains("needs: "), "{out}");
+        // Interactively: no to the first tick of the policy, so the step above it is skipped; yes to the rest and to the end.
+        let mut out = Vec::new();
+        let answers = format!("n\n{}", "y\n".repeat(20));
+        run(&e, &mut Cursor::new(answers), &mut out, &args(file, true)).await.expect("imports");
+        let out = String::from_utf8(out).expect("utf8");
+        assert!(out.contains("skipped:") && out.contains("Let it run as you") && out.contains("waits for your Reindex"), "{out}");
+    }
 }

@@ -627,6 +627,12 @@ async fn a_file_that_is_no_longer_text_is_a_changed_file_and_the_card_still_show
 #[tokio::test]
 async fn the_first_switch_on_of_an_imported_schedule_does_not_catch_up_on_the_time_it_was_paused() {
     let src_home = source_home();
+    // Its pack refreshes on a schedule too: held, it is left alone by the scheduler.
+    write(
+        src_home.path(),
+        "knowledge/docs/knowledge.yaml",
+        "name: Docs\nsources: [{ type: dir, path: ~/docs }]\naccess: both\nrefresh: '* * * * *'\n",
+    );
     let text = bundle_text(&engine(src_home.path())).await;
     let text =
         text.replace("trigger: { type: schedule, cron: '0 9 * * 1-5' }", "trigger: { type: schedule, cron: '* * * * *', catch_up: all }");
@@ -643,4 +649,59 @@ async fn the_first_switch_on_of_an_imported_schedule_does_not_catch_up_on_the_ti
     e.tick().await;
     let runs = e.store().list_runs(Default::default()).await.expect("runs").len();
     assert!((1..=3).contains(&runs), "five hours of paused time is not owed: {runs} runs");
+}
+
+#[tokio::test]
+async fn a_write_that_fails_halfway_puts_everything_back_and_leaves_the_id_free() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let src_home = source_home();
+    let text = bundle_text(&engine(src_home.path())).await;
+    let dst = tempfile::tempdir().expect("tempdir");
+    write(dst.path(), "hangar.yaml", "min_free_disk_gb: 0\n");
+    let guidelines = dst.path().join("guidelines");
+    std::fs::create_dir_all(&guidelines).expect("mkdir");
+    let e = engine(dst.path());
+    let v = preview(&e, &text).await;
+    // The folder of guidelines refuses a new file after the review: the files before it were already written.
+    std::fs::set_permissions(&guidelines, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    if std::fs::write(guidelines.join("probe"), "x").is_ok() {
+        return; // a user that ignores permissions (root) cannot make a write fail this way
+    }
+    let err = e.import_apply(&apply_of(&v, all_ticks(&v))).await.expect_err("the write fails");
+    assert!(matches!(err, EngineError::Io(_) | EngineError::Refused { .. }), "{err:?}");
+    for gone in ["automations/review", "skills/verify", "knowledge/docs", "actions.yaml"] {
+        assert!(!dst.path().join(gone).exists(), "{gone} was put back");
+    }
+    assert!(!e.store().knowledge_held("docs").await.expect("held"), "no hold is left");
+    assert!(!e.store().known_automation_ids().await.expect("ids").contains(&"review".to_string()), "no pause is left");
+    assert!(e.store().applying_changes().await.expect("rows").is_empty(), "the journal row is taken back");
+    // Once the folder allows it the same review imports.
+    std::fs::set_permissions(&guidelines, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let v = preview(&e, &text).await;
+    assert_eq!(v.id, "review");
+    e.import_apply(&apply_of(&v, all_ticks(&v))).await.expect("imports");
+}
+
+#[tokio::test]
+async fn undo_is_refused_for_a_file_added_since_and_for_an_action_another_automation_uses() {
+    let src_home = source_home();
+    let text = bundle_text(&engine(src_home.path())).await;
+    let dst = tempfile::tempdir().expect("tempdir");
+    let r = dst.path();
+    write(r, "hangar.yaml", "min_free_disk_gb: 0\n");
+    let e = engine(r);
+    let v = preview(&e, &text).await;
+    let done = e.import_apply(&apply_of(&v, all_ticks(&v))).await.expect("imports");
+    // A file the owner added to the folder the import made.
+    write(r, "automations/review/notes.md", "mine\n");
+    let err = e.import_undo(&done.change).await.expect_err("refused");
+    assert!(matches!(&err, EngineError::Conflict(m) if m.contains("was added since")), "{err:?}");
+    std::fs::remove_file(r.join("automations/review/notes.md")).expect("rm");
+    // Another automation that has come to use an action the import added.
+    write(r, "automations/other/automation.yaml", "name: Other\npermissions: { default: never, notify: approve }\n");
+    e.reload();
+    let err = e.import_undo(&done.change).await.expect_err("refused");
+    assert!(matches!(&err, EngineError::Conflict(m) if m.contains("uses the action `notify`")), "{err:?}");
+    // Not an import's change at all.
+    assert!(e.import_undo("no-such-change").await.is_err());
 }

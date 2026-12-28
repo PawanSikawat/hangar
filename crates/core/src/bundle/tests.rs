@@ -472,3 +472,24 @@ fn a_file_and_a_folder_that_differ_only_in_case_are_refused() {
     b.automation.insert("notes".into(), "y\n".into());
     assert_eq!(b.check().expect_err("one name on a case-folding disk").kind, "bad_path");
 }
+
+#[test]
+fn a_document_of_every_scalar_kind_is_walked_and_then_refused_for_what_it_holds() {
+    // The size walk visits each kind of value; the strict read then names the key a bundle does not have.
+    for text in [
+        "hangar_bundle: 1\nextras: { a: true, b: -5, c: 7, d: 1.5, e: ~, f: [~, 'x'], g: { h: 2 } }\n",
+        "hangar_bundle: 1\nfiles: [1, 2]\n",
+        "hangar_bundle: 1\nfiles: { automation: 3 }\n",
+    ] {
+        assert_eq!(refused(text).kind, "not_a_bundle", "{text}");
+    }
+    // A tag is refused by name.
+    assert!(refused("hangar_bundle: 1\nextras: !custom x\n").message.contains("tag"));
+}
+
+#[test]
+fn a_skill_file_that_takes_a_definition_s_name_in_another_case_is_refused() {
+    let mut b = fixture();
+    b.skills.get_mut("verify-sig").expect("skill").insert("skill.md".into(), "x\n".into());
+    assert_eq!(b.check().expect_err("refused").kind, "bad_path");
+}

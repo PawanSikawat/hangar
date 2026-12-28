@@ -677,3 +677,74 @@ fn a_renamed_one_line_action_is_written_again_from_what_it_parses_to() {
     assert_eq!(back["notify-2"].name, "Notify me");
     assert_eq!(back["notify"].name, "Other");
 }
+
+fn prepare_err(b: &Bundle, h: &Home, c: &Choices) -> Refusal {
+    Prepared::new(b, h, "pr-review", c).expect_err("refused")
+}
+
+#[test]
+fn a_pick_that_does_not_fit_the_kind_is_refused_and_a_link_that_points_nowhere_is_never_answered() {
+    let b = fixture();
+    let h = home();
+    for (kind, c) in [
+        ("skill", Choices { skills: BTreeMap::from([("verify-sig".into(), Pick::Rename)]), ..Choices::default() }),
+        ("guideline", Choices { guidelines: BTreeMap::from([("voice".into(), Pick::Rename)]), ..Choices::default() }),
+        ("knowledge pack", Choices { knowledge: BTreeMap::from([("project-docs".into(), Pick::Local)]), ..Choices::default() }),
+        ("action", Choices { actions: BTreeMap::from([("notify".into(), Pick::Local)]), ..Choices::default() }),
+    ] {
+        let e = prepare_err(&b, &h, &c);
+        assert_eq!(e.kind, "bad_choice", "{kind}");
+    }
+    // Another automation's link to a pack or an action this home lacks: refused; to a skill or guideline: kept local, with a note.
+    for dangling in ["knowledge:project-docs", "action:notify"] {
+        let mut h = home();
+        h.dangling.insert(dangling.into());
+        assert_eq!(prepare_err(&b, &h, &Choices::default()).kind, "dangling", "{dangling}");
+    }
+    let mut h = home();
+    h.dangling.extend(["skill:verify-sig".to_string(), "guideline:voice".to_string()]);
+    let p = prepared(&b, &h);
+    let notes = p.analysis().notes.join("\n");
+    assert!(notes.contains("links a skill `verify-sig`") && notes.contains("links a guideline `voice`"), "{notes}");
+}
+
+#[test]
+fn a_clash_with_the_automation_s_own_copy_says_which_is_used() {
+    let mut b = fixture();
+    b.automation.insert("skills/verify-sig/SKILL.md".into(), "---\nname: Own\ndescription: Own.\n---\nOwn.\n".into());
+    b.automation.insert("guidelines/voice.md".into(), "# Own voice\n".into());
+    let h = clashing_home();
+    let p = Prepared::new(&b, &h, "pr-review", &Choices::default()).expect("prepares");
+    let notes = p.analysis().notes.join("\n");
+    assert!(
+        notes.contains("`verify-sig` is also the automation's own") && notes.contains("`voice` is also the automation's own"),
+        "{notes}"
+    );
+}
+
+#[test]
+fn a_pack_that_pulls_a_long_script_and_an_action_with_limits_are_shown_whole() {
+    let mut b = fixture();
+    b.knowledge.insert("project-docs".into(), "name: Docs\nsources: [{ type: git, path: ~/src/docs, pull: true }]\naccess: both\n".into());
+    let script: String = std::iter::once("#!/bin/sh\n".to_string()).chain((0..250).map(|i| format!("echo {i}\n"))).collect();
+    b.automation.insert("skills/check-pr/scripts/lint.sh".into(), script);
+    b.actions.insert(
+        "github-comment".into(),
+        "github-comment:\n  name: Comment\n  type: command\n  command: [gh, pr, comment, '{target}', --body-file, '-']\n  stdin: body\n  contract: { max_chars: 500 }\n"
+            .into(),
+    );
+    let h = home();
+    let p = prepared(&b, &h);
+    let ticks = p.ticks();
+    let pack = ticks.iter().find(|t| t.kind == "pack").expect("pack");
+    assert!(pack.detail.iter().any(|l| l.contains("git pull --ff-only")), "{pack:?}");
+    let lint = ticks.iter().find(|t| t.words.contains("lint.sh")).expect("the script");
+    assert!(lint.detail.last().is_some_and(|l| l.contains("more lines")), "{lint:?}");
+    let comment = find(&ticks, "`github-comment` may be drafted");
+    assert!(comment.detail.iter().any(|l| l.starts_with("its limits:")), "{comment:?}");
+    // Leaving the command action's program tick off leaves the action out of the home.
+    let off = ticks.iter().find(|t| t.tier == Tier::RunsAsYou && t.words.contains("action `github-comment`")).expect("tick").id.clone();
+    let on: BTreeSet<String> = all(&p).into_iter().filter(|i| *i != off).collect();
+    let plan = p.build(&on).expect("builds");
+    assert!(plan.left_out.contains(&"actions/github-comment".to_string()), "{:?}", plan.left_out);
+}

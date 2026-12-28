@@ -214,3 +214,46 @@ async fn a_path_under_the_owners_home_folder_is_kept_with_a_warning() {
     assert!(done.text.contains(&format!("{me}/src/project")), "kept as written");
     assert!(done.warnings.iter().any(|w| w.contains("names your user folder") && w.contains("capabilities.paths")), "{:?}", done.warnings);
 }
+
+#[tokio::test]
+async fn more_things_that_cannot_be_exported_are_refused_by_name() {
+    use std::os::unix::fs::symlink;
+    // A file that is no regular file (a named pipe).
+    let (t, e) = home();
+    let fifo = t.path().join("automations/review/pipe");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+    assert_eq!(refusal(&e, "pipe").0, "symlink");
+    // A linked folder on the way to a skill it links.
+    let (t, e) = home();
+    std::fs::rename(t.path().join("skills/verify"), t.path().join("skills/verify-real")).expect("mv");
+    symlink(t.path().join("skills/verify-real"), t.path().join("skills/verify")).expect("link");
+    let (kind, msg) = refusal(&e, "folder");
+    assert_eq!(kind, "symlink");
+    assert!(msg.contains("symbolic link"), "{msg}");
+    // More files than a bundle holds.
+    let (t, e) = home();
+    for i in 0..hangar_core::bundle::MAX_FILES + 4 {
+        write(t.path(), &format!("automations/review/notes/n{i}.md"), "x\n");
+    }
+    assert_eq!(refusal(&e, "many").0, "size");
+    // An action that cannot be cut out as one entry.
+    let (t, e) = home();
+    write(
+        t.path(),
+        "actions.yaml",
+        "{ comment: { name: Comment, type: manual }, notify: { name: Notify, type: manual }, unused: { name: U, type: manual } }\n",
+    );
+    e.reload();
+    let (kind, msg) = refusal(&e, "flow");
+    assert_eq!(kind, "load");
+    assert!(msg.contains("cannot be cut out"), "{msg}");
+    // Text that is small enough to hold but too big once written out (each line is indented in the file).
+    let (t, e) = home();
+    write(t.path(), "automations/review/notes/lines.md", &"a\n".repeat(300_000));
+    assert_eq!(refusal(&e, "tabs").0, "size");
+    // A place to write that is not there.
+    let (t, e) = home();
+    let err =
+        e.export_automation("review", &ExportOptions::default(), Some(&t.path().join("nope/dir/x.yaml"))).await.expect_err("no folder");
+    assert!(matches!(err, EngineError::Io(_)), "{err:?}");
+}
