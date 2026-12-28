@@ -1122,7 +1122,10 @@ mod tests {
         migrate(&mut c).expect("again");
         let kept: i64 = c.query_row("SELECT count(*) FROM page_writes", [], |r| r.get(0)).expect("kept");
         assert_eq!(kept, 1);
-        assert_eq!(c.execute("INSERT INTO knowledge_hold (knowledge_id, held_at) VALUES ('docs', '2026-12-01T10:00:00Z')", []).expect("held"), 1);
+        assert_eq!(
+            c.execute("INSERT INTO knowledge_hold (knowledge_id, held_at) VALUES ('docs', '2026-12-01T10:00:00Z')", []).expect("held"),
+            1
+        );
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
         assert_eq!(v as usize, MIGRATIONS.len());
     }
