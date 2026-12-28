@@ -248,8 +248,13 @@ test('sectionList links every section and escapes titles and descriptions', () =
 const docsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../docs');
 test('the repository docs split cleanly: no broken cross-reference, every heading mapped', () => {
   const layout = JSON.parse(readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/layout.json'), 'utf8'));
-  const names = readdirSync(docsDir).filter((f) => f.endsWith('.md'));
-  assert.deepEqual(names.sort(), layout.docs.map((d) => d.file).sort(), 'every docs/*.md is in src/layout.json');
+  // Every Markdown file under docs/ (its subfolders too, except assets/ and the site itself) is in the layout.
+  const walk = (rel = '') => readdirSync(path.join(docsDir, rel), { withFileTypes: true }).flatMap((e) => {
+    const r = rel ? `${rel}/${e.name}` : e.name;
+    if (e.isDirectory()) return r === 'assets' || r === 'site' ? [] : walk(r);
+    return e.name.endsWith('.md') ? [r] : [];
+  });
+  assert.deepEqual(walk().sort(), layout.docs.map((d) => d.file).sort(), 'every docs/**/*.md is in src/layout.json');
   const texts = Object.fromEntries(layout.docs.map((d) => [d.file, readFileSync(path.join(docsDir, d.file), 'utf8')]));
   const { pages, anchors, docUrl } = planPages(layout.docs, texts);
   const root = path.resolve(docsDir, '..');

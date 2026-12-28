@@ -1,6 +1,6 @@
 name: Docs
 
-# Builds the documentation site (Astro Starlight, docs/site) from docs/*.md and publishes it to GitHub Pages
+# Builds the documentation site (Astro Starlight, docs/site) from docs/**/*.md and publishes it to GitHub Pages
 # at https://hangar-ops.github.io/hangar/. On pull requests it only verifies: unit tests, build, and every
 # internal link, #anchor and repository path. On a push to main (and by hand) it also deploys.
 #
@@ -15,14 +15,14 @@ on:
   push:
     branches: [main]
     paths:
-      - "docs/*.md"
+      - "docs/**/*.md"
       - "docs/assets/**"
       - "docs/site/**"
       - ".github/workflows/docs.yml"
   pull_request:
     branches: [main]
     paths:
-      - "docs/*.md"
+      - "docs/**/*.md"
       - "docs/assets/**"
       - "docs/site/**"
       - ".github/workflows/docs.yml"

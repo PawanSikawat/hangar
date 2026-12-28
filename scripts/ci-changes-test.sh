@@ -68,6 +68,9 @@ green="$(git rev-parse HEAD) $green"
 commit docs/site/src/styles/theme.css > /dev/null
 check "the docs site alone runs the docs site" false true false
 green="$(git rev-parse HEAD) $green"
+commit docs/guides/triggers.md > /dev/null
+check "a page in a docs subfolder builds the docs site" false true false
+green="$(git rev-parse HEAD) $green"
 commit crates/core/src/lib.rs > /dev/null
 check "a code change that only edits a file does not run the docs site" true false false
 green="$(git rev-parse HEAD) $green"

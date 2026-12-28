@@ -1,9 +1,46 @@
 {
   "docs": [
+    { "file": "start/concepts.md", "slug": "start/concepts", "split": false },
     { "file": "getting-started.md", "slug": "getting-started", "split": false },
-    { "file": "using-the-app.md", "slug": "using-the-app", "split": true },
+    { "file": "start/first-automation.md", "slug": "start/first-automation", "split": false },
+    { "file": "start/choose-ai-tool.md", "slug": "start/choose-ai-tool", "split": false },
+    { "file": "start/faq.md", "slug": "start/faq", "split": false },
     { "file": "principles.md", "slug": "principles", "split": false },
+    { "file": "use/daily-use.md", "slug": "use/daily-use", "split": false },
+    { "file": "use/drafts-and-approvals.md", "slug": "use/drafts-and-approvals", "split": false },
+    { "file": "use/held-runs.md", "slug": "use/held-runs", "split": false },
+    { "file": "use/notifications.md", "slug": "use/notifications", "split": false },
+    { "file": "use/menu-bar-app.md", "slug": "use/menu-bar-app", "split": false },
+    { "file": "using-the-app.md", "slug": "using-the-app", "split": true },
+    { "file": "guides/triggers.md", "slug": "guides/triggers", "split": false },
+    { "file": "guides/cases-and-lifecycle.md", "slug": "guides/cases-and-lifecycle", "split": false },
+    { "file": "guides/actions-and-permissions.md", "slug": "guides/actions-and-permissions", "split": false },
+    { "file": "guides/capabilities.md", "slug": "guides/capabilities", "split": false },
+    { "file": "guides/findings-and-items.md", "slug": "guides/findings-and-items", "split": false },
+    { "file": "guides/health-checks.md", "slug": "guides/health-checks", "split": false },
+    { "file": "guides/profile.md", "slug": "guides/profile", "split": false },
+    { "file": "guides/skills.md", "slug": "guides/skills", "split": false },
+    { "file": "guides/guidelines.md", "slug": "guides/guidelines", "split": false },
+    { "file": "guides/knowledge.md", "slug": "guides/knowledge", "split": false },
+    { "file": "guides/connectors.md", "slug": "guides/connectors", "split": false },
+    { "file": "guides/costs-and-limits.md", "slug": "guides/costs-and-limits", "split": false },
+    { "file": "guides/testing-automations.md", "slug": "guides/testing-automations", "split": false },
+    { "file": "guides/sharing-automations.md", "slug": "guides/sharing-automations", "split": false },
+    { "file": "tutorials/review-pull-requests.md", "slug": "tutorials/review-pull-requests", "split": false },
+    { "file": "tutorials/weekly-digest.md", "slug": "tutorials/weekly-digest", "split": false },
+    { "file": "tutorials/triage-issues.md", "slug": "tutorials/triage-issues", "split": false },
+    { "file": "tutorials/ask-your-docs.md", "slug": "tutorials/ask-your-docs", "split": false },
+    { "file": "operate/home-folder.md", "slug": "operate/home-folder", "split": false },
+    { "file": "operate/always-on.md", "slug": "operate/always-on", "split": false },
+    { "file": "operate/backup-and-restore.md", "slug": "operate/backup-and-restore", "split": false },
+    { "file": "operate/upgrading.md", "slug": "operate/upgrading", "split": false },
+    { "file": "operate/security-model.md", "slug": "operate/security-model", "split": false },
+    { "file": "operate/troubleshooting.md", "slug": "operate/troubleshooting", "split": false },
+    { "file": "operate/uninstall.md", "slug": "operate/uninstall", "split": false },
+    { "file": "reference/cli.md", "slug": "reference/cli", "split": false },
     { "file": "definitions.md", "slug": "definitions", "split": true },
+    { "file": "reference/environment.md", "slug": "reference/environment", "split": false },
+    { "file": "reference/glossary.md", "slug": "reference/glossary", "split": false },
     { "file": "architecture.md", "slug": "architecture", "split": true },
     { "file": "design.md", "slug": "design", "split": false },
     { "file": "extending.md", "slug": "extending", "split": false },
@@ -12,44 +49,50 @@
   ],
   "topics": [
     {
-      "id": "learn",
-      "label": "Learn",
-      "icon": "open-book",
-      "link": "/",
+      "id": "learn", "label": "Learn", "icon": "open-book", "link": "/",
       "groups": [
-        { "label": "Start here", "items": [{ "label": "Introduction", "slug": "" }, { "source": "getting-started.md" }, { "source": "principles.md" }] },
-        { "label": "Using the app", "items": [{ "source": "using-the-app.md" }] }
+        { "label": "Start here", "items": [{ "label": "Introduction", "slug": "" }, { "source": "start/concepts.md" }, { "source": "getting-started.md" }, { "source": "start/first-automation.md" }, { "source": "start/choose-ai-tool.md" }, { "source": "start/faq.md" }, { "source": "principles.md" }] },
+        { "label": "Using the app", "items": [{ "source": "use/daily-use.md" }, { "source": "use/drafts-and-approvals.md" }, { "source": "use/held-runs.md" }, { "source": "use/notifications.md" }, { "source": "use/menu-bar-app.md" }] },
+        { "label": "Screens and settings", "items": [{ "source": "using-the-app.md" }] }
       ]
     },
     {
-      "id": "reference",
-      "label": "Reference",
-      "icon": "information",
-      "link": "/definitions/",
-      "groups": [{ "label": "Writing definitions", "items": [{ "source": "definitions.md" }] }]
+      "id": "guides", "label": "Guides", "icon": "pencil", "link": "/guides/triggers/",
+      "groups": [
+        { "label": "Tutorials", "items": [{ "source": "tutorials/review-pull-requests.md" }, { "source": "tutorials/weekly-digest.md" }, { "source": "tutorials/triage-issues.md" }, { "source": "tutorials/ask-your-docs.md" }] },
+        { "label": "Building automations", "items": [{ "source": "guides/triggers.md" }, { "source": "guides/cases-and-lifecycle.md" }, { "source": "guides/actions-and-permissions.md" }, { "source": "guides/capabilities.md" }, { "source": "guides/findings-and-items.md" }, { "source": "guides/profile.md" }] },
+        { "label": "Context and tools", "items": [{ "source": "guides/skills.md" }, { "source": "guides/guidelines.md" }, { "source": "guides/knowledge.md" }, { "source": "guides/connectors.md" }] },
+        { "label": "Running well", "items": [{ "source": "guides/health-checks.md" }, { "source": "guides/costs-and-limits.md" }, { "source": "guides/testing-automations.md" }, { "source": "guides/sharing-automations.md" }] }
+      ]
     },
     {
-      "id": "architecture",
-      "label": "Architecture",
-      "icon": "setting",
-      "link": "/architecture/",
+      "id": "operate", "label": "Operate", "icon": "laptop", "link": "/operate/home-folder/",
       "groups": [
-        { "label": "Architecture", "items": [{ "source": "architecture.md" }] },
+        { "label": "Running Hangar", "items": [{ "source": "operate/home-folder.md" }, { "source": "operate/always-on.md" }, { "source": "operate/backup-and-restore.md" }, { "source": "operate/upgrading.md" }, { "source": "operate/uninstall.md" }] },
+        { "label": "Trust and fixes", "items": [{ "source": "operate/security-model.md" }, { "source": "operate/troubleshooting.md" }] }
+      ]
+    },
+    {
+      "id": "reference", "label": "Reference", "icon": "information", "link": "/definitions/",
+      "groups": [
+        { "label": "Command line", "items": [{ "source": "reference/cli.md" }, { "source": "reference/environment.md" }] },
+        { "label": "Writing definitions", "items": [{ "source": "definitions.md" }] },
+        { "label": "Words", "items": [{ "source": "reference/glossary.md" }] }
+      ]
+    },
+    {
+      "id": "architecture", "label": "Architecture", "icon": "setting", "link": "/architecture/",
+      "groups": [
+        { "label": "How it works", "items": [{ "source": "architecture.md" }] },
         { "label": "Interface", "items": [{ "source": "design.md" }] }
       ]
     },
     {
-      "id": "extend",
-      "label": "Extend",
-      "icon": "puzzle",
-      "link": "/extending/",
+      "id": "extend", "label": "Extend", "icon": "puzzle", "link": "/extending/",
       "groups": [{ "label": "Extending Hangar", "items": [{ "source": "extending.md" }] }]
     },
     {
-      "id": "project",
-      "label": "Project",
-      "icon": "rocket",
-      "link": "/roadmap/",
+      "id": "project", "label": "Project", "icon": "rocket", "link": "/roadmap/",
       "groups": [
         { "label": "Roadmap", "items": [{ "source": "roadmap.md" }] },
         { "label": "Releasing", "items": [{ "source": "releasing.md" }] }
