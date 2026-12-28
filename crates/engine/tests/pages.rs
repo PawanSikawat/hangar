@@ -66,6 +66,11 @@ impl PageProvider for StandIn {
             url: s("url").and_then(|u| hangar_core::outside::WebUrl::parse(&u)),
             trashed: v.get("trashed").and_then(Value::as_bool).unwrap_or(false),
             has_children: v.get("has_children").and_then(Value::as_bool).unwrap_or(false),
+            children: v
+                .get("children")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
             refusal: v.get("foreign").and_then(Value::as_bool).unwrap_or(false).then(|| "the page is in another space".to_string()),
             raw: None,
         })
@@ -670,6 +675,7 @@ async fn the_actions_page_names_the_tools_found_the_pages_made_and_a_grant_that_
     assert!(v.tools.is_empty() && v.problem.as_deref().is_some_and(|p| p.contains("must list")), "{:?}", v.problem);
     let bare = Engine::builder(h.home.path())
         .store(Store::in_memory().expect("store"))
+        .page_providers(PageProviders::default())
         .executors(Executors::default().with("claude", Arc::new(ScriptedExecutor::new())))
         .notifier(Arc::new(RecordingNotifier::default()))
         .build()

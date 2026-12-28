@@ -680,7 +680,7 @@ impl Engine {
             store: None,
             clock: None,
             executors: Executors::default(),
-            page_providers: Default::default(),
+            page_providers: crate::pages::PageProviders::default().with(std::sync::Arc::new(crate::notion_pages::NotionPages)),
             notifier: None,
             alert_sender: None,
             chat: None,

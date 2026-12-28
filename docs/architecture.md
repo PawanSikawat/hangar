@@ -412,7 +412,7 @@ Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `remin
 - Lookup serves a folder's documents at trust low (`LookupPack.low`).
 - Read failures are `ReadError::Fixed` (remembered at that version) or `Transient` (tried again at the next refresh).
 
-**Pages kept in a wiki (#90, `hangar_engine::pages`, pure parts in `hangar_core::page` and `page_diff`):** a `page` action's draft is checked when the run proposes it (the parent or page is read through a pinned session; what was read is the base the diff is against), carried out by Hangar after Send (the page is read again; a page that differs sends the draft back with a new diff; then one planned write, a read-back and a record in `page_writes`), and taken back by Undo (once, 7 days, while the page reads as Hangar left it). A page's reads and writes run on Claude Code only, and no real provider is registered yet. What differs per wiki is a `PageProvider` (tools, call shapes, answers); the flow, the contract, the diff and the records are shared. The session is `pinned::pinned_as`, the knowledge reads' pinned session made general, with the approver's own log (`approved_calls`) telling which planned calls were ever allowed to run.
+**Pages kept in a wiki (#90, `hangar_engine::pages`, pure parts in `hangar_core::page` and `page_diff`):** a `page` action's draft is checked when the run proposes it (the parent or page is read through a pinned session; what was read is the base the diff is against), carried out by Hangar after Send (the page is read again; a page that differs sends the draft back with a new diff; then one planned write, a read-back and a record in `page_writes`), and taken back by Undo (once, 7 days, while the page reads as Hangar left it). A page's reads and writes run on Claude Code only; the Notion provider (`hangar_engine::notion_pages`) is registered, Confluence is not yet. A child's Notion answer does not name its parent, so the engine proves "directly under" by reading the parent (`PageRead::children`). What differs per wiki is a `PageProvider` (tools, call shapes, answers); the flow, the contract, the diff and the records are shared. The session is `pinned::pinned_as`, the knowledge reads' pinned session made general, with the approver's own log (`approved_calls`) telling which planned calls were ever allowed to run.
 
 **Confluence (`hangar_engine::kconfluence`, pure parts in `hangar_core::kconfluence`):**
 - `fetch_remote` calls `fetch_confluence` for `confluence` sources, with `getConfluencePage` (and `getConfluencePageDescendants` for a tree) from the connector's `read` level.
@@ -421,6 +421,11 @@ Slice 6 adds the facet `lifecycle.stale_after_days`. Its only evidence is `remin
 - `adf_markdown` writes the Markdown from ADF. Outside text cannot start a block, a heading or a fence.
 - Versions: `a1:<lastModified>` for listed pages, `a1:<sha256>` for the root and single pages. `a1` is the converter's version.
 - Lookup serves a tree's pages at trust low (`SourceSpec::shared`).
+
+**Notion (`hangar_engine::knotion`, pure parts in `hangar_core::knotion`):**
+- `fetch_remote` calls `fetch_notion` for `notion` sources, with `notion-fetch` from the connector's `read` level, through the same `pinned_session`: one session per page.
+- A tree is walked in turn: the walk's state (each page's parent, depth and last read, failed pages and removals that wait) is kept as lines in the source's fetch record. Each refresh reads at most 25 pages, never-read first, then the longest ago. A parent's `<page>` blocks are its children; a page is removed only when Notion says it is not found or in the trash, or its read parent stops listing it.
+- `knotion::convert` writes plain Markdown from Notion's tagged Markdown; versions are `n1:<sha256 of title and text>`.
 
 **Derived values (`hangar_engine::derive`):**
 - They are stored in `state/derived.db` (`hangar_store::DerivedStore`), keyed by pack, derivation and document, with the hash of the inputs each was made from.

@@ -304,6 +304,9 @@ pub struct PageRead {
     /// The page has pages (or other blocks of its own) under it: replacing its text, or taking a created page back,
     /// would also remove them.
     pub has_children: bool,
+    /// The ids of the pages directly under it, when its answer lists them (a provider whose answer for a child does not
+    /// name its parent: the parent is read, and a page is under it when it is listed here).
+    pub children: Vec<String>,
     /// Why the page must not be written though it was read (another Confluence site or space, for one).
     pub refusal: Option<String>,
     pub raw: Option<Value>,

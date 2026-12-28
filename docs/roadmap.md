@@ -423,7 +423,10 @@ Asked for by the owner (2026-12-19): five features that make Hangar simpler, not
 ### Notion and Confluence as places to read from and write to (#90)
 
 - **Slice 1, the page action (built):** `type: page` in `actions.yaml`, provider-neutral: the contract's `parents` and `pages`, the base and changed-page flow with a diff, Undo for 7 days, policy arms, the Inbox and Actions views, tested through a stand-in provider. Writes go through the owner's connector in pinned sessions (Claude Code only; the docs say so).
-- **Slices 2 to 4 wait for a capture session with the owner's connectors:** Confluence page writes, the Notion knowledge source (depth 10, 1,000 pages, 25 reads a refresh, read in turn), Notion page writes. No connector answer is invented before then.
+- **Slice 3, the Notion knowledge source (built 2026-12-28):** `type: notion` (page, `tree`, `workspace`), the pure converter `core/src/knotion.rs`, a tree walked in turn (depth 10, 1,000 pages, 25 reads a refresh), removals only on proof, trust low for a tree; tested with the captured answers.
+- **Slice 4, Notion page writes (built 2026-12-28):** the Notion `PageProvider` (`engine/src/notion_pages.rs`): create, replace and append as captured, `allow_async: false`, never `allow_deleting_content`; Undo of a create by `notion-delete-pages`, of a replace or append by `notion-restore-version`; every write read back. A child's answer does not name its parent, so "under the approved parent" is proven by reading the parent and finding the page in it.
+- **Slice 2 waits for a capture session with the owner's Atlassian connector:** Confluence page writes. No connector answer is invented before then.
+- **Not yet seen on a real Notion page** (handled from the tool's documented fields, conservatively): a truncated page, a database inside a page, unknown blocks.
 - **Later:** a direct API with its own token (reads and writes without Claude Code, a real compare-and-set for Confluence versions), only if an owner without Claude Code asks.
 
 ### Frictionless (#41–#50)

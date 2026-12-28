@@ -3816,11 +3816,11 @@ async fn a_page_draft_is_served_once_with_its_diff_and_its_routes_refuse_what_is
     let bytes = a.router.clone().oneshot(req).await.expect("response").into_body().collect().await.expect("body").to_bytes();
     let raw = String::from_utf8(bytes.to_vec()).expect("utf8");
     assert_eq!(raw.matches("\"page\":{").count(), 1, "{raw}");
-    // The Actions page names the action's provider, and says this build cannot write yet.
+    // The Actions page names the action's provider, and says what its connector lacks (the Notion provider is built in).
     let actions = a.get("/api/actions").await;
     let notes = actions.as_array().and_then(|l| l.iter().find(|x| x["id"] == "notes")).expect("notes");
     assert_eq!((notes["kind"].as_str(), notes["page"]["provider"].as_str()), (Some("page"), Some("notion")));
-    assert!(notes["page"]["problem"].as_str().is_some_and(|p| p.contains("cannot keep pages in Notion yet")), "{notes}");
+    assert!(notes["page"]["problem"].as_str().is_some_and(|p| p.contains("must list its Notion tool `notion-fetch`")), "{notes}");
     let reply = actions.as_array().and_then(|l| l.iter().find(|x| x["id"] == "reply")).expect("reply");
     assert!(reply.get("page").is_none(), "only a page action has a page");
     // The routes: a draft with no write to take back, a decided one, and one that is not there.
@@ -3833,7 +3833,7 @@ async fn a_page_draft_is_served_once_with_its_diff_and_its_routes_refuse_what_is
         let (s, _) = a.send("POST", &format!("/api/drafts/nope/{route}"), None).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{route} on no draft");
     }
-    // Reading it again clears what was read and asks again: here no provider can, and the draft says why.
+    // Reading it again clears what was read and asks again: here the connector cannot, and the draft says why.
     let (s, v) = a.send("POST", "/api/drafts/pd1/page-check", None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(
@@ -3843,7 +3843,7 @@ async fn a_page_draft_is_served_once_with_its_diff_and_its_routes_refuse_what_is
     let run = a.get("/api/runs/run-pd1").await;
     assert!(run["drafts"][0]["page"]["base"].get("text").is_none(), "nor in the run's page: {run}");
     let again = a.get("/api/drafts/pd1").await;
-    assert!(again["page"]["unchecked"].as_str().is_some_and(|u| u.contains("cannot keep pages in Notion yet")), "{again}");
+    assert!(again["page"]["unchecked"].as_str().is_some_and(|u| u.contains("must list its Notion tool `notion-fetch`")), "{again}");
     assert_eq!(again["page"]["approvable"], false, "a change to a page that was not read has no diff to approve");
 }
 

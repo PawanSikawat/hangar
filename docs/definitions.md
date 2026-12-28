@@ -497,7 +497,7 @@ An automation that looks its knowledge up (`access: lookup` or `both`) shows, on
 - **Add a source to the pack, or link another pack, and reindex.** Hangar never does this for you: it would widen what runs read, and a run's searches can be steered by what it read.
 - **Check again** searches each gap's words in the current index, the way a run would, over the packs the automation still looks up. A gap then reads:
   - **answered now** when the search finds something;
-  - **untrusted only** when it is found only in a pack served at trust low (a Drive folder or a Confluence page tree), since an outsider could plant the words there;
+  - **untrusted only** when it is found only in a pack served at trust low (a Drive folder, a Confluence or a Notion page tree), since an outsider could plant the words there;
   - **can't check** when none of its packs is looked up any more.
   
   If an answered gap misses again later, it says so.
@@ -662,7 +662,7 @@ post-release:
 
 A `page` action keeps a run's output as a page: it creates one under a parent, replaces a page's text, or appends to it. Hangar writes it itself, after you approve it, through your connector.
 
-**Claude Code only, and not usable yet.** Hangar's own reads and writes of pages go through your claude.ai connector, which only Claude Code reaches, whichever AI tool is your default. This build has no Notion or Confluence provider (they follow, built on answers captured from the real connectors). A page action loads, the contract and the Inbox work, but a draft for it says "this Hangar cannot keep pages in Notion yet" and nothing is written.
+**Claude Code only.** Hangar's own reads and writes of pages go through your claude.ai connector, which only Claude Code reaches, whichever AI tool is your default. **Notion works** (built on answers captured from the real connector on 2026-12-28). **Confluence is not usable yet:** a Confluence page action loads, the contract and the Inbox work, but a draft for it says "this Hangar cannot keep pages in Confluence yet" and nothing is written.
 
 ```yaml
 weekly-notes:
@@ -695,7 +695,39 @@ release-page:
 - **Policy.** `approve` is the default. `replace` and `append` are never offered in Telegram or Slack and never decided in a batch. A new Notion page may be. A Confluence page published with `publish: current` (no Undo) is neither. A page action is never an autopilot or a "send unless you stop it" countdown, so it is never earned. **Replace and append are never automatic, even under a hand-written `auto`**: they always wait for you, because nobody would see their diff. A hand-written `auto` makes only a new page go on its own, once its parent was read (the first runs wait in shadow mode), and only inside `parents`; a Confluence page that would be published with no way back (`publish: current`) waits for you under `auto` too. **A page action is never earned as an autopilot or a countdown**, so nothing makes it automatic by itself.
 - **Undo.** The `undo_secs` window before the write works as for any action. After it, **Undo** on the draft takes the write back for 7 days, once, and only while the page reads as Hangar left it (a page edited since is left alone): a new page goes to the trash, a changed page is put back as it was. Confluence cannot delete a page through its connector, so with `publish: current` the button says there is no Undo; with `publish: draft` the page is unpublished. The text of the page as Hangar read it, kept for the diff and for Undo, is dropped after those 7 days (the title, hash and what the read-back differed by are kept). A draft waiting for your decision keeps the page text until it is decided. Undo is refused when the page has pages under it, whatever was written, and a `replace` of a page with pages under it is refused when the draft is checked.
 - **Only on Claude Code.** Hangar's own reads and writes of pages go through your claude.ai connector, which only Claude Code reaches, whatever your default AI tool is. A run that proposes a page draft runs on Claude Code, Codex or Antigravity alike: the draft is text and a place, and the run is given no connector tool to write with. Without Claude Code ready, the draft says it could not read the page and a change to it cannot be sent. A direct API with its own token, which would work without Claude Code, is recorded in the roadmap as later.
+- **Notion specifics.** The connector must list `notion-fetch` (it reads the page first), `notion-create-pages` (a new page) and `notion-update-page` (replace and append), and for Undo `notion-delete-pages` (a new page) and `notion-restore-version` (a replace or an append), by full name and from one server. A tool the connector lacks is named on the Actions page; without `notion-fetch` the action does not load. Hangar sends `allow_async: false` on every write and never `allow_deleting_content`. Notion's answer to an update is only the page's id, so Hangar always reads the page back and says if it differs from what you approved. A page counts as this action's own only when the parent, read again, lists it as a page under it (a child's own answer does not name its parent). **A replace changes the text, never the title** (leave the subject empty, or as the page's title). A page with a callout, a mention, a database, columns, a toggle, an embed or blocks the connector did not return is not written to: Markdown cannot keep it whole, so no diff could be trusted. **Undo** of a new page moves it to Notion's Trash (you can restore it there); Undo of a replace or an append restores the page's version from when you approved its text, which also undoes anyone's edits after it (Hangar only does it while the page still reads as it left it). The restore runs in the background, so Hangar reads the page again for a few seconds before it says the undo is confirmed.
 - Keep the provider's create and update tools on "Needs approval" in Claude's connector settings, and out of any automation's `capabilities`: a run granted one could write a page itself, with no draft. The Actions page lists the automations whose grants include one.
+
+### Notion pages
+
+`notion` reads one page, or with `tree: true` a page and the pages under it (up to 10 levels down, 1,000 pages), through your Notion connector in Claude. Hangar has no Notion login of its own.
+
+**What they need:**
+- `connector` names an entry in `connectors.yaml` whose `read` level lists the connector's `notion-fetch` tool, by full name. For the claude.ai connector:
+
+  ```yaml
+  notion:
+    name: Notion
+    levels:
+      read: [mcp__claude_ai_Notion__notion-fetch]
+  ```
+- `page` is the page's id (32 hexadecimal characters, dashes optional) or its address (`app.notion.com/p/…`, `notion.so`, `*.notion.site`). The address of a database view (`?v=`) does not work.
+- `workspace` (optional) is passed on every call, for a sign-in that covers several workspaces.
+- `access: lookup` or `both`, and Claude Code ready, as for Drive.
+
+**Every call is pinned by Hangar,** as for Drive and Confluence: no tool is allowed in advance, the approver allows only the planned calls (a page that makes the session ask for anything else fails that page), and Hangar reads the connector's own answers.
+
+**How a fetch goes:**
+- Notion gives no version and no listing of a tree. A page is read in its own session and compared by the hash of its title and text (the "as of" time of the answer is not part of it). The pages under a page are the child pages in its own content.
+- A tree is **read in turn**: at most 25 pages a refresh, the pages never read first (a parent before what is under it), then the pages read longest ago, so a change is seen within a few refreshes. The card says how many. Click **Reindex** to read another 25 at once.
+- Depth 10 and 1,000 pages are the limits; past them the page says what was left out.
+- Notion's Markdown is turned into plain Markdown: bold, links, lists, tables and code stay; callouts become quotes, toggles a bold line, columns flow; mentions become `@name`; headings inside callouts, toggles, columns and tables do not start sections; a child page is a line `[page: Title]`. A database inside a page is not indexed and is counted; blocks the connector says it did not return are counted and shown as a line in the text, so a gap never looks complete. A page Notion cut short (truncated) is never indexed.
+- A tree's pages are served at trust low: anyone who can add a page under it adds a document, and it holds whatever you can see there.
+
+**Removals:**
+- A page is removed when Notion says exactly that it does not exist (`object_not_found`), when it is in the trash, or when its parent was read this time and no longer lists it. An outage, a rate limit or a refusal removes nothing.
+- A refresh that would remove more than half of a tree's pages (or all of them) removes nothing until you click **Reindex**, which reads the parents again first.
+- Reading a tree past 1,000 pages removes nothing at that refresh, and the page says so.
 
 ### Limits per run
 
@@ -797,6 +829,8 @@ sources:
   - { type: gdrive, connector: gdrive, folder: 0BcD… }          # the documents in one Drive folder (trust low)
   - { type: confluence, connector: atlassian, site: example.atlassian.net, page: "5767522" }             # one Confluence page (lookup only)
   - { type: confluence, connector: atlassian, site: example.atlassian.net, page: "5767501", tree: true } # the page and the pages under it (trust low)
+  - { type: notion, connector: notion, page: 1f2e3d4c5b6a47989a0b1c2d3e4f5a6b }                          # one Notion page, by id or address (lookup only)
+  - { type: notion, connector: notion, page: https://app.notion.com/p/1f2e3d4c5b6a47989a0b1c2d3e4f5a6b, tree: true } # the page and the pages under it (trust low)
 refresh: "0 2 * * *"                   # when to refresh (cron)
 max_staleness_hours: 24                # older than this, health warns; a failed fetch is not fresh
 trust: high                            # high | medium | low
@@ -849,7 +883,7 @@ Hangar indexes `git` and `dir` sources as documents and their sections: one sect
   - anything with a scheme (`https:`, `file:`, `mailto:`), an absolute path or a backslash;
   - a path that climbs above the source's root;
   - images, and links inside code.
-- **Where links are read:** only from Markdown documents of `dir`, `git` and `github` sources. A `url` page, Google Docs and Drive files, and Confluence pages have none.
+- **Where links are read:** only from Markdown documents of `dir`, `git` and `github` sources. A `url` page, Google Docs and Drive files, Confluence pages and Notion pages have none.
 - **What a key's links show:**
   - what it links to, with a dead link marked `missing`;
   - which documents link to it, at most 50, with five sections each.

@@ -77,6 +77,7 @@ pub mod netcheck;
 pub mod notify;
 #[cfg(target_os = "linux")]
 mod notify_dbus;
+pub mod notion_pages;
 pub mod opener;
 pub mod oswords;
 pub mod overview;

@@ -88,6 +88,12 @@ pub trait PageProvider: Send + Sync {
     /// The call that takes a write back; `None` when it cannot be taken back.
     fn undo_call(&self, cx: PageCx<'_>, undo: &UndoOp) -> std::result::Result<Option<Planned>, String>;
 
+    /// Whether taking back a write of this `mode` finishes in the background (Notion's restore of a version): the page is
+    /// then read again a few times before the undo counts as not confirmed.
+    fn undo_is_async(&self, _mode: Mode) -> bool {
+        false
+    }
+
     /// Why Undo is not offered for a write of this `mode` with these settings (the connector cannot, or lacks a tool).
     fn no_undo(&self, _cx: PageCx<'_>, _mode: Mode) -> Option<String> {
         None
@@ -181,6 +187,9 @@ pub(crate) fn owner_only(reg: &CurrentPolicy, d: &Draft) -> Option<&'static str>
     hangar_core::batch::send_is_irreversible(action, connector).then_some(PUBLISH_BY_OWNER)
 }
 
+/// How many times, and how far apart, an undo that finishes in the background is read back.
+const UNDO_READS: usize = 4;
+const UNDO_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Why a replace of a page with pages under it is refused, at the check and again at the write.
 const REPLACE_WITH_CHILDREN: &str = "replacing this page would delete the pages under it, which Hangar never allows";
 /// Why a draft goes back when the page is not the one the owner approved a change to.
@@ -190,17 +199,6 @@ pub const PAGE_CHANGED: &str = "The page changed since Hangar read it: look at t
 enum UndoKind {
     Remove,
     Restore(String),
-}
-
-/// Whether a page this action created may still be changed: it is under a parent the contract allows now, or it is listed.
-/// A page that is not the action's own is judged by the contract alone.
-fn own_still_allowed(reg: &CurrentPolicy, action: &str, w: &PageWrite, read: &PageRead) -> bool {
-    if !w.own {
-        return true;
-    }
-    let Some(c) = reg.action(action).and_then(|a| a.contract.as_ref()) else { return false };
-    c.pages.iter().any(|p| page::canon(p) == page::canon(&w.page))
-        || read.parent_id.as_deref().is_some_and(|p| c.parents.iter().any(|x| page::canon(x) == page::canon(p)))
 }
 
 const NOT_UNDER_PARENT: &str = "the page is no longer under a parent this action may use";
@@ -251,6 +249,44 @@ impl<S: crate::Scope> Engine<S> {
             locks.entry(format!("{kind}:{page}")).or_default().clone()
         };
         lock.lock_owned().await
+    }
+
+    /// Whether `child` sits directly under `parent`: its own answer says so, or, for a provider whose answer for a child does
+    /// not name its parent (Notion), the parent is read and lists it. Never taken from a run's words.
+    async fn sits_under(&self, t: &Target, child: &PageRead, parent: &str, purpose: Purpose<'_>) -> bool {
+        match &child.parent_id {
+            Some(p) => page::canon(p) == page::canon(parent),
+            None => match self.read_wiki_page(t, parent, purpose).await {
+                Read::Page(p) => p.children.iter().any(|c| page::canon(c) == page::canon(&child.id)),
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether a page this action created may still be changed: it is under a parent the contract allows now, or it is listed.
+    /// A page that is not the action's own is judged by the contract alone.
+    async fn own_still_allowed(
+        &self,
+        t: &Target,
+        reg: &CurrentPolicy,
+        action: &str,
+        w: &PageWrite,
+        read: &PageRead,
+        purpose: Purpose<'_>,
+    ) -> bool {
+        if !w.own {
+            return true;
+        }
+        let Some(c) = reg.action(action).and_then(|a| a.contract.as_ref()) else { return false };
+        if c.pages.iter().any(|p| page::canon(p) == page::canon(&w.page)) {
+            return true;
+        }
+        for parent in &c.parents {
+            if self.sits_under(t, read, &page::canon(parent), purpose).await {
+                return true;
+            }
+        }
+        false
     }
 
     /// Read one page through its own pinned session.
@@ -322,7 +358,7 @@ impl<S: crate::Scope> Engine<S> {
         if let Some(why) = &read.refusal {
             return PageChecked::Refused(Box::new(w), why.clone());
         }
-        if !own_still_allowed(&reg, &d.action, &w, &read) {
+        if !self.own_still_allowed(&t, &reg, &d.action, &w, &read, purpose).await {
             return PageChecked::Refused(Box::new(w), NOT_UNDER_PARENT.into());
         }
         if w.mode == Mode::Replace && read.has_children {
@@ -493,7 +529,7 @@ impl<S: crate::Scope> Engine<S> {
         if let Some(why) = &fresh.refusal {
             return failed(format!("Refused: {why}. Nothing was written."), true);
         }
-        if !own_still_allowed(reg, &d.action, &w, &fresh) {
+        if !self.own_still_allowed(&t, reg, &d.action, &w, &fresh, purpose("page", "Read a page for Hangar")).await {
             return failed(format!("Refused: {NOT_UNDER_PARENT}. Nothing was written."), true);
         }
         if w.mode == Mode::Replace && fresh.has_children {
@@ -614,7 +650,7 @@ impl<S: crate::Scope> Engine<S> {
                 if written.url.is_none() {
                     written.url = back.url.clone();
                 }
-                if created && back.parent_id.as_deref().map(page::canon).as_deref() != Some(w.page.as_str()) {
+                if created && !self.sits_under(&t, &back, &w.page, purpose("page", "Read a page for Hangar")).await {
                     own = false;
                     written.no_undo = Some(
                         "the page read back is not directly under the parent that was approved, so Hangar does not treat it as its own"
@@ -1040,14 +1076,25 @@ impl Engine {
         }
         // An answer is not proof: the page is read again, and only a page that is gone (or in the trash), or that reads as it
         // did before the write, counts as taken back.
-        let proven = match self.read_wiki_page(&t, &written.page_id, purpose("page", "Read a page for Hangar")).await {
-            Read::Missing(_) => matches!(op_kind, UndoKind::Remove),
-            Read::Page(back) => match &op_kind {
-                UndoKind::Remove => back.trashed,
-                UndoKind::Restore(hash) => &back.hash() == hash,
-            },
-            Read::Failed(_) => false,
-        };
+        // A restore that finishes in the background can read as unchanged for a moment: it is read again a few times.
+        let attempts = if t.provider.undo_is_async(w.mode) { UNDO_READS } else { 1 };
+        let mut proven = false;
+        for n in 0..attempts {
+            if n > 0 {
+                self.inner.clock.sleep(UNDO_WAIT).await;
+            }
+            proven = match self.read_wiki_page(&t, &written.page_id, purpose("page", "Read a page for Hangar")).await {
+                Read::Missing(_) => matches!(op_kind, UndoKind::Remove),
+                Read::Page(back) => match &op_kind {
+                    UndoKind::Remove => back.trashed,
+                    UndoKind::Restore(hash) => &back.hash() == hash,
+                },
+                Read::Failed(_) => false,
+            };
+            if proven {
+                break;
+            }
+        }
         if !proven {
             return Err(unconfirmed());
         }
