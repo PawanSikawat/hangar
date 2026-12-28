@@ -17,6 +17,7 @@ import { showHistory } from "../history.js";
 import { latestAsk } from "../redraw.js";
 import { openChangeBox, restoreChangeBox, lastChangeCard, wireUndo } from "../change.js";
 import { showShare, isShare, shareRow } from "../share.js";
+import { exportFlow, pickFile, wireDrop, showImportCard } from "../import.js";
 import { showScope } from "../scope.js";
 import { showLimits } from "../limits.js";
 import { showWhy } from "../why.js";
@@ -599,9 +600,13 @@ export async function renderAutomations(host, params) {
   let p = params;
   let autos = [];
 
-  list.innerHTML = v(html`<div class="list-head">${btn("New…", { icon: "plus", cls: "sm", data: { describe: "1" } })}</div><div class="list-top"></div><div class="rows"></div><div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>r</kbd>run</span><span><kbd>h</kbd>check health</span><span><kbd>#</kbd>tag</span></div>`);
+  list.innerHTML = v(html`<div class="list-head">${btn("New…", { icon: "plus", cls: "sm", data: { describe: "1" } })}${btn("Import…", { icon: "download", cls: "sm", data: { import: "1" } })}</div><div class="list-top"></div><div class="rows"></div><div class="keys"><span><kbd>j</kbd><kbd>k</kbd>move</span><span><kbd>r</kbd>run</span><span><kbd>h</kbd>check health</span><span><kbd>#</kbd>tag</span></div>`);
   const topEl = list.querySelector(".list-top");
   list.querySelector("[data-describe]").onclick = () => describeFlow();
+  // An imported automation is opened where it landed; an undone one sends the page back to the list (#89).
+  const imported = (id) => { if (id) location.hash = `#/automations/${id}`; refresh(); };
+  list.querySelector("[data-import]").onclick = () => pickFile(imported);
+  wireDrop(list, imported);
   const rowsEl = list.querySelector(".rows");
   let tagEditor = null;
 
@@ -728,7 +733,7 @@ export async function renderAutomations(host, params) {
     const steps = s.steps.length ? html`<div class="steplist">${s.steps.map((st) => html`<div class="st-i"><b>${st.title}</b>${st.instructions ? html`<p>${st.instructions}</p>` : ""}</div>`)}</div>` : s.executor?.type === "command" ? html`<div class="empty-line">No steps; the command does the work: <span class="mono">${(s.executor.command || []).join(" ")}</span></div>` : html`<div class="empty-line">No steps; ${a.runbook ? "the runbook guides the agent" : "the description is the whole task"}.</div>`;
     detail.innerHTML = v(html`
       ${dhead(html`${checkPill(report ? report.status : a.health || "skip")}${tag(a.trigger.kind)}${a.shadow && a.shadow[0] < a.shadow[1] ? html`<span title="auto drafts wait for you until ${a.shadow[1]} runs' drafts were approved as written">${pill(`shadow · ${a.shadow[0]} of ${a.shadow[1]}`, "info")}</span>` : ""}`,
-        html`${btn("Check health", { icon: "pulse", data: { health: "1" }, kbd: "h" })}${a.trigger.kind === "event" ? btn("Poll now", { icon: "refresh", data: { poll: "1" } }) : ""}${a.trigger.kind !== "manual" ? btn(a.state.paused ? "Resume" : "Pause", { icon: a.state.paused ? "play" : "pause", data: { pause: "1" } }) : ""}${a.agent ? btn("Run with…", { icon: "sparkle", data: { runwith: "1" } }) : ""}${btn("Run", { kind: "primary", icon: "play", data: { run: "1" }, kbd: "r" })}`,
+        html`${btn("Export…", { icon: "ext", data: { export: "1" } })}${btn("Check health", { icon: "pulse", data: { health: "1" }, kbd: "h" })}${a.trigger.kind === "event" ? btn("Poll now", { icon: "refresh", data: { poll: "1" } }) : ""}${a.trigger.kind !== "manual" ? btn(a.state.paused ? "Resume" : "Pause", { icon: a.state.paused ? "play" : "pause", data: { pause: "1" } }) : ""}${a.agent ? btn("Run with…", { icon: "sparkle", data: { runwith: "1" } }) : ""}${btn("Run", { kind: "primary", icon: "play", data: { run: "1" }, kbd: "r" })}`,
         { href: hashFor("#/automations", p.query), label: "Automations" })}
       ${head(a.name, facts, a.description)}
       <div class="why-host"></div>
@@ -745,6 +750,7 @@ export async function renderAutomations(host, params) {
             note: "Change… is for what you can say in a sentence. Hangar proposes the exact edit; nothing is written until you apply it." })}
           <div id="change-card-slot"></div>
           <div id="share-card-slot"></div>
+          <div id="import-card-slot" class="stack"></div>
           ${card({ icon: "logs", title: "Steps", tag: s.steps.length || "", body: steps })}
           ${lifecycleCard(a)}
           ${a.trigger.kind === "event" ? html`<div id="events-slot"></div>` : ""}
@@ -789,6 +795,8 @@ export async function renderAutomations(host, params) {
       wireUndo(slot, c, () => showDetail());
     }).catch(() => {});
     showShare(detail.querySelector("#share-card-slot"), a.id, () => showDetail());
+    showImportCard(detail.querySelector("#import-card-slot"), a.id, () => showDetail());
+    detail.querySelector("[data-export]")?.addEventListener("click", () => exportFlow(a));
     detail.querySelector("[data-runwith]")?.addEventListener("click", () => startRun(a, { choose: true }));
     detail.querySelector('#tool-card select[name="agent"]')?.addEventListener("change", async (e) => {
       const to = e.target.value;

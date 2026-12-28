@@ -5,7 +5,7 @@
 // the `designs` branch (<view>-<state>-<theme>.png) so the two can be compared.
 //
 //   cargo build --release
-//   node scripts/ui-walk.mjs --out /tmp/walk [--bin target/release/hangar] [--only items,inbox] [--port 7879]
+//   node scripts/ui-walk.mjs --out /tmp/walk [--bin target/release/hangar] [--only items,inbox] [--steps export-,review] [--port 7879]
 //
 // It starts `hangar test` (a demo home with a fake, offline `claude`, seeded
 // with the same story every time) on 127.0.0.1:7879 (or --port), then walks. Exit status:
@@ -13,7 +13,7 @@
 // database with `node:sqlite`, so it needs Node 22.13 or newer.
 
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
@@ -166,6 +166,7 @@ async function shoot(name) {
 
 /** Run one step; `expected` matches a problem the step causes on purpose (a refused request). */
 async function step(name, fn, { expected = null } = {}) {
+  // The browser is signed in by `shell-signed-in`, which every other step needs: it always runs.
   if (stepsOnly && name !== "shell-signed-in" && !stepsOnly.some((p) => name.startsWith(p))) return;
   b.problems.length = 0;
   try {
@@ -4912,6 +4913,262 @@ await step("inbox-decided-newest-1000", async () => {
     db.close();
   }
 });
+
+// ---- export and import an automation (#89) -------------------------------------------------------------------------------
+// States named like the mockups on `designs` (console/views/export.js). A scratch automation in the demo home stands for
+// what an export refuses; a crafted bundle stands for what an import reviews. Everything the walk writes is removed again.
+const impDir = (...p) => join(home, ...p);
+const scratch = impDir("automations", "walk-export");
+const asModule = (call) => b.eval(`import('/import.js').then((m) => { ${call}; return true; })`);
+const dialogOpen = (what) => expect(() => b.eval(`!!document.querySelector('.dialog')`), what);
+const closeDialog = async () => { await b.key("Escape").catch(() => {}); await sleep(150); };
+/** A bundle file as `hangar export` writes it: only the fields an import reads. */
+const bundleOf = (id, files, more = {}) => {
+  const q = JSON.stringify;
+  const group = (m) => Object.entries(m).map(([k, t]) => `      ${q(k)}: ${q(t)}`).join("\n");
+  const skills = Object.entries(more.skills || {}).map(([sid, f]) => `    ${q(sid)}:\n${Object.entries(f).map(([k, t]) => `      ${q(k)}: ${q(t)}`).join("\n")}`).join("\n");
+  const flat = (name, m) => (m && Object.keys(m).length ? `  ${name}:\n${Object.entries(m).map(([k, t]) => `    ${q(k)}: ${q(t)}`).join("\n")}\n` : "");
+  return `hangar_bundle: 1\nhangar_version: "0.1.2"\nexported_at: "2026-12-28T10:15:00Z"\nautomation: ${id}\nfiles:\n  automation:\n${group(files)}\n${skills ? `  skills:\n${skills}\n` : ""}${flat("guidelines", more.guidelines)}${flat("knowledge", more.knowledge)}${flat("actions", more.actions)}${more.executable ? `executable:\n${more.executable.map((e) => `  - ${q(e)}`).join("\n")}\n` : ""}`;
+};
+const ISSUE_YAML = (extra = "") => `name: Issue watch
+description: Reads each new issue, says whether it is a duplicate, and drafts a short comment.
+trigger: { type: event, source: { type: command, command: [python3, bin/list-issues.py, --repo, example/lumen], interval_secs: 900 } }
+lifecycle: single
+skills: [check-duplicates]
+guidelines: [issue-voice]
+knowledge: [project-docs]
+capabilities:
+  network: [api.github.com]
+  tools: [gh]
+  paths: { "~/src/lumen": read }${extra}
+permissions: { default: approve, github-comment: auto }
+health: [{ name: gh is signed in, command: [gh, auth, status] }]
+steps:
+  - { title: Read, instructions: Read the issue the event names. }
+  - { title: Draft, instructions: "Draft one short comment with \`github-comment\`." }
+`;
+const ISSUE_MORE = {
+  skills: { "check-duplicates": { "SKILL.md": "---\nname: Check duplicates\ndescription: Find an issue that says the same.\n---\nSearch the project docs for the same words.\n" } },
+  guidelines: { "issue-voice": "---\ndescription: How replies to issues sound.\n---\n# Issue voice\n\nReplies are short. Name the issue number in the first line.\n" },
+  knowledge: { "project-docs": "name: Project docs\ndescription: The project's own docs.\nsources: [{ type: dir, path: ~/src/lumen/docs }]\naccess: both\nrefresh: '0 */6 * * *'\n" },
+  actions: { "github-comment": "github-comment:\n  name: Comment on a GitHub issue\n  type: command\n  command: [gh, issue, comment, '{target}', --body-file, '-']\n  stdin: body\n" },
+  executable: ["automation/bin/list-issues.py"],
+};
+const ISSUE_FILES = (extra = "") => ({
+  "automation.yaml": ISSUE_YAML(extra),
+  "bin/list-issues.py": "#!/usr/bin/env python3\nimport json\nprint(json.dumps([]))\n",
+  "skills/triage-issue/SKILL.md": "---\nname: Triage an issue\ndescription: Decide if an issue is a duplicate, a question or a bug.\n---\nRead the issue, then look for the same words in Project docs.\n",
+});
+const ISSUE = (extra = "") => bundleOf("issue-watch", ISSUE_FILES(extra), ISSUE_MORE);
+const reviewOf = (text, name = "issue-watch.hangar.yaml") => b.eval(`import('/import.js').then((m) => { m.importText(${JSON.stringify(text)}, ${JSON.stringify(name)}, (id) => { if (id) location.hash = '#/automations/' + id; }); return true; })`);
+const reviewOpen = () => expect(() => b.eval("!!document.querySelector('.dialog .imp-sec')"), "the review is drawn");
+
+await step("export-dialog", async () => {
+  await go("#/automations/pr-review");
+  await b.until("document.querySelector('[data-export]')", 20000);
+  await b.click("[data-export]");
+  await expect(() => b.eval("!!document.querySelector('.dialog .exp-cols')"), "what goes in and what never does is drawn");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Never goes in')"), "what never goes in is named");
+  await shoot("export-dialog");
+  await b.click(".dialog [data-act='go']");
+  await expect(() => b.eval("document.querySelector('.dialog')?.textContent.includes('Saved, with no secret in it.')"), "the export is written");
+  await shoot("export-done");
+  const out = (await api("GET", "/automations/pr-review/import/last"));
+  if (out !== null) throw new Error("an export is not an import");
+  await closeDialog();
+});
+
+const REFUSED_ANSWER = /status of (404|422)/;
+const refusedExport = async (name, setup, what) => step(name, async () => {
+  rmSync(scratch, { recursive: true, force: true });
+  mkdirSync(scratch, { recursive: true });
+  writeFileSync(join(scratch, "automation.yaml"), "name: Walk export\ncapabilities: { network: [api.example.org] }\n");
+  setup();
+  await go("#/automations/pr-review");
+  await asModule("m.exportFlow({ id: 'walk-export', name: 'Walk export' })");
+  await expect(() => b.eval("document.querySelector('.dialog')?.textContent.includes('Nothing was written')"), what);
+  await shoot(name);
+  await closeDialog();
+}, { expected: REFUSED_ANSWER });
+const TOKEN = ["gh", "p_abcdefghijklmnopqrstuvwxyz", "0123456789"].join("");
+await refusedExport("export-secret", () => { mkdirSync(join(scratch, "skills/check-pr/references"), { recursive: true }); writeFileSync(join(scratch, "skills/check-pr/SKILL.md"), "---\nname: Check\ndescription: Check.\n---\nx\n"); writeFileSync(join(scratch, "skills/check-pr/references/api.md"), `# API\n\nsend \`Authorization: Bearer ${TOKEN}\`\n`); }, "the file, line and rule are named");
+await refusedExport("export-symlink", () => symlinkSync("/etc/hosts", join(scratch, "latest")), "a link stops it");
+await refusedExport("export-binary", () => writeFileSync(join(scratch, "logo.png"), Buffer.from([0, 1, 2, 3, 255, 0])), "a binary file stops it");
+await refusedExport("export-size", () => writeFileSync(join(scratch, "big.md"), "word ".repeat(300_000)), "a big file stops it");
+await refusedExport("export-load", () => writeFileSync(join(scratch, "automation.yaml"), "name: [oops\n"), "an automation that does not load is not exported");
+await step("export-home-path", async () => {
+  rmSync(scratch, { recursive: true, force: true });
+  mkdirSync(scratch, { recursive: true });
+  writeFileSync(join(scratch, "automation.yaml"), `name: Walk export\ncapabilities:\n  paths: { "${ownerHome}/src/lumen": read }\n`);
+  await go("#/automations/pr-review");
+  await asModule("m.exportFlow({ id: 'walk-export', name: 'Walk export' })");
+  await expect(() => b.eval("document.querySelector('.dialog')?.textContent.includes('names your user folder')"), "the path under the user folder is warned about");
+  await shoot("export-home-path");
+  await closeDialog();
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+await step("drop", async () => {
+  await go("#/automations");
+  await b.until("document.querySelector('.list .rows .row')", 20000);
+  await b.eval(`(() => { const dt = new DataTransfer(); dt.items.add(new File(['x'], 'issue-watch.hangar.yaml')); document.querySelector('#view .list').dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true })); return true; })()`);
+  await expect(() => b.eval("!!document.querySelector('.imp-drop')"), "the drop frame says nothing is imported until accepted");
+  await shoot("drop");
+  await b.eval("document.querySelector('#view .list').dispatchEvent(new DragEvent('dragleave', { bubbles: true })); true");
+});
+
+await step("reading", async () => {
+  await go("#/automations");
+  await b.until("document.querySelector('.list .rows .row')", 20000);
+  await asModule("m.showReading('issue-watch.hangar.yaml')");
+  await dialogOpen("the reading dialog");
+  await shoot("reading");
+  await b.eval("document.querySelectorAll('.scrim').forEach((s) => s.remove()); true");
+});
+
+for (const [name, text] of [
+  ["refused-not-bundle", "name: notes\n"],
+  ["refused-newer", "hangar_bundle: 2\nanything: [1]\n"],
+  ["refused-big", `hangar_bundle: 1\n# ${"x".repeat(1_400_000)}\n`],
+  ["refused-path", bundleOf("x", { "automation.yaml": "name: X\n", "skills/check/../../../hangar.yaml": "x\n" })],
+  ["refused-hidden", bundleOf("x", { "automation.yaml": "name: X\n# a ‮ hidden override\n" })],
+  ["refused-load", bundleOf("x", { "automation.yaml": "name: X\ntriger: now\n" })],
+]) {
+  await step(name, async () => {
+    await go("#/automations");
+    await b.until("document.querySelector('.list .rows .row')", 20000);
+    await reviewOf(text, name.endsWith("big") ? "issue-watch.hangar.yaml" : "notes.yaml");
+    await expect(() => b.eval("document.querySelector('.dialog .alert.bad')?.textContent.includes('Nothing was imported') || document.querySelector('.dialog')?.textContent.includes('Nothing was imported')"), "the refusal says nothing was imported");
+    await shoot(name);
+    await closeDialog();
+  }, { expected: REFUSED_ANSWER });
+}
+
+// The clash home: a skill, guideline, pack and action of this home that differ from the bundle's, and an automation that
+// already has the id.
+const clashFiles = [
+  ["skills/check-duplicates/SKILL.md", "---\nname: Check duplicates\ndescription: Mine.\n---\nMy own way.\n"],
+  ["guidelines/issue-voice.md", "---\ndescription: How replies to issues sound.\n---\n# Issue voice\n\nDo not name the issue number; the thread shows it.\n"],
+  ["knowledge/project-docs/knowledge.yaml", "name: Project docs\nsources: [{ type: dir, path: /srv/other-docs }]\naccess: both\n"],
+  ["automations/issue-watch/automation.yaml", "name: Issue watch (mine)\n"],
+];
+const actionsPath = impDir("actions.yaml");
+let actionsBefore = null;
+const clashOn = () => {
+  for (const [rel, text] of clashFiles) { mkdirSync(dirname(impDir(rel)), { recursive: true }); writeFileSync(impDir(rel), text); }
+  actionsBefore = readFileSync(actionsPath, "utf8");
+  writeFileSync(actionsPath, `${actionsBefore.trimEnd()}\ngithub-comment:\n  name: Comment on a GitHub PR\n  type: command\n  command: [gh, pr, comment, '{target}', --body-file, '-']\n  stdin: body\n`);
+};
+const clashOff = () => {
+  rmSync(impDir("skills/check-duplicates"), { recursive: true, force: true });
+  rmSync(impDir("guidelines/issue-voice.md"), { force: true });
+  rmSync(impDir("knowledge/project-docs"), { recursive: true, force: true });
+  rmSync(impDir("automations/issue-watch"), { recursive: true, force: true });
+  if (actionsBefore !== null) writeFileSync(actionsPath, actionsBefore);
+  actionsBefore = null;
+};
+const tickRuns = (all) => b.eval(`(() => { for (const c of document.querySelectorAll('.dialog .imp-run input[type=checkbox]')) { if (${all} ? !c.checked : false) c.click(); } return true; })()`);
+const setRun = async (index, on) => { await b.eval(`(() => { const c = document.querySelectorAll('.dialog .imp-run input[type=checkbox]')[${index}]; if (c && c.checked !== ${on}) c.click(); return true; })()`); await sleep(500); };
+const summaryHas = (t) => expect(() => b.eval(`document.querySelector('.dialog [data-imp-sum]')?.textContent.includes(${JSON.stringify(t)})`), `the summary says ${t}`);
+
+await step("review", async () => {
+  await go("#/automations");
+  await b.until("document.querySelector('.list .rows .row')", 20000);
+  await reviewOf(ISSUE());
+  await reviewOpen();
+  await expect(() => b.eval("!!document.querySelector('.dialog .imp-run') && document.querySelector('.dialog').textContent.includes('arrives paused')"), "the programs that run as you are red, and it arrives paused");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('Earned on the other')"), "what was earned elsewhere is noted");
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('made by Hangar 0.1.2 on') && document.querySelector('.dialog').textContent.includes('Nothing has been written.')"), "the header says who made the file and when");
+  await expect(() => b.eval("[...document.querySelectorAll('.dialog .imp-rung input')].every((c) => !c.checked)"), "an earned auto arrives unticked");
+  await shoot("review");
+  await tickRuns(true);
+  await sleep(800);
+  await shoot("review-runs-all");
+  await closeDialog();
+});
+
+await step("review-missing-connector", async () => {
+  await reviewOf(ISSUE("\n  connectors: { ghost: read }"));
+  await reviewOpen();
+  await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('ghost') && document.querySelector('.dialog').textContent.includes('is not set up here')"), "the connector this home lacks is named");
+  await shoot("review-missing-connector");
+  await closeDialog();
+});
+
+await step("review-blocked", async () => {
+  await reviewOf(ISSUE());
+  await reviewOpen();
+  await setRun(0, false);
+  await expect(() => b.eval("document.querySelector('.dialog .imp-sum.stop')?.textContent.includes('Import is off') && document.querySelector(\"[data-act='import']\").disabled"), "an unticked event source turns Import off and says why");
+  await shoot("review-blocked");
+  await closeDialog();
+});
+
+await step("review-clash", async () => {
+  clashOn();
+  try {
+    await go("#/automations");
+    await b.until("document.querySelector('.list .rows .row')", 20000);
+    await reviewOf(ISSUE());
+    await reviewOpen();
+    await expect(() => b.eval("document.querySelector('.dialog').textContent.includes('issue-watch-2') && document.querySelectorAll('.dialog .imp-choice').length >= 4"), "the id is offered again and each clash has its choice");
+    await shoot("review-clash");
+    // A change in the home after the review: nothing is written and the owner is told.
+    writeFileSync(actionsPath, `${readFileSync(actionsPath, "utf8")}# edited after the review\n`);
+    await b.click(".dialog [data-act='import']");
+    await expect(() => b.eval("document.querySelector('.dialog')?.textContent.includes('changed after this review')"), "a changed home is refused");
+    await shoot("stale");
+    await closeDialog();
+  } finally {
+    clashOff();
+  }
+}, { expected: /status of 409/ });
+
+await step("imported", async () => {
+  await go("#/automations");
+  await b.until("document.querySelector('.list .rows .row')", 20000);
+  // The clash step removed its automation from the home; the server notices on its next look at the folder.
+  for (let i = 0; i < 20; i++) {
+    await reviewOf(ISSUE());
+    await reviewOpen();
+    if (await b.eval("document.querySelector(\".dialog input[name='id']\").value") === "issue-watch") break;
+    await closeDialog();
+    await sleep(500);
+  }
+  await expect(() => b.eval("document.querySelector(\".dialog input[name='id']\").value === 'issue-watch'"), "the id is free again");
+  await b.click(".dialog [data-act='import']");
+  await b.until("location.hash === '#/automations/issue-watch'", 20000);
+  await expect(() => b.eval("!!document.querySelector('#import-card-slot .alert') && document.querySelector('#import-card-slot').textContent.includes('Reindex')"), "the card says what is left to do");
+  await shoot("imported");
+  await shoot("imported-card");
+});
+
+await step("undo-refused", async () => {
+  const file = impDir("automations/issue-watch/automation.yaml");
+  const original = readFileSync(file, "utf8");
+  writeFileSync(file, `${original}# edited since\n`);
+  try {
+    await go("#/automations/issue-watch");
+    await expect(() => b.eval("document.querySelector('#import-card-slot')?.textContent.includes('Not undone')"), "Undo is refused for an edited file");
+    await shoot("undo-refused");
+  } finally { writeFileSync(file, original); }
+});
+
+await step("undone", async () => {
+  await go("#/automations/issue-watch");
+  try {
+    await expect(() => b.eval("!!document.querySelector('#import-card-slot [data-undo]')"), "Undo is offered again once the file is as it was");
+  } catch (e) {
+    // What the card said, so a failure on another machine explains itself.
+    throw new Error(`${e.message} (card: ${await b.eval("document.querySelector('#import-card-slot')?.textContent.trim().slice(0, 200)").catch(() => "?")})`);
+  }
+  await b.click("#import-card-slot [data-undo]");
+  await expect(() => b.eval("document.body.textContent.includes('Undone')"), "the home is as it was");
+  await shoot("undone");
+  if (existsSync(impDir("automations/issue-watch"))) throw new Error("Undo leaves the folder");
+}, { expected: /status of 404/ });
+
+
 
 // ---- pages kept in Notion or Confluence (#90): the mockups' `pages` states ------------------------------------------
 // The demo has no wiki to read, so the drafts are written into the database as Hangar would have left them after its own

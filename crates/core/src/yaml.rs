@@ -29,6 +29,18 @@ pub fn from_str<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Error> 
     serde_norway::from_str(text)
 }
 
+/// Run a seed over a single YAML document, without building a value first.
+pub fn from_str_seed<'de, S: serde::de::DeserializeSeed<'de>>(text: &'de str, seed: S) -> Result<S::Value, Error> {
+    use serde::de::Error as _;
+    let mut docs = serde_norway::Deserializer::from_str(text);
+    let first = docs.next().ok_or_else(|| Error::custom("the file is empty"))?;
+    let out = seed.deserialize(first)?;
+    if docs.next().is_some() {
+        return Err(Error::custom("the file holds more than one YAML document"));
+    }
+    Ok(out)
+}
+
 /// Render `value` as a YAML document.
 pub fn to_string<T: serde::Serialize>(value: &T) -> Result<String, Error> {
     serde_norway::to_string(value)

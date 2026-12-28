@@ -458,6 +458,10 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn index_pack_with(&self, id: &str, owner: bool, remote: bool) -> Result<IndexReport> {
         let reg = self.registry();
         let k = reg.knowledge.get(id).cloned().ok_or_else(|| EngineError::NotFound(format!("knowledge {id}")))?;
+        // A pack that came with an import (#89) is indexed by nothing but the owner's Reindex, which lets it go.
+        if !owner && self.inner.store.knowledge_held(id).await? {
+            return Err(EngineError::Conflict(format!("{id} came with an import and waits for your Reindex")));
+        }
         let _busy = Busy::claim(&self.inner.indexing, id)?;
         self.inner.bus.publish("knowledge", Some(id));
         let home = self.layout().root().to_path_buf();
@@ -485,6 +489,14 @@ impl<S: crate::Scope> Engine<S> {
             .map_err(|e| EngineError::Io(e.to_string()))
             .and_then(|r| r);
         drop(_busy);
+        // The owner's Reindex lets the pack go only once it has indexed (#89).
+        if owner
+            && let Ok(r) = &res
+            && r.refused.is_none()
+            && r.error.is_none()
+        {
+            self.inner.store.release_knowledge(id).await?;
+        }
         // A refresh that pulled while this job ran asked for another pass over what it pulled (#88 R04-F001).
         self.run_requested_reindex(id);
         if let Ok(r) = &res

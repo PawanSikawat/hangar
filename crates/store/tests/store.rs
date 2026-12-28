@@ -1838,3 +1838,108 @@ async fn a_decision_s_channel_wins_over_an_offer_closed_for_want_of_better() {
         assert_eq!(s.decided_via(draft).await.expect("via"), Some(Via::Desktop), "{draft}");
     }
 }
+
+/// #89: a pack that came with an imported automation is held until the owner's Reindex; the hold is taken once and
+/// released once, and the row count says who did it.
+#[tokio::test]
+async fn a_knowledge_hold_is_taken_once_and_released_once() {
+    let s = Store::in_memory().expect("store");
+    assert!(!s.knowledge_held("docs").await.expect("held"));
+    assert!(s.hold_knowledge("docs", Utc::now()).await.expect("hold"));
+    assert!(!s.hold_knowledge("docs", Utc::now()).await.expect("again"), "the second call finds it taken");
+    assert!(s.hold_knowledge("notes", Utc::now()).await.expect("hold"));
+    assert!(s.knowledge_held("docs").await.expect("held"));
+    assert_eq!(s.held_knowledge().await.expect("list"), ["docs", "notes"]);
+    assert!(s.release_knowledge("docs").await.expect("release"), "this call released it");
+    assert!(!s.release_knowledge("docs").await.expect("again"), "and only this one");
+    assert!(!s.knowledge_held("docs").await.expect("held"));
+}
+
+#[tokio::test]
+async fn an_id_with_any_record_is_known_and_a_shared_change_is_not_one() {
+    let s = Store::in_memory().expect("store");
+    assert!(s.known_automation_ids().await.expect("ids").is_empty());
+    s.set_trigger_state("paused-one", TriggerState { paused: true, ..Default::default() }).await.expect("state");
+    s.save_run(run("ran", RunStatus::Succeeded)).await.expect("run");
+    assert_eq!(s.known_automation_ids().await.expect("ids"), ["paused-one", "ran"]);
+    assert!(s.automation_has_history("ran").await.expect("history"));
+    assert!(!s.automation_has_history("paused-one").await.expect("history"), "a pause alone is not history");
+    s.forget_trigger_state("paused-one").await.expect("forget");
+    assert_eq!(s.known_automation_ids().await.expect("ids"), ["ran"]);
+}
+
+#[tokio::test]
+async fn a_trigger_state_is_forgotten_only_while_it_is_the_one_an_import_wrote() {
+    let s = Store::in_memory().expect("store");
+    let at = Utc::now();
+    s.set_trigger_state("a", TriggerState { paused: true, last_fired_at: Some(at), ..Default::default() }).await.expect("state");
+    assert!(!s.forget_trigger_state_written_at("a", at + Duration::seconds(5)).await.expect("other"), "another process's row stays");
+    assert!(s.trigger_state("a").await.expect("state").paused);
+    assert!(s.forget_trigger_state_written_at("a", at).await.expect("own"));
+    assert!(!s.trigger_state("a").await.expect("state").paused);
+}
+
+#[tokio::test]
+async fn an_id_the_tuning_loop_or_the_alerts_remember_is_known() {
+    use hangar_core::alerts::Kind;
+    use hangar_core::analyse::{Proposal, ProposalStatus, Risk, Signal, SignalKind};
+    let s = Store::in_memory().expect("store");
+    s.add_signal(Signal {
+        id: "s1".into(),
+        element: "automation:signalled".into(),
+        facet: "guideline.text".into(),
+        kind: SignalKind::DraftEdited,
+        run_id: None,
+        draft_id: None,
+        before: None,
+        after: None,
+        detail: String::new(),
+        at: Utc::now(),
+        used_by: None,
+    })
+    .await
+    .expect("signal");
+    s.save_proposal(Proposal {
+        id: "p1".into(),
+        element: "automation:proposed".into(),
+        facet: "guideline.text".into(),
+        file: "x".into(),
+        rule: "r".into(),
+        rationale: String::new(),
+        expected: String::new(),
+        evidence: vec![],
+        risk: Risk::Low,
+        status: ProposalStatus::Pending,
+        reason: None,
+        created_at: Utc::now(),
+        decided_at: None,
+        snooze_until: None,
+        accepted_at: None,
+        applied_by: None,
+    })
+    .await
+    .expect("proposal");
+    s.save_alert(hangar_store::AlertRow {
+        id: "a1".into(),
+        at: Utc::now(),
+        kind: Kind::Held,
+        automation: Some("alerted".into()),
+        link: None,
+        text: "t".into(),
+        sent_to: vec![],
+        rules: hangar_core::alerts::Rules::normal(),
+        count: None,
+    })
+    .await
+    .expect("alert");
+    assert_eq!(s.known_automation_ids().await.expect("ids"), ["alerted", "proposed", "signalled"]);
+}
+
+#[tokio::test]
+async fn a_trigger_state_is_claimed_once_and_never_overwritten() {
+    let s = Store::in_memory().expect("store");
+    let mine = TriggerState { paused: true, last_fired_at: Some(Utc::now()), ..Default::default() };
+    assert!(s.claim_trigger_state("one", mine.clone()).await.expect("claims"));
+    assert!(!s.claim_trigger_state("one", TriggerState::default()).await.expect("again"), "the second finds it taken");
+    assert!(s.trigger_state("one").await.expect("state").paused, "and the first row stands");
+}

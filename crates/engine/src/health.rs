@@ -522,6 +522,17 @@ pub async fn automation(reg: &Registry, store: &Store, id: &str, now: chrono::Da
 
 async fn knowledge_checks(k: &hangar_core::registry::Knowledge, store: &Store, now: chrono::DateTime<Utc>) -> Vec<CheckResult> {
     let mut out = Vec::new();
+    // A pack that came with an import waits for the owner's Reindex: a run that links it is blocked until then.
+    if store.knowledge_held(&k.id).await.unwrap_or(true) {
+        out.push(result(
+            format!("knowledge:{}:held", k.id),
+            "knowledge",
+            k.spec.name.clone(),
+            CheckStatus::Fail,
+            "it came with an imported automation and has not been indexed or fetched",
+            Some("Look at its sources, then click Reindex".into()),
+        ));
+    }
     for s in &k.spec.sources {
         if let Some(p) = s.path() {
             let path = hangar_core::paths::resolve(p, &k.dir);

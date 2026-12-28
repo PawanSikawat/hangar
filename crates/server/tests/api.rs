@@ -3640,6 +3640,80 @@ async fn a_general_instruction_is_shared_previewed_written_and_undone_over_http(
     assert_eq!(std::fs::read_to_string(r.join("automations/vote/guidelines/learned.md")).expect("reads"), format!("- {rule}\n"));
 }
 
+/// #89: an automation exported and imported over HTTP: the guard, the body limit, the preview, the ticks, the card and Undo.
+#[tokio::test]
+async fn an_automation_is_exported_imported_and_undone_over_http() {
+    let a = app();
+    // The routes are behind the session and the request header like every other.
+    let bare = |method: &str, uri: &str| {
+        Request::builder().method(method).uri(uri).header("host", "127.0.0.1:7878").body(Body::empty()).expect("request")
+    };
+    for (m, u) in [
+        ("POST", "/api/automations/vote/export"),
+        ("POST", "/api/automations/import/preview"),
+        ("POST", "/api/imports/x/apply"),
+        ("GET", "/api/automations/vote/import/last"),
+    ] {
+        let res = a.router.clone().oneshot(bare(m, u)).await.expect("response");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{u}");
+    }
+    // A POST with the request header but no session is refused too.
+    let no_session = Request::builder()
+        .method("POST")
+        .uri("/api/automations/vote/export")
+        .header("host", "127.0.0.1:7878")
+        .header("x-hangar", "1")
+        .body(Body::empty())
+        .expect("request");
+    assert_eq!(a.router.clone().oneshot(no_session).await.expect("response").status(), StatusCode::FORBIDDEN);
+    let (s, pre) = a.send("POST", "/api/automations/vote/export/preview", None).await;
+    assert_eq!(s, StatusCode::OK, "{pre}");
+    assert!(
+        pre["refused"].is_null()
+            && pre["files"].as_array().is_some_and(|f| !f.is_empty())
+            && pre["never"].as_array().is_some_and(|n| n.len() > 3),
+        "{pre}"
+    );
+    let (s, ex) = a.send("POST", "/api/automations/vote/export", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{ex}");
+    let text = ex["text"].as_str().expect("text").to_string();
+    let (s, none) = a.send("POST", "/api/automations/ghost/export", None).await;
+    assert_eq!((s, none["error"].is_string()), (StatusCode::NOT_FOUND, true));
+    // Into an empty home: preview, then apply for the ticks, then the card, then Undo.
+    let b = app_empty();
+    let (s, v) = b.send("POST", "/api/automations/import/preview", Some(json!({ "text": text }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], "vote");
+    let ticks: Vec<Value> = v["analysis"]["ticks"].as_array().expect("ticks").clone();
+    let grants: Vec<Value> = ticks.iter().filter(|t| t["tier"] == "grant").map(|t| t["id"].clone()).collect();
+    let pid = v["pid"].as_str().expect("pid").to_string();
+    let apply = json!({ "id": "vote", "ticked": grants, "hash": v["hash"] });
+    let (s, stale) = b.send("POST", &format!("/api/imports/{pid}/apply"), Some(json!({ "id": "vote", "ticked": [], "hash": "0" }))).await;
+    assert_eq!((s, stale["kind"].as_str()), (StatusCode::CONFLICT, Some("stale")));
+    let (s, done) = b.send("POST", &format!("/api/imports/{pid}/apply"), Some(apply)).await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    let (s, card) = b.send("GET", "/api/automations/vote/import/last", None).await;
+    assert_eq!((s, card["state"].as_str()), (StatusCode::OK, Some("applied")));
+    let change = card["change"].as_str().expect("change").to_string();
+    let (s, undone) = b.send("POST", &format!("/api/imports/{change}/undo"), None).await;
+    assert_eq!((s, undone["state"].as_str()), (StatusCode::OK, Some("reverted")));
+    // A body past the limit is refused, and something that is not a bundle is told so.
+    let huge = json!({ "text": "x".repeat(3 * 1024 * 1024) });
+    let (s, _) = b.send("POST", "/api/automations/import/preview", Some(huge)).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    let (s, no) = b.send("POST", "/api/automations/import/preview", Some(json!({ "text": "name: x\n" }))).await;
+    assert_eq!((s, no["kind"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_a_bundle")));
+}
+
+fn app_empty() -> App {
+    let home = tempfile::tempdir().expect("tempdir");
+    write(home.path(), "hangar.yaml", "claude_binary: sh\n");
+    let engine = Engine::builder(home.path()).store(Store::in_memory().expect("store")).build().expect("engine");
+    let code = hangar_engine::authority::new_code(home.path()).expect("code");
+    let token = hangar_engine::authority::claim(home.path(), &code, "test").expect("session");
+    App { router: hangar_server::router(engine.clone()), exec: ScriptedExecutor::new(), _home: home, engine, token }
+}
+
 /// A run and a draft of the page action `notes` (pages kept in a wiki, #90), as Hangar leaves them after its own reads.
 async fn page_draft(a: &App, id: &str, status: hangar_core::enums::DraftStatus, page: hangar_core::page::PageWrite) {
     use hangar_core::enums::{Closure, DraftStatus, Policy, RunStatus, TriggerKind};

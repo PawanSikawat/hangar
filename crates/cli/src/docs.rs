@@ -20,6 +20,11 @@ const TOPICS: &[(&str, &str, &str)] = &[
     ("descriptions", "Descriptions", "what every definition is for, and who writes it"),
     ("tags", "Tags", "tags on automations, skills, guidelines and knowledge"),
     ("profile", "profile.yaml", "your named values (address, name, handles), used as {{profile.key}}"),
+    (
+        "bundle",
+        "Moving an automation to another home (#89)",
+        "export and import an automation as one file: what it holds, the secret check, the review and its ticks",
+    ),
     ("settings", "hangar.yaml", "the app's settings"),
 ];
 

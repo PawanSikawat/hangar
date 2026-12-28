@@ -1379,6 +1379,45 @@ A shared guideline (`guidelines/<id>.md`, linked from `guidelines:` in each auto
 
 Left out on purpose: a **shared skill** from a procedure (a skill is a folder that can hold scripts and tool grants, so Hangar writes none; it stays your own edit); a repeat of a line that is only similar, not the same words; and a try before the write (the text is one checked line, and the preview shows every file; evals still judge the automations as they run).
 
+## Moving an automation to another home (#89)
+
+`hangar export <id>` writes one automation as one readable YAML file, `<id>-<time>.hangar.yaml` under `exports/` in the home (or `--out FILE`, which must not exist). `hangar import <file>` reads one back; so do **Import…** and a drop on Automations. A bundle holds one automation and what it leans on:
+
+```yaml
+hangar_bundle: 1                 # the format; a newer one is refused with "made by a newer Hangar"
+hangar_version: "0.1.2"
+exported_at: "2026-12-28T10:15:00Z"
+automation: issue-watch          # a suggestion only: Hangar picks the id where it lands
+needs:                           # informational; an import works it out again from the files and never trusts this
+  connectors: { github: read }
+  profile: [email]
+  machine_paths: [{ file: automation/automation.yaml, at: capabilities.paths, path: ~/src/lumen }]
+files:
+  automation:   { automation.yaml: "...", skills/triage/SKILL.md: "...", bin/list-issues.py: "..." }   # the folder
+  skills:       { check-duplicates: { SKILL.md: "..." } }    # global skills it links
+  guidelines:   { issue-voice: "..." }                       # global guidelines it links
+  knowledge:    { project-docs: "name: ..." }                # pack definitions only
+  actions:      { github-comment: "github-comment:\n  ..." } # the entries of actions.yaml it uses
+executable: [automation/bin/list-issues.py]
+```
+
+**What goes in.** Every text is read raw from the files, never from the loaded home (which has your profile values filled in), so `{{profile.key}}` stays a placeholder. Never opened: `state/`, `runs/`, the database (drafts, run records, counts), `profile.yaml`, `hangar.yaml`, `connectors.yaml`, a pack's index and sources. Connectors, profile keys and the AI tool are named, never carried. Evals are left out unless you tick *Include its evals* (`--with-evals`), because they keep the text of real events. At most 1 MiB of text in 256 files.
+
+**What stops an export (and an import).** Each is refused whole, naming the file and the line or rule, never a value: a symbolic link, a file that is not UTF-8 text, a file over the size of a definition, an automation that does not load, a hidden or bidirectional character, mixed line endings, a name that is not plain (letters, digits, `.`, `_`, `-`; no `..`, no leading dot), and any secret: a known token shape (`ghp_`, `sk-`, `AKIA…`, `xox…`, a JWT…), a link with a user name, password or a credential in its query, an `Authorization` or bearer value, a private key block, `NAME_TOKEN=value` or `"password": "value"`, a file named like a secret (`.env`, `id_rsa`, `credentials.json`). A long random-looking string that matches none of those (a commit hash, an id) needs your confirmation, one finding at a time (`--not-secret KEY`, or a tick in the dialog). A path under your own user folder is kept as written and warned about: `~/…` travels better.
+
+**The import review.** The file is outside text: it is checked as text first, then shown, and nothing is written until you accept. The automation **arrives paused** (paused in the store before any file exists, no tick owed) and every knowledge pack it adds **waits for your Reindex**: nothing indexes, pulls or serves it first, and a run that links it is blocked by its health check until then.
+
+- **Every reach is its own tick**, worked out by the same rules as Change… (a host, a sandboxed program, a folder, a secret folder, a connector level, each step of a policy: *may be drafted* and then *goes alone*, the default for other actions, autopilot, send after, a looser contract, a knowledge pack's reach), plus the AI tool it asks for and settings that act alone (`analyse: auto`, `evals: on_change`). A grant you leave unticked is **left out of the file**: the entry is rewritten without it, and the result is read back and checked before it is written. With every tick on the files are exactly the bundle's. What was earned on the other home's runs (an `auto` policy, autopilot, send after) arrives unticked.
+- **An action the bundle adds to your home has its own tick, off until you tick it** ("adds `x` to your home; automations whose default is approve are offered it"), because `actions.yaml` is shared by every automation. An action is written only when you ticked it and the automation's own policy for it is above `never` (or it has autopilot or send after): a word in a step, or a declined policy, writes nothing. A policy tick for an action your home already has shows your action (its kind and command), and the default tick lists which actions it reaches. A bundle with `guidelines/learned.md` warns before it is exported, and the first time an imported automation is switched on its schedule counts from that moment, so the time it was paused is not owed as catch-up runs. While it is paused, Hangar writes nothing of its own (no description) into its files, so Undo still finds them as the import left them.
+- **Programs Hangar runs outside the sandbox are red and each has its own tick, off until you tick it, with no "tick all":** the event source's command, a command executor, each health check (it runs as soon as it is imported and at every health check), each Hangar-run tool, each command action, and every file that came with the bundle and can run (a script, anything executable, anything a command names). An event source or a command executor is needed for the automation to start at all: left unticked, Import is off and says why.
+- **Names the home has are never overwritten.** An id that is taken (an automation, a folder, or any record in the store) gets the next free `-2`. A global skill or guideline that differs is kept as this automation's own copy (it reads its local one first), or you use yours. A pack or action that differs uses yours, or is added as `<id>-2` (renamed in the permissions and the instructions). One that is the same is linked and nothing is written.
+- **What this home lacks is named, never created:** a connector, a profile key, a tool that is not ready. The grant is still offered; the automation lands with a problem until you add it.
+- **Nothing is trusted from the file:** every path is a validated name, Hangar picks the folder, and every file is created new (never over anything).
+
+Import is bound by the review's hash: if the home changed since (a skill, a pack, an action, an id), nothing is written and you review again. It is journalled first (a `changes` row under `home:import`), so a stop halfway is settled at the next start. **Undo** puts back the exact bytes while every file is as the import left it, nothing outside the import uses what it made and the automation has not run. `hangar import` prints every tick with its key and writes nothing unless run in a terminal (each tick asked, default no) or given `--accept KEY` for each one you allow; `--pick skill:ID=home|local`, `knowledge:ID=home|rename` and `action:ID=home|rename` answer a clash.
+
+All three AI tools read bundles the same way; what differs is what the review tells you about this home (connectors and limited tool grants run only on Claude Code, so an automation that needs them says so against your default tool).
+
 ## Fixing everything safe at once (#74)
 
 On Health, **Fix all safe (N)** (key **Shift+A**) applies together every fix Hangar can make without an AI tool, that can never widen what an automation may do, and that starts nothing running. The card lists each one in words first; the button opens the exact combined change, one block per fix with its reason and what was checked, and nothing is written until **Apply**. A fix is safe only when all of these hold, each judged by Hangar from the files, never from what anything said about its own change:

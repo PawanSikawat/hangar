@@ -5,6 +5,7 @@ mod demo;
 mod docs;
 mod fake_agent;
 mod first_run;
+mod import;
 mod starter;
 
 use std::net::SocketAddr;
@@ -121,6 +122,39 @@ enum Command {
         #[command(subcommand)]
         command: FrictionCommand,
     },
+    /// Write one automation, and what it leans on, as a single readable file (#89): `<id>.hangar.yaml`. Never a
+    /// secret, a run record, a draft or a value of your profile. `hangar import` reads it back.
+    Export {
+        /// The automation.
+        id: String,
+        /// The file to write; it must not exist yet. Without it, a new file under `exports/` in the home.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Include the automation's evals (they hold real event text from your runs).
+        #[arg(long)]
+        with_evals: bool,
+        /// Say that a finding (its key, printed by an export that stopped on it) is not a secret.
+        #[arg(long = "not-secret", value_name = "KEY")]
+        not_secret: Vec<String>,
+    },
+    /// Read a bundle made by `hangar export` and bring its automation in, paused (#89). In a terminal each thing it
+    /// asks for is asked, default no; otherwise it prints every key and writes only the keys you give with --accept.
+    Import {
+        /// The bundle file.
+        file: PathBuf,
+        /// The id to give the automation (Hangar suggests one).
+        #[arg(long = "as", value_name = "ID")]
+        id: Option<String>,
+        /// Allow one thing it asks for, by its key (printed by a run without --accept). Repeat for each.
+        #[arg(long, value_name = "KEY")]
+        accept: Vec<String>,
+        /// Say that a finding (its key) is not a secret.
+        #[arg(long = "not-secret", value_name = "KEY")]
+        not_secret: Vec<String>,
+        /// What to do with a name this home has: kind:id=home|local|rename (kind: skill, guideline, knowledge, action).
+        #[arg(long, value_name = "KIND:ID=CHOICE")]
+        pick: Vec<String>,
+    },
     /// Try the whole flow on a demo home with sample data: runs, cases, drafts,
     /// action items, health. Offline and free: its `claude` is a fake.
     Test {
@@ -139,7 +173,7 @@ enum Command {
     },
     /// Print the reference for a kind of definition (`hangar docs` lists the topics).
     Docs {
-        /// home, automation, connectors, actions, knowledge, skills, guidelines, descriptions, tags, profile, settings, or `all`.
+        /// home, automation, connectors, actions, knowledge, skills, guidelines, descriptions, tags, profile, bundle, settings, or `all`.
         topic: Option<String>,
     },
     /// The agent skills for writing Hangar definitions, for Claude Code, Codex and Antigravity.
@@ -270,6 +304,13 @@ async fn main() -> Result<()> {
         }
         Command::Profile { command } => profile(&home, command).await,
         Command::Friction { command } => friction(&home, command).await,
+        Command::Import { file, id, accept, not_secret, pick } => {
+            use std::io::IsTerminal as _;
+            let interactive = std::io::stdin().is_terminal() && accept.is_empty();
+            let args = import::Args { file, id, accept, not_secret, pick, interactive };
+            import::in_home(&home, &mut std::io::stdin().lock(), &mut std::io::stdout(), &args).await
+        }
+        Command::Export { id, out, with_evals, not_secret } => export(&home, &id, out.as_deref(), with_evals, not_secret).await,
         Command::Test { dir, listen, no_open, no_serve } => test(dir, listen, !no_open, !no_serve).await,
         Command::Docs { topic } => print_docs(topic.as_deref()),
         Command::Skills { command } => skills(command),
@@ -294,6 +335,30 @@ async fn friction(home: &std::path::Path, command: FrictionCommand) -> Result<()
             Ok(())
         }
     }
+}
+
+/// `hangar export` (#89).
+async fn export(home: &std::path::Path, id: &str, out: Option<&std::path::Path>, with_evals: bool, not_secret: Vec<String>) -> Result<()> {
+    let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
+    let opts = hangar_engine::bundle::ExportOptions { with_evals, not_secret: not_secret.into_iter().collect() };
+    let report = engine.export_preview(id, &opts).map_err(|e| anyhow::anyhow!("{}", plain(&e.to_string())))?;
+    if let Some(r) = &report.refused {
+        anyhow::bail!("not exported: {}", plain(&r.message));
+    }
+    if !report.findings.is_empty() {
+        for f in &report.findings {
+            eprintln!("  {} (key {})", plain(&f.describe()), f.key);
+        }
+        anyhow::bail!(
+            "not exported: the strings above look random, like a key. If one is not a secret, run again with --not-secret <KEY> for it"
+        );
+    }
+    let done = engine.export_automation(id, &opts, out).await.map_err(|e| anyhow::anyhow!("{}", plain(&e.to_string())))?;
+    for w in &done.warnings {
+        eprintln!("warning: {}", plain(w));
+    }
+    println!("Exported {id} ({} files) to {}", done.files, done.path.display());
+    Ok(())
 }
 
 /// `hangar profile` (#17).

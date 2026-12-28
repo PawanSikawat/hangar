@@ -257,6 +257,21 @@ impl Store {
         .await
     }
 
+    /// The file names (not their texts) of the changes under `home` that are `applying` or `applied`, as
+    /// (change, state, file).
+    pub async fn open_change_files(&self, home: &str) -> Result<Vec<(String, String, String)>> {
+        let h = home.to_string();
+        self.call(move |c| {
+            let mut q = c.prepare(
+                "SELECT c.id, c.state, json_extract(j.value, '$.file') FROM changes c, json_each(c.files) j
+                 WHERE c.automation_id = ?1 AND c.state IN ('applying', 'applied') ORDER BY c.id",
+            )?;
+            Ok(q.query_map(params![h], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
     /// The finished changes recorded under `home` (a shared change, whose files are named from the home's root) that touched
     /// a file under `prefix`, newest first (#87). The text match is a first cut; the caller reads the files.
     pub async fn changes_touching(&self, home: &str, prefix: &str, limit: usize) -> Result<Vec<ChangeRecord>> {
