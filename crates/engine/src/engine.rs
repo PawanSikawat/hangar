@@ -283,6 +283,8 @@ pub struct Inner {
     /// Drafts this process is carrying out (claimed, or about to be): the sweep for runs whose process is gone leaves them
     /// alone, however old their run is. A count, since a send and its window's timer may both hold one.
     pub(crate) delivering: Mutex<HashMap<String, usize>>,
+    /// One write to a page at a time (#90), by provider and page.
+    pub(crate) page_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Eval sets this process runs, from before the set is saved until its task ends: a running set not in here belongs to
     /// a process that is gone.
     pub(crate) evaluating: Mutex<HashSet<String>>,
@@ -589,6 +591,7 @@ impl EngineBuilder {
                 active: Mutex::new(HashMap::new()),
                 starting: std::sync::atomic::AtomicUsize::new(0),
                 delivering: Mutex::new(HashMap::new()),
+                page_locks: Mutex::new(HashMap::new()),
                 evaluating: Mutex::new(HashSet::new()),
                 slots,
                 free_slots,

@@ -536,24 +536,40 @@ async fn a_write_that_is_not_proven_is_never_sent_again_and_one_that_never_ran_i
 #[tokio::test]
 async fn an_automatic_write_waits_for_the_owner_when_the_page_cannot_be_read_or_changed() {
     let h = harness_with("{ default: approve, notes: auto }", CONTRACT);
-    // A change to a page the run read: auto, and the page is as read: written without anyone.
-    let old = "one";
+    let planned_write = |h: &H| h.exec.requests().iter().any(|r| r.prompt.contains(UPDATE) || r.prompt.contains(CREATE));
+    // A replace whose page cannot be read: nobody would see what it changes, so it waits.
     let d = propose(
         &h,
         "x",
         "two",
         json!({ "mode": "replace", "page": LISTED }),
-        vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "P", old)))]],
+        vec![vec![(READ, json!({ "id": LISTED }), Err("503 unavailable".into()))]],
     )
     .await;
-    assert_eq!(d.policy, hangar_core::enums::Policy::Auto);
-    assert_eq!(d.status, DraftStatus::Pending, "the first runs in shadow mode or waits: {:?}", d.outcome);
-    // Whatever kept it waiting, the page changed meanwhile: it waits for the owner on the new diff.
-    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("owner approves");
-    read(&h, LISTED, "P", "one and something else");
-    let back = after_window(&h, &d.id).await;
-    assert_eq!(back.status, DraftStatus::Pending);
-    assert!(h.exec.requests().iter().all(|r| !r.prompt.contains(UPDATE)));
+    assert_eq!((d.policy, d.status), (hangar_core::enums::Policy::Approve, DraftStatus::Pending), "{:?}", d.outcome);
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("Waiting for you")), "{:?}", d.outcome);
+    assert!(!planned_write(&h));
+    // A new page whose parent could not be read waits too.
+    let d = propose(&h, "T", "x", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Err("503 unavailable".into()))]]).await;
+    assert_eq!(d.status, DraftStatus::Pending, "{:?}", d.outcome);
+    assert!(d.outcome.as_deref().is_some_and(|o| o.contains("Waiting for you")), "{:?}", d.outcome);
+    assert!(!planned_write(&h));
+    // A page that is as read is written on its own policy; one that changed in between goes back to the owner.
+    let d = propose(
+        &h,
+        "x",
+        "two",
+        json!({ "mode": "replace", "page": LISTED }),
+        vec![vec![(READ, json!({ "id": LISTED }), Ok(page(LISTED, "P", "one")))]],
+    )
+    .await;
+    assert_eq!((d.policy, d.status), (hangar_core::enums::Policy::Approve, DraftStatus::Pending), "{:?}", d.outcome);
+    assert!(
+        d.outcome.as_deref().is_some_and(|o| o.contains("always decided by you")),
+        "a change to a page that exists is never automatic: {:?}",
+        d.outcome
+    );
+    assert!(!planned_write(&h));
 }
 
 #[tokio::test]
@@ -628,7 +644,10 @@ async fn the_actions_page_names_the_tools_found_the_pages_made_and_a_grant_that_
     let d = propose(&h, "T", "body", create_page(PARENT), vec![vec![(READ, json!({ "id": PARENT }), Ok(page(PARENT, "Team", "")))]]).await;
     h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("window");
     read(&h, PARENT, "Team", "");
-    session(&h, &[(CREATE, create_input(PARENT, "T", "body"), Ok(json!({ "id": NEW_ID, "url": "https://wiki.example.org/n" }).to_string()))]);
+    session(
+        &h,
+        &[(CREATE, create_input(PARENT, "T", "body"), Ok(json!({ "id": NEW_ID, "url": "https://wiki.example.org/n" }).to_string()))],
+    );
     read(&h, NEW_ID, "T", "body");
     assert_eq!(after_window(&h, &d.id).await.status, DraftStatus::Sent);
     let made = h.e.page_action_view("notes").await.expect("view").made;
@@ -649,7 +668,7 @@ async fn the_actions_page_names_the_tools_found_the_pages_made_and_a_grant_that_
         .build()
         .expect("engine");
     let v = bare.page_action_view("notes").await.expect("view");
-    assert!(v.problem.as_deref().is_some_and(|p| p.contains("cannot keep pages in notion yet")), "{:?}", v.problem);
+    assert!(v.problem.as_deref().is_some_and(|p| p.contains("cannot keep pages in Notion yet")), "{:?}", v.problem);
 }
 
 #[tokio::test]
@@ -661,6 +680,10 @@ async fn a_draft_whose_provider_or_connector_is_gone_writes_nothing() {
     h.e.reload();
     let done = after_window(&h, &d.id).await;
     assert_eq!((done.status, done.nothing_sent), (DraftStatus::Failed, true), "{:?}", done.outcome);
-    assert!(done.outcome.as_deref().is_some_and(|o| o.contains("no longer defined") || o.contains("not in connectors")), "{:?}", done.outcome);
+    assert!(
+        done.outcome.as_deref().is_some_and(|o| o.contains("no longer defined") || o.contains("not in connectors")),
+        "{:?}",
+        done.outcome
+    );
     assert!(h.exec.requests().iter().all(|r| !r.prompt.contains(CREATE)));
 }

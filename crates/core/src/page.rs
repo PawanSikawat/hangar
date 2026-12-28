@@ -122,7 +122,8 @@ fn confluence_id(raw: &str) -> Result<String, String> {
 /// An id in the spelling the contract compares: a Notion id dashed and lowercase, anything else as written.
 pub fn canon(raw: &str) -> String {
     let t = raw.trim();
-    notion_hex(t).unwrap_or_else(|| t.to_string())
+    // An id in either wiki's spelling, or the address of a page.
+    parse_id(Provider::Notion, t).or_else(|_| parse_id(Provider::Confluence, t)).unwrap_or_else(|_| t.to_string())
 }
 
 /// The text of a page body as Hangar sends it: line endings unified, `<` written as `\<` (so no tag, mention or
@@ -278,7 +279,8 @@ impl PageWrite {
     pub fn approvable(&self) -> bool {
         match self.mode {
             Mode::Create => !self.checking(),
-            _ => self.base.is_some(),
+            // The page text is kept 7 days; without it there is no diff, and what was approved cannot be shown.
+            _ => self.base.as_ref().is_some_and(|b| b.text.is_some()),
         }
     }
 }
@@ -478,6 +480,8 @@ mod tests {
         w.unchecked = Some("not read".into());
         assert!(!w.checking() && !w.approvable(), "an unread page has no diff to approve");
         w.base = Some(PageBase { hash: "h".into(), read_at: chrono::Utc::now(), title: "T".into(), text: None, raw: None });
+        assert!(!w.approvable(), "a page whose text is no longer kept has no diff to approve");
+        w.base = Some(PageBase { hash: "h".into(), read_at: chrono::Utc::now(), title: "T".into(), text: Some("t".into()), raw: None });
         assert!(w.approvable());
         w.mode = Mode::Create;
         w.base = None;

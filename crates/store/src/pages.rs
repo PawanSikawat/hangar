@@ -56,6 +56,16 @@ impl Store {
         .await
     }
 
+    /// [`Self::set_page`] only while the draft is still `status`: a check that finishes after the draft was decided, or a
+    /// write's record after the draft left `approved`, never overwrites what a later step recorded. Returns whether it was saved.
+    pub async fn set_page_while(&self, id: &str, page: &PageWrite, status: hangar_core::enums::DraftStatus) -> Result<bool> {
+        let (id, json) = (id.to_string(), serde_json::to_string(page).unwrap_or_default());
+        self.call(move |c| {
+            Ok(c.execute("UPDATE drafts SET page = ?1 WHERE id = ?2 AND status = ?3", params![json, id, status.as_str()])? == 1)
+        })
+        .await
+    }
+
     /// Record a page Hangar wrote. One row per draft; a created page once per action. Returns whether this call
     /// recorded it (false: the draft, or that created page, was already recorded).
     pub async fn record_page_write(&self, row: PageWriteRow) -> Result<bool> {

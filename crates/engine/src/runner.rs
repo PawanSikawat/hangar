@@ -1399,9 +1399,15 @@ impl RunEngine {
                 d.decided_at = Some(now);
                 d.outcome = Some(refusal.unwrap_or_else(|| crate::drafts::contract_outcome(&broken)));
             }
+            // A change to a page that exists waits for the owner whatever the policy: nobody would see the diff.
+            let mut policy = policy;
+            if policy == Policy::Auto && !refused && d.page.as_ref().is_some_and(|w| w.mode.changes_existing()) {
+                policy = Policy::Approve;
+                d.policy = Policy::Approve;
+                d.outcome = Some(crate::pages::CHANGE_BY_OWNER.into());
+            }
             // An action with an autopilot sends on its own only inside its
             // contract, and after its undo window; otherwise it waits (#44).
-            let mut policy = policy;
             if policy == Policy::Auto && !refused {
                 match self.autopilot_gate(&reg, &d, run.context.print.as_deref(), run.context.print_note.as_deref()).await {
                     crate::autopilot::Gate::Plain => {}

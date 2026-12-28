@@ -64,6 +64,10 @@ fn with_batch(mut payload: serde_json::Value, together: Option<&Together>) -> se
 pub(crate) fn same_message(d: &Draft) -> Option<(String, String, String)> {
     // A page is the same page by what it does and where (and, for a new page, by its title).
     if let Some(w) = &d.page {
+        // New text added to a page is not a newer version of other new text: each is its own.
+        if w.mode == hangar_core::page::Mode::Append {
+            return None;
+        }
         let title = if w.mode == hangar_core::page::Mode::Create { d.subject.as_deref().map(str::trim).unwrap_or_default() } else { "" };
         return Some((d.automation_id.clone(), d.action.clone(), format!("page:{}:{}:{title}", w.mode, w.page)));
     }
@@ -1039,6 +1043,10 @@ impl<S: crate::Scope> Engine<S> {
         if !by_owner && mode == Deliver::Send && misdirected.is_none() && broken.is_empty() {
             if d.delivery.as_ref().is_some_and(|t| t.unchecked.is_some()) {
                 return self.wait_for_owner(d, actor, UNCHECKED_AUTO).await;
+            }
+            // A change to a page that exists is only ever decided by the owner, on its diff, whatever the policy says.
+            if d.page.as_ref().is_some_and(|w| w.mode.changes_existing()) {
+                return self.wait_for_owner(d, actor, crate::pages::CHANGE_BY_OWNER).await;
             }
             if d.page.as_ref().is_some_and(|w| w.unchecked.is_some() || !w.approvable()) {
                 return self.wait_for_owner(d, actor, crate::pages::UNCHECKED_PAGE_AUTO).await;

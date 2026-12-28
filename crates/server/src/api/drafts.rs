@@ -99,7 +99,8 @@ async fn view(e: &Engine, d: Draft) -> DraftView {
         seen: hangar_core::seen::draft(&d, &shown),
         shown,
         reaches: hangar_core::batch::reaches(&d),
-        draft: d,
+        // The view's own `page` is the one the Inbox draws; the raw record (with the page text) is not sent twice.
+        draft: Draft { page: None, ..d },
     }
 }
 

@@ -341,6 +341,6 @@ mod tests {
         assert_eq!(facts(&d), None, "a new page under a parent sent before may be batched");
         d.page.as_mut().expect("page").unchecked = Some("not read".into());
         assert_eq!(facts(&d), Some(Alone::Unchecked));
-        assert_eq!(Alone::PageChange.reason().contains("own page"), true);
+        assert!(Alone::PageChange.reason().contains("own page"));
     }
 }

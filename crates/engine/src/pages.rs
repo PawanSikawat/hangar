@@ -158,11 +158,23 @@ pub(crate) enum PageStep {
 pub const UNCHECKED_PAGE_AUTO: &str =
     "Waiting for you: its policy is auto, but Hangar could not read the page it writes to, and nobody would see what it changes.";
 
+/// Why an automatic replace or append waits: nobody would see the diff.
+pub const CHANGE_BY_OWNER: &str =
+    "Waiting for you: a change to a page that exists is always decided by you, on its diff, whatever the policy says.";
+
 /// Why a draft goes back when the page is not the one the owner approved a change to.
-pub const PAGE_CHANGED: &str = "The page changed since the run read it: look at the new diff. Nothing was written.";
+pub const PAGE_CHANGED: &str = "The page changed since Hangar read it: look at the new diff. Nothing was written.";
 
 fn failed(message: impl Into<String>, nothing_sent: bool) -> PageStep {
     PageStep::Failed(Failure { message: message.into(), nothing_sent })
+}
+
+/// The wiki's name as a person writes it.
+fn wiki(p: Provider) -> &'static str {
+    match p {
+        Provider::Notion => "Notion",
+        Provider::Confluence => "Confluence",
+    }
 }
 
 /// A short, plain line for a connector's error: one line, cut.
@@ -182,7 +194,7 @@ impl<S: crate::Scope> Engine<S> {
         };
         let Some(c) = reg.connector(connector) else { return Err(format!("its connector `{connector}` is no longer defined")) };
         let Some(p) = self.inner.page_providers.get(*provider) else {
-            return Err(format!("this Hangar cannot keep pages in {provider} yet"));
+            return Err(format!("this Hangar cannot keep pages in {} yet", wiki(*provider)));
         };
         let tools = p.tools(connector, &c.levels)?;
         let settings =
@@ -302,8 +314,17 @@ impl<S: crate::Scope> Engine<S> {
             r.decided_at = Some(self.now());
             let _ = self.inner.store.update_draft(r, DraftStatus::Rejected).await;
         }
-        if let Err(e) = self.inner.store.set_page(id, &w).await {
-            tracing::warn!("could not record the page draft {id} is for: {e}");
+        let mut w = w;
+        if let Some(why) = &refused {
+            // Read, and refused: it is not "being read" any more.
+            w.unchecked.get_or_insert_with(|| format!("refused: {why}"));
+        }
+        let at = if refused.is_some() { DraftStatus::Rejected } else { DraftStatus::Pending };
+        match self.inner.store.set_page_while(id, &w, at).await {
+            Ok(true) => {}
+            // The draft was decided while it was being read: what was read is out of date, and nothing records it.
+            Ok(false) => return self.inner.store.get_draft(id).await.ok(),
+            Err(e) => tracing::warn!("could not record the page draft {id} is for: {e}"),
         }
         self.audit(
             "hangar",
@@ -344,7 +365,9 @@ impl<S: crate::Scope> Engine<S> {
         w.unchecked = None;
         w.resolved = None;
         w.base = None;
-        self.inner.store.set_page(id, &w).await?;
+        if !self.inner.store.set_page_while(id, &w, DraftStatus::Pending).await? {
+            return Err(EngineError::Conflict("the draft was decided meanwhile".into()));
+        }
         self.inner.bus.publish("draft", Some(id));
         self.resolve_page(id).await.ok_or_else(|| EngineError::Conflict("the draft is gone".into()))
     }
@@ -364,6 +387,13 @@ impl<S: crate::Scope> Engine<S> {
                 PageStep::Back(UNCHECKED_PAGE_AUTO.into())
             };
         }
+        // One write to a page at a time in this process: two drafts approved from the same base would each find the page
+        // as approved, and the second would overwrite the first.
+        let lock = {
+            let mut locks = self.inner.page_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.entry(format!("{}:{}", t.kind, w.page)).or_default().clone()
+        };
+        let _one_at_a_time = lock.lock().await;
         let meter = || Meter(Kind::Deliver, Some(&d.automation_id), Some(&d.run_id));
         let purpose = |scratch: &'static str, job: &'static str| Purpose {
             label: &d.id,
@@ -376,10 +406,7 @@ impl<S: crate::Scope> Engine<S> {
         let fresh = match self.read_wiki_page(&t, &w.page, purpose("page", "Read a page for Hangar")).await {
             Read::Page(r) => *r,
             Read::Missing(e) => return failed(format!("Refused: the page does not exist any more ({e}). Nothing was written."), true),
-            Read::Failed(e) if !by_owner => {
-                let _ = e;
-                return PageStep::Back(UNCHECKED_PAGE_AUTO.into());
-            }
+            Read::Failed(_) if !by_owner => return PageStep::Back(UNCHECKED_PAGE_AUTO.into()),
             Read::Failed(e) => {
                 return failed(format!("Hangar could not read the page before writing it ({e}). Nothing was written."), true);
             }
@@ -402,8 +429,8 @@ impl<S: crate::Scope> Engine<S> {
             });
             w.resolved =
                 Some(PageResolved { title: fresh.title.clone(), parent_title: fresh.parent_title.clone(), url: fresh.url.clone() });
-            if let Err(e) = self.inner.store.set_page(&d.id, &w).await {
-                tracing::warn!("could not record the new page text for {}: {e}", d.id);
+            if !self.inner.store.set_page_while(&d.id, &w, DraftStatus::Approved).await.unwrap_or(false) {
+                tracing::warn!("could not record the new page text for {}", d.id);
             }
             return PageStep::Back(PAGE_CHANGED.into());
         }
@@ -447,16 +474,19 @@ impl<S: crate::Scope> Engine<S> {
             Some(Err(e)) => {
                 let nothing = t.provider.wrote_nothing(&e);
                 let tail = if nothing { "Nothing was written." } else { "Check the page before writing it again." };
-                return failed(format!("{} refused the write: {}. {tail}", t.kind, one_line(&e)), nothing);
+                return failed(format!("{} refused the write: {}. {tail}", wiki(t.kind), one_line(&e)), nothing);
             }
             Some(Ok(a)) => match t.provider.parse_write(t.cx(), &op, &a) {
                 Ok(Written::Done { page_id, url }) => (page_id, url),
                 Ok(Written::Unsure(why)) => {
-                    return failed(format!("{} did not finish the write ({why}): check the page before writing it again.", t.kind), false);
+                    return failed(
+                        format!("{} did not finish the write ({why}): check the page before writing it again.", wiki(t.kind)),
+                        false,
+                    );
                 }
                 Err(e) => {
                     return failed(
-                        format!("{}'s answer to the write was not understood ({e}): check the page before writing it again.", t.kind),
+                        format!("{}'s answer to the write was not understood ({e}): check the page before writing it again.", wiki(t.kind)),
                         false,
                     );
                 }
@@ -465,6 +495,21 @@ impl<S: crate::Scope> Engine<S> {
         // Recorded before anything else is asked of the connector: the page is Hangar's own from here.
         let now = self.now();
         let created = op.mode() == Mode::Create;
+        // The id is the connector's answer: only a page id in Hangar's own spelling, and not the parent itself, may
+        // become a page this action may change again.
+        let page_id = match page::parse_id(t.kind, &page_id) {
+            Ok(id) if (created && id != w.page) || (!created && id == w.page) => id,
+            _ => {
+                return failed(
+                    format!(
+                        "{} answered with an id Hangar cannot use ({}): check the page before writing it again.",
+                        t.kind,
+                        one_line(&page_id)
+                    ),
+                    false,
+                );
+            }
+        };
         let row = PageWriteRow {
             draft_id: d.id.clone(),
             action: d.action.clone(),
@@ -515,8 +560,8 @@ impl<S: crate::Scope> Engine<S> {
             }
             r
         });
-        if let Err(e) = self.inner.store.set_page(&d.id, &w).await {
-            tracing::warn!("could not record what {} wrote: {e}", d.id);
+        if !self.inner.store.set_page_while(&d.id, &w, DraftStatus::Approved).await.unwrap_or(false) {
+            tracing::warn!("could not record what {} wrote", d.id);
         }
         let name = match &op {
             WriteOp::Create { title, .. } | WriteOp::Replace { title, .. } => title.clone(),
@@ -530,7 +575,7 @@ impl<S: crate::Scope> Engine<S> {
         };
         let at = written.url.as_ref().map(|u| format!(" ({})", u.as_str())).unwrap_or_default();
         let note = if recorded { "" } else { " Hangar could not record this write, so it will not offer Undo." };
-        PageStep::Done(Delivered { outcome: format!("{verb} “{name}”{at} in {}.{note}", t.kind), changed })
+        PageStep::Done(Delivered { outcome: format!("{verb} “{name}”{at} in {}.{note}", wiki(t.kind)), changed })
     }
 }
 
@@ -635,8 +680,13 @@ impl Engine {
         let ActionKind::Page { provider, workspace, site, space, publish, .. } = &action.kind else { return None };
         let (tools, problem, outward) = match self.page_target(&reg, id) {
             Ok(t) => {
-                let names = [(Some(&t.tools.read), "reads the page first"), (t.tools.create.as_ref(), "creates a page"), (t.tools.update.as_ref(), "replace and append")];
-                let mut v: Vec<ToolView> = names.into_iter().filter_map(|(n, f)| n.map(|n| ToolView { name: n.clone(), used_for: f })).collect();
+                let names = [
+                    (Some(&t.tools.read), "reads the page first"),
+                    (t.tools.create.as_ref(), "creates a page"),
+                    (t.tools.update.as_ref(), "replace and append"),
+                ];
+                let mut v: Vec<ToolView> =
+                    names.into_iter().filter_map(|(n, f)| n.map(|n| ToolView { name: n.clone(), used_for: f })).collect();
                 v.extend(t.tools.undo.iter().map(|n| ToolView { name: n.clone(), used_for: "Undo" }));
                 let outward: Vec<String> = t.tools.create.iter().chain(t.tools.update.iter()).chain(&t.tools.undo).cloned().collect();
                 let missing = [(t.tools.create.is_none(), "create"), (t.tools.update.is_none(), "replace and append")]
@@ -644,7 +694,12 @@ impl Engine {
                     .filter(|(m, _)| *m)
                     .map(|(_, what)| *what)
                     .collect::<Vec<_>>();
-                (v, (!missing.is_empty()).then(|| format!("the connector does not list its {} tool, so those cannot be written", missing.join(" or "))), outward)
+                (
+                    v,
+                    (!missing.is_empty())
+                        .then(|| format!("the connector does not list its {} tool, so those cannot be written", missing.join(" or "))),
+                    outward,
+                )
             }
             Err(e) => (vec![], Some(e), vec![]),
         };
@@ -655,6 +710,8 @@ impl Engine {
             let until = r.at + chrono::Duration::days(page::UNDO_DAYS);
             let undo = if r.undo.as_deref() == Some("done") {
                 "undone".to_string()
+            } else if r.undo.is_some() {
+                "an undo is running, or could not be confirmed: check the page".to_string()
             } else if let Some(why) = w.and_then(|w| w.written.as_ref()).and_then(|x| x.no_undo.clone()) {
                 format!("no Undo: {why}")
             } else if self.now() > until {

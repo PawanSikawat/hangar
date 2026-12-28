@@ -127,9 +127,13 @@ impl DraftShown {
                 !find.is_empty(),
                 Some(*undo_secs),
             ),
-            Some(ActionKind::Page { connector, undo_secs, .. }) => {
-                (Some(reg.connectors.get(connector).map_or_else(|| connector.clone(), |c| c.name.clone())), true, false, false, Some(*undo_secs))
-            }
+            Some(ActionKind::Page { connector, undo_secs, .. }) => (
+                Some(reg.connectors.get(connector).map_or_else(|| connector.clone(), |c| c.name.clone())),
+                true,
+                false,
+                false,
+                Some(*undo_secs),
+            ),
             _ => (None, true, false, false, None),
         };
         let action_kind = action.map(|a| match a.kind {

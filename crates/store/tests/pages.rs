@@ -6,6 +6,38 @@ use hangar_core::model::Draft;
 use hangar_core::page::{Mode, PageBase, PageWrite, PageWritten};
 use hangar_store::{PageWriteRow, Store};
 
+fn run(s: &Store) -> impl std::future::Future<Output = ()> + '_ {
+    let now = Utc::now();
+    let r = hangar_core::model::Run {
+        id: "r".into(),
+        automation_id: "a".into(),
+        case_id: None,
+        trigger: hangar_core::enums::TriggerKind::Manual,
+        title: "T".into(),
+        status: hangar_core::enums::RunStatus::Succeeded,
+        closure: hangar_core::enums::Closure::Closed,
+        summary: None,
+        error: None,
+        inputs: serde_json::json!({}),
+        event: None,
+        findings: vec![],
+        cost_usd: None,
+        agent: None,
+        model: None,
+        tokens: None,
+        steps: vec![],
+        deadline: None,
+        context: Default::default(),
+        kind: hangar_core::model::RunKind::Real,
+        eval: None,
+        stop: None,
+        created_at: now,
+        started_at: Some(now),
+        finished_at: Some(now),
+    };
+    async move { s.save_run(r).await.expect("run") }
+}
+
 fn draft(id: &str, status: DraftStatus, page: Option<PageWrite>) -> Draft {
     Draft {
         id: id.into(),
@@ -65,6 +97,7 @@ fn row(draft_id: &str, page_id: &str, created: bool) -> PageWriteRow {
 #[tokio::test]
 async fn a_draft_keeps_its_page_and_only_set_page_changes_it() {
     let s = Store::in_memory().expect("store");
+    run(&s).await;
     s.save_draft(draft("d", DraftStatus::Pending, Some(write(Some("old"), None)))).await.expect("saved");
     let got = s.get_draft("d").await.expect("draft").page.expect("page");
     assert_eq!((got.mode, got.base.expect("base").text.as_deref()), (Mode::Replace, Some("old")));
@@ -102,12 +135,13 @@ async fn a_created_page_is_recorded_once_per_action_and_stops_being_its_own_once
     assert!(!s.claim_page_undo("d1").await.expect("claim"), "done is done");
     assert!(!s.is_own_page("notes", "notion", "P").await.expect("own"), "taken back");
     assert!(s.page_write("d1").await.expect("row").is_some_and(|r| r.undo.as_deref() == Some("done") && r.undone_at.is_some()));
-    assert!(s.record_page_write(row("d4", "P", true)).await.expect("recorded"), "after a page is taken back the id is free");
+    assert!(!s.record_page_write(row("d4", "P", true)).await.expect("again"), "a page id is never created twice, taken back or not");
 }
 
 #[tokio::test]
 async fn the_page_text_kept_for_a_diff_goes_when_the_draft_is_old_and_decided() {
     let s = Store::in_memory().expect("store");
+    run(&s).await;
     let old = Utc::now() - Duration::days(10);
     s.save_draft(draft("pending", DraftStatus::Pending, Some(write(Some("a"), None)))).await.expect("saved");
     s.save_draft(draft("sent", DraftStatus::Sent, Some(write(Some("b"), Some(old))))).await.expect("saved");
