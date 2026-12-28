@@ -25,6 +25,7 @@ const CREATE: &str = "mcp__claude_ai_Notion__notion-create-pages";
 const UPDATE: &str = "mcp__claude_ai_Notion__notion-update-page";
 const DELETE: &str = "mcp__claude_ai_Notion__notion-delete-pages";
 const RESTORE: &str = "mcp__claude_ai_Notion__notion-restore-version";
+const VIEW: &str = "mcp__claude_ai_Notion__notion-view-version";
 
 const ROOT: &str = "44440290-af6c-815a-a744-c4ba7d8a3e5e";
 const CHILD: &str = "44440290-af6c-818a-b5fd-f69dacf26563";
@@ -39,6 +40,7 @@ fn fx(name: &str) -> Value {
         "08" => include_str!("../../core/src/knotion/fixtures/08-replace.json"),
         "09" => include_str!("../../core/src/knotion/fixtures/09-replace-with-children.error.json"),
         "10" => include_str!("../../core/src/knotion/fixtures/10-fetch-after-replace.json"),
+        "11" => include_str!("../../core/src/knotion/fixtures/11-view-version.json"),
         "13" => include_str!("../../core/src/knotion/fixtures/13-restore-version.json"),
         "14" => include_str!("../../core/src/knotion/fixtures/14-fetch-after-restore.json"),
         "15" => include_str!("../../core/src/knotion/fixtures/15-delete-child.json"),
@@ -61,6 +63,20 @@ fn output(name: &str) -> Result<String, String> {
 
 fn captured_input(name: &str) -> Value {
     fx(name)["input"].clone()
+}
+
+/// The captured create call (file 02), plus the flag that keeps a link to a Notion page a link.
+fn create_input() -> Value {
+    let mut v = captured_input("02");
+    v["pages"][0]["preserve_internal_links"] = json!(true);
+    v
+}
+
+/// The version time Notion gave when the page was read as file 07.
+const BASE_TIME: &str = "2026-12-28T06:47:36.246Z";
+
+fn view_input() -> Value {
+    json!({ "page": plain(CHILD), "time": BASE_TIME })
 }
 
 fn plain(id: &str) -> String {
@@ -118,7 +134,7 @@ fn harness_with(levels: &str, pages: &[&str]) -> H {
 }
 
 fn harness() -> H {
-    harness_levels(&format!("    read: [{READ}]\n    write: [{CREATE}, {UPDATE}]\n    destructive: [{DELETE}, {RESTORE}]\n"))
+    harness_levels(&format!("    read: [{READ}]\n    write: [{CREATE}, {UPDATE}]\n    destructive: [{DELETE}, {RESTORE}, {VIEW}]\n"))
 }
 
 fn session(h: &H, calls: &[(&str, Value, Result<String, String>)]) {
@@ -207,8 +223,10 @@ const WEEKLY_TEXT: &str = "## This week\n\n- Reviewed three pull requests.\n- Wr
 /// while it stays under an allowed parent, and Undo trashes it.
 #[tokio::test]
 async fn a_page_is_created_under_its_parent_proven_by_the_parent_and_undone_by_the_trash() {
-    let h =
-        harness_with(&format!("    read: [{READ}]\n    write: [{CREATE}, {UPDATE}]\n    destructive: [{DELETE}, {RESTORE}]\n"), &[ROOT]);
+    let h = harness_with(
+        &format!("    read: [{READ}]\n    write: [{CREATE}, {UPDATE}]\n    destructive: [{DELETE}, {RESTORE}, {VIEW}]\n"),
+        &[ROOT],
+    );
     let d = propose(
         &h,
         "Weekly notes",
@@ -222,7 +240,7 @@ async fn a_page_is_created_under_its_parent_proven_by_the_parent_and_undone_by_t
     h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("approved");
     read(&h, ROOT, page("03"));
     // The call is the captured one: nothing added, `allow_async: false`.
-    session(&h, &[(CREATE, captured_input("02"), output("02"))]);
+    session(&h, &[(CREATE, create_input(), output("02"))]);
     read(&h, CHILD, page("04"));
     read(&h, ROOT, page("03"));
     let done = after_window(&h, &d.id).await;
@@ -283,7 +301,7 @@ async fn a_created_page_the_parent_does_not_list_is_not_the_actions_own() {
     .await;
     h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("approved");
     read(&h, ROOT, page("03"));
-    session(&h, &[(CREATE, captured_input("02"), output("02"))]);
+    session(&h, &[(CREATE, create_input(), output("02"))]);
     read(&h, CHILD, page("04"));
     read(&h, ROOT, page("17"));
     let done = after_window(&h, &d.id).await;
@@ -315,9 +333,14 @@ async fn a_replace_is_written_as_captured_and_undone_by_restoring_the_version() 
     assert!(done.outcome.as_deref().is_some_and(|o| o.contains("Replaced the text of “Weekly notes”")), "{:?}", done.outcome);
 
     // Undo: restore the version from when the approved text was read, then read until it reads as it did.
-    let base = done.page.as_ref().and_then(|p| p.base.as_ref()).expect("base").read_at;
-    let restore = json!({ "page": plain(CHILD), "time": (base + chrono::Duration::seconds(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string(), "user_confirmed": true });
+    assert_eq!(
+        done.page.as_ref().and_then(|p| p.base.as_ref()).and_then(|b| b.raw.as_ref()).map(|r| r["edited_at"].clone()),
+        Some(json!(BASE_TIME))
+    );
+    let restore = json!({ "page": plain(CHILD), "time": BASE_TIME, "user_confirmed": true });
     read(&h, CHILD, page("10"));
+    // The version Notion keeps from that time is the page Hangar read: only then is it restored.
+    session(&h, &[(VIEW, view_input(), output("11"))]);
     session(&h, &[(RESTORE, restore, output("13"))]);
     read(&h, CHILD, page("10"));
     read(&h, CHILD, page("14"));
@@ -337,9 +360,14 @@ async fn a_restore_that_never_shows_is_not_confirmed_and_not_run_again() {
     session(&h, &[(UPDATE, captured_input("08"), output("08"))]);
     read(&h, CHILD, page("10"));
     let done = after_window(&h, &d.id).await;
-    let base = done.page.as_ref().and_then(|p| p.base.as_ref()).expect("base").read_at;
-    let restore = json!({ "page": plain(CHILD), "time": (base + chrono::Duration::seconds(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string(), "user_confirmed": true });
+    assert_eq!(
+        done.page.as_ref().and_then(|p| p.base.as_ref()).and_then(|b| b.raw.as_ref()).map(|r| r["edited_at"].clone()),
+        Some(json!(BASE_TIME))
+    );
+    let restore = json!({ "page": plain(CHILD), "time": BASE_TIME, "user_confirmed": true });
     read(&h, CHILD, page("10"));
+    // The version Notion keeps from that time is the page Hangar read: only then is it restored.
+    session(&h, &[(VIEW, view_input(), output("11"))]);
     session(&h, &[(RESTORE, restore, output("13"))]);
     for _ in 0..4 {
         read(&h, CHILD, page("10"));
@@ -388,15 +416,26 @@ async fn an_append_is_as_captured_and_what_would_delete_pages_or_rename_one_is_r
         done.outcome
     );
 
-    // A different title in the subject: refused when it is written, nothing written.
-    let d =
-        propose(&h, "Another title", &text, json!({ "mode": "replace", "page": CHILD }), vec![vec![(READ, read_input(CHILD), page("07"))]])
+    // A different title in the subject, or a link to a Notion page that would become a mention: refused when the draft is
+    // checked, before anyone approves it. Nothing is read twice or written.
+    for (subject, body, why) in [
+        ("Another title", text.as_str(), "never its title"),
+        ("", "see [the plan](https://www.notion.so/team/Plan-44440290af6c815aa744c4ba7d8a3e5e)", "inside Notion"),
+    ] {
+        let d = propose(&h, subject, body, json!({ "mode": "replace", "page": CHILD }), vec![vec![(READ, read_input(CHILD), page("07"))]])
             .await;
-    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("approved");
-    read(&h, CHILD, page("07"));
-    let done = after_window(&h, &d.id).await;
-    assert_eq!((done.status, done.nothing_sent), (DraftStatus::Failed, true), "{:?}", done.outcome);
-    assert!(done.outcome.as_deref().is_some_and(|o| o.contains("never its title")), "{:?}", done.outcome);
+        assert_eq!(d.status, DraftStatus::Rejected, "{why}");
+        assert!(d.outcome.as_deref().is_some_and(|o| o.contains(why)), "{:?}", d.outcome);
+    }
+    let d = propose(
+        &h,
+        "",
+        "see https://app.notion.com/p/44440290af6c815aa744c4ba7d8a3e5e",
+        json!({ "mode": "append", "page": CHILD }),
+        vec![vec![(READ, read_input(CHILD), page("07"))]],
+    )
+    .await;
+    assert_eq!(d.status, DraftStatus::Rejected);
 }
 
 /// A page Markdown cannot keep whole is not written to: no diff the owner approved could be trusted.
@@ -421,7 +460,7 @@ async fn the_actions_page_lists_the_tools_found_and_says_what_undo_lacks() {
     let v = h.e.page_action_view("weekly").await.expect("view");
     assert!(v.problem.is_none(), "{:?}", v.problem);
     let names: Vec<&str> = v.tools.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names, [READ, CREATE, UPDATE, DELETE, RESTORE]);
+    assert_eq!(names, [READ, CREATE, UPDATE, DELETE, RESTORE, VIEW]);
     // No tools of the connector but the read and update ones: it cannot create, and says so.
     let h = harness_levels(&format!("    read: [{READ}]\n    write: [{UPDATE}]\n"));
     let v = h.e.page_action_view("weekly").await.expect("view");
@@ -444,4 +483,107 @@ async fn the_actions_page_lists_the_tools_found_and_says_what_undo_lacks() {
     h.e.reload();
     let v = h.e.page_action_view("weekly").await.expect("view");
     assert!(v.problem.as_deref().is_some_and(|p| p.contains("notion-fetch")), "{:?}", v.problem);
+}
+
+/// An undo that would restore a version other than the page Hangar read touches nothing and can be tried again.
+#[tokio::test]
+async fn a_version_that_is_not_the_page_hangar_read_is_not_restored() {
+    let h = harness();
+    let new_str = captured_input("08")["new_str"].as_str().expect("text").to_string();
+    let d = propose(&h, "", &new_str, json!({ "mode": "replace", "page": CHILD }), vec![vec![(READ, read_input(CHILD), page("07"))]]).await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("approved");
+    read(&h, CHILD, page("07"));
+    session(&h, &[(UPDATE, captured_input("08"), output("08"))]);
+    read(&h, CHILD, page("10"));
+    after_window(&h, &d.id).await;
+    // The version at that time reads differently: refused, nothing restored, the claim released.
+    let mut other: Value = fx("11")["output"].clone();
+    other["content"] = json!("## Something else");
+    read(&h, CHILD, page("10"));
+    session(&h, &[(VIEW, view_input(), Ok(other.to_string()))]);
+    let e = h.e.undo_page(&d.id).await.expect_err("refused");
+    assert!(e.to_string().contains("is not the page Hangar read") && e.to_string().contains("not touched"), "{e}");
+    // Not readable at all: the same, and still not restored.
+    read(&h, CHILD, page("10"));
+    session(&h, &[(VIEW, view_input(), Err("503 busy".into()))]);
+    let e = h.e.undo_page(&d.id).await.expect_err("refused");
+    assert!(e.to_string().contains("could not read the earlier version"), "{e}");
+    read(&h, CHILD, page("10"));
+    h.exec.push_transcript(vec![]);
+    let e = h.e.undo_page(&d.id).await.expect_err("refused");
+    assert!(e.to_string().contains("could not read the earlier version"), "{e}");
+    assert!(h.exec.requests().iter().all(|r| !r.prompt.contains(RESTORE)), "no restore was ever planned");
+    assert!(h.e.page_undo_view(&get(&h, &d.id).await).await.expect("view").available, "it can be tried again");
+}
+
+/// A parent with what Markdown cannot keep still proves a child is under it; one whose title is not the one the child names
+/// does not.
+#[tokio::test]
+async fn a_parent_only_has_to_list_its_children_and_be_the_one_the_child_names() {
+    let h = harness_with(
+        &format!("    read: [{READ}]\n    write: [{CREATE}, {UPDATE}]\n    destructive: [{DELETE}, {RESTORE}, {VIEW}]\n"),
+        &[ROOT],
+    );
+    // The parent has a callout: it could not be written to, and it still lists the child.
+    let mut callout = fx("03");
+    callout["text"] = Value::from(
+        callout["text"].as_str().expect("text").replace("## Notes", "<callout icon=\"x\">\n\tHeads up\n</callout>\n\n## Notes"),
+    );
+    let d = make_created(&h).await;
+    read(&h, ROOT, Ok(callout.to_string()));
+    let done = after_window(&h, &d.id).await;
+    assert_eq!(done.status, DraftStatus::Sent, "{:?}", done.outcome);
+    assert!(h.e.store().is_own_page("weekly", "notion", CHILD).await.expect("own"), "a lossy parent still lists it");
+    // The parent that lists it is not titled as the child says its parent is: not the action's own.
+    let h = harness_with(
+        &format!("    read: [{READ}]\n    write: [{CREATE}, {UPDATE}]\n    destructive: [{DELETE}, {RESTORE}, {VIEW}]\n"),
+        &[ROOT],
+    );
+    let d = make_created(&h).await;
+    let mut renamed = fx("03");
+    renamed["title"] = json!("Another title");
+    read(&h, ROOT, Ok(renamed.to_string()));
+    let done = after_window(&h, &d.id).await;
+    assert_eq!(done.status, DraftStatus::Sent);
+    assert!(!h.e.store().is_own_page("weekly", "notion", CHILD).await.expect("own"));
+}
+
+/// Notion rewrites a bare address into a link: that is not somebody else's edit.
+#[tokio::test]
+async fn notions_own_link_for_a_bare_address_is_not_reported_as_a_change() {
+    let h = harness();
+    let part = "see https://example.com/a?b=c";
+    let d = propose(&h, "", part, json!({ "mode": "append", "page": CHILD }), vec![vec![(READ, read_input(CHILD), page("04"))]]).await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("approved");
+    read(&h, CHILD, page("04"));
+    let call = json!({ "page_id": plain(CHILD), "command": "insert_content", "content": part, "position": { "type": "end" }, "allow_async": false });
+    session(&h, &[(UPDATE, call, output("06"))]);
+    let mut back = fx("04");
+    back["text"] = Value::from(
+        back["text"]
+            .as_str()
+            .expect("text")
+            .replace("Wrote the release plan.", "Wrote the release plan.\n\nsee [https://example.com/a?b=c](https://example.com/a?b=c)"),
+    );
+    read(&h, CHILD, Ok(back.to_string()));
+    let done = after_window(&h, &d.id).await;
+    assert_eq!(done.status, DraftStatus::Sent, "{:?}", done.outcome);
+    assert!(done.changed.is_empty(), "{:?}", done.changed);
+}
+
+/// A create approved and written, up to the read-back of the page (the parent is read next).
+async fn make_created(h: &H) -> Draft {
+    let d = propose(
+        h,
+        "Weekly notes",
+        WEEKLY_TEXT,
+        json!({ "mode": "create", "parent": ROOT }),
+        vec![vec![(READ, read_input(ROOT), page("03"))]],
+    )
+    .await;
+    h.e.decide_draft(&d.id, DraftEdit::default(), Deliver::Send).await.expect("approved");
+    read(h, ROOT, page("03"));
+    session(h, &[(CREATE, create_input(), output("02"))]);
+    read(h, CHILD, page("04"));
+    d
 }

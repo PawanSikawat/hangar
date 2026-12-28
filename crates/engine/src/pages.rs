@@ -71,6 +71,28 @@ pub trait PageProvider: Send + Sync {
     /// text with a gap: the diff the owner approves, the hash Undo compares and the read-back all work on this text only.
     fn parse_read(&self, cx: PageCx<'_>, page: &str, answer: &str) -> std::result::Result<PageRead, String>;
 
+    /// A read's answer, when the page is read only to see which pages are under it (a parent whose child is being
+    /// proven): everything but the list of children may be a page this provider could not write to, so it is not judged.
+    fn parse_parent(&self, cx: PageCx<'_>, page: &str, answer: &str) -> std::result::Result<PageRead, String> {
+        self.parse_read(cx, page, answer)
+    }
+
+    /// Whether the text read back is the text that was written, allowing for what the wiki rewrites by itself.
+    fn same_text(&self, written: &str, read: &str) -> bool {
+        page::normalize(written) == page::normalize(read)
+    }
+
+    /// A read to make just before `undo` is called, whose answer must show the page as it was before the write
+    /// ([`Self::undo_precheck_hash`]); `None` when the undo needs none.
+    fn undo_precheck(&self, _cx: PageCx<'_>, _undo: &UndoOp) -> std::result::Result<Option<Planned>, String> {
+        Ok(None)
+    }
+
+    /// The hash ([`PageRead::hash`]'s kind) of the page as [`Self::undo_precheck`]'s answer shows it.
+    fn undo_precheck_hash(&self, _cx: PageCx<'_>, _answer: &str) -> std::result::Result<String, String> {
+        Err("this provider has no such read".into())
+    }
+
     /// Whether a read's error says exactly that this page does not exist (and not an outage or a refusal).
     fn is_missing(&self, page: &str, error: &str) -> bool;
 
@@ -256,8 +278,13 @@ impl<S: crate::Scope> Engine<S> {
     async fn sits_under(&self, t: &Target, child: &PageRead, parent: &str, purpose: Purpose<'_>) -> bool {
         match &child.parent_id {
             Some(p) => page::canon(p) == page::canon(parent),
-            None => match self.read_wiki_page(t, parent, purpose).await {
-                Read::Page(p) => p.children.iter().any(|c| page::canon(c) == page::canon(&child.id)),
+            // The parent is read for its list of children only. As a second proof the child's own answer must name the
+            // parent by its title (the most a child's answer says), so a block that merely points at a page is not enough.
+            None => match self.read_wiki_page_as(t, parent, purpose, true).await {
+                Read::Page(p) => {
+                    p.children.iter().any(|c| page::canon(c) == page::canon(&child.id))
+                        && child.parent_title.as_deref() == Some(p.title.as_str())
+                }
                 _ => false,
             },
         }
@@ -291,6 +318,11 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Read one page through its own pinned session.
     async fn read_wiki_page(&self, t: &Target, page: &str, purpose: Purpose<'_>) -> Read {
+        self.read_wiki_page_as(t, page, purpose, false).await
+    }
+
+    /// [`Self::read_wiki_page`]; `as_parent`: only the pages under it matter ([`PageProvider::parse_parent`]).
+    async fn read_wiki_page_as(&self, t: &Target, page: &str, purpose: Purpose<'_>, as_parent: bool) -> Read {
         let s = self.pinned_as(purpose, vec![t.provider.read_call(t.cx(), page)], 0.3).await;
         if !s.unplanned.is_empty() {
             return Read::Failed(format!(
@@ -302,11 +334,13 @@ impl<S: crate::Scope> Engine<S> {
             None => Read::Failed(s.error.unwrap_or_else(|| "the connector did not answer".into())),
             Some(Err(e)) if t.provider.is_missing(page, &e) => Read::Missing(one_line(&e)),
             Some(Err(e)) => Read::Failed(one_line(&e)),
-            Some(Ok(a)) => match t.provider.parse_read(t.cx(), page, &a) {
-                Ok(r) if page::canon(&r.id) == page::canon(page) => Read::Page(Box::new(r)),
-                Ok(r) => Read::Failed(format!("the connector answered for another page ({})", r.id)),
-                Err(e) => Read::Failed(e),
-            },
+            Some(Ok(a)) => {
+                match if as_parent { t.provider.parse_parent(t.cx(), page, &a) } else { t.provider.parse_read(t.cx(), page, &a) } {
+                    Ok(r) if page::canon(&r.id) == page::canon(page) => Read::Page(Box::new(r)),
+                    Ok(r) => Read::Failed(format!("the connector answered for another page ({})", r.id)),
+                    Err(e) => Read::Failed(e),
+                }
+            }
         }
     }
 
@@ -363,6 +397,18 @@ impl<S: crate::Scope> Engine<S> {
         }
         if w.mode == Mode::Replace && read.has_children {
             return PageChecked::Refused(Box::new(w), REPLACE_WITH_CHILDREN.into());
+        }
+        // A change the provider could not build (a replace that would rename, a link it would turn into something else) is
+        // refused now, not after the owner approved it.
+        if w.mode.changes_existing() {
+            let title = d.subject.as_deref().map(page::title).filter(|s| !s.is_empty()).unwrap_or_else(|| read.title.clone());
+            let op = match w.mode {
+                Mode::Replace => WriteOp::Replace { page: w.page.clone(), title, text: d.body.clone() },
+                _ => WriteOp::Append { page: w.page.clone(), text: d.body.clone() },
+            };
+            if let Err(why) = t.provider.write_call(t.cx(), &op, Some(&read)) {
+                return PageChecked::Refused(Box::new(w), why);
+            }
         }
         if read.text.chars().count() > page::MAX_TEXT_CHARS && w.mode.changes_existing() {
             return unchecked(w, format!("the page is over {} characters, too long to show a diff of", page::MAX_TEXT_CHARS));
@@ -644,7 +690,7 @@ impl<S: crate::Scope> Engine<S> {
         match self.read_wiki_page(&t, &page_id, purpose("page", "Read a page for Hangar")).await {
             Read::Page(back) => {
                 written.after_hash = Some(back.hash());
-                if page::normalize(&back.text) != page::normalize(&expected) {
+                if !t.provider.same_text(&expected, &back.text) {
                     changed.push(text_change(&expected, &back.text));
                 }
                 if written.url.is_none() {
@@ -1048,6 +1094,38 @@ impl Engine {
             UndoOp::Remove { .. } => UndoKind::Remove,
             UndoOp::Restore { base, .. } => UndoKind::Restore(base.hash.clone()),
         };
+        // Before a version is restored: the version it would restore is the page Hangar read, or nothing is done.
+        match t.provider.undo_precheck(t.cx(), &op) {
+            Err(e) => return Err(release(e).await),
+            Ok(None) => {}
+            Ok(Some(check)) => {
+                let s = self.pinned_as(purpose("page-undo-check", "Read a page's earlier version for Hangar"), vec![check], 0.3).await;
+                let hash = match s.answers.into_iter().next().flatten() {
+                    _ if !s.unplanned.is_empty() => Err("the session asked for calls Hangar did not plan".to_string()),
+                    Some(Ok(a)) => t.provider.undo_precheck_hash(t.cx(), &a),
+                    Some(Err(e)) => Err(one_line(&e)),
+                    None => Err(s.error.unwrap_or_else(|| "the connector did not answer".into())),
+                };
+                let UndoOp::Restore { base, .. } = &op else {
+                    return Err(release("an undo check was made for a write that is not restored".into()).await);
+                };
+                match hash {
+                    Err(e) => {
+                        return Err(
+                            release(format!("Hangar could not read the earlier version of the page ({e}); it was not touched")).await
+                        );
+                    }
+                    Ok(h) if h != base.hash => {
+                        return Err(release(
+                            "the version Notion keeps from when Hangar read the page is not the page Hangar read, so restoring it would not take the write back: it was not touched"
+                                .into(),
+                        )
+                        .await);
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
         let planned = match t.provider.undo_call(t.cx(), &op) {
             Ok(Some(p)) => p,
             Ok(None) => return Err(release("the connector cannot take this write back".into()).await),

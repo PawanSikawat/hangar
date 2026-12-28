@@ -85,6 +85,77 @@ pub fn fetch_input(id: &str, workspace: Option<&str>) -> Value {
     v
 }
 
+/// The exact input of a read of the page as it was at `time` (`notion-view-version`).
+pub fn view_version_input(id: &str, time: &str, workspace: Option<&str>) -> Value {
+    let mut v = json!({ "page": plain(id), "time": time });
+    if let Some(w) = workspace {
+        v["workspace"] = Value::from(w);
+    }
+    v
+}
+
+/// What `notion-view-version` answers (`{type, properties: {title}, content, truncated}`), as the title and the text
+/// Hangar compares: the same conversion as a read, so the text of a version equals the text read when it was current.
+pub fn parse_view_version(answer: &str) -> Result<(String, String), String> {
+    let v: Value = serde_json::from_str(answer.trim()).map_err(|_| "the connector's answer was not JSON".to_string())?;
+    if v.get("type").and_then(Value::as_str) != Some("page") {
+        return Err("the connector did not answer a page".into());
+    }
+    if v.get("truncated").and_then(Value::as_bool) != Some(false) {
+        return Err("the connector cut the page's version short, or did not say it did not".into());
+    }
+    let content = v.get("content").and_then(Value::as_str).ok_or("the version has no content")?;
+    let title = Title::parse(v.pointer("/properties/title").and_then(Value::as_str).unwrap_or_default());
+    let converted = convert(content)?;
+    Ok((title.as_str().to_string(), crate::page::normalize(&converted.markdown)))
+}
+
+/// Notion turns a bare web address in written text into a link (`[url](url)`, with the target percent-encoded where
+/// it has to be; seen 2026-12-28 on an address with odd characters). A read-back is compared with the written text
+/// after this, so Notion's own rewrite is not reported as someone's edit.
+pub fn without_autolinks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("[http") {
+        let (head, tail) = rest.split_at(at);
+        out.push_str(head);
+        let line = tail.split('\n').next().unwrap_or_default();
+        let linked = line.find("](").and_then(|m| {
+            let label = &line[1..m];
+            let target = line[m + 2..].split(')').next()?;
+            let after = m + 2 + target.len() + 1;
+            (percent_decoded(target).as_deref() == Some(label.replace('\\', "").as_str()) && line.len() >= after).then_some((label, after))
+        });
+        match linked {
+            Some((label, after)) => {
+                out.push_str(label);
+                rest = &tail[after..];
+            }
+            None => {
+                out.push('[');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn percent_decoded(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// A page's version for its text: the converter's version and the SHA-256 of title and text. A read gives no
 /// version of its own, and the "as of" time of an answer is not part of the text.
 pub fn text_version(text: &str) -> String {
@@ -141,6 +212,9 @@ pub struct Fetched {
     /// The page is in the trash (`deleted`).
     pub deleted: bool,
     pub url: Option<String>,
+    /// When the page was last edited (`page_last_edited_at`): the time of the version that was read, which is the time
+    /// `notion-restore-version` takes to go back to it (the answer's "as of" is the same time).
+    pub edited_at: Option<String>,
     /// The parent's title, which is all a child's answer says of its parent (`path`).
     pub parent_title: Option<String>,
     pub converted: Converted,
@@ -195,7 +269,8 @@ pub fn parse_fetch(answer: &str) -> Result<Fetched, String> {
     };
     let converted = convert(content)?;
     let parent_title = v.get("path").and_then(Value::as_str).map(|p| Title::parse(p).as_str().to_string()).filter(|p| !p.is_empty());
-    Ok(Fetched { id, title, deleted, url: Some(url), parent_title, converted, unknown_blocks })
+    let edited_at = v.get("page_last_edited_at").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string);
+    Ok(Fetched { id, title, deleted, url: Some(url), edited_at, parent_title, converted, unknown_blocks })
 }
 
 /// The page as one indexed document: its title on top, then its text, then what was left out, in plain words.
@@ -286,7 +361,8 @@ struct Tag {
 
 /// A tag at the start of `s` (`<name attrs>`, `</name>`, `<name/>`), when it is one of [`TAGS`]; its length.
 fn tag_at(s: &str) -> Option<(Tag, usize)> {
-    let end = s.find('>')?;
+    // A tag is on one line and short: a longer one is text, so a line of `<` cannot make the scan quadratic.
+    let end = s[..window(s, MAX_TAG)].split('\n').next().unwrap_or_default().find('>')?;
     let t = parse_tag(&s[..=end])?;
     Some((t, end + 1))
 }
@@ -333,6 +409,18 @@ fn parse_tag(s: &str) -> Option<Tag> {
         }
     }
     Some(Tag { name: name.into(), attrs, close, self_close })
+}
+
+/// The longest tag or link target Hangar looks for the end of.
+const MAX_TAG: usize = 2048;
+
+/// `s`'s first `n` bytes, cut at a character boundary: how far a scan may look.
+fn window(s: &str, n: usize) -> usize {
+    let mut end = n.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 enum Ev<'a> {
@@ -387,7 +475,9 @@ fn tokenize(s: &str) -> Vec<Ev<'_>> {
                     }
                     found.or(Some(s.len()))
                 } else {
-                    s[i + run..].find(&"`".repeat(run)).map(|p| i + run + p + run)
+                    // A span ends on its own line.
+                    let line = s[i + run..].split('\n').next().unwrap_or_default();
+                    line.find(&"`".repeat(run)).map(|p| i + run + p + run)
                 };
                 match close {
                     Some(end) => {
@@ -478,7 +568,7 @@ fn clean_links(s: &str) -> String {
         let (head, tail) = rest.split_at(at);
         // The target ends at the parenthesis that closes it; a space or a line end first means it is no link.
         let mut depth = 0;
-        let target_end = tail[2..].find(|c: char| match c {
+        let target_end = tail[2..window(&tail[2..], MAX_TAG) + 2].find(|c: char| match c {
             '(' => {
                 depth += 1;
                 false
@@ -498,9 +588,11 @@ fn clean_links(s: &str) -> String {
         };
         let target = &tail[2..2 + end];
         let allowed = ["https://", "http://", "mailto:", "#", "/"].iter().any(|p| target.starts_with(p)) || !target.contains(':');
-        let bang = head.rfind('[').is_some_and(|o| head[..o].ends_with('!'));
+        let from = head.len() - window_back(head, MAX_TAG);
+        let open = head[from..].rfind('[').map(|o| o + from);
+        let bang = open.is_some_and(|o| head[..o].ends_with('!'));
         if bang {
-            let o = head.rfind('[').unwrap_or(0);
+            let o = open.unwrap_or(1);
             out.push_str(&head[..o - 1]);
             out.push_str("[image]");
         } else if allowed {
@@ -516,6 +608,15 @@ fn clean_links(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// How many bytes at the end of `s` a backward scan may look at, cut at a character boundary.
+fn window_back(s: &str, n: usize) -> usize {
+    let mut start = s.len().saturating_sub(n);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s.len() - start
 }
 
 fn wrap(s: &str, mark: &str) -> String {

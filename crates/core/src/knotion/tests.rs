@@ -241,6 +241,7 @@ fn tags_are_mapped_or_flattened_and_their_meaning_is_recorded() {
         title: Title::parse("T"),
         deleted: false,
         url: None,
+        edited_at: None,
         parent_title: None,
         converted: c,
         unknown_blocks: 0,
@@ -274,4 +275,86 @@ fn code_fences_and_spans_are_kept_whole() {
     assert_eq!(md("é <b>ü</b> \\é"), "é **ü** \\é");
     assert_eq!(md("<b attr=oops>x</b> <b a=\"1\" b>y</b>"), "\\<b attr=oops>x **y**");
     assert_eq!(md("<b\nx>"), "\\<b\nx>");
+}
+
+const ESCAPED: &str = include_str!("fixtures/20-fetch-escaped.json");
+const FRESH_PARENT_WITH_CHILD: &str = include_str!("fixtures/21-fetch-parent-with-child.json");
+const FRESH_PARENT_AFTER_TRASH: &str = include_str!("fixtures/22-fetch-parent-after-trash.json");
+const RAW_PAGE_TAG_REFUSED: &str = include_str!("fixtures/18-write-raw-page-tag.error.json");
+const VIEW: &str = include_str!("fixtures/11-view-version.json");
+const FRESH_ID: &str = "44440290-af6c-8148-a8e1-c805400e24c7";
+const FRESH_CHILD: &str = "44440290-af6c-81be-8e55-e0d960b730d2";
+
+#[test]
+fn a_trashed_child_is_no_longer_listed_by_its_parent() {
+    let with = parse_fetch(FRESH_PARENT_WITH_CHILD).expect("page");
+    assert_eq!(
+        (with.id.as_str(), with.converted.children.iter().map(|c| c.id.as_str()).collect::<Vec<_>>()),
+        (FRESH_ID, vec![FRESH_CHILD])
+    );
+    let after = parse_fetch(FRESH_PARENT_AFTER_TRASH).expect("page");
+    assert!(after.converted.children.is_empty());
+    // The "as of" time is the version's, so the parent after the trash reads as the version from before the child.
+    assert_eq!(after.edited_at.as_deref(), Some("2026-12-28T08:19:18.949Z"));
+    assert_eq!(with.edited_at, after.edited_at);
+}
+
+#[test]
+fn a_typed_less_than_is_escaped_by_notion_so_text_cannot_forge_a_tag() {
+    let f = parse_fetch(ESCAPED).expect("page");
+    assert!(f.converted.children.is_empty(), "a forged page tag in text is no child: {:?}", f.converted.children);
+    assert!(f.converted.markdown.contains("a \\< b") && f.converted.markdown.contains("\\<page url="), "{}", f.converted.markdown);
+    assert!(is_validation_error(RAW_PAGE_TAG_REFUSED), "a write with a raw page tag is refused, nothing written");
+}
+
+#[test]
+fn a_version_of_a_page_converts_like_the_page_read_then() {
+    let view: Value = serde_json::from_str(VIEW).expect("fixture");
+    let (title, text) = parse_view_version(&view["output"].to_string()).expect("version");
+    let read = parse_fetch(include_str!("fixtures/07-fetch-after-insert.json")).expect("page");
+    assert_eq!((title.as_str(), text.as_str()), (read.title.as_str(), crate::page::normalize(&read.converted.markdown).as_str()));
+    assert_eq!(read.edited_at.as_deref(), Some("2026-12-28T06:47:36.246Z"));
+    assert_eq!(
+        view_version_input(CHILD_ID, "2026-12-28T06:47:36.246Z", None),
+        json!({ "page": plain(CHILD_ID), "time": "2026-12-28T06:47:36.246Z" })
+    );
+    assert_eq!(view_version_input(CHILD_ID, "t", Some("ws"))["workspace"], "ws");
+    for bad in [
+        "nope",
+        "{\"type\":\"database\"}",
+        "{\"type\":\"page\",\"truncated\":true,\"content\":\"x\"}",
+        "{\"type\":\"page\",\"content\":\"x\"}",
+        "{\"type\":\"page\",\"truncated\":false}",
+    ] {
+        assert!(parse_view_version(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn notions_own_link_for_a_bare_address_is_not_a_change() {
+    assert_eq!(without_autolinks("see [https://example.com/a?b=c](https://example.com/a?b=c) now"), "see https://example.com/a?b=c now");
+    assert_eq!(without_autolinks("[https://x.example/a b](https://x.example/a%20b)"), "https://x.example/a b");
+    // A link whose label is not its target is the author's.
+    let own = "[https://x.example](https://y.example) and [text](https://x.example) and [http broken](";
+    assert_eq!(without_autolinks(own), own);
+    assert_eq!(without_autolinks("[https://x.example](https://x.example"), "[https://x.example](https://x.example");
+    assert_eq!(without_autolinks("[https://x.example](https://x.example%zz)"), "[https://x.example](https://x.example%zz)");
+    assert_eq!(without_autolinks("[https://x.example](https://x.example%e2%28)"), "[https://x.example](https://x.example%e2%28)");
+    assert_eq!(without_autolinks("[https://x.example](https://x.example%4"), "[https://x.example](https://x.example%4");
+}
+
+#[test]
+fn a_line_of_brackets_cannot_make_the_scans_quadratic() {
+    let t = std::time::Instant::now();
+    for text in ["<".repeat(100_000), "](".repeat(50_000), "`a".repeat(50_000), format!("[{}", "x".repeat(100_000)), "é<".repeat(40_000)] {
+        let c = convert(&text).expect("converts");
+        assert!(!c.markdown.is_empty());
+        let _ = without_autolinks(&text);
+    }
+    // Generous: quadratic work on 100 KB would take minutes.
+    assert!(t.elapsed() < std::time::Duration::from_secs(20), "{:?}", t.elapsed());
+    // A target longer than the window is not a link.
+    let long = format!("[a]({})", "x".repeat(MAX_TAG + 10));
+    assert_eq!(md(&long), long, "text, not a link");
+    assert_eq!(md(&format!("{}![alt](https://x.example/p.png)", "é".repeat(MAX_TAG))), format!("{}[image]", "é".repeat(MAX_TAG)));
 }
