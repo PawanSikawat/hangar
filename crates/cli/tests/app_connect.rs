@@ -146,3 +146,42 @@ async fn connect_names_the_tool_that_failed_the_app_channel_line_and_mints_nothi
     drop(engine);
     assert!(json(&connect(&home, &[]))["token"].is_string());
 }
+
+fn app(home: &std::path::Path, user: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(BIN).arg("--home").arg(home).arg("app").args(args).env("HOME", user).output().expect("runs")
+}
+
+/// `hangar app status | remove | install` where nothing is installed: they say so and change nothing, on any system.
+#[test]
+fn the_app_commands_say_what_they_do_where_no_app_is_installed() {
+    let (t, home) = home();
+    let user = t.path().join("user");
+    std::fs::create_dir_all(&user).expect("home");
+    let said = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let status = app(&home, &user, &["status"]);
+    assert!(status.status.success() && said(&status).contains("not installed"), "{}", said(&status));
+    // A session the app held goes with `remove`, which reads nothing installed as nothing to delete.
+    hangar_engine::authority::connect_app(&home, "1").expect("session");
+    let removed = app(&home, &user, &["remove"]);
+    assert!(removed.status.success() && said(&removed).contains("not installed"), "{}", said(&removed));
+    assert!(hangar_engine::authority::app_session(&home).is_none(), "its session ended");
+    // An upgrade with no app does nothing; a scratch build or a bad name is refused or built only on a Mac with the compiler.
+    let upgrade = app(&home, &user, &["install", "--if-installed"]);
+    if cfg!(target_os = "macos") {
+        assert!(upgrade.status.success() && said(&upgrade).trim().is_empty(), "{}", said(&upgrade));
+    } else {
+        assert!(!upgrade.status.success() && said(&upgrade).contains("macOS only"), "{}", said(&upgrade));
+    }
+    let bad = app(&home, &user, &["install", "--into", "apps", "--app-name", "../Hangar.app"]);
+    assert!(!bad.status.success() && !user.join("Applications").exists());
+    let mine = t.path().join("apps");
+    let named = app(&home, &user, &["install", "--if-installed", "--into", mine.to_str().expect("utf8")]);
+    assert!(!mine.exists(), "{}", said(&named));
+    // `--page` and `--rotate` do not go together.
+    let both = Command::new(BIN).arg("--home").arg(&home).args(["open", "--rotate", "--page", "inbox"]).output().expect("runs");
+    assert!(
+        !both.status.success() && String::from_utf8_lossy(&both.stderr).contains("cannot be used with"),
+        "{}",
+        String::from_utf8_lossy(&both.stderr)
+    );
+}

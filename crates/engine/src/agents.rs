@@ -635,7 +635,7 @@ pub(crate) fn app_channel_key(agent: Agent) -> String {
 impl<S: crate::Scope> Engine<S> {
     /// What a tool's verification skipped: the later checks it lacks, and the menu bar app's line only where the app is
     /// installed (a home without the app has no such check, and nothing of it runs).
-    pub(crate) fn unchecked_for(&self, agent: Agent, v: &Verification) -> Vec<String> {
+    pub fn unchecked_for(&self, agent: Agent, v: &Verification) -> Vec<String> {
         let mut out = unchecked_by(agent, v);
         let ran = v.checks.iter().any(|c| c.id == hangar_confine::probe::APP_CHANNEL_CHECK && !hangar_confine::probe::not_exercised(c));
         if self.menubar_view().installed && !ran && v.trusted() && !out.iter().any(|l| l == hangar_confine::probe::APP_CHANNEL_LABEL) {

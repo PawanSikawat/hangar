@@ -152,13 +152,7 @@ impl Engine {
         let rel = self
             .edit_definition(
                 &self.layout().settings(),
-                |t| {
-                    // Nothing to remove from a file that has no such line: an empty one stays empty.
-                    if line.is_none() && !t.lines().any(|l| l.starts_with("capture_hotkey:")) {
-                        return Ok(t.to_string());
-                    }
-                    Ok(hangar_core::tag_edit::set_top_entry(t, "capture_hotkey", line.as_deref(), &[]))
-                },
+                |t| Ok(hangar_core::tag_edit::set_top_entry(t, "capture_hotkey", line.as_deref(), &[])),
                 "this setting",
             )
             .await?;

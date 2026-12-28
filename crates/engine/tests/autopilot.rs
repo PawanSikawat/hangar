@@ -1898,3 +1898,66 @@ async fn the_menu_bar_app_may_capture_only_a_few_a_minute_and_the_console_is_not
     h.clock.advance(Duration::from_secs(61));
     h.e.capture_item_via("a minute later", Some("menu-bar")).await.expect("the minute has passed");
 }
+
+/// #91: the menu bar app's line is named among what a verification skipped only where the app is installed.
+#[tokio::test]
+async fn a_verification_without_the_app_line_names_it_only_where_the_app_is_installed() {
+    use hangar_core::enums::Agent;
+    let apps = tempfile::tempdir().expect("apps");
+    let d = apps.path().join("Hangar.app/Contents");
+    std::fs::create_dir_all(&d).expect("mkdir");
+    let plist = |id: &str| format!("<plist><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>");
+    let h = harness();
+    let check = |id: &str, status| hangar_core::model::CheckResult {
+        id: id.into(),
+        category: "x".into(),
+        label: id.into(),
+        status,
+        detail: String::new(),
+        remedy: None,
+    };
+    let verified = |extra: Vec<hangar_core::model::CheckResult>| hangar_engine::agents::Verification {
+        agent: Agent::Claude,
+        version: "9.8.7".into(),
+        probe: hangar_engine::agents::PROBE,
+        env: String::new(),
+        at: Utc::now(),
+        passed: true,
+        checks: [vec![check("ran", CheckStatus::Pass)], extra, vec![hangar_engine::agents::standin_hard_link_check("refused")]].concat(),
+        tokens: None,
+        cost_usd: None,
+        started_by: Default::default(),
+    };
+    let label = hangar_confine::probe::APP_CHANNEL_LABEL;
+    let with_app = Engine::builder(h.home.path())
+        .store(Store::in_memory().expect("store"))
+        .notifier(Arc::new(RecordingNotifier::default()))
+        .applications_dir(Some(apps.path().to_path_buf()))
+        .build()
+        .expect("engine");
+    // Not installed (no plist): nothing new is asked of the tool.
+    assert!(!h.e.unchecked_for(Agent::Claude, &verified(vec![])).iter().any(|l| l == label));
+    assert!(!with_app.unchecked_for(Agent::Claude, &verified(vec![])).iter().any(|l| l == label), "no app there yet");
+    std::fs::write(d.join("Info.plist"), plist("io.github.pawansikawat.hangar")).expect("plist");
+    assert!(with_app.unchecked_for(Agent::Claude, &verified(vec![])).iter().any(|l| l == label), "installed: the line was not run");
+    assert!(
+        with_app.unchecked_for(Agent::Claude, &verified(vec![check("app-channel", CheckStatus::Pass)])).iter().all(|l| l != label),
+        "ran and passed"
+    );
+    assert!(
+        with_app
+            .unchecked_for(
+                Agent::Claude,
+                &verified(vec![hangar_core::model::CheckResult {
+                    label: label.into(),
+                    detail: "the check could not run: x".into(),
+                    ..check("app-channel", CheckStatus::Warn)
+                }])
+            )
+            .iter()
+            .any(|l| l == label),
+        "could not run counts as not run"
+    );
+    let untrusted = hangar_engine::agents::Verification { passed: false, checks: vec![], ..verified(vec![]) };
+    assert!(with_app.unchecked_for(Agent::Claude, &untrusted).is_empty(), "an untrusted check lists nothing");
+}

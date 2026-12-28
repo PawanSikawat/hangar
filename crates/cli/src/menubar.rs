@@ -822,6 +822,19 @@ mod tests {
     }
 
     #[test]
+    fn a_kill_that_fails_is_not_a_quit_and_the_real_host_can_wait() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let o = opts(t.path());
+        std::fs::create_dir_all(o.target()).expect("target");
+        let mut f = Fake::new();
+        *f.running.borrow_mut() = Some(format!("\"pid\"=4242\n\"LSBundlePath\"=\"{}\"\n", o.target().display()));
+        f.fail = Some("kill");
+        assert!(!quit_running(&f, &o.target()), "the app was not asked to quit");
+        System.pause(1);
+        assert!(System.macos() == cfg!(target_os = "macos"));
+    }
+
+    #[test]
     fn an_upgrade_keeps_the_home_the_app_was_built_for() {
         let t = tempfile::tempdir().expect("tempdir");
         let o = opts(t.path());
