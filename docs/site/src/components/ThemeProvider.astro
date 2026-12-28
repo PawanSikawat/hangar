@@ -1,0 +1,10 @@
+{/* Dark is Hangar's default; "Auto" follows the system and is only used once chosen. Inlined to avoid a flash. */}
+<script is:inline>
+	(() => {
+		const stored = typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');
+		const choice = stored === 'light' || stored === 'auto' ? stored : 'dark';
+		const theme = choice === 'auto' ? (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : choice;
+		document.documentElement.dataset.theme = theme;
+		document.documentElement.dataset.themeChoice = choice;
+	})();
+</script>

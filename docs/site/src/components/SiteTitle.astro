@@ -1,0 +1,9 @@
+---
+import Mark from './Mark.astro';
+const { siteTitleHref } = Astro.locals.starlightRoute;
+---
+
+<a href={siteTitleHref} class="fs-brand" translate="no" aria-label="Hangar docs home">
+  <Mark />
+  <span class="fs-wm"><b>Hangar</b><span>docs</span></span>
+</a>

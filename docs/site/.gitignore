@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.astro/
+# Written by scripts/generate.mjs from the repository's docs/ (docs/*.md stay the source of truth).
+/src/content/docs/*
+!/src/content/docs/index.md
+!/src/content/docs/404.md
+/src/topics.generated.json
+/public/assets/screens/
+/public/assets/social-preview.png

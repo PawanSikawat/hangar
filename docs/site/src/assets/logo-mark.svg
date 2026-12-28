@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="2 1 28 28" width="128" height="128" role="img" aria-label="Hangar">
+  <title>Hangar</title>
+  <!-- Transparent mark: solid brand violet, no tile. -->
+  <g fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7 23V15a9 9 0 0 1 18 0v8"/>
+    <path d="M12 23v-5h8v5"/>
+    <path d="M5 23h22"/>
+  </g>
+</svg>

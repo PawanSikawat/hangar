@@ -1,0 +1,18 @@
+---
+import Ic from './Ic.astro';
+import Mark from './Mark.astro';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+
+<footer class="fs-sfoot">
+  <a class="fs-brand fs-brand-sm" href={base + '/'} aria-label="Hangar docs home">
+    <Mark />
+    <span class="fs-wm"><b>Hangar</b><span>docs</span></span>
+  </a>
+  <span class="fs-sfoot-note">MIT or Apache-2.0 · Local-first control plane for agentic automations.</span>
+  <nav aria-label="Elsewhere">
+    <a href="https://github.com/hangar-ops/hangar"><Ic name="github" />GitHub</a>
+    <a href="https://github.com/hangar-ops/hangar/releases">Releases</a>
+    <a href="https://hangar-ops.github.io/">Website</a>
+  </nav>
+</footer>

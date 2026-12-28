@@ -1,0 +1,59 @@
+{
+  "docs": [
+    { "file": "getting-started.md", "slug": "getting-started", "split": false },
+    { "file": "using-the-app.md", "slug": "using-the-app", "split": true },
+    { "file": "principles.md", "slug": "principles", "split": false },
+    { "file": "definitions.md", "slug": "definitions", "split": true },
+    { "file": "architecture.md", "slug": "architecture", "split": true },
+    { "file": "design.md", "slug": "design", "split": false },
+    { "file": "extending.md", "slug": "extending", "split": false },
+    { "file": "roadmap.md", "slug": "roadmap", "split": true },
+    { "file": "releasing.md", "slug": "releasing", "split": false }
+  ],
+  "topics": [
+    {
+      "id": "learn",
+      "label": "Learn",
+      "icon": "open-book",
+      "link": "/",
+      "groups": [
+        { "label": "Start here", "items": [{ "label": "Introduction", "slug": "" }, { "source": "getting-started.md" }, { "source": "principles.md" }] },
+        { "label": "Using the app", "items": [{ "source": "using-the-app.md" }] }
+      ]
+    },
+    {
+      "id": "reference",
+      "label": "Reference",
+      "icon": "information",
+      "link": "/definitions/",
+      "groups": [{ "label": "Writing definitions", "items": [{ "source": "definitions.md" }] }]
+    },
+    {
+      "id": "architecture",
+      "label": "Architecture",
+      "icon": "setting",
+      "link": "/architecture/",
+      "groups": [
+        { "label": "Architecture", "items": [{ "source": "architecture.md" }] },
+        { "label": "Interface", "items": [{ "source": "design.md" }] }
+      ]
+    },
+    {
+      "id": "extend",
+      "label": "Extend",
+      "icon": "puzzle",
+      "link": "/extending/",
+      "groups": [{ "label": "Extending Hangar", "items": [{ "source": "extending.md" }] }]
+    },
+    {
+      "id": "project",
+      "label": "Project",
+      "icon": "rocket",
+      "link": "/roadmap/",
+      "groups": [
+        { "label": "Roadmap", "items": [{ "source": "roadmap.md" }] },
+        { "label": "Releasing", "items": [{ "source": "releasing.md" }] }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+<script>
+  function longCode() {
+    document.querySelectorAll<HTMLElement>('.sl-markdown-content :not(pre) > code').forEach((c) => {
+      const n = (c.textContent || '').length;
+      if (n > 40) c.classList.add('fs-long');
+      else if (n > 20) c.classList.add('fs-code-mid');
+    });
+  }
+
+  type Toc = HTMLElement & { current?: HTMLAnchorElement };
+  const tocs = () => [...document.querySelectorAll<Toc>('starlight-toc, mobile-starlight-toc')];
+  const markCurrent = (hash: string) => tocs().forEach((toc) => {
+    const link = [...toc.querySelectorAll<HTMLAnchorElement>('a')].find((l) => l.hash === hash);
+    if (link && toc.current !== link) toc.current = link;
+  });
+
+  // At the very bottom of a page, the last sections are often too short for their heading to reach
+  // Starlight's detection band, so they could never be marked current. Once scrolling settles there
+  // (after Starlight's own update), mark the last section whose heading is on screen.
+  function tocBottom() {
+    if (!tocs().length) return;
+    let timer = 0;
+    const check = () => {
+      if (pinned || scrollY + innerHeight < document.documentElement.scrollHeight - 4) return;
+      const links = [...tocs()[0].querySelectorAll<HTMLAnchorElement>('a[href^="#"]')];
+      const onScreen = links.filter((l) => {
+        const h = document.getElementById(decodeURIComponent(l.hash.slice(1)));
+        return h && h.offsetParent !== null && h.getBoundingClientRect().top < innerHeight - 40;
+      });
+      const last = onScreen[onScreen.length - 1];
+      if (last) markCurrent(last.hash);
+    };
+    addEventListener('scroll', () => { clearTimeout(timer); timer = window.setTimeout(check, 160); }, { passive: true });
+  }
+
+  // Clicking a TOC item keeps that item current while the page scrolls to it: Starlight's tracking
+  // updates late (long smooth scrolls, a revealed Learn mode) and would otherwise mark a neighbour.
+  // The pin ends as soon as the reader scrolls by hand.
+  let pinned = '';
+  function tocClickSelects() {
+    const keep = () => { if (pinned) markCurrent(pinned); };
+    tocs().forEach((toc) => new MutationObserver(keep).observe(toc, { subtree: true, attributes: true, attributeFilter: ['aria-current'] }));
+    document.addEventListener('click', (e) => {
+      const a = (e.target as HTMLElement).closest<HTMLAnchorElement>('starlight-toc a[href^="#"], mobile-starlight-toc a[href^="#"]');
+      if (!a) return;
+      pinned = a.hash;
+      keep();
+    });
+    const unpin = () => { pinned = ''; };
+    ['wheel', 'touchmove', 'keydown'].forEach((t) => addEventListener(t, unpin, { passive: true }));
+  }
+
+  // Keep the highlighted TOC item in view when the list is longer than the window.
+  function tocFollow() {
+    const pane = document.querySelector<HTMLElement>('.right-sidebar');
+    const toc = document.querySelector('starlight-toc');
+    if (!pane || !toc) return;
+    new MutationObserver(() => {
+      const cur = toc.querySelector<HTMLElement>('a[aria-current="true"]');
+      if (!cur) return;
+      const p = pane.getBoundingClientRect(), c = cur.getBoundingClientRect();
+      if (c.top < p.top + 48 || c.bottom > p.bottom - 24) pane.scrollTo({ top: pane.scrollTop + (c.top - p.top) - p.height / 3, behavior: 'smooth' });
+    }).observe(toc, { subtree: true, attributes: true, attributeFilter: ['aria-current'] });
+  }
+
+  // Size each table by its content: the column with the most text gets a readable width, short
+  // columns never wrap. Avoids squashed tables without guessing which column is the prose.
+  function tables() {
+    document.querySelectorAll<HTMLTableElement>('.sl-markdown-content table').forEach((t) => {
+      const rows = [...t.rows];
+      const cols = Math.max(...rows.map((r) => r.cells.length));
+      const len = (c?: HTMLTableCellElement) => (c?.textContent || '').trim().length;
+      const avg: number[] = [], max: number[] = [];
+      for (let i = 0; i < cols; i++) {
+        const body = rows.slice(1).map((r) => len(r.cells[i]));
+        avg[i] = body.reduce((a, b) => a + b, 0) / Math.max(body.length, 1);
+        max[i] = Math.max(0, ...rows.map((r) => len(r.cells[i])));
+      }
+      const prose = avg.indexOf(Math.max(...avg));
+      if (cols >= 6) t.classList.add('fs-wide');
+      rows.forEach((r) => [...r.cells].forEach((c, i) => {
+        if (i === prose && avg[i] > 45) c.classList.add('fs-prose');
+        else if (max[i] <= 28) c.classList.add('fs-short');
+        else if (c.tagName === 'TD') c.classList.add('fs-mid');
+      }));
+      if (!t.parentElement?.classList.contains('fs-table')) {
+        const box = document.createElement('div');
+        box.className = 'fs-table';
+        t.replaceWith(box);
+        box.appendChild(t);
+      }
+    });
+  }
+
+  function init() {
+    tables();
+    longCode();
+    tocBottom();
+    tocFollow();
+    tocClickSelects();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+</script>
