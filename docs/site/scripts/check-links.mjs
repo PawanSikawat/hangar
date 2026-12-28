@@ -37,6 +37,14 @@ export function findProblems({ dist, repo, site }) {
       if (kind === 'relative' || kind === 'root') problems.push(`${from}: ${src} (an unresolved ${kind} src)`);
       else if (kind === 'site' && !existsSync(path.join(dist, src.slice(BASE.length)))) problems.push(`${from}: ${src} (no such image)`);
     }
+    for (const [, set] of main.matchAll(/\ssrcset="([^"]+)"/g)) {
+      for (const cand of set.split(',')) {
+        const u = cand.trim().split(/\s+/)[0];
+        const kind = kindOf(u);
+        if (kind === 'relative' || kind === 'root') problems.push(`${from}: ${u} (an unresolved ${kind} srcset)`);
+        else if (kind === 'site' && !existsSync(path.join(dist, u.slice(BASE.length)))) problems.push(`${from}: ${u} (no such image)`);
+      }
+    }
     for (const [, href] of main.matchAll(/<a\s[^>]*href="([^"]+)"/g)) {
       const gh = href.match(GH);
       if (gh) { if (!existsSync(path.join(repo, decodeURIComponent(gh[1])))) problems.push(`${from}: ${href} (no such path in the repo)`); continue; }

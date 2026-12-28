@@ -222,6 +222,7 @@ export function rewriteLinks(body, ctx) {
         .replace(/(\]\()(<[^>]*>|[^)\s]*)((?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\))/g, (all, a, t, c) => a + (t.startsWith('<') ? `<${target(t.slice(1, -1))}>` : target(t)) + c)
         .replace(/^(\s{0,3}\[[^\]]+\]:\s*)(\S+)/, (all, a, t) => a + target(t))
         // Raw HTML (<img src>, <a href>) with a relative target.
+        .replace(/(\ssrcset=)(["'])([^"']*)\2/g, (all, a, q, t) => a + q + t.split(',').map((cand) => cand.replace(/^(\s*)(\S+)/, (m, sp, u) => sp + (/^(?:[a-z][a-z0-9+.-]*:|\/|#)/i.test(u) ? u : target(u)))).join(',') + q)
         .replace(/(\s(?:src|href)=)(["'])([^"']*)\2/g, (all, a, q, t) => (/^(?:[a-z][a-z0-9+.-]*:|\/|#)/i.test(t) || !t ? all : a + q + target(t) + q));
     }).join('');
   };
@@ -259,7 +260,11 @@ export function escapePlaceholders(body) {
     if (inFence || indented) { flush(); out.push(text); inIndented = indented; prevBlank = false; continue; }
     if (blank) { flush(); out.push(text); prevBlank = true; inIndented = false; continue; }
     inIndented = false; prevBlank = false; lastText = text;
+    // A code span lives inside one block: a list item, a table row and a heading each start (or are) their own.
+    const row = /^\s*\|/.test(text) || /^ {0,3}#{1,6}([ \t]|$)/.test(text);
+    if (row || /^\s*([-*+]|\d+[.)])\s/.test(text)) flush();
     buf.push(text);
+    if (row) flush();
   }
   flush();
   return out.join('\n');
@@ -279,7 +284,7 @@ export function describe(body) {
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
-  text = stripTags(text, true);
+  text = stripTags(text.replace(/<((?:https?|mailto):[^>\s]+)>/g, '$1'), true);
   if (text.length > 180) text = text.slice(0, 177).replace(/\s+\S*$/, '') + '…';
   return text;
 }
@@ -318,16 +323,34 @@ export const sidebarLabel = (title) => title.replace(/\s*\(#\d+\)\s*$/, '') || t
  */
 export function unsupportedHeadings(md, file = '') {
   const found = [];
-  const lines = scanLines(md);
-  lines.forEach(({ text, inFence }, i) => {
-    if (inFence) return;
+  const lines = scanLines(md.replace(/\r\n/g, '\n'));
+  let i0 = 0;
+  // Front matter (--- ... ---) is not Markdown.
+  if (lines[0]?.text.trim() === '---') {
+    const end = lines.findIndex((l, i) => i > 0 && l.text.trim() === '---');
+    if (end > 0) i0 = end + 1;
+  }
+  const BLOCK = 'address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul pre script style textarea';
+  const htmlBlock = (t) => new RegExp(`^ {0,3}(<!--|<\\?|<![A-Za-z]|<!\\[CDATA\\[|</?(${BLOCK.split(' ').join('|')})(\\s|/?>|$))`, 'i').test(t) || /^ {0,3}(<\/?[A-Za-z][A-Za-z0-9-]*(\s[^>]*)?\/?>)\s*$/.test(t);
+  // ctx: what the previous line was: 'para' (plain paragraph text), 'other' (a list item, quote, table, HTML, ...) or null (blank).
+  let ctx = null;
+  for (let i = i0; i < lines.length; i++) {
+    const { text, inFence } = lines[i];
+    if (inFence) { ctx = null; continue; }
     const at = `${file}:${i + 1}`;
     if (/^ {1,3}#{1,6}([ \t]|$)/.test(text)) found.push(`${at}: a heading indented by spaces (write it at the start of the line)`);
     if (/^ {0,3}>[> ]*#{1,6}([ \t]|$)/.test(text)) found.push(`${at}: a heading inside a block quote`);
-    const prev = i > 0 ? lines[i - 1] : null;
-    if (/^ {0,3}(=+|-+)[ \t]*$/.test(text) && prev && !prev.inFence && /^ {0,3}[^\s>|#*+\-=`~\d<][^|]*$/.test(prev.text) && prev.text.trim()) {
+    if (/^\s*$/.test(text)) { ctx = null; continue; }
+    if (/^ {0,3}(=+|-+)[ \t]*$/.test(text) && ctx === 'para') {
       found.push(`${at}: a setext heading (a line underlined with ${text.trim()[0]}); use # headings`);
+      ctx = null;
+      continue;
     }
-  });
+    const thematic = /^ {0,3}([-*_])([ \t]*\1){2,}[ \t]*$/.test(text);
+    const special = thematic || /^ {0,3}#{1,6}([ \t]|$)/.test(text) || /^ {0,3}>/.test(text) || /^ {0,3}([-*+]|\d{1,9}[.)])([ \t]|$)/.test(text) || /^\s*\|/.test(text) || htmlBlock(text) || (ctx === null && /^( {4}|\t)/.test(text));
+    if (special) ctx = 'other';
+    else if (ctx === null) ctx = 'para';
+    // else: a continuation line keeps the paragraph (or list item) it belongs to
+  }
   return found;
 }

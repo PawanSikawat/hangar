@@ -53,12 +53,12 @@ test('G1: check-links fails on a relative or root-relative href or src, and keep
   const dist = path.join(root, 'docs/site/dist');
   const page = (body) => `<html><body><main>${body}</main></body></html>`;
   write(path.join(dist, 'index.html'), page('<a href="/hangar/x/">ok</a> <a href="/hangar/x/#id">ok</a> <a href="https://e.org/">e</a> <h1 id="_top">t</h1> <a href="#_top">t</a>'));
-  write(path.join(dist, 'x/index.html'), page('<h2 id="id">x</h2> <a href="b.md">rel</a> <a href="../README.md">rel2</a> <a href="/other/">root</a> <img src="a.png"> <img src="/hangar/assets/none.png"> <a href="/hangar/x/#gone">g</a> <a href="/hangar/x/#100%zz">m</a> <a href="https://github.com/hangar-ops/hangar/blob/main/nope.md">gh</a>'));
+  write(path.join(dist, 'x/index.html'), page('<h2 id="id">x</h2> <a href="b.md">rel</a> <a href="../README.md">rel2</a> <a href="/other/">root</a> <img src="a.png"> <picture><source srcset="/hangar/assets/none.png 1x, b.png 2x"></picture> <img src="/hangar/assets/none.png"> <a href="/hangar/x/#gone">g</a> <a href="/hangar/x/#100%zz">m</a> <a href="https://github.com/hangar-ops/hangar/blob/main/nope.md">gh</a>'));
   try {
     const { problems } = findProblems({ dist, repo: root, site: path.join(root, 'docs/site') });
     const text = problems.join('\n');
-    for (const want of ['b.md (an unresolved relative link', '../README.md (an unresolved relative link', '/other/ (an unresolved root link', 'a.png (an unresolved relative src', 'none.png (no such image', '#gone (no such anchor', 'malformed % in the #anchor', 'nope.md (no such path in the repo']) assert.match(text, new RegExp(want.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-    assert.equal(problems.length, 8, text);
+    for (const want of ['b.md (an unresolved relative link', '../README.md (an unresolved relative link', '/other/ (an unresolved root link', 'a.png (an unresolved relative src', 'b.png (an unresolved relative srcset', 'none.png (no such image', '#gone (no such anchor', 'malformed % in the #anchor', 'nope.md (no such path in the repo']) assert.match(text, new RegExp(want.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.equal(problems.length, 10, text);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

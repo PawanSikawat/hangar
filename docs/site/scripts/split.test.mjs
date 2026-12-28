@@ -347,3 +347,34 @@ test('F7: a sidebar label drops the trailing issue number, the page title keeps 
   assert.equal(sidebarLabel('(#5)'), '(#5)');
   assert.equal(sidebarLabel('Alerts'), 'Alerts');
 });
+
+// ---- second review ----
+
+test('R1: setext headings whose text starts with `, *, < or a digit are found', () => {
+  for (const md of ['`code`\n---\n', '**Title**\n---\n', '2026 notes\n---\n', '<b>x</b>\n===\n', '*Italic*\n---\n']) {
+    assert.equal(unsupportedHeadings(md, 'a.md').length, 1, JSON.stringify(md));
+  }
+});
+
+test('R2: no setext heading after a list item, a table row, a quote, an HTML block, or in front matter', () => {
+  for (const md of ['- a\n  b\n---\n', '1. a\n---\n', '| a |\n---\n', '> q\n---\n', '<div>\n---\n', '---\ntitle: x\n---\n\n# T\n', '# T\n\n***\n', 'text\n\n---\n', '```\nx\n```\n---\n']) {
+    assert.deepEqual(unsupportedHeadings(md, 'a.md'), [], JSON.stringify(md));
+  }
+  assert.equal(unsupportedHeadings('para\nstill para\n---\n').length, 1);
+});
+
+test('R3: a lone backtick in one list item or table row does not pair with one in the next', () => {
+  assert.equal(escapePlaceholders('- press ` to open\n- run <id> then ` to close'), '- press ` to open\n- run &lt;id&gt; then ` to close');
+  assert.equal(escapePlaceholders('| ` | <id> |\n| x | ` |'), '| ` | &lt;id&gt; |\n| x | ` |');
+  assert.equal(escapePlaceholders('# a ` b\n\nrun <id> `'), '# a ` b\n\nrun &lt;id&gt; `');
+  assert.equal(escapePlaceholders('a `span\nover <id> lines` b <id>'), 'a `span\nover <id> lines` b &lt;id&gt;');
+});
+
+test('R4: every srcset candidate is rewritten, and a relative one is a problem for check-links', () => {
+  const out = rewriteLinks('<picture><source srcset="assets/screens/a.png 1x, assets/screens/a.png 2x" media="(x)"><img src="assets/screens/a.png"></picture>', ctx2([]));
+  assert.equal(out, '<picture><source srcset="/hangar/assets/screens/a.png 1x, /hangar/assets/screens/a.png 2x" media="(x)"><img src="/hangar/assets/screens/a.png"></picture>');
+});
+
+test('R5: an autolink in a description is the bare URL', () => {
+  assert.equal(describe('See <https://example.org/a> and <b>x</b> for <id>.'), 'See https://example.org/a and x for <id>.');
+});
