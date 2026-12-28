@@ -67,4 +67,17 @@ impl Store {
         })
         .await
     }
+
+    /// Forget what was recorded about these subjects: an import writes files whose descriptions are the file's own, so a
+    /// record left by an earlier file of the same name must not judge them.
+    pub async fn forget_descriptions(&self, subjects: &[String]) -> Result<()> {
+        let subjects = subjects.to_vec();
+        self.call(move |c| {
+            for s in &subjects {
+                c.execute("DELETE FROM descriptions WHERE subject = ?", [s])?;
+            }
+            Ok(())
+        })
+        .await
+    }
 }

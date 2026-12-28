@@ -4330,3 +4330,48 @@ async fn nothing_is_written_into_the_files_of_an_import_that_is_still_being_writ
     e.describe_pending().await;
     assert_eq!(std::fs::read_to_string(home.join("guidelines/voice.md")).expect("read"), "# Voice\n\nBe direct.\n");
 }
+
+#[tokio::test]
+async fn a_record_left_by_an_earlier_file_of_the_same_name_does_not_judge_an_imported_one() {
+    use hangar_core::enums::DescSource;
+    let src = tempfile::tempdir().expect("tempdir");
+    write(src.path(), "hangar.yaml", "min_free_disk_gb: 0\n");
+    write(src.path(), "guidelines/voice.md", "---\ndescription: The exporter's own words.\n---\n# Voice\n\nBe direct.\n");
+    write(src.path(), "automations/watch/automation.yaml", "name: Watch\ndescription: Watches.\nguidelines: [voice]\n");
+    let source = Engine::builder(src.path()).store(Store::in_memory().expect("store")).build().expect("engine");
+    let text = source.export_automation("watch", &Default::default(), None).await.expect("exports").text;
+
+    let h = harness(|_| {});
+    let e = &h.engine;
+    // What the home once recorded for a guideline of this name that it generated itself, and has since lost.
+    e.store()
+        .save_description(hangar_store::DescRecord {
+            subject: "guideline:voice".into(),
+            source: DescSource::Generated,
+            content_hash: "of-an-older-file".into(),
+            written_at: chrono::Utc::now(),
+            error: None,
+            attempted_at: None,
+        })
+        .await
+        .expect("record");
+    let v = e.import_preview(&hangar_engine::import::ImportAsk { text: Some(text), ..Default::default() }).await.expect("preview");
+    let ticked = v.analysis.ticks.iter().map(|t| t.id.clone()).collect();
+    e.import_apply(&hangar_engine::import::ImportApply {
+        pid: v.pid.clone(),
+        id: v.id.clone(),
+        ticked,
+        choices: Default::default(),
+        not_secret: vec![],
+        hash: v.hash.clone(),
+    })
+    .await
+    .expect("imports");
+    let file = h._home.path().join("guidelines/voice.md");
+    let imported = std::fs::read_to_string(&file).expect("read");
+    for _ in 0..4 {
+        h.exec.push_json(json!({ "description": "Something Hangar would write instead." }));
+    }
+    e.describe_pending().await;
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), imported, "the imported description stands");
+}

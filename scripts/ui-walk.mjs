@@ -5150,9 +5150,12 @@ await step("undo-refused", async () => {
 
 await step("undone", async () => {
   await go("#/automations/issue-watch");
-  await go("#/automations/issue-watch");
-  await go("#/automations/issue-watch");
-  await expect(() => b.eval("!!document.querySelector('#import-card-slot [data-undo]')"), "Undo is offered again once the file is as it was");
+  try {
+    await expect(() => b.eval("!!document.querySelector('#import-card-slot [data-undo]')"), "Undo is offered again once the file is as it was");
+  } catch (e) {
+    // What the card said, so a failure on another machine explains itself.
+    throw new Error(`${e.message} (card: ${await b.eval("document.querySelector('#import-card-slot')?.textContent.trim().slice(0, 200)").catch(() => "?")})`);
+  }
   await b.click("#import-card-slot [data-undo]");
   await expect(() => b.eval("document.body.textContent.includes('Undone')"), "the home is as it was");
   await shoot("undone");

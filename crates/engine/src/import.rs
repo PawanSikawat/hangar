@@ -436,6 +436,8 @@ impl Engine {
             let _ = self.inner.store.roll_back_change(&change, None).await;
             return Err(e);
         }
+        // The files carry their own descriptions: nothing recorded for an earlier file of the same name judges them.
+        let _ = self.inner.store.forget_descriptions(&description_subjects(&plan)).await;
         let before = self.registry();
         let p2 = plan.clone();
         let (written, failure) = self.blocking(move |e| e.write_import(&p2)).await?;
@@ -621,6 +623,25 @@ fn p_of(w: &Written) -> &Path {
 }
 
 // ---- undo, the card, and the settle at startup ----
+
+/// The description subjects (`TagTarget::key`) of the definitions a plan writes.
+fn description_subjects(plan: &Plan) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in plan.files.keys() {
+        let parts: Vec<&str> = f.split('/').collect();
+        let subject = match parts.as_slice() {
+            ["automations", id, "automation.yaml"] => Some(format!("automation:{id}")),
+            ["automations", a, "skills", id, "SKILL.md"] => Some(format!("skill:{id}@{a}")),
+            ["automations", a, "guidelines", g] => g.strip_suffix(".md").map(|id| format!("guideline:{id}@{a}")),
+            ["skills", id, "SKILL.md"] => Some(format!("skill:{id}")),
+            ["guidelines", g] => g.strip_suffix(".md").map(|id| format!("guideline:{id}")),
+            ["knowledge", id, "knowledge.yaml"] => Some(format!("knowledge:{id}")),
+            _ => None,
+        };
+        out.extend(subject);
+    }
+    out
+}
 
 /// The automation an import row made: the `automations/<id>/automation.yaml` of its journal.
 fn automation_of(rec: &ChangeRecord) -> Option<String> {
