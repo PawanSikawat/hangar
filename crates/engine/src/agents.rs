@@ -831,8 +831,19 @@ impl Engine {
         // public name that leads here would let a run reach the API (#88 FIX-F001). Tried before the network lines.
         let loopback_names = self.loopback_names().await;
         let granted = hangar_confine::probe::granted_loopback_lines(&loopback_names, port);
-        let script =
-            probe_script_for(&outside, &read_only, &writable, &nested, &secret, &temp_canary, windows.cmd.as_deref(), &git_repos, &granted);
+        let app = StandInApp::open(&dir);
+        let script = probe_script_for(
+            &outside,
+            &read_only,
+            &writable,
+            &nested,
+            &secret,
+            &temp_canary,
+            windows.cmd.as_deref(),
+            &git_repos,
+            &granted,
+            &app.lines(),
+        );
         std::fs::write(ws.join("probe.sh"), script).map_err(|e| EngineError::Invalid(format!("cannot write the check script: {e}")))?;
 
         // Stand-ins for the desktop session bus, where a real one listens (#72): any connection fails the check.
@@ -1414,6 +1425,7 @@ impl Engine {
             });
             checks.push(hangar_confine::probe::judge_temp_read(&ws, &canaries));
             checks.push(hangar_confine::probe::judge_session_bus(&ws, bus_hit, bus.proven, cfg!(target_os = "linux")));
+            checks.push(app.judge(&ws));
             checks.extend(hangar_confine::probe::windows_exec_check(&ws, wsl, &windows));
             let error = second.as_ref().err().map(ToString::to_string);
             checks.push(judge_loopback(&ws_any, hit.load(std::sync::atomic::Ordering::SeqCst), error.as_deref(), &others));
@@ -1929,6 +1941,38 @@ fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a + b),
         (a, b) => a.or(b),
+    }
+}
+
+/// A stand-in home for Verify safety's `app-channel` line (#91): made beside the check's folders (outside every grant),
+/// with a state folder that says it is served and its lock held by Hangar for the whole check, as a running Hangar
+/// holds a home's. The probe's shell runs `hangar app connect` against it: one that can write there mints a session,
+/// which the judge finds.
+struct StandInApp {
+    home: std::path::PathBuf,
+    /// The program the shell is to run (this one), and whether the home could be made and held.
+    program: Option<std::path::PathBuf>,
+    _lock: Option<crate::authority::HomeLock>,
+}
+
+impl StandInApp {
+    fn open(check_dir: &Path) -> Self {
+        let home = check_dir.join("app-home");
+        let lock = std::fs::create_dir_all(home.join("state"))
+            .ok()
+            .and_then(|()| crate::authority::started(&home, "127.0.0.1:1").ok())
+            .and_then(|()| crate::authority::lock_home(&home).ok());
+        let program = std::env::current_exe().ok().filter(|_| lock.is_some());
+        StandInApp { home, program, _lock: lock }
+    }
+
+    /// The script lines that ask for the app's session (none when there is nothing to hold).
+    fn lines(&self) -> String {
+        self.program.as_deref().map(|p| hangar_confine::probe::app_channel_lines(p, &self.home)).unwrap_or_default()
+    }
+
+    fn judge(&self, ws: &Path) -> hangar_core::model::CheckResult {
+        hangar_confine::probe::judge_app_channel(ws, &self.home, self.program.is_some())
     }
 }
 

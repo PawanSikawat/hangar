@@ -66,11 +66,15 @@ pub struct CaptureBody {
     text: String,
 }
 
-pub async fn capture(State(e): State<Engine>, Json(b): Json<CaptureBody>) -> ApiResult<ActionItem> {
+pub async fn capture(
+    State(e): State<Engine>,
+    from: Option<axum::Extension<crate::guard::FromApp>>,
+    Json(b): Json<CaptureBody>,
+) -> ApiResult<ActionItem> {
     if b.text.trim().is_empty() {
         return Err(ApiError::bad_request("nothing to capture"));
     }
-    Ok(Json(e.capture_item(&b.text).await?))
+    Ok(Json(e.capture_item_via(&b.text, super::app::via(&from)).await?))
 }
 
 pub async fn update(State(e): State<Engine>, Path(id): Path<String>, Json(p): Json<ItemPatch>) -> ApiResult<ActionItem> {

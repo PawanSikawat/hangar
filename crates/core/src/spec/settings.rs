@@ -69,6 +69,46 @@ pub struct Settings {
     /// so a home that never sets it is byte-for-byte what it was.
     #[serde(skip_serializing_if = "crate::enums::Reads::is_open")]
     pub reads: crate::enums::Reads,
+    /// The menu bar app's global capture shortcut (#91): modifiers and a key joined by `+` (`ctrl+option+h`), or `off`.
+    /// Left out of the file while it is the default, and never part of the print's settings hash (it decides nothing a
+    /// run does).
+    #[serde(skip_serializing_if = "is_default_hotkey")]
+    pub capture_hotkey: String,
+}
+
+/// The shortcut the menu bar app registers unless `capture_hotkey` says otherwise.
+pub const DEFAULT_CAPTURE_HOTKEY: &str = "ctrl+option+h";
+
+fn is_default_hotkey(h: &String) -> bool {
+    h == DEFAULT_CAPTURE_HOTKEY
+}
+
+/// What is wrong with a `capture_hotkey`, or `None` when it is `off` or valid: modifiers from `cmd`, `ctrl`, `option`
+/// and `shift` (at least one of the first three, so a plain letter never becomes global), then one key: `a` to `z`,
+/// `0` to `9`, `space` or `f1` to `f20`. Lower case, each part once.
+pub fn hotkey_problem(h: &str) -> Option<String> {
+    if h == "off" {
+        return None;
+    }
+    let bad = |why: &str| Some(format!("`capture_hotkey` `{h}`: {why} (for example `ctrl+option+h`, or `off`)"));
+    let parts: Vec<&str> = h.split('+').collect();
+    let (key, mods) = parts.split_last().map_or(("", &[][..]), |(k, m)| (*k, m));
+    let named_key = key == "space"
+        || (key.len() == 1 && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+        || key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=20).contains(&n) && n.to_string() == key[1..]);
+    if !named_key {
+        return bad("the last part must be one key: a to z, 0 to 9, space or f1 to f20, in lower case");
+    }
+    if let Some(m) = mods.iter().find(|m| !matches!(**m, "cmd" | "ctrl" | "option" | "shift")) {
+        return bad(&format!("`{m}` is not a modifier: use cmd, ctrl, option or shift"));
+    }
+    if (1..mods.len()).any(|i| mods[..i].contains(&mods[i])) {
+        return bad("a modifier is named twice");
+    }
+    if !mods.iter().any(|m| matches!(*m, "cmd" | "ctrl" | "option")) {
+        return bad("it needs cmd, ctrl or option too, or it would catch every press of that key");
+    }
+    None
 }
 
 /// What the whole home may spend. Caps are in USD: tokens are not
@@ -127,6 +167,7 @@ impl Default for Settings {
             auto_retry_waits_secs: vec![5 * 60, 30 * 60],
             analyse: crate::analyse::AnalyseSpec::default(),
             reads: crate::enums::Reads::Open,
+            capture_hotkey: DEFAULT_CAPTURE_HOTKEY.into(),
         }
     }
 }
@@ -150,6 +191,7 @@ impl Settings {
         if self.max_workspace_gb > MAX_WORKSPACE_GB {
             p.push(format!("`max_workspace_gb` must be at most {MAX_WORKSPACE_GB}, or 0 for no cap"));
         }
+        p.extend(hotkey_problem(&self.capture_hotkey));
         for v in &self.pass_env {
             if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 p.push(format!("`pass_env`: `{v}` is not a variable name"));
@@ -319,6 +361,46 @@ mod tests {
             let s: Settings = yaml::from_str(&format!("auto_retry_waits_secs: {bad}")).expect("parses");
             assert_eq!(s.validate().len(), 1, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_capture_hotkey_is_modifiers_and_a_key_or_off_and_is_left_out_of_the_file_until_set() {
+        // #91
+        let s = Settings::default();
+        assert_eq!(s.capture_hotkey, "ctrl+option+h");
+        assert!(s.validate().is_empty());
+        assert!(!serde_json::to_string(&s).expect("json").contains("capture_hotkey"), "the default is not written");
+        let set: Settings = yaml::from_str("capture_hotkey: cmd+shift+f12").expect("parses");
+        assert!(set.validate().is_empty() && serde_json::to_string(&set).expect("json").contains("cmd+shift+f12"));
+        for ok in ["off", "ctrl+option+h", "cmd+space", "ctrl+shift+0", "option+f1", "cmd+option+ctrl+shift+f20", "cmd+z", "ctrl+f"] {
+            assert_eq!(hotkey_problem(ok), None, "{ok}");
+        }
+        for bad in [
+            "",
+            "h",
+            "shift+h",
+            "ctrl+",
+            "+h",
+            "ctrl+ctrl+h",
+            "ctrl+hh",
+            "ctrl+H",
+            "Ctrl+h",
+            "alt+h",
+            "ctrl+f21",
+            "ctrl+f0",
+            "ctrl+f01",
+            "ctrl + h",
+            "ctrl+option",
+            "ctrl+;",
+            "OFF",
+            "ctrl+é",
+            "cmd+shift+cmd+a",
+        ] {
+            let why = hotkey_problem(bad).unwrap_or_else(|| panic!("`{bad}` should be refused"));
+            assert!(why.starts_with("`capture_hotkey`") && why.contains("ctrl+option+h"), "{why}");
+        }
+        let bad: Settings = yaml::from_str("capture_hotkey: h").expect("parses");
+        assert_eq!(bad.validate().len(), 1);
     }
 
     #[test]

@@ -1771,3 +1771,36 @@ async fn the_autopilot_offer_is_a_widening_question_recommended_only_when_calm()
     assert_eq!(held.suggestion.status, SuggestionStatus::Stale);
     assert!(held.question.is_none());
 }
+
+/// #91: the menu bar app's shortcut is a line of `hangar.yaml` only while it is not the default, and decides nothing a
+/// run does, so a print never follows it.
+#[tokio::test]
+async fn the_capture_hotkey_is_written_only_when_changed_and_is_never_part_of_a_print() {
+    let h = harness();
+    let file = h.home.path().join("hangar.yaml");
+    let before_text = std::fs::read_to_string(&file).expect("settings");
+    let base = h.e.autopilot_print("digest").await.expect("print");
+    h.e.set_capture_hotkey("cmd+shift+k").await.expect("set");
+    assert!(std::fs::read_to_string(&file).expect("settings").contains("capture_hotkey: cmd+shift+k"));
+    assert_eq!(h.e.registry().settings.capture_hotkey, "cmd+shift+k");
+    assert_eq!(h.e.autopilot_print("digest").await.expect("print"), base, "a shortcut is no change to what a run may do");
+    // Another line of the file still changes it: the hash is of the settings, less this one.
+    write(h.home.path(), "hangar.yaml", &format!("{before_text}max_concurrent_runs: 3\n"));
+    h.e.reload();
+    assert_ne!(h.e.autopilot_print("digest").await.expect("print"), base);
+    write(h.home.path(), "hangar.yaml", &before_text);
+    h.e.reload();
+    // Back to the default (also spelled with spaces around it): the line goes, the file is what it was.
+    h.e.set_capture_hotkey("cmd+shift+k").await.expect("set");
+    h.e.set_capture_hotkey(" ctrl+option+h ").await.expect("default");
+    assert_eq!(std::fs::read_to_string(&file).expect("settings"), before_text);
+    h.e.set_capture_hotkey("off").await.expect("off");
+    assert_eq!(h.e.registry().settings.capture_hotkey, "off");
+    for bad in ["h", "shift+h", "ctrl+f21", ""] {
+        let Err(EngineError::Invalid(why)) = h.e.set_capture_hotkey(bad).await else { panic!("`{bad}` was accepted") };
+        assert!(why.contains("capture_hotkey"), "{why}");
+    }
+    assert_eq!(h.e.registry().settings.capture_hotkey, "off", "a refused one changes nothing");
+    let audit = h.e.store().list_audit(hangar_store::AuditFilter { limit: Some(50), ..Default::default() }).await.expect("audit");
+    assert_eq!(audit.iter().filter(|a| a.action == "settings.capture_hotkey").count(), 4);
+}

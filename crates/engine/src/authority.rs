@@ -32,6 +32,21 @@ pub const IDLE_DAYS: i64 = 30;
 /// How often a session's last use is written (not on every request).
 const TOUCH_MINUTES: i64 = 60;
 
+/// What a session may do (#91). A browser session is the owner's console; the app session is the menu bar
+/// app's, which may read the counts, capture and pause (`hangar_server::guard`) and nothing else.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// A browser page opened with `hangar open`; files written before scopes existed are all this.
+    #[default]
+    Browser,
+    /// The menu bar app, minted by `hangar app connect`.
+    App,
+}
+
+/// The label of the app's session in the Sessions card.
+pub const APP_LABEL: &str = "Menu bar app";
+
 /// One browser's session (the token itself is never stored).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -46,6 +61,24 @@ pub struct Session {
     /// session, so one browser never hides another's news; it goes when the session does.
     #[serde(default)]
     pub last_seen: Option<DateTime<Utc>>,
+    /// Who holds it. Left out of the file for a browser, so a file written by an older Hangar and one written now
+    /// read the same.
+    #[serde(default, skip_serializing_if = "is_browser")]
+    pub scope: Scope,
+}
+
+fn is_browser(s: &Scope) -> bool {
+    *s == Scope::Browser
+}
+
+/// What a session stores for `token`: the plain hash for a browser, a domain-separated one for the app. An older Hangar
+/// reads an app row as a browser's and, on its next save, drops the `scope` field: with a hash no browser token can have,
+/// that row then matches nothing instead of becoming a full browser session.
+fn stored_hash(token: &str, scope: Scope) -> String {
+    match scope {
+        Scope::Browser => sha256(token),
+        Scope::App => sha256(&format!("hangar-app\0{token}")),
+    }
 }
 
 fn sha256(s: &str) -> String {
@@ -183,9 +216,56 @@ pub fn claim(home: &Path, code: &str, label: &str) -> Option<String> {
         created_at: now,
         last_used: now,
         last_seen: None,
+        scope: Scope::Browser,
     });
     save(home, &list).ok()?;
     Some(token)
+}
+
+/// The token of the menu bar app's session (#91). It replaces every earlier app session, so there is at most one, and
+/// is written under the sessions lock like any other. Only whoever can write `state/` gets one: the same authority as
+/// running `hangar open`. `label` says which app version holds it. The token is returned, never stored.
+pub fn connect_app(home: &Path, label: &str) -> std::io::Result<String> {
+    let token = random_hex()?;
+    let now = Utc::now();
+    let hash = stored_hash(&token, Scope::App);
+    let _w = write_lock(home)?;
+    let mut list = sessions(home);
+    list.retain(|s| s.scope != Scope::App);
+    list.push(Session {
+        id: hash[..8].to_string(),
+        hash,
+        label: format!(
+            "{APP_LABEL} {}",
+            label.chars().filter(|c| c.is_ascii_alphanumeric() || ".-+".contains(*c)).take(20).collect::<String>()
+        )
+        .trim()
+        .to_string(),
+        created_at: now,
+        last_used: now,
+        last_seen: None,
+        scope: Scope::App,
+    });
+    save(home, &list)?;
+    Ok(token)
+}
+
+/// Remove the app's session (`hangar app remove`). Says whether there was one.
+pub fn disconnect_app(home: &Path) -> std::io::Result<bool> {
+    let _w = write_lock(home)?;
+    let mut list = sessions(home);
+    let before = list.len();
+    list.retain(|s| s.scope != Scope::App);
+    if list.len() == before {
+        return Ok(false);
+    }
+    save(home, &list)?;
+    Ok(true)
+}
+
+/// The app session now held, if any: its label and when it was last used.
+pub fn app_session(home: &Path) -> Option<Session> {
+    sessions(home).into_iter().find(|s| s.scope == Scope::App)
 }
 
 /// Where the pages that carry a sign-in link to the browser are made.
@@ -244,20 +324,30 @@ pub fn session_id(token: &str) -> String {
     sha256(token)[..8].to_string()
 }
 
-/// Whether a token belongs to a live session (and note its use, now and then).
+/// Whether a token belongs to a live **browser** session (and note its use, now and then). An app token is
+/// never one: everything that reads private text, decides or mints a session asks this (#91).
 pub fn check(home: &Path, token: &str) -> bool {
+    holds(home, token, Scope::Browser)
+}
+
+/// Whether a token belongs to the live app session (#91): the few routes the menu bar app may use.
+pub fn app_check(home: &Path, token: &str) -> bool {
+    holds(home, token, Scope::App)
+}
+
+fn holds(home: &Path, token: &str, scope: Scope) -> bool {
     if token.len() != 64 {
         return false;
     }
-    let hash = sha256(token);
-    let Some(s) = sessions(home).into_iter().find(|s| same(&s.hash, &hash)) else { return false };
+    let hash = stored_hash(token, scope);
+    let Some(s) = sessions(home).into_iter().find(|s| same(&s.hash, &hash) && s.scope == scope) else { return false };
     if Utc::now() - s.last_used > Duration::minutes(TOUCH_MINUTES) {
         // Compare-and-set: re-read under the lock and write only if the
         // session is still there, so a sign-out in between stays a sign-out.
         // A lock that cannot be taken skips the touch; the session is still good.
         let Ok(_w) = write_lock(home) else { return true };
         let mut list = sessions(home);
-        let Some(live) = list.iter_mut().find(|s| same(&s.hash, &hash)) else { return false };
+        let Some(live) = list.iter_mut().find(|s| same(&s.hash, &hash) && s.scope == scope) else { return false };
         live.last_used = Utc::now();
         let _ = save(home, &list);
     }
@@ -268,7 +358,7 @@ pub fn check(home: &Path, token: &str) -> bool {
 /// never has, and for a token that is not a live session.
 pub fn last_seen(home: &Path, token: &str) -> Option<DateTime<Utc>> {
     let hash = sha256(token);
-    sessions(home).into_iter().find(|s| same(&s.hash, &hash)).and_then(|s| s.last_seen)
+    sessions(home).into_iter().find(|s| same(&s.hash, &hash) && s.scope == Scope::Browser).and_then(|s| s.last_seen)
 }
 
 /// Note that the browser holding `token` has looked at everything up to `through`. It only moves
@@ -279,7 +369,7 @@ pub fn mark_seen(home: &Path, token: &str, through: DateTime<Utc>) -> Option<Dat
     let hash = sha256(token);
     let _w = write_lock(home).ok()?;
     let mut list = sessions(home);
-    let live = list.iter_mut().find(|s| same(&s.hash, &hash))?;
+    let live = list.iter_mut().find(|s| same(&s.hash, &hash) && s.scope == Scope::Browser)?;
     let to = through.min(Utc::now());
     if live.last_seen.is_none_or(|old| to > old) {
         live.last_seen = Some(to);
@@ -354,8 +444,15 @@ pub fn lock_home(home: &Path) -> Result<HomeLock, LockError> {
 /// open (#40 Y4-F05). A home with no lock file has never been served (nothing is made for it).
 /// The lock is tried and let go at once; a `serve` starting in that instant waits it out
 /// ([`lock_home_patiently`]).
+///
+/// The lock is tried on a file opened for reading only (a lock does not need more), so that a caller that may not
+/// write here, such as a run reaching `hangar app connect`, still sees whether Hangar runs and is stopped later, at
+/// the first write, rather than by a "not running" that proves nothing (#91).
 pub fn is_serving(home: &Path) -> bool {
-    home.join(LOCK_FILE).exists() && matches!(lock_home(home), Err(LockError::Held(_)))
+    let Ok(file) = std::fs::File::open(home.join(LOCK_FILE)) else { return false };
+    // Shared: it still conflicts with the exclusive lock `serve` holds, works on a read-only handle even over NFS, and two
+    // callers asking at once never see each other's lock.
+    matches!(rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockShared), Err(e) if e == rustix::io::Errno::WOULDBLOCK)
 }
 
 /// [`lock_home`], waiting up to a second while it is held: `hangar open` asking whether a
@@ -691,6 +788,7 @@ mod tests {
             created_at: Utc::now(),
             last_used: Utc::now() - Duration::days(IDLE_DAYS + 1),
             last_seen: None,
+            scope: Scope::Browser,
         };
         save(home, &[s]).expect("save");
         assert!(sessions(home).is_empty());
@@ -708,6 +806,7 @@ mod tests {
             created_at: Utc::now(),
             last_used: Utc::now() - Duration::days(2),
             last_seen: None,
+            scope: Scope::Browser,
         };
         save(home, &[s]).expect("save");
         assert!(check(home, &token));
@@ -743,6 +842,83 @@ mod tests {
     }
 
     #[test]
+    fn the_app_has_one_session_that_no_browser_check_accepts_and_that_a_sign_out_ends() {
+        // #91
+        let t = tempfile::tempdir().expect("tempdir");
+        let home = t.path();
+        let browser = claim(home, &new_code(home).expect("code"), "Safari").expect("session");
+        let first = connect_app(home, "1.2.3").expect("app session");
+        assert!(app_check(home, &first) && !check(home, &first), "an app token is not a browser session");
+        assert!(check(home, &browser) && !app_check(home, &browser), "and a browser token is not the app's");
+        assert_eq!(mark_seen(home, &first, Utc::now()), None);
+        assert_eq!(last_seen(home, &first), None, "the Today page's news is a browser's");
+        let again = connect_app(home, "1.2.3").expect("a second connect");
+        assert!(app_check(home, &again) && !app_check(home, &first), "a new connect replaces the earlier app session");
+        assert_eq!(sessions(home).iter().filter(|s| s.scope == Scope::App).count(), 1);
+        assert_eq!(sessions(home).len(), 2, "the browser's session stays");
+        assert_eq!(app_session(home).expect("app").label, "Menu bar app 1.2.3");
+        let stored = std::fs::read_to_string(home.join(AUTHORITY_FILE)).expect("stored");
+        assert!(!stored.contains(&again) && stored.contains(&stored_hash(&again, Scope::App)), "only the hash is kept");
+        assert!(
+            !stored.contains(&sha256(&again)),
+            "and not the hash a browser token would have: an older Hangar that drops the scope matches nothing"
+        );
+        // What an older Hangar leaves after a save: the same rows without their scope.
+        let mut list = sessions(home);
+        list.iter_mut().for_each(|s| s.scope = Scope::Browser);
+        save(home, &list).expect("saved");
+        assert!(!check(home, &again) && !app_check(home, &again), "a stripped app row is no session for anyone");
+        list.retain(|s| s.label == "Safari");
+        save(home, &list).expect("saved");
+        connect_app(home, "1.2.3").expect("a new connect");
+        assert_eq!(stored.matches("\"scope\"").count(), 1, "a browser's session carries no scope in the file");
+        // A label that is not plain is cut down to what is.
+        connect_app(home, "<script>\"x\" 9").expect("connect");
+        assert_eq!(app_session(home).expect("app").label, "Menu bar app scriptx9");
+        // Sign out everywhere ends the app's session too; it connects again.
+        assert_eq!(rotate(home).expect("rotate"), 2);
+        assert!(app_session(home).is_none() && !app_check(home, &again));
+        let back = connect_app(home, "").expect("again");
+        assert_eq!(app_session(home).expect("app").label, "Menu bar app");
+        assert!(disconnect_app(home).expect("removed") && !app_check(home, &back));
+        assert!(!disconnect_app(home).expect("nothing to remove"));
+        // A file that cannot be written says so.
+        let file = t.path().join("not-a-folder");
+        std::fs::write(&file, "x").expect("file");
+        assert!(connect_app(&file, "1").is_err() && disconnect_app(&file).is_err());
+    }
+
+    #[test]
+    fn a_session_file_from_before_scopes_reads_as_browser_sessions_and_is_written_back_the_same() {
+        // #91
+        let t = tempfile::tempdir().expect("tempdir");
+        let old = r#"[{"hash":"h","id":"i","label":"x","created_at":"2026-12-01T00:00:00Z","last_used":"2999-01-01T00:00:00Z"}]"#;
+        write_private(&sessions_path(t.path()), old).expect("write");
+        assert_eq!(sessions(t.path())[0].scope, Scope::Browser);
+        let list = sessions(t.path());
+        save(t.path(), &list).expect("save");
+        assert!(!std::fs::read_to_string(sessions_path(t.path())).expect("read").contains("scope"));
+    }
+
+    #[test]
+    fn the_probes_stand_in_reads_the_sessions_file_the_engine_writes() {
+        assert_eq!(hangar_confine::probe::SESSIONS_FILE, AUTHORITY_FILE);
+    }
+
+    #[test]
+    fn serving_is_seen_without_write_access_to_the_home() {
+        // #91: a run reaching `hangar app connect` must get as far as the first write, not a "not running".
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().expect("tempdir");
+        let held = lock_home(t.path()).expect("lock");
+        let file = t.path().join(LOCK_FILE);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).expect("read-only");
+        assert!(is_serving(t.path()), "a lock is seen through a read-only handle");
+        drop(held);
+        assert!(!is_serving(t.path()), "and gone once let go");
+    }
+
+    #[test]
     fn a_stale_touch_never_restores_a_signed_out_session() {
         let t = tempfile::tempdir().expect("tempdir");
         let home = t.path().to_path_buf();
@@ -754,6 +930,7 @@ mod tests {
             created_at: Utc::now(),
             last_used: Utc::now() - Duration::days(2),
             last_seen: None,
+            scope: Scope::Browser,
         };
         for _ in 0..200 {
             save(&home, &[idle()]).expect("save");

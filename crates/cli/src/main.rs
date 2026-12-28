@@ -49,6 +49,14 @@ enum Command {
         /// Sign every browser out instead (they need `hangar open` again).
         #[arg(long)]
         rotate: bool,
+        /// Open this page: inbox, items or settings.
+        #[arg(long, value_parser = ["inbox", "items", "settings"])]
+        page: Option<String>,
+    },
+    /// The macOS menu bar app (#91): a status item and a global capture shortcut that talk to the running Hangar.
+    App {
+        #[command(subcommand)]
+        command: AppCommand,
     },
     /// Create a home with example definitions (existing files are kept), then find your AI
     /// tools and GitHub login, check them and try a few starters on your real data. You
@@ -181,6 +189,18 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum AppCommand {
+    /// What the menu bar app asks when it starts: whether Hangar runs, where, and a session of its own, as JSON on
+    /// stdout (never in an argument list or a file). Run by the app, not by hand.
+    #[command(hide = true)]
+    Connect {
+        /// The app's own version, noted on its session.
+        #[arg(long, default_value = "")]
+        app_version: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum ProfileCommand {
     /// Add or change a value (checked by type; undone if a definition would break).
     Set {
@@ -255,7 +275,8 @@ async fn main() -> Result<()> {
     let home = hangar_core::layout::absolute(cli.home.unwrap_or_else(hangar_core::layout::default_home));
     match cli.command {
         Command::Serve { listen, open } => serve(home, listen, open).await,
-        Command::Open { print, rotate } => open(&home, print, rotate).await,
+        Command::Open { print, rotate, page } => open(&home, print, rotate, page.as_deref()).await,
+        Command::App { command } => app(&home, command).await,
         Command::Init { yes, no_setup } => init(&home, yes, no_setup).await,
         Command::Check { fix, yes } => check(home, fix, yes).await,
         Command::Verify { tool } => verify(home, tool).await,
@@ -281,6 +302,40 @@ async fn main() -> Result<()> {
         Command::ToolsMcp { spec } => Ok(hangar_engine::tools::serve(&spec).await?),
         Command::KnowledgeMcp { spec } => Ok(hangar_engine::kindex::serve(&spec).await?),
     }
+}
+
+/// `hangar app` (#91).
+async fn app(home: &std::path::Path, command: AppCommand) -> Result<()> {
+    match command {
+        AppCommand::Connect { app_version } => println!("{}", app_connect(home, &app_version).await?),
+    }
+    Ok(())
+}
+
+/// What `hangar app connect` prints. Hangar stopped: only the version and the shortcut (read from `hangar.yaml`, so
+/// the app knows it before Hangar runs). Running: also where it listens and a new session token for the app, which
+/// replaces the one it held. Refused, with the tools to verify again, while a tool failed Verify safety's
+/// `app-channel` line. The first writes are the engine's and the session's: a caller that may not write in the home stops there.
+async fn app_connect(home: &std::path::Path, app_version: &str) -> Result<Value> {
+    let settings = hangar_core::Registry::load(home).settings;
+    let mut out = serde_json::json!({ "serving": false, "version": env!("CARGO_PKG_VERSION"), "capture_hotkey": settings.capture_hotkey });
+    if !hangar_engine::authority::is_serving(home) {
+        return Ok(out);
+    }
+    let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
+    let failed = engine.app_channel_failed().await;
+    if !failed.is_empty() {
+        // Said as an answer, not an error: the app shows which tool to verify again. No session is made.
+        out["serving"] = Value::Bool(true);
+        out["refused"] = serde_json::json!(failed);
+        return Ok(out);
+    }
+    let token = hangar_engine::authority::connect_app(home, app_version)
+        .with_context(|| format!("cannot write the app's session in {}", home.display()))?;
+    out["serving"] = Value::Bool(true);
+    out["listen"] = Value::String(hangar_engine::authority::serving(home).unwrap_or(settings.listen));
+    out["token"] = Value::String(token);
+    Ok(out)
 }
 
 /// `hangar friction` (#41).
@@ -392,7 +447,7 @@ async fn default_browser() -> String {
 const NO_BROWSER: &str = "Could not open a browser: run `hangar open --print` and paste the link into one.";
 
 /// `hangar open`: a one-time sign-in link for the running app (#10).
-async fn open(home: &std::path::Path, print: bool, rotate: bool) -> Result<()> {
+async fn open(home: &std::path::Path, print: bool, rotate: bool, page: Option<&str>) -> Result<()> {
     if rotate {
         let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
         let n = engine.rotate_sessions("me").await?;
@@ -408,7 +463,9 @@ async fn open(home: &std::path::Path, print: bool, rotate: bool) -> Result<()> {
         None => hangar_core::Registry::load(home).settings.listen,
     };
     let code = hangar_engine::authority::new_code(home).with_context(|| format!("cannot write the sign-in code in {}", home.display()))?;
-    let url = format!("http://{listen}/#auth={code}");
+    // The page is one of a fixed few: the link carries it after the code, and the page reads it back by the same list.
+    let to = page.map(|p| format!("&to={p}")).unwrap_or_default();
+    let url = format!("http://{listen}/#auth={code}{to}");
     if print {
         println!("{url}");
     } else {

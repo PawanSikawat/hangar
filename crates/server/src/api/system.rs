@@ -177,8 +177,12 @@ pub struct PauseBody {
     paused: bool,
 }
 
-pub async fn pause_all(State(e): State<Engine>, Json(b): Json<PauseBody>) -> ApiResult<Value> {
-    e.set_paused_all(b.paused).await?;
+pub async fn pause_all(
+    State(e): State<Engine>,
+    from: Option<axum::Extension<crate::guard::FromApp>>,
+    Json(b): Json<PauseBody>,
+) -> ApiResult<Value> {
+    e.set_paused_all_via(b.paused, super::app::via(&from)).await?;
     Ok(Json(json!({ "paused": b.paused })))
 }
 
@@ -245,7 +249,7 @@ pub async fn sessions(
     list.sort_by_key(|s| std::cmp::Reverse(s.last_used));
     axum::Json(
         list.into_iter()
-            .map(|s| serde_json::json!({ "current": mine.as_deref() == Some(s.id.as_str()), "id": s.id, "label": s.label, "created_at": s.created_at, "last_used": s.last_used }))
+            .map(|s| serde_json::json!({ "current": mine.as_deref() == Some(s.id.as_str()), "id": s.id, "label": s.label, "created_at": s.created_at, "last_used": s.last_used, "scope": s.scope }))
             .collect(),
     )
 }

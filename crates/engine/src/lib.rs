@@ -19,6 +19,7 @@ pub mod alerts;
 pub use hangar_confine::{approver, confinement, executor, links, probe, process, tools};
 pub mod analyse;
 pub mod answers;
+pub mod app;
 pub mod authority;
 pub mod auto;
 pub mod autopilot;

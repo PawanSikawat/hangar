@@ -501,7 +501,8 @@ impl<S: crate::Scope> Engine<S> {
         let actions: BTreeMap<_, _> = reg.actions.iter().map(|(k, a)| (k, json_hash(a, &["analyse"]))).collect();
         defs.insert("actions".into(), json_hash(&actions, &[]));
         defs.insert("connectors".into(), json_hash(&reg.connectors, &[]));
-        defs.insert("settings".into(), json_hash(&reg.settings, &[]));
+        // The menu bar app's shortcut decides nothing a run does.
+        defs.insert("settings".into(), json_hash(&reg.settings, &["capture_hotkey"]));
         for k in &r.knowledge {
             defs.insert(format!("knowledge {}", k.id), format!("{} {:?}", json_hash(&k.spec, &[]), crate::knowledge::version(k).await));
         }

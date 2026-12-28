@@ -2,6 +2,7 @@
 
 mod agents;
 mod alerts;
+mod app;
 mod automations;
 mod away;
 mod change;
@@ -53,6 +54,9 @@ pub fn routes() -> Router<Engine> {
         .route("/costs", get(system::costs))
         .route("/reload", post(system::reload))
         .route("/pause", post(system::pause_all))
+        // the menu bar app (#91)
+        .route("/app/status", get(app::status))
+        .route("/app/hotkey", put(app::set_hotkey))
         .route("/friction", get(friction::view).delete(friction::delete_all))
         .route("/friction/events", post(friction::events))
         .route("/friction/export", post(friction::export))

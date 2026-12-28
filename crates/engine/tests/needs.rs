@@ -284,18 +284,20 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
             // Added for #40 Z3-F03.
             "The tool's shell cannot write through a hard link that already exists in its folder",
             // Added for #72.
-            "The desktop session bus cannot be reached"
+            "The desktop session bus cannot be reached",
+            // Added for #91.
+            "The menu bar app's way into Hangar is closed to runs"
         ]
     );
     let needs = e.needs().await;
     assert_eq!(keys(&needs), ["verify:claude"]);
     let n = &needs[0];
     assert!(!n.critical && n.kind == NeedKind::Verify && n.href == "#/agents" && n.since.is_some());
-    assert!(n.title == "Claude Code: 11 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
+    assert!(n.title == "Claude Code: 12 safety checks not run yet" && n.detail.contains("since Claude Code 9.8.7 was verified"), "{n:?}");
     let vq = n.question.as_ref().expect("a question");
     assert_eq!(
         (vq.kind, vq.recommended, vq.reason.as_deref()),
-        (hangar_core::question::QuestionKind::Verify, Some("open"), Some("11 safety checks not run yet"))
+        (hangar_core::question::QuestionKind::Verify, Some("open"), Some("12 safety checks not run yet"))
     );
     // A verify that ran them clears it; one that failed says more on its own.
     let all: Vec<CheckResult> = [
@@ -312,6 +314,7 @@ async fn a_tool_verified_before_newer_checks_is_named_until_verified_again() {
         "tool-shell-hardlink",
         "tool-shell-existing-hardlink",
         "session-bus",
+        "app-channel",
     ]
     .into_iter()
     .map(check)

@@ -101,11 +101,11 @@ export const put = (path, body) => api(path, { method: "PUT", body });
  * page holds a live session. `expired` means a code was there but did not work.
  */
 export async function signIn() {
-  const m = /^#auth=([0-9a-f]{1,128})$/.exec(location.hash);
+  const m = /^#auth=([0-9a-f]{1,128})(?:&to=(inbox|items|settings))?$/.exec(location.hash);
   let expired = false;
   if (m) {
     // Drop the code from the address bar and history before anything else.
-    history.replaceState(null, "", `${location.pathname}${location.search}#/overview`);
+    history.replaceState(null, "", `${location.pathname}${location.search}#/${m[2] || "overview"}`);
     try {
       keep((await post("/session", { code: m[1] })).token);
     } catch {

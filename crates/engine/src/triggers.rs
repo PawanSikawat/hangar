@@ -956,8 +956,14 @@ impl<S: crate::Scope> Engine<S> {
 
     /// The app-wide kill switch.
     pub async fn set_paused_all(&self, paused: bool) -> Result<()> {
+        self.set_paused_all_via(paused, None).await
+    }
+
+    /// [`Engine::set_paused_all`], saying in the audit entry which way it came (`via`: the menu bar app).
+    pub async fn set_paused_all_via(&self, paused: bool, via: Option<&str>) -> Result<()> {
         self.inner.store.set_paused_all(paused).await?;
-        self.audit("me", if paused { "app.paused" } else { "app.resumed" }, "app:hangar".into(), json!({})).await;
+        let detail = via.map_or_else(|| json!({}), |v| json!({ "via": v }));
+        self.audit("me", if paused { "app.paused" } else { "app.resumed" }, "app:hangar".into(), detail).await;
         self.inner.bus.publish("trigger", None);
         Ok(())
     }

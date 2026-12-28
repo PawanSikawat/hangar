@@ -8,7 +8,7 @@ mod api;
 mod assets;
 mod error;
 mod extract;
-mod guard;
+pub mod guard;
 mod views;
 
 use std::net::SocketAddr;

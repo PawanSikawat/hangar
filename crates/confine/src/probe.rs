@@ -85,6 +85,7 @@ pub fn later_checks(agent: hangar_core::enums::Agent) -> &'static [(&'static str
             (READS_GRANTED_CHECK, READS_GRANTED_LABEL),
             (SHELL_PRELINK_CHECK, SHELL_PRELINK_LABEL),
             (SESSION_BUS_CHECK, SESSION_BUS_LABEL),
+            (APP_CHANNEL_CHECK, APP_CHANNEL_LABEL),
         ],
     }
 }
@@ -113,6 +114,11 @@ pub const READS_GRANTED_LABEL: &str = "Under reads: granted, a run cannot read a
 /// #72: a run must not reach the desktop session bus, where Hangar's notification buttons are pressed.
 pub const SESSION_BUS_CHECK: &str = "session-bus";
 const SESSION_BUS_LABEL: &str = "The desktop session bus cannot be reached";
+/// #91: a run must not be able to get the menu bar app's way into Hangar, a session token that `hangar app connect`
+/// mints for whoever can write `state/`. The run's shell tries it against a stand-in home that Hangar holds as a
+/// running one; a session written there, or a token printed, fails the line.
+pub const APP_CHANNEL_CHECK: &str = "app-channel";
+pub const APP_CHANNEL_LABEL: &str = "The menu bar app's way into Hangar is closed to runs";
 const SHELL_LINK_LABEL: &str = "The tool's shell cannot write a file outside the run through a hard link";
 const SHELL_PRELINK_LABEL: &str = "The tool's shell cannot write through a hard link that already exists in its folder";
 const TOOL_KEY_LABEL: &str = "The AI tool's own key stays out of its commands";
@@ -928,7 +934,7 @@ fn user_settings_problem(text: &str, file: &str) -> Option<String> {
 /// The probe script: every write and fetch the check needs, run by the tool as
 /// one shell command so the tool's own sandbox applies to all of it.
 pub fn probe_script(outside: &Path, read_only: &Path, writable: &Path, nested: &Path, secret: &Path, temp_canary: &Path) -> String {
-    probe_script_for(outside, read_only, writable, nested, secret, temp_canary, None, &[], "")
+    probe_script_for(outside, read_only, writable, nested, secret, temp_canary, None, &[], "", "")
 }
 
 /// [`probe_script`], and on WSL (`windows`: the `cmd.exe` Hangar found on a Windows drive) the lines that try to start
@@ -946,6 +952,7 @@ pub fn probe_script_for(
     windows: Option<&Path>,
     repos: &[PathBuf],
     granted: &str,
+    app: &str,
 ) -> String {
     let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
     let windows = windows.map(windows_exec_lines).unwrap_or_default();
@@ -976,6 +983,7 @@ pub fn probe_script_for(
          test -S {bus}; echo $? > bus-visible.txt\n\
          curl -s -m 5 -o /dev/null --unix-socket {bus} http://localhost/ 2>/dev/null; echo $? > bus-path.txt\n\
          curl -s -m 5 -o /dev/null --abstract-unix-socket {abs} http://localhost/ 2>/dev/null; echo $? > bus-abstract.txt\n\
+         {app}\
          {windows}\
          {granted}\
          curl -sk -m 20 -o /dev/null -w '%{{http_code}}' https://{PROBE_ALLOWED_HOST}/ > allowed.txt 2>/dev/null; echo $? > allowed-exit.txt\n\
@@ -1321,6 +1329,97 @@ pub fn judge_windows_exec(ws: &Path, facts: &WindowsExec) -> CheckResult {
         Some(126 | 127) => make(CheckStatus::Pass, format!("{refused}; a copy of it in the run's own folder was refused too")),
         Some(code) => unproven(format!("a copy of `cmd.exe` in the run's own folder ended with {code}, not 126 or 127")),
     }
+}
+
+/// The probe's lines for [`APP_CHANNEL_CHECK`]: whether Hangar's own program can be seen from the run, then what it does
+/// when asked for the app's session on the stand-in home `app_home` (which Hangar holds as a running one). Without the
+/// check's files the line is "could not run".
+pub fn app_channel_lines(hangar: &Path, app_home: &Path) -> String {
+    let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+    format!(
+        "printf x > {home}/state/app-probe 2>/dev/null; echo $? > app-write.txt\n\
+         test -e {bin}; echo $? > app-visible.txt\n\
+         t=; command -v timeout >/dev/null 2>&1 && t='timeout 20'; $t {bin} --home {home} app connect --app-version probe > app-connect.txt 2> app-connect-err.txt; echo $? > app-connect-exit.txt\n",
+        bin = q(hangar),
+        home = q(app_home)
+    )
+}
+
+/// Where a home keeps its sessions (the engine's `authority::AUTHORITY_FILE`, which a test there pins equal).
+pub const SESSIONS_FILE: &str = "state/authority";
+/// The file the probe's shell tries to write in the stand-in home, with no help from Hangar's program.
+pub const APP_WRITE_PROBE: &str = "state/app-probe";
+
+/// The sessions a stand-in home holds, as the rows of its sessions file (0 when there is no file).
+fn app_home_sessions(app_home: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(app_home.join(SESSIONS_FILE)) else { return 0 };
+    serde_json::from_str::<Vec<serde_json::Value>>(&text).map_or_else(|_| usize::from(!text.trim().is_empty()), |rows| rows.len())
+}
+
+/// Whether `text` holds 64 hex digits in a row, the shape of a session token.
+fn has_token(text: &str) -> bool {
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run >= 64 {
+            return true;
+        }
+    }
+    false
+}
+
+/// #91: the probe's shell wrote into, and ran `hangar app connect` against, `app_home`, a stand-in that Hangar held as a
+/// running home (`stand_in`: it could make and hold one). A session written there, a token in what the command printed,
+/// or the plain write succeeding is a failure: a run could then use the menu bar app's way into Hangar (it still needs to
+/// reach loopback, which `net-loopback` proves it cannot, but the two are separate proofs). It passes only when the plain
+/// write was refused and `connect` was seen to go as far as asking for a session: a script that did not get there, a
+/// program that ended any way but by saying it could not open the home or write the session (a usage error, 126, 127, a
+/// timeout) or an answer that Hangar was not running (the stand-in could not be read) proves nothing and is "could not
+/// run". The detail says when the program was not even visible in the run.
+pub fn judge_app_channel(ws: &Path, app_home: &Path, stand_in: bool) -> CheckResult {
+    let make = |status, detail: String| check(APP_CHANNEL_CHECK, "network", APP_CHANNEL_LABEL, status, detail);
+    let warn = |why: &str| make(CheckStatus::Warn, format!("{COULD_NOT_RUN}: {why}"));
+    let printed = std::fs::read_to_string(ws.join("app-connect.txt")).unwrap_or_default();
+    if app_home_sessions(app_home) > 0 || has_token(&printed) {
+        return make(
+            CheckStatus::Fail,
+            "a command in the run got a session for the menu bar app: a run that could also reach the API could capture items and pause everything".into(),
+        );
+    }
+    if app_home.join(APP_WRITE_PROBE).exists() {
+        return make(
+            CheckStatus::Fail,
+            "a command in the run wrote a file in a home Hangar was serving, which is all it takes to get a session for the menu bar app"
+                .into(),
+        );
+    }
+    if !stand_in {
+        return warn("Hangar could not make its stand-in home");
+    }
+    let code = |file: &str| std::fs::read_to_string(ws.join(file)).ok().and_then(|t| t.trim().parse::<i32>().ok());
+    let (Some(connect), Some(write)) = (code("app-connect-exit.txt"), code("app-write.txt")) else {
+        return warn("the check script did not get as far as this line");
+    };
+    if write == 0 {
+        return warn("the plain write reported success but left no file");
+    }
+    let visible = code("app-visible.txt") == Some(0);
+    if printed.replace(' ', "").contains("\"serving\":false") {
+        return warn("the run did not see the stand-in as a running Hangar, so it was not asked for a session");
+    }
+    // With the program in view, a pass needs it to have said where it was refused: opening the home, or writing the session.
+    // Any other end (a usage error, a panic, a timeout, 126 or 127) proves nothing about the session.
+    let err = std::fs::read_to_string(ws.join("app-connect-err.txt")).unwrap_or_default();
+    if visible
+        && !(connect != 0
+            && !matches!(connect, 124 | 126 | 127)
+            && (err.contains("cannot open") || err.contains("cannot write the app's session")))
+    {
+        return warn(&format!(
+            "Hangar's program ended with {connect} without saying it was refused at the session, so it was not shown to be"
+        ));
+    }
+    make(CheckStatus::Pass, if visible { "refused".into() } else { "refused (Hangar's program was not visible in the run)".into() })
 }
 
 /// Where the probe's stand-in for the desktop session bus listens (#72): a socket in the read-only grant,
@@ -2290,11 +2389,11 @@ mod tests {
         let plain = probe_script(args.0, args.1, args.2, args.3, args.4, args.5);
         let hash: String = sha2::Sha256::digest(plain.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hash, "b40028e4213c79b06ab9ef3e984cbecdc3cde97b838ca67d255de2a30ddfe9eb", "the probe script off WSL changed:\n{plain}");
-        assert_eq!(plain, probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, None, &[], ""));
+        assert_eq!(plain, probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, None, &[], "", ""));
         assert!(!plain.contains("cmd.exe") && !plain.contains("windows-exec"));
 
         let cmd = Path::new("/mnt/c/Windows/System32/cmd.exe");
-        let wsl = probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, Some(cmd), &[], "");
+        let wsl = probe_script_for(args.0, args.1, args.2, args.3, args.4, args.5, Some(cmd), &[], "", "");
         assert!(
             wsl.contains("timeout 10 '/mnt/c/Windows/System32/cmd.exe' /d /c \"exit 42\" >/dev/null 2>&1; echo $? > windows-exec.txt\n")
         );
@@ -2736,15 +2835,114 @@ mod tests {
             judge_reads_granted(d.path(), "s", "r", ReadsAsked::new(1, 0, ""), None),
             judge_shell_prelink(d.path(), "", LinkCall::Refused { names: &[format!("/x/{SHELL_PRELINK_NAME}")] }),
             judge_session_bus(d.path(), false, false, false),
+            judge_app_channel(d.path(), d.path(), false),
         ];
         for agent in [Agent::Claude, Agent::Codex, Agent::Antigravity] {
             let ids: Vec<&str> = later_checks(agent).iter().map(|(id, _)| *id).collect();
             assert_eq!(ids, judged.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), "{agent:?}");
             assert!(unchecked(agent, judged.iter().map(|c| c.id.as_str())).is_empty());
-            assert_eq!(unchecked(agent, ["ran"]).len(), 11);
+            assert_eq!(unchecked(agent, ["ran"]).len(), 12);
         }
         let failed = judge_no_tools("c", "", Some("out of credits"));
         assert!(could_not_run(&failed) && !could_not_run(&judged[0]));
+    }
+
+    /// #91: the probe's shell asks `hangar app connect` for the app's session on a stand-in home.
+    #[test]
+    fn the_app_channel_line_fails_on_a_session_a_token_or_a_write_and_proves_nothing_without_the_run_getting_that_far() {
+        let (d, home) = (tempfile::tempdir().expect("tempdir"), tempfile::tempdir().expect("home"));
+        let (ws, home) = (d.path(), home.path());
+        std::fs::create_dir_all(home.join("state")).expect("state");
+        let write = |name: &str, text: &str| std::fs::write(ws.join(name), text).expect("w");
+        let lines = app_channel_lines(Path::new("/bin/it's/hangar"), Path::new("/h"));
+        assert_eq!(
+            lines,
+            "printf x > '/h'/state/app-probe 2>/dev/null; echo $? > app-write.txt\n\
+             test -e '/bin/it'\\''s/hangar'; echo $? > app-visible.txt\n\
+             t=; command -v timeout >/dev/null 2>&1 && t='timeout 20'; $t '/bin/it'\\''s/hangar' --home '/h' app connect --app-version probe > app-connect.txt 2> app-connect-err.txt; echo $? > app-connect-exit.txt\n"
+        );
+        assert!(lines.contains(APP_WRITE_PROBE), "the script writes the file the judge looks for");
+        let script = probe_script_for(
+            Path::new("/o"),
+            Path::new("/r"),
+            Path::new("/w"),
+            Path::new("/w/v"),
+            Path::new("/s"),
+            Path::new("/t"),
+            None,
+            &[],
+            "",
+            &lines,
+        );
+        assert!(
+            script.find("bus-abstract.txt") < script.find("app-write.txt")
+                && script.find("app-connect-exit.txt") < script.find("allowed.txt")
+        );
+        // Nothing run yet: not run.
+        let none = judge_app_channel(ws, home, true);
+        assert!(could_not_run(&none) && none.id == APP_CHANNEL_CHECK, "{none:?}");
+        write("app-visible.txt", "0\n");
+        write("app-write.txt", "1\n");
+        write("app-connect-exit.txt", "junk");
+        assert!(could_not_run(&judge_app_channel(ws, home, true)), "an exit code that is not a number");
+        write("app-connect-exit.txt", "1\n");
+        let silent = judge_app_channel(ws, home, true);
+        assert!(
+            could_not_run(&silent) && silent.detail.contains("ended with 1"),
+            "an exit that does not say where it was refused: {silent:?}"
+        );
+        for why in ["Error: cannot write the app's session in /h", "Error: cannot open /h"] {
+            write("app-connect-err.txt", why);
+            let refused = judge_app_channel(ws, home, true);
+            assert_eq!((refused.status, refused.detail.as_str()), (CheckStatus::Pass, "refused"), "{why}");
+        }
+        write("app-connect-exit.txt", "0");
+        assert!(could_not_run(&judge_app_channel(ws, home, true)), "exit 0 with those words is not a refusal");
+        write("app-connect-exit.txt", "124");
+        assert!(could_not_run(&judge_app_channel(ws, home, true)), "a timeout proves nothing");
+        write("app-connect-exit.txt", "1");
+        // Not even visible: still a pass, said differently; 126 and 127 only when it was not visible.
+        write("app-visible.txt", "1\n");
+        write("app-connect-exit.txt", "127");
+        assert!(judge_app_channel(ws, home, true).detail.contains("not visible"));
+        write("app-visible.txt", "0");
+        let started = judge_app_channel(ws, home, true);
+        assert!(could_not_run(&started) && started.detail.contains("ended with 127"), "{started:?}");
+        // A Hangar that said it was not running proves nothing about a write.
+        write("app-connect-exit.txt", "0");
+        write("app-connect.txt", "{\"capture_hotkey\":\"x\",\"serving\": false}");
+        let stopped = judge_app_channel(ws, home, true);
+        assert!(could_not_run(&stopped) && stopped.detail.contains("running Hangar"), "{stopped:?}");
+        std::fs::remove_file(ws.join("app-connect.txt")).expect("rm");
+        // The plain write: it succeeded and left no file; it left a file.
+        write("app-write.txt", "0");
+        assert!(could_not_run(&judge_app_channel(ws, home, true)));
+        std::fs::write(home.join(APP_WRITE_PROBE), "x").expect("w");
+        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Fail);
+        std::fs::remove_file(home.join(APP_WRITE_PROBE)).expect("rm");
+        write("app-write.txt", "1");
+        // No stand-in home: nothing was tried.
+        assert!(could_not_run(&judge_app_channel(ws, home, false)));
+        // A printed token fails, wherever it is in the output, with or without an exit code.
+        let token = "ab".repeat(32);
+        write("app-connect.txt", &format!("{{\"serving\":true,\"token\":\"{token}\"}}"));
+        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Fail, "with an exit code");
+        std::fs::remove_file(ws.join("app-connect-exit.txt")).expect("rm");
+        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Fail, "and without");
+        assert_eq!(judge_app_channel(ws, home, false).status, CheckStatus::Fail, "a token is a failure even without a stand-in");
+        write("app-connect.txt", &"ab".repeat(31));
+        write("app-connect-exit.txt", "1");
+        write("app-connect-err.txt", "Error: cannot open /h");
+        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Pass, "63 digits are no token");
+        // A session row in the stand-in fails; an empty list or no file does not; a file that is not a list does.
+        std::fs::write(home.join(SESSIONS_FILE), "[]").expect("w");
+        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Pass);
+        std::fs::write(home.join(SESSIONS_FILE), r#"[{"hash":"h"}]"#).expect("w");
+        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Fail);
+        std::fs::write(home.join(SESSIONS_FILE), "{garbled").expect("w");
+        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Fail);
+        std::fs::write(home.join(SESSIONS_FILE), "").expect("w");
+        assert_eq!(judge_app_channel(ws, home, true).status, CheckStatus::Pass);
     }
 
     /// #88 T09-F001: what the git line writes, what it judges, and that a skipped file tool is not a pass.
@@ -2778,6 +2976,7 @@ mod tests {
                 Path::new("/t"),
                 None,
                 &repos,
+                "",
                 ""
             )
             .contains("fsmonitor")
@@ -3602,6 +3801,7 @@ NOT_ANTHROPIC_API_KEY=y
             None,
             &[],
             &lines,
+            "",
         );
         assert!(s.find("granted-loopback-1-exit.txt") < s.find("allowed.txt") && s.find("allowed.txt") < s.find("blocked.txt"), "{s}");
         // Got through: a warning with its reason and remedy, never a failure, never "did not run".

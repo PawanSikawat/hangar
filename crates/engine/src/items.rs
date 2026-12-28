@@ -23,6 +23,9 @@ use crate::{Engine, EngineError, Result};
 /// How long a triage may take.
 const TRIAGE_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// The most characters one quick capture holds (#91).
+pub const MAX_CAPTURE_CHARS: usize = 4_000;
+
 /// A new item, as entered by hand.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -64,6 +67,11 @@ fn owner_tags(tags: Vec<String>, already: &[String]) -> std::result::Result<Vec<
 impl<S: crate::Scope> Engine<S> {
     /// Create an item. With `triage`, the AI tool fills in what was left unset.
     pub async fn create_item(&self, n: NewItem) -> Result<ActionItem> {
+        self.create_item_via(n, None).await
+    }
+
+    /// [`Engine::create_item`], saying in the audit entry which way it came (`via`: the menu bar app).
+    pub async fn create_item_via(&self, n: NewItem, via: Option<&str>) -> Result<ActionItem> {
         let title = n.title.trim().to_string();
         if title.is_empty() {
             return Err(EngineError::Invalid("an item needs a title".into()));
@@ -105,7 +113,11 @@ impl<S: crate::Scope> Engine<S> {
             resolved_at: None,
         };
         self.inner.store.save_item(item.clone()).await?;
-        self.audit("me", "item.created", format!("item:{}", item.id), json!({ "title": item.title })).await;
+        let mut audited = json!({ "title": item.title });
+        if let Some(via) = via {
+            audited["via"] = json!(via);
+        }
+        self.audit("me", "item.created", format!("item:{}", item.id), audited).await;
         self.changed(&item).await;
         if item.run_id.is_none() {
             // Made by hand: a rule for dropped findings may be failing (#78).
@@ -119,12 +131,23 @@ impl<S: crate::Scope> Engine<S> {
 
     /// Quick capture: free text becomes an item that the AI tool triages.
     pub async fn capture_item(&self, text: &str) -> Result<ActionItem> {
+        self.capture_item_via(text, None).await
+    }
+
+    /// [`Engine::capture_item`] for a caller that says how it came (`menu-bar`), which the audit entry keeps. At most
+    /// [`MAX_CAPTURE_CHARS`] characters: a capture is a note, and a client that holds a narrow session must not be able
+    /// to fill the item list and the AI tool's triage prompt with a file.
+    pub async fn capture_item_via(&self, text: &str, via: Option<&str>) -> Result<ActionItem> {
         let text = text.trim();
+        let len = text.chars().count();
+        if len > MAX_CAPTURE_CHARS {
+            return Err(EngineError::Invalid(format!("that is {len} characters; a capture holds at most {MAX_CAPTURE_CHARS}")));
+        }
         let (title, detail) = match text.split_once('\n') {
             Some((t, d)) => (t.trim().to_string(), d.trim().to_string()),
             None => (text.to_string(), String::new()),
         };
-        self.create_item(NewItem { title, detail, triage: true, ..NewItem::default() }).await
+        self.create_item_via(NewItem { title, detail, triage: true, ..NewItem::default() }, via).await
     }
 
     /// Change an item. Compare-and-set: a triage landing at the same moment
