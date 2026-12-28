@@ -41,12 +41,13 @@ if [ -z "$base" ] || ! files="$(git diff --name-only "$base" HEAD 2>/dev/null)";
 else
   for f in $files; do
     case "$f" in
-      # Compiled into the binary (`hangar docs`): code.
-      docs/definitions.md) code=true ;;
+      # Compiled into the binary (`hangar docs`): code, and a page of the docs site.
+      docs/definitions.md) code=true site=true ;;
+      # The docs site and everything it is built from.
+      docs/site/* | docs/*.md | docs/assets/*) site=true ;;
       # Read by people only.
       docs/* | README.md | AGENTS.md | CONTRIBUTING.md | SECURITY.md | LICENSE-* | .agents/* | \
         .github/ISSUE_TEMPLATE/* | .github/pull_request_template.md) ;;
-      site/*) site=true ;;
       install.sh | scripts/*.sh) install=true ;;
       # A change to CI itself runs all of it.
       .github/workflows/*) all ;;

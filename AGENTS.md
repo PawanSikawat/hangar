@@ -18,7 +18,7 @@ reference files below; read the matching one when its trigger applies.
 | `.agents/rules/ui.md` | changing anything under `crates/server/ui/`, the mockups on the `designs` branch, or the UI walkthrough. |
 | `.agents/rules/releasing.md` | cutting a release, changing CI, the release workflow, `install.sh`, or `hangar test`. |
 
-`README.md` is for the public: what Hangar is, what it does, its components and the shortest start, linking to the rest. User docs live in `docs/` (`getting-started.md`, `using-the-app.md`, `definitions.md`, `principles.md`, `architecture.md`, `extending.md`, `design.md`, `releasing.md`); building and testing is `CONTRIBUTING.md`. Where Hangar goes next, and why, is `docs/roadmap.md`: check it before starting a feature, and keep it current when one lands or a new idea is agreed.
+`README.md` is for the public: what Hangar is, what it does, its components and the shortest start, linking to the rest. User docs live in `docs/` (`getting-started.md`, `using-the-app.md`, `definitions.md`, `principles.md`, `architecture.md`, `extending.md`, `design.md`, `releasing.md`); the docs site (`docs/site/`, published at https://hangar-ops.github.io/hangar/) is generated from those files at build time, so edit the Markdown in `docs/`, never `docs/site/src/content/docs/` (see `docs/site/README.md`); the website is in its own repository, hangar-ops/hangar-ops.github.io (https://hangar-ops.github.io/); building and testing is `CONTRIBUTING.md`. Where Hangar goes next, and why, is `docs/roadmap.md`: check it before starting a feature, and keep it current when one lands or a new idea is agreed.
 
 ## Primary goal: Hangar can be trusted blindly
 
@@ -98,5 +98,6 @@ When the owner states something fundamental about how Hangar should work or how 
 | the UI | the mockups on `designs`, `docs/design.md`, `docs/using-the-app.md`, the walkthrough, and the README's screenshots if they show it (`node scripts/readme-shots.mjs`) |
 | a CLI command | `docs/getting-started.md` (and the README's Get started if one of its four commands), and `skills/` if a skill relies on it |
 | the release process or CI | `docs/releasing.md`, `.agents/rules/releasing.md` |
+| a docs heading or file name that other docs link to | the links to it (`npm test` in `docs/site` fails on a broken cross-reference or `#anchor`) |
 | what a tool or the sandbox enforces | `.agents/rules/security.md` (dated fact), Verify safety's probe (`crates/confine/src/probe.rs`), `docs/definitions.md` |
 | a roadmap item (started, landed, dropped) | `docs/roadmap.md` |

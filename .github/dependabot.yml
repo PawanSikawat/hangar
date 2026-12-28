@@ -1,6 +1,6 @@
 # Keeps the SHA-pinned actions current (a pull request per new release, with
 # the version in the comment beside each pin), and the Rust crates and the
-# website's npm packages too. Security updates are on in the repository's
+# docs site's npm packages too. Security updates are on in the repository's
 # settings, so a vulnerable dependency gets its own pull request at once.
 version: 2
 updates:
@@ -13,6 +13,6 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: npm
-    directory: /site
+    directory: /docs/site
     schedule:
       interval: weekly

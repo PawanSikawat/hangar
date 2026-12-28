@@ -20,7 +20,7 @@ expect() {
   if [ "$got" = "$2" ]; then echo "ok   $1"; else echo "FAIL $1: expected $2, got $got"; failures=$((failures + 1)); fi
 }
 
-expect "a plain deploy job is fine" ok site.yml <<EOF
+expect "a plain deploy job is fine" ok docs.yml <<EOF
 on: workflow_dispatch
 permissions:
   contents: read
@@ -45,7 +45,7 @@ jobs:
       - uses: actions/deploy-pages@$sha # v5
 EOF
 
-expect "id-token on a job named something else in site.yml" fail site.yml <<EOF
+expect "id-token on a job named something else in docs.yml" fail docs.yml <<EOF
 on: push
 jobs:
   publish:
@@ -56,7 +56,7 @@ jobs:
       - uses: actions/deploy-pages@$sha # v5
 EOF
 
-expect "the deploy job has a run step" fail site.yml <<EOF
+expect "the deploy job has a run step" fail docs.yml <<EOF
 on: push
 jobs:
   deploy:
@@ -68,7 +68,7 @@ jobs:
       - run: echo done
 EOF
 
-expect "the deploy job checks out code" fail site.yml <<EOF
+expect "the deploy job checks out code" fail docs.yml <<EOF
 on: push
 jobs:
   deploy:
@@ -80,7 +80,7 @@ jobs:
       - uses: actions/deploy-pages@$sha # v5
 EOF
 
-expect "the deploy job runs a local action" fail site.yml <<EOF
+expect "the deploy job runs a local action" fail docs.yml <<EOF
 on: push
 jobs:
   deploy:

@@ -5,7 +5,7 @@
 #
 # Who may hold `id-token: write`:
 #   - the signing jobs `attest` and `attest-installer` (they build nothing);
-#   - the Pages job `deploy` in site.yml only, which must have no `run:` step, no
+#   - the Pages job `deploy` in docs.yml only, which must have no `run:` step, no
 #     `actions/checkout` and no local `uses: ./` action, so it only publishes what an
 #     earlier job built.
 # No workflow may grant `id-token: write` (or write-all) for every job at the top level.
@@ -31,7 +31,7 @@ for f in "$dir"/*.yml; do
     function check(   i, ok) {
       if (job == "") return
       allowed = (job == "attest:" || job == "attest-installer:")
-      pages = (job == "deploy:" && f ~ /(^|\/)site\.yml$/)
+      pages = (job == "deploy:" && f ~ /(^|\/)docs\.yml$/)
       if (sign && !allowed && !pages) { print f ": job " job " holds id-token/attestations but is not a signing job"; bad = 1 }
       if (sign && build) { print f ": signing job " job " also builds code"; bad = 1 }
       if (sign && pages && (hasrun || checkout || localuse)) { print f ": job " job " holds id-token but has a run step, a checkout or a local action"; bad = 1 }

@@ -213,27 +213,26 @@ jobs:
       - run: bash scripts/check-personal-info-test.sh
 
   site:
-    name: Website
+    name: Docs site
     needs: changes
     if: needs.changes.outputs.site != 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Full history: each page's "Last updated" date comes from git.
+          fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
-      # Builds under both bases the deploy uses and checks every link and asset resolves.
+          node-version-file: docs/site/.node-version
+      # The pages are generated from docs/*.md: the build fails on a broken link, anchor or repository path.
       - name: Test, build and check links
-        working-directory: site
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+        working-directory: docs/site
         run: |
-          npm ci
+          npm ci --no-audit --no-fund
           npm test
           npm run build
-          npm run check:links
-          BASE_PATH=/hangar/dev/ npm run build
-          BASE_PATH=/hangar/dev/ npm run check:links
+          npm run check
 
   ui:
     name: UI walkthrough

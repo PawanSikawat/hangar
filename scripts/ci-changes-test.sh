@@ -55,18 +55,18 @@ check() {
 first="$(commit crates/core/src/lib.rs)"
 green="$first"
 commit docs/roadmap.md > /dev/null
-check "docs alone skip the code" false false false
+check "docs alone skip the code but build the docs site" false true false
 commit README.md AGENTS.md .agents/rules/security.md .github/ISSUE_TEMPLATE/bug_report.yml > /dev/null
-check "the README, AGENTS.md, .agents and issue templates are docs" false false false
+check "the README, AGENTS.md, .agents and issue templates are docs (the earlier docs change still builds the docs site)" false true false
 commit crates/engine/src/lib.rs > /dev/null
 commit docs/architecture.md > /dev/null
-check "a code change whose run never passed is tested by the docs push after it" true false false
+check "a code change whose run never passed is tested by the docs push after it" true true false
 green="$(git rev-parse HEAD) $first"
 commit docs/definitions.md > /dev/null
-check "definitions.md is compiled into the binary, so it is code" true false false
+check "definitions.md is compiled into the binary, so it is code and a docs page" true true false
 green="$(git rev-parse HEAD) $green"
-commit site/src/pages/index.astro > /dev/null
-check "the website alone runs the website" false true false
+commit docs/site/src/styles/theme.css > /dev/null
+check "the docs site alone runs the docs site" false true false
 green="$(git rev-parse HEAD) $green"
 commit install.sh > /dev/null
 check "install.sh alone runs the install checks" false false true
@@ -88,7 +88,7 @@ check "no passed run to compare with runs everything" true true true
 green="$(git rev-parse HEAD)"
 commit docs/roadmap.md > /dev/null
 want_base="$green"
-check "the newest passed ancestor is the base" false false false
+check "the newest passed ancestor is the base" false true false
 side_base="$(git rev-parse HEAD)"
 git checkout -q -b side
 side="$(commit docs/side.md)"
@@ -99,16 +99,16 @@ want_base=""
 check "a passed commit off this history is never the base" true true true
 green="$(git rev-parse HEAD) $side_base"
 want_base="$side_base"
-check "a passed run of this very commit is never its own base" false false false
+check "a passed run of this very commit is never its own base" false true false
 unset want_base
 
 # A pull request compares with where it left its base branch.
 git checkout -q -b feature
 base="$(git rev-parse HEAD)"
 commit docs/roadmap.md > /dev/null
-check "a pull request of docs alone skips the code" false false false pull_request "$base"
+check "a pull request of docs alone skips the code" false true false pull_request "$base"
 commit crates/core/src/lib.rs > /dev/null
-check "a pull request with code runs it" true false false pull_request "$base"
+check "a pull request with code runs it" true true false pull_request "$base"
 check "a pull request with no base runs everything" true true true pull_request ""
 
 [ "$failures" = 0 ]
