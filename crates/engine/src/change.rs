@@ -1481,6 +1481,13 @@ impl Engine {
                 }
                 continue;
             }
+            if rec.automation_id == crate::import::IMPORT_HOME {
+                // An import's files are named from the home's root (#89).
+                if self.settle_import_row(&rec).await {
+                    settled += 1;
+                }
+                continue;
+            }
             let dir = self.layout().root().join(hangar_core::layout::AUTOMATIONS_DIR).join(&rec.automation_id);
             let mut state: Vec<(&ChangeFile, PathBuf, Option<String>)> = Vec::new();
             for f in &rec.files {

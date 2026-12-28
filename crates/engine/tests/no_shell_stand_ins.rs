@@ -35,6 +35,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("core/src/bundle/tests.rs", 2, "bundle file contents: a script that travels as text and is never run"),
     ("core/src/bundle/plan/tests.rs", 3, "bundle file contents: a script whose text a tick shows and that is never run"),
     ("engine/tests/bundle_export.rs", 2, "bundle file contents: a script that is exported as text and never run"),
+    ("engine/tests/bundle_import.rs", 1, "bundle file contents: a script that is imported as text and never run"),
 ];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {

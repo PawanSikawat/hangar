@@ -967,6 +967,15 @@ const MIGRATIONS: &[&str] = &[
          ORDER BY a.at LIMIT 1)
      WHERE new_run_id IS NULL;
     "#,
+    // 60: A knowledge pack that arrived with an imported automation (#89) waits for the owner's Reindex: nothing indexes,
+    // pulls or serves it until then. The row is the hold, written before the pack's file exists; only the owner's
+    // Reindex deletes it, and the delete's row count says who did.
+    r#"
+    CREATE TABLE knowledge_hold (
+        knowledge_id TEXT PRIMARY KEY,
+        held_at      TEXT NOT NULL
+    );
+    "#,
 ];
 
 /// Bring the schema up to date. Two processes opening one old home at once: each migration runs in an

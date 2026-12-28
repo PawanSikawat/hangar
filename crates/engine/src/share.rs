@@ -355,7 +355,7 @@ impl<S: crate::Scope> Engine<S> {
     }
 
     /// Run file work off the async threads (#87): every read and write of definition files goes through here.
-    async fn blocking<T: Send + 'static>(&self, f: impl FnOnce(&Self) -> T + Send + 'static) -> Result<T> {
+    pub(crate) async fn blocking<T: Send + 'static>(&self, f: impl FnOnce(&Self) -> T + Send + 'static) -> Result<T> {
         let me = self.clone();
         tokio::task::spawn_blocking(move || f(&me)).await.map_err(|e| EngineError::Io(format!("a file task stopped: {e}")))
     }
@@ -1010,7 +1010,7 @@ impl Engine {
 
     /// [`Engine::settle_with_audit`] for several rows at once: the state moves with all of them; if that write fails, the
     /// state moves alone and the rows are tried again later.
-    async fn settle_with_audits<F, Fut>(&self, audits: Vec<AuditEntry>, write: F) -> Result<bool>
+    pub(crate) async fn settle_with_audits<F, Fut>(&self, audits: Vec<AuditEntry>, write: F) -> Result<bool>
     where
         F: Fn(Vec<AuditEntry>) -> Fut,
         Fut: std::future::Future<Output = hangar_store::Result<bool>>,

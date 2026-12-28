@@ -252,6 +252,8 @@ pub struct Inner {
     pub(crate) holder: String,
     /// Drafts from Describe it (#32), kept for Save.
     pub(crate) described: Mutex<Vec<crate::compose::KeptDraft>>,
+    /// Bundles read for an import and shown to the owner, kept 30 minutes and used once (#89).
+    pub(crate) imports: Mutex<Vec<crate::import::KeptImport>>,
     /// Held for the length of one shadow run of a draft made from an example (#48), by the task
     /// that owns the run, until the run has ended.
     pub(crate) trial_gate: Arc<tokio::sync::Mutex<()>>,
@@ -573,6 +575,7 @@ impl EngineBuilder {
                 background: std::sync::atomic::AtomicUsize::new(0),
                 background_idle: tokio::sync::Notify::new(),
                 described: Mutex::new(Vec::new()),
+                imports: Mutex::new(Vec::new()),
                 trial_gate: Arc::new(tokio::sync::Mutex::new(())),
                 setup: Mutex::new(Default::default()),
                 shadow: Mutex::new(HashMap::new()),

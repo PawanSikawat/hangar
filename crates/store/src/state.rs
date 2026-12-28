@@ -472,6 +472,111 @@ impl Store {
         .await
     }
 
+    /// Every automation id that has any record at all (a run, a case, a draft, a trigger state, spend, an eval…): an id
+    /// like that is never given to a new automation, which would inherit what the old one earned (#89). Shared-change
+    /// rows (their `automation_id` is `home:…`) are not records of an automation.
+    pub async fn known_automation_ids(&self) -> Result<Vec<String>> {
+        const TABLES: &[&str] = &[
+            "cases",
+            "runs",
+            "action_items",
+            "drafts",
+            "trigger_state",
+            "seen_events",
+            "spend",
+            "eval_sets",
+            "suggestions",
+            "reminder_feedback",
+            "knowledge_gaps",
+            "gap_marks",
+            "model_trials",
+            "autopilot_stops",
+            "auto_retries",
+            "send_countdowns",
+            "changes",
+        ];
+        self.call(|c| {
+            let sql = TABLES
+                .iter()
+                .map(|t| format!("SELECT automation_id AS a FROM {t} WHERE automation_id IS NOT NULL AND automation_id NOT LIKE 'home:%'"))
+                .collect::<Vec<_>>()
+                .join(" UNION ");
+            let mut st = c.prepare(&format!("{sql} ORDER BY a"))?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Whether anything but its trigger state is recorded for an automation: a run, a draft, a case, spend.
+    pub async fn automation_has_history(&self, automation_id: &str) -> Result<bool> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            for t in ["cases", "runs", "action_items", "drafts", "spend", "eval_sets", "seen_events"] {
+                let found: bool =
+                    c.query_row(&format!("SELECT EXISTS (SELECT 1 FROM {t} WHERE automation_id = ?)"), [&id], |r| r.get(0))?;
+                if found {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+    }
+
+    /// Forget an automation's trigger state (its pause, its last tick): what an import's undo does for the id it made.
+    pub async fn forget_trigger_state(&self, automation_id: &str) -> Result<()> {
+        let id = automation_id.to_string();
+        self.call(move |c| {
+            c.execute("DELETE FROM trigger_state WHERE automation_id = ?", [&id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// [`Store::forget_trigger_state`], only while the row is still the one an import wrote (its `last_fired_at`): another
+    /// process that imported the same id and paused it first keeps its row.
+    pub async fn forget_trigger_state_written_at(&self, automation_id: &str, at: DateTime<Utc>) -> Result<bool> {
+        let id = automation_id.to_string();
+        self.call(
+            move |c| Ok(c.execute("DELETE FROM trigger_state WHERE automation_id = ?1 AND last_fired_at = ?2", params![id, at])? == 1),
+        )
+        .await
+    }
+
+    /// Hold a pack for the owner's Reindex (#89), keeping an earlier hold's time. Returns whether this call took the hold.
+    pub async fn hold_knowledge(&self, knowledge_id: &str, at: DateTime<Utc>) -> Result<bool> {
+        let id = knowledge_id.to_string();
+        self.call(move |c| {
+            Ok(c.execute("INSERT INTO knowledge_hold (knowledge_id, held_at) VALUES (?1, ?2) ON CONFLICT DO NOTHING", params![id, at])?
+                == 1)
+        })
+        .await
+    }
+
+    /// Whether a pack waits for the owner's Reindex.
+    pub async fn knowledge_held(&self, knowledge_id: &str) -> Result<bool> {
+        let id = knowledge_id.to_string();
+        self.call(move |c| Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM knowledge_hold WHERE knowledge_id = ?)", [&id], |r| r.get(0))?))
+            .await
+    }
+
+    /// Every pack held.
+    pub async fn held_knowledge(&self) -> Result<Vec<String>> {
+        self.call(|c| {
+            let mut st = c.prepare("SELECT knowledge_id FROM knowledge_hold ORDER BY knowledge_id")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Let a pack go (the owner's Reindex). Returns whether this call deleted the hold: only that caller goes on.
+    pub async fn release_knowledge(&self, knowledge_id: &str) -> Result<bool> {
+        let id = knowledge_id.to_string();
+        self.call(move |c| Ok(c.execute("DELETE FROM knowledge_hold WHERE knowledge_id = ?", [&id])? == 1)).await
+    }
+
     pub async fn set_knowledge_state(&self, knowledge_id: &str, s: KnowledgeState) -> Result<()> {
         let id = knowledge_id.to_string();
         self.call(move |c| {
