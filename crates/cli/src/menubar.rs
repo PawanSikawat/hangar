@@ -272,18 +272,23 @@ fn swap_in(host: &dyn Host, o: &Options, built: &Path, stage: &Path, target: &Pa
     Ok(replaced)
 }
 
-/// Remove what an earlier install left beside the target when it stopped half way: staged (`.<name>.new.<pid>`) and set-aside
-/// (`.<name>.old.<pid>`) copies, only those that say they are Hangar's, and never this process's own.
+/// What an earlier install left beside the target when it stopped half way: a staged copy (`.<name>.new.<pid>`) that says it
+/// is Hangar's is removed; a set-aside one (`.<name>.old.<pid>`) is named and left, as it may be the only copy.
 fn sweep_leftovers(host: &dyn Host, o: &Options) {
-    let mine = std::process::id().to_string();
     let Ok(entries) = std::fs::read_dir(&o.into) else { return };
+    let prefix = format!(".{}", o.app_name);
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let stale = [".new.", ".old."]
-            .iter()
-            .any(|k| name.strip_prefix(&format!(".{}", o.app_name)).is_some_and(|r| r.starts_with(k) && !r.ends_with(&format!(".{mine}"))));
-        if stale && bundle_id(host, &e.path()).as_deref() == Some(BUNDLE_ID) {
+        let Some(rest) = name.strip_prefix(&prefix) else { continue };
+        if bundle_id(host, &e.path()).as_deref() != Some(BUNDLE_ID) && !rest.starts_with(".old.") {
+            continue;
+        }
+        if rest.starts_with(".new.") {
+            // A stage of an earlier install (the install lock means none is running now).
             let _ = std::fs::remove_dir_all(e.path());
+        } else if rest.starts_with(".old.") {
+            // A set-aside copy may be the only one left after a failed restore: never deleted here.
+            eprintln!("note: an earlier install left {}; delete it once the app works", e.path().display());
         }
     }
 }
@@ -298,6 +303,23 @@ fn ours(host: &dyn Host, target: &Path) -> Result<()> {
             other.unwrap_or_else(|| "none".into())
         ),
     }
+}
+
+/// One install or remove at a time per home: an exclusive lock on a file in the home's `state/`, held until the guard drops.
+pub struct InstallLock(#[allow(dead_code)] std::fs::File);
+
+pub fn lock_install(home: &Path) -> Result<InstallLock> {
+    let dir = home.join("state");
+    private_dir(&dir)?;
+    let path = dir.join("app-install.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    f.lock().with_context(|| format!("cannot lock {}", path.display()))?;
+    Ok(InstallLock(f))
 }
 
 /// `hangar app install`. Returns `None` for `--if-installed` when the app is not there.
@@ -332,6 +354,7 @@ pub fn install(host: &dyn Host, o: &Options) -> Result<Option<Report>> {
             ),
         }
     }
+    let _lock = o.out.is_none().then(|| lock_install(&o.home)).transpose()?;
     let work = o.out.clone().unwrap_or_else(|| o.home.join("state/app-build"));
     let built = build(host, o, &work)?;
     if o.out.is_some() {
@@ -347,7 +370,7 @@ pub fn install(host: &dyn Host, o: &Options) -> Result<Option<Report>> {
     if swapped.is_err() {
         let _ = std::fs::remove_dir_all(&stage);
         // The old app was quit for the swap and stays: start it again.
-        if quit && target.exists() {
+        if quit && target.exists() && bundle_id(host, &target).as_deref() == Some(BUNDLE_ID) {
             host.run("open", &["-g".into(), target.display().to_string()]).ok();
         }
     }
@@ -372,32 +395,37 @@ pub fn check_app_name(name: &str) -> Result<()> {
 /// there.
 pub fn remove(host: &dyn Host, o: &Options) -> Result<bool> {
     check_app_name(&o.app_name)?;
+    let _lock = o.home.exists().then(|| lock_install(&o.home)).transpose()?;
     let target = o.target();
     let existed = target.exists();
-    let mut gone: Option<String> = None;
-    if existed {
-        match bundle_id(host, &target) {
-            Some(id) if id == BUNDLE_ID => {}
-            other => bail!(
-                "{} is not Hangar's app (bundle id {}), so it was left alone",
-                target.display(),
-                other.unwrap_or_else(|| "none".into())
-            ),
-        }
-        quit_running(host, &target);
-        // Again, right before it goes: quitting took a moment.
-        ours(host, &target).map_err(|_| anyhow::anyhow!("{} changed while the app quit, so it was left alone", target.display()))?;
-        // Renamed first, so a delete that stops half way never leaves a bundle that is part of one.
-        let aside = o.into.join(format!(".{}.old.{}", o.app_name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&aside);
-        std::fs::rename(&target, &aside).with_context(|| format!("cannot move {} aside to remove it", target.display()))?;
-        gone = std::fs::remove_dir_all(&aside)
-            .err()
-            .map(|e| format!("the app is removed, but {} could not be deleted ({e}): delete it by hand", aside.display()));
-    }
-    // The session goes whether or not the folder could be deleted.
+    // What goes wrong with the folder is said after the session has ended: the session is the app's, whatever its folder.
+    let problem: Option<String> = if existed {
+        (|| -> Result<Option<String>> {
+            match bundle_id(host, &target) {
+                Some(id) if id == BUNDLE_ID => {}
+                other => bail!(
+                    "{} is not Hangar's app (bundle id {}), so it was left alone",
+                    target.display(),
+                    other.unwrap_or_else(|| "none".into())
+                ),
+            }
+            quit_running(host, &target);
+            // Again, right before it goes: quitting took a moment.
+            ours(host, &target).map_err(|_| anyhow::anyhow!("{} changed while the app quit, so it was left alone", target.display()))?;
+            // Renamed first, so a delete that stops half way never leaves a bundle that is part of one.
+            let aside = o.into.join(format!(".{}.old.{}", o.app_name, std::process::id()));
+            let _ = std::fs::remove_dir_all(&aside);
+            std::fs::rename(&target, &aside).with_context(|| format!("cannot move {} aside to remove it", target.display()))?;
+            Ok(std::fs::remove_dir_all(&aside)
+                .err()
+                .map(|e| format!("the app is removed, but {} could not be deleted ({e}): delete it by hand", aside.display())))
+        })()
+        .unwrap_or_else(|e| Some(format!("{e:#}")))
+    } else {
+        None
+    };
     hangar_engine::authority::disconnect_app(&o.home).with_context(|| format!("cannot end the app's session in {}", o.home.display()))?;
-    if let Some(why) = gone {
+    if let Some(why) = problem {
         bail!("{why}");
     }
     Ok(existed)
@@ -823,6 +851,7 @@ mod tests {
         // Something that is not Hangar's put there while the compile ran: refused at the swap, the stage removed.
         let f3 = Fake::new();
         *f3.installed.borrow_mut() = Some(ids(BUNDLE_ID));
+        *f3.running.borrow_mut() = Some(format!("\"pid\"=4242\n\"LSBundlePath\"=\"{}\"\n", o.target().display()));
         struct Swapper<'a>(&'a Fake);
         impl Host for Swapper<'_> {
             fn macos(&self) -> bool {
@@ -839,6 +868,7 @@ mod tests {
         }
         let e = install(&Swapper(&f3), &o).expect_err("refused").to_string();
         assert!(e.contains("com.example.other"), "{e}");
+        assert!(!f3.ran("open -g"), "the old app was quit, but what is there now is not ours: nothing is started");
         assert!(o.target().join("Contents/Info.plist").exists(), "what was there stays");
         assert!(std::fs::read_dir(&o.into).expect("dir").flatten().all(|e| e.file_name() == "Hangar.app"), "the stage is gone");
         // A new app that cannot be moved in leaves the old one where it was.
@@ -867,6 +897,37 @@ mod tests {
         let f5 = Fake::new();
         *f5.installed.borrow_mut() = Some(ids(BUNDLE_ID));
         assert!(remove(&f5, &o).expect("removed"));
+    }
+
+    #[test]
+    fn remove_ends_the_session_whatever_is_at_the_folder_and_installs_take_turns() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let o = opts(t.path());
+        std::fs::create_dir_all(o.home.join("state")).expect("state");
+        let token = hangar_engine::authority::connect_app(&o.home, "1").expect("session");
+        std::fs::create_dir_all(o.target().join("Contents")).expect("app");
+        std::fs::write(o.target().join("Contents/Info.plist"), "x").expect("plist");
+        let f = Fake::new();
+        *f.installed.borrow_mut() = Some(ids("com.example.other"));
+        assert!(remove(&f, &o).is_err(), "another app is left alone and said");
+        assert!(!hangar_engine::authority::app_check(&o.home, &token), "the session ended all the same");
+        assert!(o.target().exists());
+        // Installs and removes take turns: while one holds the lock, another cannot.
+        let held = lock_install(&o.home).expect("lock");
+        let other = std::fs::OpenOptions::new().write(true).open(o.home.join("state/app-install.lock")).expect("open");
+        assert!(other.try_lock().is_err(), "a second one has to wait");
+        drop(held);
+        // Another test forking a program at this moment holds a copy of the descriptor until that program starts (it is closed
+        // on exec), so the lock may stay taken for an instant after it was let go: allow that, up to a second.
+        let mut got = other.try_lock().is_ok();
+        for _ in 0..20 {
+            if got {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            got = other.try_lock().is_ok();
+        }
+        assert!(got, "and may go once the first is done");
     }
 
     #[test]
@@ -924,7 +985,8 @@ mod tests {
         let log = f.log.borrow().join("\n");
         assert!(log.find("kill -TERM 4242") < log.rfind("open -g"), "the old app, quit for the swap, was opened again: {log}");
         assert!(o.target().join("Contents/Info.plist").exists(), "and is where it was");
-        assert!(!into.join(".Hangar.app.new.1").exists() && !into.join(".Hangar.app.old.2").exists(), "our leftovers are swept");
+        assert!(!into.join(".Hangar.app.new.1").exists(), "our staged copy is swept");
+        assert!(into.join(".Hangar.app.old.2").exists(), "a set-aside copy may be the only one: never swept");
         assert!(into.join(".Hangar.app.new.3").exists(), "another app's folder under the same pattern is left");
     }
 

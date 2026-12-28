@@ -142,6 +142,7 @@ impl<S: crate::Scope> Engine<S> {
     /// to fill the item list and the AI tool's triage prompt with a file.
     pub async fn capture_item_via(&self, text: &str, via: Option<&str>) -> Result<ActionItem> {
         let text = text.trim();
+        let mut reserved: Option<chrono::DateTime<chrono::Utc>> = None;
         // The limits are for a caller that holds a narrow session (the menu bar app); the console's capture is as it was.
         if via.is_some() {
             let len = text.chars().count();
@@ -158,19 +159,25 @@ impl<S: crate::Scope> Engine<S> {
                     "too many captures from the menu bar app: at most {MAX_APP_CAPTURES_PER_MINUTE} a minute"
                 )));
             }
+            // Reserved under the same lock that counted, so requests arriving together cannot all pass; given back below
+            // if the capture is not made.
+            recent.push_back(now);
+            reserved = Some(now);
         }
         let (title, detail) = match text.split_once('\n') {
             Some((t, d)) => (t.trim().to_string(), d.trim().to_string()),
             None => (text.to_string(), String::new()),
         };
-        let made = self.create_item_via(NewItem { title, detail, triage: true, ..NewItem::default() }, via).await?;
-        // The slot is taken by a capture that was made, never by one that was refused.
-        if via.is_some()
+        let made = self.create_item_via(NewItem { title, detail, triage: true, ..NewItem::default() }, via).await;
+        // The slot stays with a capture that was made, and goes back when it was refused.
+        if made.is_err()
+            && let Some(at) = reserved
             && let Ok(mut recent) = self.inner.app_captures.lock()
+            && let Some(i) = recent.iter().position(|t| *t == at)
         {
-            recent.push_back(self.now());
+            recent.remove(i);
         }
-        Ok(made)
+        made
     }
 
     /// Change an item. Compare-and-set: a triage landing at the same moment

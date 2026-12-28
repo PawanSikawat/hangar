@@ -54,12 +54,8 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn app_channel_failed(&self) -> Vec<String> {
         let mut out = Vec::new();
         for agent in Agent::ALL {
-            let flag = self.store().app_value(&crate::agents::app_channel_key(*agent)).await;
-            let failed = match flag {
-                Ok(None) | Ok(Some(serde_json::Value::Null)) | Ok(Some(serde_json::Value::Bool(false))) => false,
-                Ok(Some(serde_json::Value::Bool(true))) | Ok(Some(_)) | Err(_) => true,
-            };
-            if failed {
+            let flag = self.store().app_value_raw(&crate::agents::app_channel_key(*agent)).await;
+            if flag.map_or(true, |raw| flag_set(raw.as_deref())) {
                 out.push(agent.name().to_string());
             }
         }
@@ -87,20 +83,55 @@ pub struct MenuBarView {
     pub hotkey_problem: Option<String>,
 }
 
+/// Whether the stored text of a gate flag says it is set: only no row, `null` and `false` say it is not; a damaged row is
+/// read as set (a gate that cannot be read stays shut).
+pub fn flag_set(raw: Option<&str>) -> bool {
+    !matches!(raw.map(str::trim), None | Some("null") | Some("false"))
+}
+
 /// The text of an `Info.plist`: as written when it is XML; a binary one (`bplist`, which some tools save) is read through
 /// `plutil -convert xml1`, which macOS has.
 fn read_plist(path: &std::path::Path) -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    type Converted = Option<(std::path::PathBuf, std::time::SystemTime, u64, String)>;
+    static CACHE: OnceLock<Mutex<Converted>> = OnceLock::new();
     let bytes = std::fs::read(path).ok()?;
-    if bytes.starts_with(b"bplist") {
-        let out = std::process::Command::new("/usr/bin/plutil")
-            .args(["-convert", "xml1", "-o", "-"])
-            .arg(path)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
-        return String::from_utf8(out.stdout).ok();
+    if !bytes.starts_with(b"bplist") {
+        return String::from_utf8(bytes).ok();
     }
-    String::from_utf8(bytes).ok()
+    // A binary list is converted by `plutil`, at most once for as long as the file is as it was, and never for longer than
+    // two seconds: this runs where Settings and Health are drawn.
+    let meta = std::fs::metadata(path).ok()?;
+    let (mtime, len) = (meta.modified().ok()?, meta.len());
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((p, t, l, text)) = cache.lock().ok()?.as_ref()
+        && p == path
+        && *t == mtime
+        && *l == len
+    {
+        return Some(text.clone());
+    }
+    let mut child = std::process::Command::new("/usr/bin/plutil")
+        .args(["-convert", "xml1", "-o", "-"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while child.try_wait().ok()?.is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().ok().filter(|o| o.status.success())?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    *cache.lock().ok()? = Some((path.to_path_buf(), mtime, len, text.clone()));
+    Some(text)
 }
 
 /// The value of `<key>name</key><string>…</string>` in an XML property list, unescaped.
@@ -178,5 +209,20 @@ impl Engine {
             .await?;
         self.audit("me", "settings.capture_hotkey", "settings".into(), json!({ "hotkey": hotkey, "file": rel })).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flag_set;
+
+    #[test]
+    fn a_gate_flag_is_set_unless_it_plainly_says_it_is_not() {
+        for open in [None, Some("null"), Some("false"), Some(" false\n")] {
+            assert!(!flag_set(open), "{open:?}");
+        }
+        for shut in [Some("true"), Some("garbage"), Some(""), Some("{"), Some("\"false\""), Some("0")] {
+            assert!(flag_set(shut), "{shut:?}");
+        }
     }
 }

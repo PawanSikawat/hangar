@@ -44,6 +44,8 @@ final class Client {
     private(set) var listen: String?
     private var token: String?
     /// Nothing cached or stored, and no proxy: the token goes to the loopback address and nowhere else.
+    /// The program as it really is (symbolic links followed): what is checked is what is run.
+    private var real: String { URL(fileURLWithPath: binary).resolvingSymlinksInPath().path }
     private let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.connectionProxyDictionary = [:]
@@ -63,7 +65,14 @@ final class Client {
     /// writable by group or others; the folder that really holds it (symbolic links followed) is the user's or root's and
     /// not writable by everyone (a group-writable folder of the user's, such as Homebrew's, is fine).
     private func untrustedReason() -> String? {
-        let real = URL(fileURLWithPath: binary).resolvingSymlinksInPath().path
+        // A link's own folder counts too: whoever can change the link can change what runs.
+        if real != binary {
+            var link = stat()
+            let linkDir = (binary as NSString).deletingLastPathComponent
+            guard stat(linkDir, &link) == 0 else { return "its folder cannot be read" }
+            if link.st_uid != getuid() && link.st_uid != 0 { return "the folder of the link to it belongs to another user" }
+            if (link.st_mode & 0o002) != 0 { return "the folder of the link to it is writable by everyone" }
+        }
         var st = stat()
         guard stat(real, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, access(real, X_OK) == 0 else { return "missing" }
         if st.st_uid != getuid() && st.st_uid != 0 { return "it belongs to another user" }
@@ -94,7 +103,7 @@ final class Client {
     func connect() throws -> Connection {
         if let why = untrustedReason() { throw why == "missing" ? ClientError.notFound : ClientError.untrusted(why) }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: binary)
+        p.executableURL = URL(fileURLWithPath: real)
         p.arguments = ["--home", home, "app", "connect", "--app-version", version]
         let out = Pipe()
         p.standardOutput = out
@@ -191,7 +200,7 @@ final class Client {
     func open(page: String) {
         guard trustedBinary(), ["inbox", "items", "settings"].contains(page) else { return }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: binary)
+        p.executableURL = URL(fileURLWithPath: real)
         p.arguments = ["--home", home, "open", "--page", page]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
@@ -215,7 +224,7 @@ final class Client {
         let shell = loginShell()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: shell)
-        p.arguments = ["-l", "-c", "(umask 077; mkdir -p \"$1/state\"; : >> \"$1/state/serve.log\"); exec \"$0\" --home \"$1\" serve >>\"$1/state/serve.log\" 2>&1", binary, home]
+        p.arguments = ["-l", "-c", "(umask 077; mkdir -p \"$1/state\"; : >> \"$1/state/serve.log\"); exec \"$0\" --home \"$1\" serve >>\"$1/state/serve.log\" 2>&1", real, home]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice

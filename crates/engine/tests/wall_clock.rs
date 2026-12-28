@@ -16,6 +16,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     ("alerts.rs", 1, "the DNS lookup of an alert's host runs on a real thread: its deadline is real I/O"),
     ("alerts.rs", 1, "the age of a scratch file is the filesystem's modified time"),
+    ("app.rs", 3, "the two-second limit on a `plutil` process reading a binary Info.plist is real time, not the engine's"),
     ("authority.rs", 10, "browser sessions and the one-time code are files read by `hangar open` and the server before any engine exists"),
     ("chat.rs", 3, "the chat stand-in's own long-poll pause, and the deadlines of real chat sockets"),
     ("evals.rs", 2, "a wake-or-poll fallback while waiting for a run's own task to end: it never decides anything by time"),

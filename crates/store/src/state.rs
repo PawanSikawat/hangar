@@ -519,6 +519,13 @@ impl Store {
         .await
     }
 
+    /// The stored text of an app value as written, not parsed: for a flag that must read a damaged row as set.
+    pub async fn app_value_raw(&self, key: &str) -> Result<Option<String>> {
+        let key = key.to_string();
+        self.call(move |c| Ok(c.query_row("SELECT value FROM app_state WHERE key = ?", [&key], |r| r.get::<_, String>(0)).optional()?))
+            .await
+    }
+
     pub async fn set_app_value(&self, key: &str, value: &serde_json::Value) -> Result<()> {
         let (key, value) = (key.to_string(), value.to_string());
         self.call(move |c| {

@@ -191,13 +191,10 @@ async fn the_app_commands_say_what_they_do_where_no_app_is_installed() {
 }
 
 #[tokio::test]
-async fn clear_gate_opens_a_shut_gate_and_says_so_when_nothing_was_shut() {
+async fn clear_gate_will_not_run_without_a_terminal_and_changes_nothing() {
     let (t, home) = home();
     let user = t.path().join("user");
     std::fs::create_dir_all(&user).expect("home");
-    let said = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-    let none = app(&home, &user, &["clear-gate", "codex"]);
-    assert!(none.status.success() && said(&none).contains("was not shut for Codex"), "{}", said(&none));
     {
         let engine = hangar_engine::Engine::builder(&home).build().expect("engine");
         engine
@@ -205,11 +202,27 @@ async fn clear_gate_opens_a_shut_gate_and_says_so_when_nothing_was_shut() {
             .set_app_value(&hangar_engine::agents::app_channel_key(hangar_core::enums::Agent::Codex), &serde_json::json!(true))
             .await
             .expect("flag");
-        assert_eq!(engine.app_channel_failed().await, ["Codex"]);
     }
-    let cleared = app(&home, &user, &["clear-gate", "codex"]);
-    assert!(cleared.status.success() && said(&cleared).contains("Opened the menu bar app's gate for Codex"), "{}", said(&cleared));
+    // Run by a program (no terminal on stdin, even with the answer piped in): refused, and the gate stays shut.
+    let mut child = Command::new(BIN)
+        .arg("--home")
+        .arg(&home)
+        .args(["app", "clear-gate", "codex"])
+        .env("HOME", &user)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("runs");
+    use std::io::Write as _;
+    child.stdin.take().expect("stdin").write_all(b"codex\n").expect("typed");
+    let out = child.wait_with_output().expect("ends");
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("needs a terminal"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let engine = hangar_engine::Engine::builder(&home).build().expect("engine");
-    assert!(engine.app_channel_failed().await.is_empty());
+    assert_eq!(engine.app_channel_failed().await, ["Codex"]);
     assert!(!app(&home, &user, &["clear-gate", "cursor"]).status.success(), "only a tool Hangar knows");
 }

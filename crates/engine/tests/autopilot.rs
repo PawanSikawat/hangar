@@ -2003,3 +2003,21 @@ async fn a_binary_plist_reads_as_installed() {
     let v = e.menubar_view();
     assert!(v.installed && v.version.as_deref() == Some("0.0.1"), "{v:?}");
 }
+
+/// #91: captures that arrive together cannot all pass the app's per-minute limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn captures_arriving_together_share_the_apps_limit() {
+    let h = harness();
+    let most = hangar_engine::items::MAX_APP_CAPTURES_PER_MINUTE;
+    let tasks: Vec<_> = (0..most * 4)
+        .map(|i| {
+            let e = h.e.clone();
+            tokio::spawn(async move { e.capture_item_via(&format!("note {i}"), Some("menu-bar")).await.is_ok() })
+        })
+        .collect();
+    let mut made = 0;
+    for t in tasks {
+        made += usize::from(t.await.expect("joined"));
+    }
+    assert_eq!(made, most, "exactly the limit got through");
+}

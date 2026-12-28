@@ -340,6 +340,25 @@ fn applications_dir() -> Option<PathBuf> {
     cfg!(target_os = "macos").then(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Applications"))
 }
 
+/// What `hangar app clear-gate` asks before it opens a gate: a terminal on stdin (so nothing without one, a program a run
+/// started, say, can open it) and the tool's name typed back.
+fn confirm_clear_gate(tool: Agent, terminal: bool, input: &mut dyn std::io::BufRead) -> Result<()> {
+    if !terminal {
+        bail!("`hangar app clear-gate` needs a terminal: run it yourself in one");
+    }
+    println!(
+        "This opens the menu bar app's gate for {0}, which failed the check that a run cannot get the app's session. Type {1} to go on:",
+        tool.name(),
+        tool.as_str()
+    );
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    if line.trim() != tool.as_str() {
+        bail!("not confirmed: nothing was changed");
+    }
+    Ok(())
+}
+
 /// `hangar app` (#91).
 async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> Result<()> {
     let options = |into: Option<PathBuf>, out: Option<PathBuf>, app_name: String, if_installed: bool| -> Result<menubar::Options> {
@@ -381,6 +400,7 @@ async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> R
             }
         }
         AppCommand::ClearGate { tool } => {
+            confirm_clear_gate(tool, std::io::IsTerminal::is_terminal(&std::io::stdin()), &mut std::io::stdin().lock())?;
             let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
             if engine.clear_app_channel_gate(tool).await? {
                 println!(
@@ -394,12 +414,13 @@ async fn app(home: &std::path::Path, home_given: bool, command: AppCommand) -> R
         AppCommand::Remove => {
             let o = options(None, None, menubar::APP_NAME.to_string(), false)?;
             let had_session = hangar_engine::authority::app_session(home);
-            let removed = menubar::remove(&menubar::System, &o)?;
+            let outcome = menubar::remove(&menubar::System, &o);
             if let Some(s) = had_session {
-                // The session ended with the app: said in the audit log, as its minting was.
+                // The session ended with the app (whatever became of its folder): said in the audit log, as its minting was.
                 let engine = Engine::builder(home).build().with_context(|| format!("cannot open {}", home.display()))?;
                 engine.note_app_session("auth.app_removed", &s.label).await;
             }
+            let removed = outcome?;
             if removed {
                 println!(
                     "Removed {}. Turn off Start Hangar at login in the app's menu before removing it: macOS may keep listing the login item (in System Settings, Login Items) after the app is gone.",
@@ -794,7 +815,6 @@ fn skill_folders(home: &std::path::Path) -> Vec<(PathBuf, &'static str)> {
 }
 
 async fn init(home: &std::path::Path, yes: bool, no_setup: bool) -> Result<()> {
-    use std::io::IsTerminal as _;
     let written = starter::write(home)?;
     println!("Hangar home: {}", home.display());
     if written.is_empty() {
@@ -806,7 +826,7 @@ async fn init(home: &std::path::Path, yes: bool, no_setup: bool) -> Result<()> {
     }
     // Finding and trying start the owner's AI tools, so they run only where someone is there to
     // answer (a terminal), or when asked for with --yes.
-    if no_setup || !(yes || std::io::stdin().is_terminal()) {
+    if no_setup || !(yes || std::io::IsTerminal::is_terminal(&std::io::stdin())) {
         println!(
             "\nNext: `hangar check`, then `hangar serve --open` (its first-run page finds your AI tools and tries a few starters), or `hangar init --yes` here."
         );
@@ -1170,6 +1190,24 @@ mod terminal_tests {
         assert_eq!(super::plain("a\u{202e}b\u{200b}c\u{1b}[2J\n"), "abc[2J\n");
         let s = hangar_core::outside::Outside::new("x\u{202e}y".to_string());
         assert_eq!(super::terminal_safe(&s), "xy");
+    }
+}
+
+#[cfg(test)]
+mod clear_gate_tests {
+    use super::*;
+
+    #[test]
+    fn clearing_the_gate_needs_a_terminal_and_the_tools_name_typed() {
+        let ask = |terminal: bool, typed: &str| confirm_clear_gate(Agent::Codex, terminal, &mut std::io::Cursor::new(typed.to_string()));
+        assert!(
+            ask(false, "codex\n").expect_err("refused").to_string().contains("needs a terminal"),
+            "no terminal, no matter what is piped in"
+        );
+        assert!(ask(true, "yes\n").expect_err("refused").to_string().contains("not confirmed"));
+        assert!(ask(true, "").expect_err("refused").to_string().contains("not confirmed"));
+        assert!(ask(true, "claude\n").is_err(), "another tool's name is not it");
+        assert!(ask(true, " codex \n").is_ok());
     }
 }
 
