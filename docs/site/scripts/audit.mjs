@@ -1,6 +1,6 @@
 // The spacing audit (needs headless Chrome, so it is not part of `npm run check` or CI): after a layout change,
 // run `npm run build && npm run audit`. It serves dist/ under /hangar/, opens every page at 1440 and 390 px and
-// reports a gap under 12 px between neighbouring blocks, sideways overflow on phones, a table cell whose content
+// reports a word broken mid-word in a table cell, a gap under 12 px between neighbouring blocks, sideways overflow on phones, a table cell whose content
 // crosses its edge, and any element outside a scroll box that crosses the text column.
 //   node scripts/audit.mjs [--shots DIR]     (CHROME=/path/to/chrome to use another browser)
 import { createServer } from 'node:http';
@@ -39,6 +39,17 @@ const CHECK = `(() => {
   }
   if (document.documentElement.scrollWidth > innerWidth + 1) out.push('page scrolls sideways: ' + document.documentElement.scrollWidth + ' > ' + innerWidth);
   col.querySelectorAll('td, th').forEach((cell) => { if (cell.scrollWidth > cell.clientWidth + 1) out.push('cell content crosses its edge: "' + cell.textContent.trim().slice(0, 40) + '"'); });
+  // A table cell's word split over two lines is a mid-word break (only runs of letters and digits count: punctuation is a legal break point).
+  col.querySelectorAll('td, th').forEach((cell) => {
+    const w = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+    let n, found = false;
+    while (!found && (n = w.nextNode())) {
+      for (const m of n.data.matchAll(/[\\p{L}\\p{N}_]{4,}/gu)) {
+        const r = document.createRange(); r.setStart(n, m.index); r.setEnd(n, m.index + m[0].length);
+        if ([...r.getClientRects()].filter((q) => q.width > 0).length > 1 && new Set([...r.getClientRects()].map((q) => Math.round(q.top))).size > 1) { out.push('word broken mid-word in a table cell: "' + m[0].slice(0, 40) + '"'); found = true; break; }
+      }
+    }
+  });
   col.querySelectorAll('*').forEach((el) => {
     if (el.closest('.fs-table, .expressive-code, pre, table, svg, .not-content')) return;
     const r = el.getBoundingClientRect();

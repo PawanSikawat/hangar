@@ -6,7 +6,8 @@ The Hangar docs, built with [Astro Starlight](https://starlight.astro.build/) an
 
 - **`docs/*.md` is the single source of truth** (`hangar docs` embeds `docs/definitions.md` in the binary). Edit the Markdown there, in the same commit as the code it describes. Do not edit anything under `src/content/docs/` except `index.md` and `404.md`: `scripts/generate.mjs` rewrites the rest on every build, and git ignores it.
 - The generator splits `definitions.md`, `architecture.md`, `using-the-app.md` and `roadmap.md` into one page per `## ` section (the text before the first `## ` is the file's overview page, which ends with an "In this document" list); every other file is one page. The page title is the heading; a `###` becomes the page's `##`. The URL is `/hangar/<file>/<section-slug>/`, the slug being the heading in lower case with words joined by `-` and a trailing `(#12)` dropped (a repeated title gets `-2`).
-- Cross-references keep working: links such as `definitions.md#some-heading`, `architecture.md`, `../README.md` and in-page `#anchors` are rewritten to the page that now holds the target (or to GitHub for a repository file). A link whose target does not exist is reported by `npm run generate` and fails `npm test`. Write links the way GitHub renders them: relative, with GitHub's heading anchors.
+- Cross-references keep working: links such as `definitions.md#some-heading`, `architecture.md`, `../README.md` and in-page `#anchors` are rewritten to the page that now holds the target (or to GitHub for a repository file). A link whose target does not exist (or a malformed `%` in an anchor) makes `npm run generate`, and so the build, fail with the file named; `npm test` checks the real docs the same way. Images and links into `docs/assets/` point at the copy on the site; relative `src`/`href` in raw HTML are rewritten too. `npm run check` fails on any link left relative in the built pages. Write links the way GitHub renders them: relative, with GitHub's heading anchors.
+- Headings must be ATX (`## Title`) at the start of the line, not setext (underlined), indented or inside a block quote: GitHub numbers repeated ids differently for those, so the generator and `npm test` refuse them.
 - A placeholder such as `<id>` written in prose is escaped so it stays visible. Inline code that names an existing repository path (`crates/core/src/lib.rs`) is linked to it on GitHub at build time.
 - Each generated page's "Edit page" link points at its source file on GitHub; its "Last updated" date is the date of the last commit that touched that file.
 - A new file in `docs/` needs an entry in `src/layout.json`: under `docs` (file, URL slug, split or not) and in a topic group, which is the sidebar. `npm test` fails when a `docs/*.md` is missing from it, and `npm run check` when a page is in no sidebar.
@@ -33,7 +34,7 @@ npm run audit     # the spacing audit (needs Chrome; not in CI), see below
 | `scripts/split.mjs` | The pure functions: fence-aware splitting, slugs, the anchor map, link rewriting. Tested by `scripts/split.test.mjs`. |
 | `scripts/generate.mjs` | Reads `docs/`, writes `src/content/docs/**`, `src/topics.generated.json` and copies `docs/assets` into `public/assets/`. Also run by `astro.config.mjs`. |
 | `scripts/postbuild.mjs` | A Markdown copy of every page (for "Copy page as Markdown") and `sitemap.xml`. |
-| `scripts/check-links.mjs`, `scripts/audit.mjs` | `npm run check` and `npm run audit`. |
+| `scripts/check-links.mjs`, `scripts/audit.mjs`, `scripts/mdcopy.mjs` | `npm run check`, `npm run audit` and the Markdown copies' absolute links. |
 | `src/content/docs/` | `index.md` (docs home) and `404.md`, committed; everything else generated. |
 | `src/components/` | Starlight overrides: header with topics, search, Ask AI, GitHub and the theme menu; sidebar (topic grid on phones); breadcrumbs; footers; page scripts (table scroll boxes, wide inline code, the "On this page" tracking); a theme provider that makes dark the default. |
 | `src/styles/theme.css` | Hangar's tokens mapped onto Starlight's variables, plus every component style, dark and light. |
@@ -54,7 +55,7 @@ Vertical rhythm in page content comes from one place: the "SPACING SYSTEM" block
 - **Components have no outer margins.** A new block component is added to the component lists in that block; it never sets its own `margin`.
 - **Flow rules:** 16 px between paragraphs and lists; 24 px before and after any component (code, table, aside, cards, buttons, screenshot); 48 px above an `h2`, 32 px above an `h3`; 12 px from a heading to its first block; 32 px after the page lead.
 - **Inside components:** spacing is `gap` on the scale, not child margins.
-- **Check:** `npm run build && npm run audit` opens every page at 1440 and 390 px in headless Chrome (through `scripts/lib/browser.mjs`) and flags any gap under 12 px between neighbouring blocks, any sideways overflow on phones, any table cell whose content crosses its edge and any element outside a scroll box that crosses the text column. Run it after a layout change.
+- **Check:** `npm run build && npm run audit` opens every page at 1440 and 390 px in headless Chrome (through `scripts/lib/browser.mjs`) and flags any word broken mid-word in a table cell, any gap under 12 px between neighbouring blocks, any sideways overflow on phones, any table cell whose content crosses its edge and any element outside a scroll box that crosses the text column. Run it after a layout change.
 
 ## Table and link rules
 

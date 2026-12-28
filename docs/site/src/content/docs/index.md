@@ -39,7 +39,7 @@ Open **Automations**, click **New…** and say what you want done, in your own w
 ## Where else to look
 
 <div class="fs-cards fs-cards-3 not-content">
-<a class="fs-card fs-card-left" href="/hangar/principles/"><span class="fs-card-ic"><svg class="fs-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><path d="M4 22v-7"/></svg></span><span><span class="fs-card-title">Principles</span><span class="fs-card-text">The rules Hangar is built on.</span></span></a>
+<a class="fs-card fs-card-left" href="/hangar/principles/"><span class="fs-card-ic"><svg class="fs-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg></span><span><span class="fs-card-title">Principles</span><span class="fs-card-text">The rules Hangar is built on.</span></span></a>
 <a class="fs-card fs-card-left" href="/hangar/extending/"><span class="fs-card-ic"><svg class="fs-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5M9 8V2M15 8V2M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg></span><span><span class="fs-card-title">Extending Hangar</span><span class="fs-card-text">Add to Hangar without code, or in Rust.</span></span></a>
 <a class="fs-card fs-card-left" href="/hangar/roadmap/"><span class="fs-card-ic"><svg class="fs-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><path d="M4 22v-7"/></svg></span><span><span class="fs-card-title">Roadmap</span><span class="fs-card-text">What is planned, and what is deliberately not.</span></span></a>
 </div>

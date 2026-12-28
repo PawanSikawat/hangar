@@ -39,6 +39,8 @@ if [ -z "$base" ] || ! files="$(git diff --name-only "$base" HEAD 2>/dev/null)";
   base=""
   all
 else
+  # A file deleted or renamed can leave a repository link of the docs site dead: build and check it.
+  if [ -n "$(git diff --name-only --diff-filter=DR "$base" HEAD 2>/dev/null)" ]; then site=true; fi
   for f in $files; do
     case "$f" in
       # Compiled into the binary (`hangar docs`): code, and a page of the docs site.

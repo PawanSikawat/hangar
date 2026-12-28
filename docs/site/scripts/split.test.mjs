@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   scanLines, headingsOf, plainText, slugify, uniqueSlugs, splitDoc, planPages, rewriteLinks, describe,
-  sectionList, escapePlaceholders, wrapPage, editUrlFor, demote,
+  sectionList, escapePlaceholders, wrapPage, sidebarLabel, unsupportedHeadings, editUrlFor, demote,
 } from './split.mjs';
 
 const BASE = '/hangar/';
@@ -239,8 +239,8 @@ test('a <placeholder> in prose is escaped so it stays visible; real HTML tags an
 });
 
 test('sectionList links every section and escapes titles and descriptions', () => {
-  const html = sectionList(BASE, [{ url: 'a/b/', title: 'A <b> & "c"', body: 'Says <x> & more.' }]);
-  assert.match(html, /<a href="\/hangar\/a\/b\/"><b>A &lt;b&gt; &amp; &quot;c&quot;<\/b><span>Says &amp; more\.<\/span><\/a>/);
+  const html = sectionList(BASE, [{ url: 'a/b/', title: 'A <b> & "c"', body: 'Says <b>x</b> & more.' }]);
+  assert.match(html, /<a href="\/hangar\/a\/b\/"><b>A &lt;b&gt; &amp; &quot;c&quot;<\/b><span>Says x &amp; more\.<\/span><\/a>/);
 });
 
 // ---- the repository's own docs ----
@@ -264,4 +264,86 @@ test('the repository docs split cleanly: no broken cross-reference, every headin
   }
   const urls = pages.map((p) => p.url);
   assert.equal(new Set(urls).size, urls.length, 'page URLs are unique');
+});
+
+// ---- review fixes ----
+
+const ctx2 = (problems, files = []) => {
+  const { anchors, docUrl } = planPages(docs, { 'things.md': DOC, 'small.md': SMALL });
+  const repo = new Set(['README.md', 'docs/assets/screens/a.png', ...files]);
+  return { file: 'small.md', url: 'small/', base: BASE, anchors, docUrl, exists: (p) => repo.has(p), isDir: () => false, problem: (m) => problems.push(m) };
+};
+
+test('G2: an image or link into docs/assets points at the copy on the site, not at GitHub; raw HTML targets too', () => {
+  const problems = [];
+  const out = rewriteLinks('![x](assets/screens/a.png) [y](assets/screens/a.png)\n<img src="assets/screens/a.png" alt="z"> <a href="../README.md">r</a> <img src="https://e.org/i.png">', ctx2(problems));
+  assert.equal(out, '![x](/hangar/assets/screens/a.png) [y](/hangar/assets/screens/a.png)\n<img src="/hangar/assets/screens/a.png" alt="z"> <a href="https://github.com/hangar-ops/hangar/blob/main/README.md">r</a> <img src="https://e.org/i.png">');
+  assert.deepEqual(problems, []);
+});
+
+test('G3: link titles in single quotes and parentheses are rewritten', () => {
+  const out = rewriteLinks("[a](things.md 'x') [b](things.md (x)) [c](things.md \"x\") [d](<things.md> \"x\")", ctx2([]));
+  assert.equal(out, "[a](/hangar/things/ 'x') [b](/hangar/things/ (x)) [c](/hangar/things/ \"x\") [d](</hangar/things/> \"x\")");
+});
+
+test('G4: a malformed % in a fragment is a problem naming the file, not a crash', () => {
+  const problems = [];
+  assert.equal(rewriteLinks('[a](things.md#100%) [b](#bad%zz)', ctx2(problems)), '[a](things.md#100%) [b](#bad%zz)');
+  assert.equal(problems.length, 2);
+  assert.match(problems[0], /^small\.md: .*malformed %/);
+});
+
+test('G5: underscores inside a word stay in a heading id (snake_case_name), emphasis underscores go', () => {
+  assert.equal(plainText('agents.*.auto_verify and snake_case_name'), 'agents.*.auto_verify and snake_case_name');
+  assert.equal(plainText('an _emphasised_ word and __strong__'), 'an emphasised word and strong');
+  const md = '# T\n\n## S\n\n### snake_case_name\n\nx\n';
+  const { anchors } = planPages([{ file: 't.md', slug: 't', split: true }], { 't.md': md });
+  assert.deepEqual(anchors.get('t.md').get('snake_case_name'), { url: 't/s/', id: 'snake_case_name' });
+});
+
+test('G6: a placeholder in a heading keeps its word on the page ("Run <id>" is #run-id there) and loses it for GitHub (#run)', () => {
+  const md = '# T\n\n## S\n\n### Run <id>\n\nx\n\nSee [it](#run).\n';
+  const { anchors, pages } = planPages([{ file: 't.md', slug: 't', split: true }], { 't.md': md });
+  assert.deepEqual(anchors.get('t.md').get('run'), { url: 't/s/', id: 'run-id' });
+  assert.equal(plainText('Run <id>'), 'Run');
+  assert.equal(plainText('Run <id>', { placeholders: true }), 'Run <id>');
+  assert.equal(plainText('A `<id>` field and <b>bold</b>'), 'A <id> field and bold');
+  assert.equal(pages[1].title, 'S');
+});
+
+test('G7: a description keeps placeholders, real tags go', () => {
+  assert.equal(describe('Put it in `guidelines/<id>.md` or `agents.<name>.auto_verify`, <b>now</b>.'), 'Put it in guidelines/<id>.md or agents.<name>.auto_verify, now.');
+  assert.match(sectionList(BASE, [{ url: 'a/', title: 'A', description: 'In guidelines/<id>.md' }]), /<span>In guidelines\/&lt;id&gt;\.md<\/span>/);
+});
+
+test('G8: indented code and multi-line code spans keep their <placeholders>; real block tags are kept', () => {
+  const md = 'Prose <id>.\n\n    indented <id> code\n    more <id>\n\nA `span over\ntwo <id> lines` and <id>.\n\n- item\n\n    continued <id> text in the list\n\n<section><figure><video src="a"></video><figcaption>c</figcaption></figure></section> <center>x</center> <iframe></iframe>';
+  const out = escapePlaceholders(md);
+  assert.match(out, /^Prose &lt;id&gt;\./);
+  assert.match(out, /    indented <id> code\n    more <id>/);
+  assert.match(out, /`span over\ntwo <id> lines` and &lt;id&gt;\./);
+  assert.match(out, /continued &lt;id&gt; text in the list/); // a list item's continuation is prose
+  assert.match(out, /<section><figure><video src="a"><\/video><figcaption>c<\/figcaption><\/figure><\/section> <center>x<\/center> <iframe><\/iframe>$/);
+});
+
+test('G9: setext headings, indented headings and quoted headings are refused (the docs must not use them)', () => {
+  assert.deepEqual(unsupportedHeadings('# T\n\n## ok\n\ntext\n\n```\nTitle\n=====\n  # in code\n```\n', 'a.md'), []);
+  assert.match(unsupportedHeadings('Title\n=====\n', 'a.md')[0], /^a\.md:2: a setext heading/);
+  assert.match(unsupportedHeadings('para\ntext\n---\n', 'a.md')[0], /a\.md:3: a setext heading/);
+  assert.match(unsupportedHeadings('   ## indented\n', 'a.md')[0], /a\.md:1: a heading indented/);
+  assert.match(unsupportedHeadings('> ## quoted\n', 'a.md')[0], /a\.md:1: a heading inside a block quote/);
+  assert.deepEqual(unsupportedHeadings('| a | b |\n|---|---|\n\n---\n\n- a\n---\n', 'a.md'), []);
+});
+
+test('the repository docs use none of those heading forms', () => {
+  for (const f of readdirSync(docsDir).filter((n) => n.endsWith('.md'))) {
+    assert.deepEqual(unsupportedHeadings(readFileSync(path.join(docsDir, f), 'utf8'), f), []);
+  }
+});
+
+test('F7: a sidebar label drops the trailing issue number, the page title keeps it', () => {
+  assert.equal(sidebarLabel('Moving an automation to another home (#89)'), 'Moving an automation to another home');
+  assert.equal(sidebarLabel('Change… (#83)'), 'Change…');
+  assert.equal(sidebarLabel('(#5)'), '(#5)');
+  assert.equal(sidebarLabel('Alerts'), 'Alerts');
 });

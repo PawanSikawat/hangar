@@ -225,7 +225,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: docs/site/.node-version
-      # The pages are generated from docs/*.md: the build fails on a broken link, anchor or repository path.
+      # The pages are generated from docs/*.md: the build fails on a broken link or anchor in them, and `npm run check`
+      # on a dead page, anchor or repository path (a renamed or deleted file runs this job too, scripts/ci-changes.sh).
       - name: Test, build and check links
         working-directory: docs/site
         run: |

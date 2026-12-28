@@ -8,3 +8,4 @@ dist/
 /src/topics.generated.json
 /public/assets/screens/
 /public/assets/social-preview.png
+/public/assets/banner-*.svg

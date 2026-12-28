@@ -2,11 +2,11 @@
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, copyFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { absolutize } from './mdcopy.mjs';
 
 const site = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.join(site, 'dist');
 const content = path.join(site, 'src/content/docs');
-const ORIGIN = 'https://hangar-ops.github.io';
 
 let pages = 0;
 (function walk(dir) {
@@ -17,11 +17,7 @@ let pages = 0;
     const rel = path.relative(content, p).replace(/\.mdx?$/, '').replace(/(^|\/)index$/, '');
     const md = readFileSync(p, 'utf8');
     const title = (md.match(/^title: (".*"|.*)$/m) || [])[1];
-    const body = md
-      .replace(/^---\n[\s\S]*?\n---\n/, '')
-      // Pasted elsewhere, a site-relative link would lead nowhere.
-      .replace(/\]\(\/hangar\//g, `](${ORIGIN}/hangar/`)
-      .replace(/(href|src)="\/hangar\//g, `$1="${ORIGIN}/hangar/`);
+    const body = absolutize(md.replace(/^---\n[\s\S]*?\n---\n/, ''), rel);
     const dest = path.join(dist, (rel || 'index') + '.md');
     mkdirSync(path.dirname(dest), { recursive: true });
     writeFileSync(dest, `# ${title ? (title.startsWith('"') ? JSON.parse(title) : title) : rel}\n\n${body.replace(/^\s+/, '')}`);

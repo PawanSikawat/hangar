@@ -68,6 +68,17 @@ green="$(git rev-parse HEAD) $green"
 commit docs/site/src/styles/theme.css > /dev/null
 check "the docs site alone runs the docs site" false true false
 green="$(git rev-parse HEAD) $green"
+commit crates/core/src/lib.rs > /dev/null
+check "a code change that only edits a file does not run the docs site" true false false
+green="$(git rev-parse HEAD) $green"
+git rm -q crates/engine/src/lib.rs
+git commit -qm "delete a file"
+check "a code change that deletes a file runs the docs check" true true false
+green="$(git rev-parse HEAD) $green"
+mkdir -p crates/core/src && git mv crates/core/src/lib.rs crates/core/src/lib2.rs
+git commit -qm "rename a file"
+check "a code change that renames a file runs the docs check" true true false
+green="$(git rev-parse HEAD) $green"
 commit install.sh > /dev/null
 check "install.sh alone runs the install checks" false false true
 green="$(git rev-parse HEAD) $green"

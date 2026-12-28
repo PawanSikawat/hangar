@@ -458,12 +458,16 @@ footer.sl-flex { gap: var(--fs-s5) !important; margin-top: var(--fs-s8) !importa
 
 /* ---------- table framework: every cell contains its content ----------
    Only whole short columns (.fs-short) stay on one line; anything longer wraps inside its cell,
-   cells have no max-width, and columns are divided by a rule. */
+   cells have no max-width, and columns are divided by a rule. A word is never cut mid-word
+   in a cell (the box scrolls instead); outside tables an unbreakable word may still break as a last resort. */
 .sl-markdown-content .fs-table table td:first-child:not(.fs-short) { white-space: normal !important; }
-.sl-markdown-content .fs-table table td { max-width: none !important; overflow-wrap: anywhere; }
+.sl-markdown-content .fs-table table td { max-width: none !important; overflow-wrap: break-word; }
+/* A word is never cut in a cell: the column keeps its longest word's width and the box scrolls instead. */
+.sl-markdown-content .fs-table table td :is(a, code, strong, em) { overflow-wrap: break-word; }
+@media (max-width: 50rem) { .sl-markdown-content .fs-table table td.fs-prose { min-width: 14rem; } }
 .sl-markdown-content .fs-table table td :is(code, a):not(.fs-short code, .fs-short a) { white-space: normal; }
 .sl-markdown-content .fs-table table td code:not(.fs-long) { white-space: nowrap; }
-.sl-markdown-content .fs-table table td code.fs-long { white-space: normal; overflow-wrap: anywhere; }
+.sl-markdown-content .fs-table table td code.fs-long { white-space: normal; overflow-wrap: break-word; }
 .sl-markdown-content .fs-table table :is(th, td) + :is(th, td) { border-inline-start: 1px solid var(--fs-line) !important; }
 /* repo paths linked from inline code */
 .sl-markdown-content a.fs-repo-link { text-decoration: none !important; }

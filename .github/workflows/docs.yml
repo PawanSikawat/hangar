@@ -4,6 +4,9 @@ name: Docs
 # at https://hangar-ops.github.io/hangar/. On pull requests it only verifies: unit tests, build, and every
 # internal link, #anchor and repository path. On a push to main (and by hand) it also deploys.
 #
+# A code change that renames or deletes a file is checked by CI's "Docs site" job (scripts/ci-changes.sh), so a
+# repository link of the docs never goes dead unseen; this workflow deploys only when the docs themselves change.
+#
 # Deploying needs Pages enabled for the repository with the source set to "GitHub Actions"
 # (Settings, Pages, Build and deployment). The website itself lives in hangar-ops/hangar-ops.github.io.
 

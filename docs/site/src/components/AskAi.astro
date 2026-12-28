@@ -21,7 +21,7 @@ const { variant = 'header' } = Astro.props;
   </button>
   <div class="fs-pop fs-ask-pop" role="menu" hidden>
     <div class="fs-pop-h">Ask about this page</div>
-    <p class="fs-pop-note">Opens a chat that already links this page.</p>
+    <p class="fs-pop-note">Opens a chat that already links this page and llms.txt.</p>
     {PROVIDERS.map((p) => (
       <a class="fs-pop-item" role="menuitem" target="_blank" rel="noopener" data-url={p.url} data-param={p.param} href={p.url}>
         <span class="fs-prov" style={`background:${p.color}`}>{p.label[0]}</span><span>Open in {p.label}</span><Ic name="ext" class="fs-ext" />
@@ -29,6 +29,7 @@ const { variant = 'header' } = Astro.props;
     ))}
     <div class="fs-pop-sep"></div>
     <button type="button" class="fs-pop-item fs-copy-md" role="menuitem"><Ic name="mdcopy" /><span><span class="fs-copy-label">Copy page as Markdown</span><span class="fs-sub">Paste it into any AI tool</span></span></button>
+    <a class="fs-pop-item" role="menuitem" target="_blank" rel="noopener" href="https://hangar-ops.github.io/llms.txt"><Ic name="file" /><span>Open llms.txt</span><Ic name="ext" class="fs-ext" /></a>
   </div>
 </fs-ask-ai>
 
@@ -40,7 +41,7 @@ const { variant = 'header' } = Astro.props;
       const close = () => { pop.hidden = true; btn.setAttribute('aria-expanded', 'false'); btn.classList.remove('open'); };
       const prompt = () => {
         const page = location.href.split('#')[0];
-        return `I'm reading the Hangar docs page ${page} (title: "${document.title}"). Please read that page and help me with: `;
+        return `I'm reading the Hangar docs page ${page} (title: "${document.title}"). Please read that page (and the site guide at https://hangar-ops.github.io/llms.txt) and help me with: `;
       };
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
