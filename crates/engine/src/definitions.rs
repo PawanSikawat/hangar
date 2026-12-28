@@ -273,14 +273,44 @@ pub(crate) fn write_new_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     })
 }
 
+/// [`write_new_atomic`] with the file's mode given (an executable is made so before it is published).
+pub(crate) fn write_new_atomic_mode(path: &Path, text: &str, mode: Option<u32>) -> std::io::Result<()> {
+    write_new_via_mode(path, mode, |f| {
+        use std::io::Write as _;
+        f.write_all(text.as_bytes())
+    })
+}
+
 /// [`write_new_atomic`] with the writing step given, so a test can fail it.
 fn write_new_via(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    write_new_via_mode(path, None, write)
+}
+
+fn write_new_via_mode(
+    path: &Path,
+    mode: Option<u32>,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if path.exists() {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the file already exists"));
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("definition");
     let tmp = path.with_file_name(format!(".{name}.{}{}", hangar_core::model::new_id(), hangar_core::registry::ATOMIC_TMP_SUFFIX));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    if let Some(m) = mode {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(m);
+    }
+    let mut f = opts.open(&tmp)?;
+    if let Some(m) = mode {
+        // The process's umask may have taken a bit off the mode the file was made with.
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(m)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
     // Published by a hard link, which fails if the name is taken: unlike a
     // rename, it never replaces a file that appeared since the check above.
     let done = write(&mut f).and_then(|()| f.sync_all()).and_then(|()| std::fs::hard_link(&tmp, path));

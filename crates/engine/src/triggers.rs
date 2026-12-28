@@ -318,6 +318,10 @@ impl Engine {
         for k in reg.knowledge.values() {
             let Some(cron) = &k.spec.refresh else { continue };
             let Ok(schedule) = parse_cron(cron) else { continue };
+            // A pack that came with an import (#89) is not refreshed until the owner's Reindex.
+            if self.inner.store.knowledge_held(&k.id).await.unwrap_or(true) {
+                continue;
+            }
             let state = self.inner.store.knowledge_state(&k.id).await.unwrap_or_default();
             let Some(last) = state.last_attempt_at else {
                 // Start counting from now; the first refresh happens at the next tick of the cron.
@@ -774,6 +778,10 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn refresh_knowledge(&self, id: &str) -> Result<String> {
         let reg = self.registry();
         let k = reg.knowledge.get(id).ok_or_else(|| EngineError::NotFound(format!("knowledge {id}")))?;
+        // A pack that came with an import (#89) pulls and fetches nothing until the owner's Reindex.
+        if self.inner.store.knowledge_held(id).await? {
+            return Ok("held: it came with an import and waits for your Reindex".into());
+        }
         // One refresh of a pack at a time: a slow pull must not be started again
         // by every tick, nor write back a state read before it (#40 X1-F04).
         let _busy = crate::kindex::Busy::claim(&self.inner.refreshing, id)
@@ -945,6 +953,13 @@ impl<S: crate::Scope> Engine<S> {
     pub async fn set_paused(&self, id: &str, paused: bool) -> Result<()> {
         if !self.registry().automations.contains_key(id) {
             return Err(EngineError::NotFound(format!("automation {id}")));
+        }
+        // The first switch-on of an imported automation counts from now: the time it was paused is not missed ticks.
+        if !paused
+            && crate::import::made_by_open_import(&self.inner.store, id).await
+            && !self.inner.store.automation_has_history(id).await.unwrap_or(true)
+        {
+            self.inner.store.set_last_fired(id, self.now()).await?;
         }
         self.inner.store.set_paused(id, paused).await?;
         self.audit("me", if paused { "trigger.paused" } else { "trigger.resumed" }, format!("automation:{id}"), json!({})).await;

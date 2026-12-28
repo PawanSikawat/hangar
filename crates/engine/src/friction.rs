@@ -447,10 +447,14 @@ impl Engine {
 }
 
 /// A new file, readable by this user only; an existing file is never replaced.
-fn write_new_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_new_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()
+    // A file this call made and could not finish is removed, so the retry is not met by half of it.
+    let done = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
+    if done.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    done
 }

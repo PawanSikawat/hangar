@@ -5,6 +5,7 @@ mod alerts;
 mod app;
 mod automations;
 mod away;
+mod bundle;
 mod change;
 mod drafts;
 mod friction;
@@ -96,6 +97,12 @@ pub fn routes() -> Router<Engine> {
         .route("/share/{id}/undo", post(share::undo))
         .route("/suggestions/{id}/share/preview", post(share::merge_preview))
         .route("/suggestions/{id}/share/apply", post(share::merge_apply))
+        .route("/automations/{id}/export", post(bundle::export))
+        .route("/automations/{id}/export/preview", post(bundle::export_preview))
+        .route("/automations/import/preview", post(bundle::import_preview))
+        .route("/imports/{id}/apply", post(bundle::import_apply))
+        .route("/imports/{id}/undo", post(bundle::undo))
+        .route("/automations/{id}/import/last", get(bundle::last))
         .route("/automations/{id}", get(automations::detail))
         .route("/automations/{id}/runs", post(automations::start))
         .route("/automations/{id}/health", post(automations::health))

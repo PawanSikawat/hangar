@@ -99,40 +99,133 @@ async fn version_within(k: &Knowledge, limit: std::time::Duration) -> Option<Str
     .await
 }
 
-/// The folders whose version is being read on the blocking pool right now.
-static READING: std::sync::Mutex<std::collections::BTreeSet<Vec<PathBuf>>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// What is read: each source's kind (a git clone's commit is read differently from a folder's hash) and path.
+type ReadKey = Vec<(bool, PathBuf)>;
+
+/// A read of folders' versions that is on the blocking pool right now.
+struct InFlight {
+    /// Which read it is, so a finished one never removes the entry of a later one.
+    id: u64,
+    /// Where its answer will appear.
+    answer: tokio::sync::watch::Receiver<Option<Vec<String>>>,
+    /// When the look that started it gives up on it: after that it is a read that is stuck, and a look that arrives
+    /// answers "unknown" at once instead of waiting the limit again.
+    deadline: tokio::time::Instant,
+}
+
+static READING: std::sync::Mutex<std::collections::BTreeMap<ReadKey, InFlight>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static READ_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn reading() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<ReadKey, InFlight>> {
+    READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Starts a read of `key` unless one is in flight: its sending end and guard, or the read already there.
+fn begin(key: &ReadKey, limit: std::time::Duration) -> Result<(Sender, Reading), (Answer, tokio::time::Instant)> {
+    let mut r = reading();
+    if let Some(f) = r.get(key) {
+        return Err((f.answer.clone(), f.deadline));
+    }
+    let (tx, answer) = tokio::sync::watch::channel(None);
+    let id = READ_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    r.insert(key.clone(), InFlight { id, answer, deadline: tokio::time::Instant::now() + limit });
+    Ok((tx, Reading { key: key.clone(), id }))
+}
+
+type Answer = tokio::sync::watch::Receiver<Option<Vec<String>>>;
+type Sender = tokio::sync::watch::Sender<Option<Vec<String>>>;
+
+/// Ends a read: its folders are free to be read again, whether the reader returned or panicked.
+#[derive(Debug)]
+struct Reading {
+    key: ReadKey,
+    id: u64,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut r = reading();
+        if r.get(&self.key).is_some_and(|f| f.id == self.id) {
+            r.remove(&self.key);
+        }
+    }
+}
+
+/// A read of a pack's folders that a test holds open, as a console reading them at that moment would (#89 review: two
+/// looks at once must agree). Not for use outside tests.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct HeldRead {
+    tx: tokio::sync::watch::Sender<Option<Vec<String>>>,
+    _done: Reading,
+}
+
+#[doc(hidden)]
+impl HeldRead {
+    /// How many other looks are waiting for this read's answer.
+    pub fn waiting(&self) -> usize {
+        self.tx.receiver_count().saturating_sub(1)
+    }
+
+    /// End the read with this version (`"unknown"` for one that did not finish).
+    pub fn release(self, version: &str) {
+        self.tx.send_replace(Some(vec![version.to_string()]));
+    }
+}
+
+/// Start a read of the pack's folders that stays open until [`HeldRead::release`]; `None` when there is nothing to
+/// read, or one is in flight already (it never replaces a live one).
+#[doc(hidden)]
+pub fn hold_read(k: &Knowledge) -> Option<HeldRead> {
+    let key = read_key(k);
+    if key.is_empty() {
+        return None;
+    }
+    let (tx, done) = begin(&key, Duration::from_secs(3600)).ok()?;
+    Some(HeldRead { tx, _done: done })
+}
+
+fn read_key(k: &Knowledge) -> ReadKey {
+    k.spec
+        .sources
+        .iter()
+        .filter_map(|s| Some((matches!(s, SourceSpec::Git { .. }), hangar_core::paths::resolve(s.path()?, &k.dir).to_path_buf())))
+        .collect()
+}
 
 /// [`version`] with the reading of the files given: it runs on the blocking pool and is given `limit` to finish.
 async fn version_read(
     k: &Knowledge,
     limit: std::time::Duration,
-    reader: impl FnOnce(Vec<(bool, PathBuf)>) -> Vec<String> + Send + 'static,
+    reader: impl FnOnce(ReadKey) -> Vec<String> + Send + 'static,
 ) -> Option<String> {
-    let sources: Vec<(bool, PathBuf)> = k
-        .spec
-        .sources
-        .iter()
-        .filter_map(|s| Some((matches!(s, SourceSpec::Git { .. }), hangar_core::paths::resolve(s.path()?, &k.dir).to_path_buf())))
-        .collect();
+    let sources = read_key(k);
     if sources.is_empty() {
         return None;
     }
-    // One read of the same folders at a time: a read that is still stuck (a stalled mount) is not joined by another, so
-    // each run start does not park one more blocking thread on it; meanwhile the version is unknown (#88 review).
-    let key: Vec<PathBuf> = sources.iter().map(|(_, p)| p.clone()).collect();
-    if !READING.lock().map(|mut r| r.insert(key.clone())).unwrap_or(false) {
-        return Some("unknown".to_string());
-    }
-    let read = tokio::task::spawn_blocking(move || {
-        let parts = reader(sources);
-        if let Ok(mut r) = READING.lock() {
-            r.remove(&key);
+    // One read of the same folders at a time: a read that is still stuck (a stalled mount) is not joined by another
+    // thread, so each run start does not park one more blocking thread on it (#88 review). A second look waits, until
+    // the first gives up on it, for that read's answer and shares it: "unknown" is only a read that did not finish
+    // or a folder that cannot be read, never "somebody else is reading", or two looks at once would not agree (a
+    // suggestion was staled by it). One that arrives after the first gave up finds it stuck: "unknown" at once.
+    let unknown = || vec!["unknown".to_string()];
+    let mut parts = match begin(&sources, limit) {
+        Ok((tx, done)) => {
+            let read = tokio::task::spawn_blocking(move || {
+                let parts = reader(sources);
+                tx.send_replace(Some(parts.clone()));
+                drop(done);
+                parts
+            });
+            match tokio::time::timeout(limit, read).await {
+                Ok(Ok(parts)) => parts,
+                _ => unknown(),
+            }
         }
-        parts
-    });
-    let mut parts = match tokio::time::timeout(limit, read).await {
-        Ok(Ok(parts)) => parts,
-        _ => vec!["unknown".to_string()],
+        Err((mut answer, deadline)) => match tokio::time::timeout_at(deadline, answer.wait_for(Option::is_some)).await {
+            Ok(Ok(got)) => got.clone().unwrap_or_else(unknown),
+            _ => unknown(),
+        },
     };
     match parts.len() {
         1 => parts.pop(),
@@ -345,7 +438,8 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(VERSION_SECS + 1)).await;
         assert_eq!(asked.await.expect("joined").as_deref(), Some("unknown"));
-        // #88 review: while that read is still stuck, another look at the same folder starts no second read.
+        // #88 review: while that read is still stuck, another look at the same folder starts no second read. One that
+        // comes after the first gave up on it finds it stuck and is "unknown" at once, not after waiting the limit again.
         let k2 = pack(t.path(), vec![SourceSpec::Dir { path: t.path().display().to_string() }]);
         let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let s2 = started.clone();
@@ -367,6 +461,118 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(fresh.as_deref(), Some("fresh"));
+    }
+
+    /// A look that comes while the first still waits for the stuck read waits only until the first gives up.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_during_a_stuck_read_waits_only_until_the_first_gives_up() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let k = pack(t.path(), vec![SourceSpec::Dir { path: t.path().display().to_string() }]);
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let limit = Duration::from_secs(VERSION_SECS);
+        let mut first = Box::pin(version_read(&k, limit, move |_| {
+            let _ = stalled.recv();
+            vec!["late".into()]
+        }));
+        assert!(futures::poll!(&mut first).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut second = Box::pin(version_read(&k, limit, |_| unreachable!("a second read")));
+        assert!(futures::poll!(&mut second).is_pending());
+        tokio::time::advance(Duration::from_secs(VERSION_SECS - 2 + 1)).await;
+        assert_eq!(futures::poll!(&mut second).map(|v| v.unwrap_or_default()), std::task::Poll::Ready("unknown".to_string()));
+        assert_eq!(first.await.as_deref(), Some("unknown"));
+        drop(release);
+    }
+
+    /// A git clone and a folder on the same path are read differently, so one never takes the other's answer.
+    #[tokio::test]
+    async fn a_git_source_and_a_folder_on_one_path_do_not_share_a_read() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let p = t.path().display().to_string();
+        let dir = pack(t.path(), vec![SourceSpec::Dir { path: p.clone() }]);
+        let git = pack(t.path(), vec![SourceSpec::Git { path: p, pull: false }]);
+        let held = hold_read(&dir).expect("held");
+        let got = version_read(&git, Duration::from_secs(VERSION_SECS), |_| vec!["git".into()]).await;
+        assert_eq!(got.as_deref(), Some("git"), "not the folder's answer");
+        assert_eq!(held.waiting(), 0);
+        held.release("dir");
+    }
+
+    /// A finished read never removes the entry of a later read, and a held read never replaces a live one.
+    #[test]
+    fn a_read_removes_only_its_own_entry_and_a_held_read_never_replaces_one() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let k = pack(t.path(), vec![SourceSpec::Dir { path: t.path().display().to_string() }]);
+        let held = hold_read(&k).expect("held");
+        assert!(hold_read(&k).is_none(), "one is in flight");
+        let stale = Reading { key: read_key(&k), id: u64::MAX };
+        drop(stale);
+        assert!(reading().contains_key(&read_key(&k)), "the live entry stays");
+        held.release("v");
+        assert!(!reading().contains_key(&read_key(&k)));
+    }
+
+    /// Two looks at the same folders at once agree: the second shares the first's answer instead of being "unknown"
+    /// (that made two fingerprints of one automation differ). Forced to overlap by a reader that holds until released.
+    #[tokio::test]
+    async fn two_overlapping_reads_of_the_same_folders_return_the_same_version() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let src = || vec![SourceSpec::Dir { path: t.path().display().to_string() }];
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let limit = Duration::from_secs(VERSION_SECS);
+        let (k1, k2) = (pack(t.path(), src()), pack(t.path(), src()));
+        let mut first = Box::pin(version_read(&k1, limit, move |_| {
+            let _ = held.recv();
+            vec!["answer".into()]
+        }));
+        assert!(futures::poll!(&mut first).is_pending(), "the first read is in flight");
+        let mut second = Box::pin(version_read(&k2, limit, |_| unreachable!("a second read of the same folders")));
+        assert!(futures::poll!(&mut second).is_pending(), "the second waits for it");
+        release.send(()).expect("released");
+        let (a, b) = futures::join!(first, second);
+        assert_eq!((a.as_deref(), b.as_deref()), (Some("answer"), Some("answer")));
+        // Several folders: the shared answer is the joined one for both.
+        let two = || {
+            vec![
+                SourceSpec::Dir { path: t.path().display().to_string() },
+                SourceSpec::Dir { path: t.path().join("x").display().to_string() },
+            ]
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (k3, k4) = (pack(t.path(), two()), pack(t.path(), two()));
+        let mut one = Box::pin(version_read(&k3, limit, move |_| {
+            let _ = held.recv();
+            vec!["a".into(), "b".into()]
+        }));
+        assert!(futures::poll!(&mut one).is_pending());
+        let mut other = Box::pin(version_read(&k4, limit, |_| unreachable!("shared")));
+        assert!(futures::poll!(&mut other).is_pending());
+        release.send(()).expect("released");
+        let (a, b) = futures::join!(one, other);
+        assert_eq!(a, b);
+        assert_eq!(a.as_deref().map(str::len), Some(12));
+    }
+
+    /// A reader that panics frees its folders and the look that waited gets "unknown", not a hang.
+    #[tokio::test]
+    async fn a_reader_that_panics_frees_its_folders() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let k = pack(t.path(), vec![SourceSpec::Dir { path: t.path().display().to_string() }]);
+        let got = version_read(&k, Duration::from_secs(VERSION_SECS), |_| panic!("unreadable")).await;
+        assert_eq!(got.as_deref(), Some("unknown"));
+        let again = version_read(&k, Duration::from_secs(VERSION_SECS), |_| vec!["ok".into()]).await;
+        assert_eq!(again.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn a_held_read_is_shared_then_released() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let k = pack(t.path(), vec![SourceSpec::Dir { path: t.path().display().to_string() }]);
+        assert!(hold_read(&pack(t.path(), vec![SourceSpec::Url { url: "https://x.org".into() }])).is_none());
+        let held = hold_read(&k).expect("held");
+        assert_eq!(held.waiting(), 0);
+        held.release("v1");
+        assert!(!reading().contains_key(&read_key(&k)), "released reads are forgotten");
     }
 
     fn pack(dir: &Path, sources: Vec<SourceSpec>) -> Knowledge {

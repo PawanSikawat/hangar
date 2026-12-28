@@ -280,8 +280,13 @@ impl Engine {
         let reg = self.registry();
         let can = self.can_describe().await;
         let mut wrote = 0;
+        // Files of a paused automation that was just imported are left as the import wrote them.
+        let Some(imported) = self.open_import_files().await else { return 0 };
         for t in TagTarget::all(&reg) {
             let Ok((path, fm)) = t.file(&reg) else { continue };
+            if imported.contains(&path) {
+                continue;
+            }
             // The registry may be a moment behind the disk (an Undo just put a file that does not load back): a file that does
             // not parse is never written into here, whatever the registry says. Fix… is how it gets its description back.
             let Some(text) = readable(&path, fm) else { continue };

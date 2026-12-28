@@ -428,3 +428,50 @@ ul.ap-rails { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .rd-once .mono { color: var(--text-2); }
 .rd-once-note { font-size: var(--fs-sm); padding-top: 0; }
 .rd-list > .rd-once:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+
+/* #89 Export and import an automation */
+/* A section of the review: a bold label, what it means in a muted line, then the rows. */
+.imp-sec { display: grid; gap: 6px; }
+.imp-sec > h4 { margin: 0; display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; font-size: var(--fs); }
+.imp-sec > h4 .muted { font-weight: 400; font-size: var(--fs-sm); }
+/* One thing to tick: the tick, what it is, and a muted line under it. */
+.imp-row { display: flex; gap: 10px; align-items: flex-start; padding: 6px 10px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); }
+.imp-row.off { background: var(--panel); }
+.imp-row.off .imp-what b { color: var(--text-2); }
+.imp-what { min-width: 0; overflow-wrap: anywhere; display: grid; gap: 2px; flex: 1; }
+.imp-what .sub2 { color: var(--muted); font-size: var(--fs-sm); }
+.imp-row .check input:disabled + i { opacity: .45; }
+.imp-row .check { padding-top: 1px; }
+.imp-row .check:has(input:checked) i { background: var(--text-2); border-color: var(--text-2); }
+.imp-row .check:has(input:checked) i::after { content: ""; width: 4px; height: 7px; border-right: 2px solid var(--panel); border-bottom: 2px solid var(--panel); transform: rotate(45deg) translate(-1px, -1px); }
+.imp-row .check.on:not(:has(input:checked)) i { background: var(--panel); border-color: var(--line-strong); }
+.imp-row .check.on:not(:has(input:checked)) i::after { content: none; }
+/* The ladder of a policy: each rung is its own tick, indented under the action. */
+.imp-rung { margin-left: 24px; }
+/* Programs that run as the owner: red, whole text, a tick each. */
+.imp-run { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--bad); border-radius: var(--r-sm); background: var(--tint-bad); }
+.imp-run .imp-row { background: var(--panel); border-color: var(--line); }
+.imp-run .imp-row.need { border-color: var(--bad); }
+.imp-run .code { margin: 4px 0 0; font-size: var(--fs-sm); }
+/* The id the automation will get, and the clash line under it. */
+.imp-id { display: grid; gap: 4px; }
+/* Choices between the bundle's copy and the home's: two radios. */
+.imp-choice { display: grid; gap: 4px; margin-top: 4px; }
+.imp-choice .radio { display: flex; gap: 8px; align-items: flex-start; padding: 6px 10px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); }
+.imp-choice .radio.on { border-color: var(--accent); }
+.imp-choice .radio i { display: none; }
+.imp-choice .radio input { margin-top: 3px; }
+/* The end of the review: how many grants are allowed, and why Import is off. */
+.imp-sum { display: flex; gap: 8px; align-items: flex-start; padding: 8px 12px; border-radius: var(--r-sm); background: var(--panel); }
+.imp-sum.stop { border: 1px solid var(--bad); }
+.imp-sum svg.i { flex: none; margin-top: 2px; }
+/* A file dropped on the list: a dashed frame over the page. */
+.imp-drop { position: absolute; inset: 12px; z-index: 40; display: grid; place-items: center; text-align: center; border: 2px dashed var(--accent); border-radius: var(--r-card); background: var(--scrim); color: var(--text); padding: 16px; }
+.imp-drop div { display: grid; gap: 6px; max-width: 28rem; }
+.imp-drop b { font-size: var(--fs-title); }
+/* What goes in an export, and what never does: two columns that stack when narrow. */
+.exp-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.exp-box { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); align-content: start; }
+.exp-box ul { margin: 0; padding-left: 18px; display: grid; gap: 3px; }
+.exp-box.never { background: var(--panel); }
+@media (max-width: 760px) { .exp-cols { grid-template-columns: 1fr; } }

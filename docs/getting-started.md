@@ -84,6 +84,8 @@ hangar run <automation> -i name=value   # run one automation in the foreground
 hangar eval <automation> [--name N] [--list] [--accept]  # run its evals (evals/*.yaml) on its real tool and judge them; nothing is acted on
 hangar profile [set|unset|suggest]      # your named values (address, name, handles), used as {{profile.key}}
 hangar friction export --csv|--json [--out FILE]  # the friction log (time, clicks, waits; never text) as a local file
+hangar export <automation> [--out FILE] [--with-evals]  # one automation as one file for another home (never a secret, run record or profile value)
+hangar import <file> [--as ID] [--accept KEY]...  # read it back: paused, every grant its own tick (a dry run outside a terminal)
 hangar docs [topic]                     # the format of automations, skills, knowledge, … for this version
 hangar verify [tool]                    # what each AI tool enforces; with a tool, its safety check
 hangar catalog [--json]                 # every definition with what it is for (to see what to reuse)

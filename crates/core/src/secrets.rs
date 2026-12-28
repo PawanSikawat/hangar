@@ -567,7 +567,7 @@ fn carries_authorization(value: &str) -> bool {
 /// Whether a variable name has the shape of a secret's: its last word is `KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
 /// `PASSWD`, `CREDENTIAL(S)` or `AUTH` (`ANTHROPIC_API_KEY`, `GEMINI_ACCESS_TOKEN`). A setting that merely mentions
 /// one (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `FOO_TOKEN_LIMIT`, `SSH_AUTH_SOCK`) is not a secret.
-fn is_secret_shaped(name: &str) -> bool {
+pub(crate) fn is_secret_shaped(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     let last = n.rsplit(['_', '-']).next().unwrap_or_default();
     ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS", "AUTH", "APIKEY"].contains(&last)

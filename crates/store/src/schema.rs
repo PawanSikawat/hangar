@@ -987,6 +987,15 @@ const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX page_writes_created ON page_writes (action, provider, page_id) WHERE created = 1;
     CREATE INDEX page_writes_page ON page_writes (provider, page_id);
     "#,
+    // 61: A knowledge pack that arrived with an imported automation (#89) waits for the owner's Reindex: nothing indexes,
+    // pulls or serves it until then. The row is the hold, written before the pack's file exists; only the owner's
+    // Reindex deletes it, and the delete's row count says who did.
+    r#"
+    CREATE TABLE knowledge_hold (
+        knowledge_id TEXT PRIMARY KEY,
+        held_at      TEXT NOT NULL
+    );
+    "#,
 ];
 
 /// Bring the schema up to date. Two processes opening one old home at once: each migration runs in an
@@ -1088,6 +1097,35 @@ mod tests {
         assert_eq!(c.execute(row, rusqlite::params!["d1", 1]).expect("recorded"), 1);
         assert_eq!(c.execute(row, rusqlite::params!["d2", 1]).expect("again"), 0, "a created page once per action");
         assert_eq!(c.execute(row, rusqlite::params!["d3", 0]).expect("a change"), 1, "a change to it is its own row");
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
+        assert_eq!(v as usize, MIGRATIONS.len());
+    }
+
+    /// #89: a home from before imports (at migration 60, with pages) gains the hold table and keeps what it had.
+    #[test]
+    fn a_home_with_pages_gains_the_knowledge_hold_table_and_keeps_its_page_writes() {
+        let mut c = Connection::open_in_memory().expect("open");
+        c.pragma_update(None, "foreign_keys", false).expect("no foreign keys");
+        let before = 60;
+        assert!(MIGRATIONS[before].contains("knowledge_hold"), "migration 61 is the one for holds: renumber this test if it moves");
+        for sql in &MIGRATIONS[..before] {
+            c.execute_batch(sql).expect("older schema");
+        }
+        c.pragma_update(None, "user_version", before as i64).expect("version");
+        c.execute(
+            "INSERT INTO page_writes (draft_id, action, provider, page_id, created, at) VALUES ('d', 'notes', 'notion', 'P', 1, '2026-12-01T10:00:00Z')",
+            [],
+        )
+        .expect("a page write");
+        assert!(c.prepare("SELECT * FROM knowledge_hold").is_err(), "no hold table yet");
+        migrate(&mut c).expect("migrates");
+        migrate(&mut c).expect("again");
+        let kept: i64 = c.query_row("SELECT count(*) FROM page_writes", [], |r| r.get(0)).expect("kept");
+        assert_eq!(kept, 1);
+        assert_eq!(
+            c.execute("INSERT INTO knowledge_hold (knowledge_id, held_at) VALUES ('docs', '2026-12-01T10:00:00Z')", []).expect("held"),
+            1
+        );
         let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version");
         assert_eq!(v as usize, MIGRATIONS.len());
     }

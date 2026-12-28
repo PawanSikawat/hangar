@@ -35,8 +35,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("kindex.rs", 2, "the knowledge lookup server runs in its own process, with no engine and no clock"),
     (
         "knowledge.rs",
-        1,
-        "the limit on reading a pack folder's version on the blocking pool: a stalled mount is real I/O, and the test moves a paused tokio clock",
+        5,
+        "the limit on reading a pack folder's version on the blocking pool, on waiting for another look's read of it, and when that read is given up on: a stalled mount is real I/O, and the test moves a paused tokio clock",
     ),
     ("kremote.rs", 1, "the DNS lookup of a remote source's host runs on a real thread: its deadline is real I/O"),
     ("netcheck.rs", 1, "the DNS lookup of a granted host before a run runs on a real thread: its deadline is real I/O"),
