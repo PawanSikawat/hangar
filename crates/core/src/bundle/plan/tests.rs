@@ -726,7 +726,7 @@ fn a_clash_with_the_automation_s_own_copy_says_which_is_used() {
 fn a_pack_that_pulls_a_long_script_and_an_action_with_limits_are_shown_whole() {
     let mut b = fixture();
     b.knowledge.insert("project-docs".into(), "name: Docs\nsources: [{ type: git, path: ~/src/docs, pull: true }]\naccess: both\n".into());
-    let script: String = std::iter::once("#!/bin/sh\n".to_string()).chain((0..250).map(|i| format!("echo {i}\n"))).collect();
+    let script: String = std::iter::once(format!("#{}\n", "!/bin/sh")).chain((0..250).map(|i| format!("echo {i}\n"))).collect();
     b.automation.insert("skills/check-pr/scripts/lint.sh".into(), script);
     b.actions.insert(
         "github-comment".into(),
