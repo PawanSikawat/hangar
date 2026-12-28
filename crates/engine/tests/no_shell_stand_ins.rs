@@ -32,6 +32,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("engine/src/hold.rs", 4, "git hook files a clone plants: their presence is what is checked, they are never run"),
     ("engine/src/workspace.rs", 1, "an executable file a workspace copy must keep: it is never run"),
     ("engine/src/knowledge.rs", 1, "a git hook a clone plants, which a refresh must not run"),
+    ("core/src/bundle/tests.rs", 2, "bundle file contents: a script that travels as text and is never run"),
+    ("core/src/bundle/plan/tests.rs", 3, "bundle file contents: a script whose text a tick shows and that is never run"),
 ];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {

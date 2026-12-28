@@ -102,9 +102,23 @@ pub struct Registry {
 impl Registry {
     /// Load the home at `root`.
     pub fn load(root: impl Into<PathBuf>) -> Registry {
+        Self::load_with(root, None)
+    }
+
+    /// Load the home at `root` as it would be with `overlay` written into it (#89): each key is a path relative
+    /// to the home (`/`-separated), each value the text the file would hold (`None`: no such file). Nothing is
+    /// written; the loader looks at the overlay before the disk, so the problems found are exactly those a real
+    /// write of the same files would land with.
+    pub fn load_overlay(root: impl Into<PathBuf>, overlay: &BTreeMap<String, Option<String>>) -> Registry {
+        let layout = Layout::new(root);
+        let abs = overlay.iter().map(|(rel, text)| (layout.root().join(rel), text.clone())).collect();
+        Self::load_with(layout.root().to_path_buf(), Some(abs))
+    }
+
+    fn load_with(root: impl Into<PathBuf>, overlay: Option<BTreeMap<PathBuf, Option<String>>>) -> Registry {
         let layout = Layout::new(root);
         let fingerprint = fingerprint(layout.root());
-        let mut l = Loader { layout: layout.clone(), problems: Vec::new() };
+        let mut l = Loader { layout: layout.clone(), problems: Vec::new(), overlay: overlay.unwrap_or_default() };
         let settings = l.settings();
         let connectors = l.map_file::<ConnectorsFile, _>(&layout.connectors(), "connector", |c: &ConnectorSpec| c.validate());
         let actions = l.map_file::<ActionsFile, _>(&layout.actions(), "action", |a: &ActionSpec| a.validate());
@@ -389,6 +403,8 @@ impl Registry {
 struct Loader {
     layout: Layout,
     problems: Vec<Problem>,
+    /// Files that exist only in a preview (#89), by absolute path; `None` is a file that is not there.
+    overlay: BTreeMap<PathBuf, Option<String>>,
 }
 
 /// The largest definition file Hangar reads (YAML aliases can also expand a
@@ -401,6 +417,19 @@ impl Loader {
     }
 
     fn read(&mut self, path: &Path, kind: Option<&'static str>, id: Option<&str>) -> Option<String> {
+        if let Some(over) = self.overlay.get(path) {
+            let text = over.clone()?;
+            if text.len() as u64 > MAX_DEFINITION_BYTES {
+                self.problem(
+                    path,
+                    kind,
+                    id,
+                    format!("is {} KB; definitions are at most {} KB", text.len() / 1024, MAX_DEFINITION_BYTES / 1024),
+                );
+                return None;
+            }
+            return Some(text);
+        }
         if let Ok(m) = std::fs::metadata(path)
             && m.len() > MAX_DEFINITION_BYTES
         {
@@ -486,7 +515,9 @@ impl Loader {
 
     fn guidelines(&mut self, dir: &Path, scope: Scope) -> BTreeMap<String, Doc> {
         let mut out = BTreeMap::new();
-        for path in self.entries(dir).into_iter().filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "md")) {
+        let files: Vec<PathBuf> =
+            self.entries(dir).into_iter().filter(|p| self.is_file(p) && p.extension().is_some_and(|e| e == "md")).collect();
+        for path in files {
             let id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             if let Err(e) = slug::validate(&id) {
                 self.problem(&path, Some("guideline"), None, e);
@@ -553,15 +584,32 @@ impl Loader {
             let local = Scope::Local { automation: id.clone() };
             let local_skills = self.skills(&dir.join(layout::SKILLS_DIR), local.clone());
             let local_guidelines = self.guidelines(&dir.join(layout::GUIDELINES_DIR), local);
-            let runbook = spec
-                .runbook
-                .as_deref()
-                .filter(|rb| crate::paths::within(&dir.join(rb), &dir))
-                .filter(|rb| std::fs::metadata(dir.join(rb)).is_ok_and(|m| m.len() <= MAX_DEFINITION_BYTES))
-                .and_then(|rb| std::fs::read_to_string(dir.join(rb)).ok());
+            let runbook = spec.runbook.as_deref().filter(|rb| crate::paths::within(&dir.join(rb), &dir)).and_then(|rb| {
+                let path = dir.join(rb);
+                match self.overlay.get(&path) {
+                    Some(over) => over.clone().filter(|t| t.len() as u64 <= MAX_DEFINITION_BYTES),
+                    None => std::fs::metadata(&path)
+                        .is_ok_and(|m| m.len() <= MAX_DEFINITION_BYTES)
+                        .then(|| std::fs::read_to_string(&path).ok())
+                        .flatten(),
+                }
+            });
             out.insert(id.clone(), Automation { id, dir, spec, local_skills, local_guidelines, runbook });
         }
         out
+    }
+
+    /// Whether `p` is a file, as the home would have it (the overlay first).
+    fn is_file(&self, p: &Path) -> bool {
+        match self.overlay.get(p) {
+            Some(over) => over.is_some(),
+            None => p.is_file(),
+        }
+    }
+
+    /// Whether `p` is a folder, as the home would have it: a folder of the overlay holds a file of it.
+    fn is_dir(&self, p: &Path) -> bool {
+        self.overlay.iter().any(|(f, text)| text.is_some() && f.starts_with(p) && f != p) || (!self.overlay.contains_key(p) && p.is_dir())
     }
 
     /// Sorted directory entries; a missing directory is empty.
@@ -574,15 +622,25 @@ impl Loader {
                 Vec::new()
             }
         };
+        for (f, text) in &self.overlay {
+            if let (Some(_), Ok(rest)) = (text, f.strip_prefix(dir))
+                && let Some(first) = rest.components().next()
+            {
+                out.push(dir.join(first));
+            }
+        }
+        out.dedup_by(|a, b| a == b);
         out.retain(|p| !p.file_name().is_some_and(ignored_as_definition));
         out.sort();
+        out.dedup();
         out
     }
 
     /// Subdirectories named by valid ids.
     fn subdirs(&mut self, dir: &Path, kind: &'static str) -> Vec<(String, PathBuf)> {
         let mut out = Vec::new();
-        for p in self.entries(dir).into_iter().filter(|p| p.is_dir()) {
+        let dirs: Vec<PathBuf> = self.entries(dir).into_iter().filter(|p| self.is_dir(p)).collect();
+        for p in dirs {
             let id = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             match slug::validate(&id) {
                 Ok(()) => out.push((id, p)),
@@ -757,6 +815,41 @@ mod tests {
         assert!(r.missing.is_empty());
         assert_eq!(reg.used_by("skill", "verify"), ["vote"]);
         assert_eq!(reg.used_by("connector", "gmail"), ["vote"]);
+    }
+
+    #[test]
+    fn an_overlay_is_the_home_as_a_write_would_leave_it_and_writes_nothing() {
+        let t = home();
+        let r = t.path();
+        let before = fingerprint(r);
+        let overlay: BTreeMap<String, Option<String>> = BTreeMap::from([
+            ("automations/fresh/automation.yaml".into(), Some("name: Fresh\nrunbook: how.md\nskills: [extra]\n".into())),
+            ("automations/fresh/how.md".into(), Some("Steps.".into())),
+            ("automations/fresh/skills/own/SKILL.md".into(), Some("# Own\n\nHere.".into())),
+            ("automations/fresh/guidelines/tone.md".into(), Some("# Tone\n\nKind.".into())),
+            ("skills/extra/SKILL.md".into(), Some("# Extra\n\nMore.".into())),
+            ("knowledge/docs/knowledge.yaml".into(), Some("name: Docs\nsources: [{ type: dir, path: /tmp }]\n".into())),
+            ("actions.yaml".into(), Some("reply:\n  name: Reply, changed\n  type: manual\n".into())),
+            // A file the overlay says is not there, and one too large.
+            ("guidelines/voice.md".into(), None),
+            ("automations/vote/runbook.md".into(), None),
+            ("automations/big/automation.yaml".into(), Some("x".repeat(MAX_DEFINITION_BYTES as usize + 1))),
+        ]);
+        let reg = Registry::load_overlay(r, &overlay);
+        let fresh = &reg.automations["fresh"];
+        assert_eq!(fresh.runbook.as_deref(), Some("Steps."));
+        assert!(fresh.local_skills.contains_key("own") && fresh.local_guidelines.contains_key("tone"));
+        assert!(reg.skills.contains_key("extra") && reg.skills.contains_key("verify") && reg.knowledge.contains_key("docs"));
+        assert_eq!(reg.actions["reply"].name, "Reply, changed");
+        assert!(!reg.guidelines.contains_key("voice"), "an overlay can hide a file");
+        assert!(reg.automations["vote"].runbook.is_none() && !reg.problems_for("automation", "vote").is_empty());
+        assert!(reg.problems.iter().any(|p| p.file.contains("big") && p.message.contains("definitions are at most")));
+        assert!(reg.automations.contains_key("vote"), "what the overlay leaves alone is as it was");
+        // Nothing reached the disk.
+        assert_eq!(fingerprint(r), before);
+        assert!(!r.join("automations/fresh").exists());
+        let plain = Registry::load(r);
+        assert!(!plain.automations.contains_key("fresh") && plain.guidelines.contains_key("voice"));
     }
 
     #[test]
