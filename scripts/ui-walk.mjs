@@ -21,6 +21,10 @@ import { fileURLToPath } from "node:url";
 import { drawnSeen } from "./lib/drawn.mjs";
 import { launch, sleep } from "./lib/browser.mjs";
 
+// A value as a JavaScript literal for code built here and run in the page: JSON, with the characters that could
+// end a script or a string early escaped as well.
+const UNSAFE = { "<": "\\u003C", ">": "\\u003E", "/": "\\u002F", "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\0": "\\0", "\u2028": "\\u2028", "\u2029": "\\u2029" };
+const lit = (v) => (JSON.stringify(v) ?? "undefined").replace(/[<>\b\f\n\r\t\0\u2028\u2029]/g, (c) => UNSAFE[c]);
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const opt = (name, def) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : def; };
@@ -198,14 +202,14 @@ async function withPageScript(source, fn) {
 /** A script that changes the JSON of the GET `path` answer with `edit` (source of a function of the parsed answer). */
 const answerChanged = (path, edit) => `(() => { const real = window.fetch.bind(window); window.fetch = async (u, o) => {
   const r = await real(u, o);
-  if (!String(u).split("?")[0].endsWith(${JSON.stringify(path)}) || (o?.method && o.method !== "GET")) return r;
+  if (!String(u).split("?")[0].endsWith(${lit(path)}) || (o?.method && o.method !== "GET")) return r;
   const j = await r.clone().json().catch(() => null);
   if (!j) return r;
   (${edit})(j);
   return new Response(JSON.stringify(j), { status: r.status, headers: r.headers });
 }; })()`;
 /** The page told by `GET /api/meta` that the server runs on `os` ("linux"): the words that depend on it. */
-const withOs = (os, fn) => withPageScript(answerChanged("/api/meta", `(j) => { if (j.os) j.os = ${JSON.stringify(os)}; }`), fn);
+const withOs = (os, fn) => withPageScript(answerChanged("/api/meta", `(j) => { if (j.os) j.os = ${lit(os)}; }`), fn);
 
 await b.scheme("dark");
 // Before signing in (#10): every /api call but /meta is refused, and the page
@@ -775,7 +779,7 @@ await step("shell-linux", async () => {
   // And the real server, on this machine: the Mac's keys on a Mac.
   await b.open(`${base}/?os-real#/overview`);
   const mac = (await api("GET", "/meta")).os === "macos";
-  await expect(() => b.eval(`document.querySelector('#find kbd')?.textContent === ${JSON.stringify(mac ? "⌘K" : "Ctrl K")}`), "this machine's own key");
+  await expect(() => b.eval(`document.querySelector('#find kbd')?.textContent === ${lit(mac ? "⌘K" : "Ctrl K")}`), "this machine's own key");
 });
 
 await step("items-mine", async () => { await go("#/items"); await shoot("items-mine"); });
@@ -995,7 +999,7 @@ await step("inbox-key-opens-first", async () => {
   const highlighted = await b.eval("document.querySelector('#view .list .row.kb')?.dataset.id");
   await expect(async () => highlighted && highlighted !== a, "j highlights another row");
   await b.key("a");
-  await expect(() => b.eval(`location.hash.includes(${JSON.stringify(highlighted)}) && [...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('press a again'))`), "it opens the highlighted row instead of acting");
+  await expect(() => b.eval(`location.hash.includes(${lit(highlighted)}) && [...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('press a again'))`), "it opens the highlighted row instead of acting");
   const pending = (await api("GET", "/drafts?status=pending")).map((d) => d.id);
   const stillWaiting = async (id) => {
     const d = (await api("GET", "/drafts?limit=500")).find((x) => x.id === id);
@@ -1050,7 +1054,7 @@ const neverPage = async (re, what) => {
   await expect(() => b.eval("!!document.querySelector('[data-reject]') && !document.querySelector('[data-reject]').disabled"), `${what}: Reject stays`);
   await expect(() => b.eval(`(() => { const off = [...document.querySelectorAll('.dhead .btn.primary, .dhead button.primary')].filter((x) => x.disabled && x.title === 'Not available: its action is set to Never'); return off.length === 1 && !document.querySelector('[data-approve], [data-mkdraft]') && ${create ? "[...document.querySelectorAll('.dhead button')].some((x) => x.disabled && /^Create draft in/.test(x.textContent))" : "true"}; })()`), `${what}: Approve is drawn unavailable, with the reason`);
   await expect(() => b.eval("document.body.textContent.includes('never · changed since this draft was proposed')"), `${what}: the Decision card says never`);
-  await expect(() => b.eval(`[...document.querySelectorAll('.list .row')].some((r) => r.textContent.includes('action now never') && r.textContent.includes(${JSON.stringify(what)}))`), `${what}: the list row says so`);
+  await expect(() => b.eval(`[...document.querySelectorAll('.list .row')].some((r) => r.textContent.includes('action now never') && r.textContent.includes(${lit(what)}))`), `${what}: the list row says so`);
   await b.key("a");
   await b.key("d");
   await sleep(600);
@@ -1112,7 +1116,7 @@ await step("inbox-drafted", async () => {
 });
 await step("inbox-send-failed", async () => {
   // The fake strays on a subject ending in "(refused)" (it adds an HTML body); Hangar's approver says no.
-  const subject = (v) => b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value = ${JSON.stringify(v)}; return true; })()`);
+  const subject = (v) => b.eval(`(() => { const i = document.querySelector('input[name="subject"]'); i.value = ${lit(v)}; return true; })()`);
   await go(`#/inbox/${await draftId(/^Re: \[DISCUSS\] Deprecate/)}`);
   await b.until("document.querySelector('input[name=\"subject\"]')", 8000);
   const original = await b.eval("document.querySelector('input[name=\"subject\"]').value");
@@ -1597,9 +1601,9 @@ const openChange = async (sentence, automation = "team-note") => {
   await b.type(sentence, "#change-slot textarea");
 };
 // A request the page makes, held for a while, so a screen that is only up while it runs can be seen (and tried with Escape).
-const slowOn = (pattern, ms) => b.eval(`(() => { window.__fetch0 ||= window.fetch; window.fetch = (u, o) => (String(u).includes(${JSON.stringify(pattern)}) && o?.method === "POST" ? new Promise((r) => setTimeout(() => r(window.__fetch0(u, o)), ${ms})) : window.__fetch0(u, o)); return true; })()`);
+const slowOn = (pattern, ms) => b.eval(`(() => { window.__fetch0 ||= window.fetch; window.fetch = (u, o) => (String(u).includes(${lit(pattern)}) && o?.method === "POST" ? new Promise((r) => setTimeout(() => r(window.__fetch0(u, o)), ${ms})) : window.__fetch0(u, o)); return true; })()`);
 const slowOff = () => b.eval("(() => { if (window.__fetch0) window.fetch = window.__fetch0; return true; })()");
-const dialogHas = (text) => `document.querySelector('.dialog')?.textContent.includes(${JSON.stringify(text)})`;
+const dialogHas = (text) => `document.querySelector('.dialog')?.textContent.includes(${lit(text)})`;
 // The click and the read are one call: locked from the moment the tool is asked, so no second ask.
 const propose = async (until) => {
   const locked = await b.eval("(() => { const g = document.querySelector('#change-slot [data-propose]'); g.click(); return g.disabled && document.querySelector('#change-slot textarea').disabled; })()");
@@ -1812,7 +1816,7 @@ const forgetTone = async (team = null) => {
   }
   await api("POST", "/reload");
 };
-const newToast = (text) => b.eval(`[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`);
+const newToast = (text) => b.eval(`[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes(${lit(text)}))`);
 const oldToasts = () => b.eval("(() => { document.querySelectorAll('.toast').forEach((t) => { t.dataset.walkOld = '1'; }); return true; })()");
 const sharePicked = (what) => b.eval(`(() => { const d = document.querySelector('.dialog'); return ${what}; })()`);
 /** Propose, and wait for the offer to share; when it is not there, say what the proposal said instead. */
@@ -1927,7 +1931,7 @@ await step("share-merge", async () => {
     await expect(() => b.eval("document.getElementById('share-learn')?.textContent.includes('Share one rule: “Keep replies short') && !!document.querySelector('.detail #share-learn [data-q=\"change\"]')"), "the same suggestion on the automation, with Change…");
     await shoot("share-merge-auto");
     await go(`#/inbox/${x.id}`);
-    await expect(() => b.eval(`document.body.textContent.includes('Share one rule: “Keep replies short, with no emoj') && document.body.textContent.includes(${JSON.stringify(SHARE_RULE)}) && !!document.querySelector('.detail [data-q="change"]') && !!document.querySelector('.detail a[href="#/automations/tone-a"]')`), "the title starts with the rule, the card says what repeats and links each automation");
+    await expect(() => b.eval(`document.body.textContent.includes('Share one rule: “Keep replies short, with no emoj') && document.body.textContent.includes(${lit(SHARE_RULE)}) && !!document.querySelector('.detail [data-q="change"]') && !!document.querySelector('.detail a[href="#/automations/tone-a"]')`), "the title starts with the rule, the card says what repeats and links each automation");
     await expect(() => b.eval("[...document.querySelectorAll('.list .row a')].some((a) => a.textContent.startsWith('Share one rule: “Keep replies short'))"), "the Inbox row's title starts with the rule too");
     await shoot("share-merge-inbox");
     await b.click('.detail [data-q="change"]');
@@ -2467,7 +2471,7 @@ await step("settings-menubar", async () => {
     await api("POST", "/reload");
     // Turn it off from the field, then back.
     await go("#/settings");
-    const type = (text) => b.eval(`(() => { const i = document.querySelector('#menubar-card input[name=\"hotkey\"]'); i.value = ${JSON.stringify(text)}; return true; })()`);
+    const type = (text) => b.eval(`(() => { const i = document.querySelector('#menubar-card input[name=\"hotkey\"]'); i.value = ${lit(text)}; return true; })()`);
     await type("off");
     await b.click("#menubar-card [data-hotkey]");
     await expect(() => b.eval(`${card}?.textContent.includes('turned off')`), "the hotkey is off");
@@ -2508,15 +2512,15 @@ await step("health-reads", async () => {
     const real = realpathSync(notes);
     const homeReal = realpathSync(ownerHome);
     const name = real.startsWith(`${homeReal}/`) ? `~/${real.slice(homeReal.length + 1)}` : real;
-    appendFileSync(join(home, "runs", started.id, "transcript.jsonl"), `${JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "walk-reads", name: "Bash", input: { command: `cat ${real}` } }] } })}\n`);
+    appendFileSync(join(home, "runs", started.id, "transcript.jsonl"), `${lit({ type: "assistant", message: { content: [{ type: "tool_use", id: "walk-reads", name: "Bash", input: { command: `cat ${real}` } }] } })}\n`);
     await go("#/health");
     await expect(() => b.eval("!!document.querySelector('[data-read-grants=\"reads-walk\"]')"), "the offer for the automation that read outside its grants");
-    await expect(() => b.eval(`document.getElementById('reads-card').textContent.includes(${JSON.stringify(name)}) && document.getElementById('reads-card').textContent.includes('open')`), "the path it read, on an open home");
+    await expect(() => b.eval(`document.getElementById('reads-card').textContent.includes(${lit(name)}) && document.getElementById('reads-card').textContent.includes('open')`), "the path it read, on an open home");
     await shoot("health-reads");
     // The exact lines first; confirming writes them; Undo takes them out again.
     await b.click('[data-read-grants="reads-walk"]');
     await b.until("document.querySelector('.dialog')?.textContent.includes('Add these read grants to reads-walk')");
-    await expect(() => b.eval(`document.querySelector('.dialog').textContent.includes(${JSON.stringify(`${name}: read`)})`), "the exact line");
+    await expect(() => b.eval(`document.querySelector('.dialog').textContent.includes(${lit(`${name}: read`)})`), "the exact line");
     await shoot("health-reads-offer");
     await b.eval("document.querySelectorAll('.toast').forEach((t) => t.setAttribute('data-walk-old', '1')); true");
     await b.click('.dialog [data-act="yes"]');
@@ -2558,7 +2562,7 @@ await step("health-reads-named-once", async () => {
     let ended = false;
     for (let i = 0; i < 150 && !ended; i++) { ended = !["queued", "running"].includes((await api("GET", `/runs/${started.id}`)).status); if (!ended) await sleep(200); }
     if (!ended) throw new Error(`the run of ${id} did not end within 30 s`);
-    files.forEach((f, i) => appendFileSync(join(home, "runs", started.id, "transcript.jsonl"), `${JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: `walk-once-${i}`, name: "Bash", input: { command: `cat ${realpathSync(f)}` } }] } })}\n`));
+    files.forEach((f, i) => appendFileSync(join(home, "runs", started.id, "transcript.jsonl"), `${lit({ type: "assistant", message: { content: [{ type: "tool_use", id: `walk-once-${i}`, name: "Bash", input: { command: `cat ${realpathSync(f)}` } }] } })}\n`));
   };
   try {
     mkdirSync(onceDir, { recursive: true });
@@ -2573,18 +2577,18 @@ await step("health-reads-named-once", async () => {
     // Only a path one run named: nothing to grant, and the card says why there is no button.
     await readIn("reads-once-only", [only]);
     await go("#/health");
-    await expect(() => b.eval(`(() => { const c = document.getElementById('reads-card'); return c.textContent.includes(${JSON.stringify(nameOf(only))}) && c.textContent.includes('Named in one run only') && !c.querySelector('[data-read-grants="reads-once-only"]') && c.textContent.includes('may have been steered by text it read'); })()`), "a path named in one run: listed, no Add button, with the reason");
+    await expect(() => b.eval(`(() => { const c = document.getElementById('reads-card'); return c.textContent.includes(${lit(nameOf(only))}) && c.textContent.includes('Named in one run only') && !c.querySelector('[data-read-grants="reads-once-only"]') && c.textContent.includes('may have been steered by text it read'); })()`), "a path named in one run: listed, no Add button, with the reason");
     await shoot("health-reads-named-once-only");
     // Grants to add, and apart from them what only one run named.
     await readIn("reads-once", [a, once]);
     await readIn("reads-once", [a]);
     await go("#/health");
-    await expect(() => b.eval(`(() => { const c = document.getElementById('reads-card'); const row = c.querySelector('[data-read-grants="reads-once"]')?.closest('tr'); return !!row && row.textContent.includes(${JSON.stringify(nameOf(a))}) && row.querySelector('.rd-once')?.textContent.includes(${JSON.stringify(nameOf(once))}) && !row.querySelector('.rd-once')?.textContent.includes(${JSON.stringify(nameOf(a))}) && !row.textContent.includes('· named in one run only') && !c.querySelector('[data-read-grants="reads-once-only"]'); })()`), "the grantable path above, the one-run path apart below it, and no per-row label");
+    await expect(() => b.eval(`(() => { const c = document.getElementById('reads-card'); const row = c.querySelector('[data-read-grants="reads-once"]')?.closest('tr'); return !!row && row.textContent.includes(${lit(nameOf(a))}) && row.querySelector('.rd-once')?.textContent.includes(${lit(nameOf(once))}) && !row.querySelector('.rd-once')?.textContent.includes(${lit(nameOf(a))}) && !row.textContent.includes('· named in one run only') && !c.querySelector('[data-read-grants="reads-once-only"]'); })()`), "the grantable path above, the one-run path apart below it, and no per-row label");
     await shoot("health-reads-named-once");
     // The switch: what would be lost is one list, the one-run names another, not counted in the first.
     await b.click('[data-reads-switch="granted"]');
     await b.until("document.querySelector('.dialog')?.textContent.includes('would lose access')");
-    await expect(() => b.eval(`(() => { const d = document.querySelector('.dialog'); const lost = d.querySelector('.alert')?.textContent || ''; const once = d.querySelector('.rd-once')?.textContent || ''; return lost.includes('reads-once') && lost.includes(${JSON.stringify(nameOf(a))}) && !lost.includes(${JSON.stringify(nameOf(once))}) && once.includes('Also named in one run only, not counted above:') && once.includes('reads-once-only') && once.includes(${JSON.stringify(nameOf(only))}) && once.includes(${JSON.stringify(nameOf(once))}); })()`), "the one-run paths are listed apart and are not among those lost");
+    await expect(() => b.eval(`(() => { const d = document.querySelector('.dialog'); const lost = d.querySelector('.alert')?.textContent || ''; const once = d.querySelector('.rd-once')?.textContent || ''; return lost.includes('reads-once') && lost.includes(${lit(nameOf(a))}) && !lost.includes(${lit(nameOf(once))}) && once.includes('Also named in one run only, not counted above:') && once.includes('reads-once-only') && once.includes(${lit(nameOf(only))}) && once.includes(${lit(nameOf(once))}); })()`), "the one-run paths are listed apart and are not among those lost");
     await shoot("health-reads-switch-named-once");
     await b.click('.dialog [data-act="no"]');
     if (readFileSync(join(home, "hangar.yaml"), "utf8") !== hangarYaml) throw new Error("the preview wrote the file");
@@ -2707,9 +2711,9 @@ await step("agents-default", async () => {
   const agents = await api("GET", "/agents");
   const agyBlocked = agents.find((a) => a.id === "antigravity")?.user_settings_problem;
   const want = (a) => (a.id === "antigravity" && agyBlocked ? "blocked" : "ready");
-  await expect(async () => agents.length === 3 && agents.every((a) => a.status === want(a)), `each AI tool as expected: ${JSON.stringify(agents.map((a) => [a.id, a.status]))}`);
+  await expect(async () => agents.length === 3 && agents.every((a) => a.status === want(a)), `each AI tool as expected: ${lit(agents.map((a) => [a.id, a.status]))}`);
   const store = (await api("GET", "/meta")).os === "macos" ? "macOS keychain" : "GNOME Keyring or KWallet";
-  await expect(() => b.eval(`document.body.textContent.includes('Secret folders cannot be read') && document.body.textContent.includes('The system keychain') && document.body.textContent.includes(${JSON.stringify(`${store}: the sandbox always allows it`)}) && !document.body.textContent.includes('The macOS keychain')`), "the read row and the system keychain row, naming this system's store");
+  await expect(() => b.eval(`document.body.textContent.includes('Secret folders cannot be read') && document.body.textContent.includes('The system keychain') && document.body.textContent.includes(${lit(`${store}: the sandbox always allows it`)}) && !document.body.textContent.includes('The macOS keychain')`), "the read row and the system keychain row, naming this system's store");
   await shoot("agents-default");
 });
 // A tool that is not installed: the demo's agy pointed at nothing for one screen, then put back.
@@ -2740,7 +2744,7 @@ await step("agents-not-installed-codex", async () => {
     await expect(async () => (await api("GET", "/agents?fresh=true")).find((a) => a.id === "codex")?.status === "missing", "Codex reads as not installed");
     const mac = (await api("GET", "/meta")).os === "macos";
     await go("#/agents");
-    await expect(() => b.eval(`document.body.textContent.includes('Codex is not installed.') && document.body.textContent.includes(${JSON.stringify(mac ? "brew install codex" : "npm install -g @openai/codex")})`), "the install line for this machine");
+    await expect(() => b.eval(`document.body.textContent.includes('Codex is not installed.') && document.body.textContent.includes(${lit(mac ? "brew install codex" : "npm install -g @openai/codex")})`), "the install line for this machine");
     await shoot("agents-not-installed-codex");
     await withOs("linux", async () => {
       await b.open(`${base}/?os-linux#/agents`);
@@ -3059,7 +3063,7 @@ await step("inbox-suggestion-model", async () => {
     // Say what became of it, so a rare miss explains itself: the suggestions, the latest check and what was audited.
     const all = (await api("GET", "/suggestions")).filter((x) => x.automation_id === "pr-review").map((x) => `${x.id} ${x.facet} ${x.status}${x.reason ? ` (${x.reason})` : ""}`).join("; ") || "none";
     const l = (await api("GET", "/automations/pr-review/model")).latest;
-    const audited = (await api("GET", "/audit?limit=200")).filter((a) => /^(suggestion|model)\./.test(a.action)).map((a) => `${a.action} ${a.subject} ${JSON.stringify(a.detail)}`).join("; ") || "none";
+    const audited = (await api("GET", "/audit?limit=200")).filter((a) => /^(suggestion|model)\./.test(a.action)).map((a) => `${a.action} ${a.subject} ${lit(a.detail)}`).join("; ") || "none";
     throw new Error(`the model check made no suggestion within 60 s; pr-review suggestions: ${all}; latest check: status ${l?.set?.status}, outcome ${JSON.stringify(l?.outcome)}, fingerprint ${l?.set?.fingerprint}; audit: ${audited}`);
   }
   await go(`#/inbox/${sid}`);
@@ -3333,7 +3337,7 @@ const routineOf = async (automation) => {
   if (!x) throw new Error(`no schedule is offered for ${automation}: the demo's routine starts were not counted`);
   return x;
 };
-const toastHas = (text) => b.eval(`[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`);
+const toastHas = (text) => b.eval(`[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes(${lit(text)}))`);
 await step("automations-routine", async () => {
   await routineOf("docs-links");
   await go("#/automations/docs-links");
@@ -3426,7 +3430,7 @@ await step("alerts-rhythm", async () => {
   const reopen = async () => { await go("#/alerts"); await b.until("document.getElementById('rhythm-card')", 8000); };
   // The toasts of earlier steps (and of this one) stay up: mark what is there, and match only a new one.
   const markOld = () => b.eval("(() => { document.querySelectorAll('.toast').forEach((t) => { t.dataset.walkOld = '1'; }); return true; })()");
-  const newToast = (text) => b.eval(`[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`);
+  const newToast = (text) => b.eval(`[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes(${lit(text)}))`);
   // A redraw can detach the node between finding it and pressing it: look again and press once more.
   const press = async (sel) => {
     for (let i = 0; ; i++) {
@@ -3529,12 +3533,12 @@ await step("alerts-rhythm", async () => {
 const recapDay = () => ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"][new Date().getDay()];
 const recapOffYaml = "name: \"<img src=x onerror=window.__recapXss=1> Recap walk\"\ntrigger: { type: schedule, cron: \"*/30 * * * *\" }\nlifecycle: single\n";
 const recapMark = () => b.eval("(() => { document.querySelectorAll('.toast').forEach((t) => { t.dataset.walkOld = '1'; }); return true; })()");
-const recapToast = (text) => b.eval(`[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`);
+const recapToast = (text) => b.eval(`[...document.querySelectorAll('.toast:not([data-walk-old])')].some((t) => t.textContent.includes(${lit(text)}))`);
 // Found and changed in one go, and tried again if a redraw had the select away at that moment (an alert landing
 // redraws the page).
 const recapPick = (name, value) =>
   expect(
-    () => b.eval(`(() => { const el = document.querySelector('[name="${name}"]'); if (!el || el.disabled) return false; el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('change', { bubbles: true })); return el.value === ${JSON.stringify(value)}; })()`),
+    () => b.eval(`(() => { const el = document.querySelector('[name="${name}"]'); if (!el || el.disabled) return false; el.value = ${lit(value)}; el.dispatchEvent(new Event('change', { bubbles: true })); return el.value === ${lit(value)}; })()`),
     `the ${name} select takes ${value}`,
   );
 await step("alerts-recap", async () => {
@@ -3567,7 +3571,7 @@ await step("alerts-recap", async () => {
     const view = await api("GET", "/recap");
     if (shown !== view.message) throw new Error(`the example is the engine's text: ${shown} / ${view.message}`);
     if (!/^Hangar's weekly recap: \d+ runs?, \d+ drafts? sent by you, \d+ drafts? sent on their own, \d+ cases? closed\./.test(shown) || !shown.endsWith("/#/today")) throw new Error(`counts and a link: ${shown}`);
-    await expect(() => b.eval(`document.getElementById('recap-settings').textContent.includes('Example: what ' + ${JSON.stringify(process.platform === "darwin" ? "This Mac" : "This computer")} + ' gets') && document.getElementById('recap-settings').textContent.includes('Hangar: your weekly recap') && document.getElementById('recap-settings').textContent.includes('the default (09:00)')`), "the example is labelled, with the Mac's title and whose time it goes at");
+    await expect(() => b.eval(`document.getElementById('recap-settings').textContent.includes('Example: what ' + ${lit(process.platform === "darwin" ? "This Mac" : "This computer")} + ' gets') && document.getElementById('recap-settings').textContent.includes('Hangar: your weekly recap') && document.getElementById('recap-settings').textContent.includes('the default (09:00)')`), "the example is labelled, with the Mac's title and whose time it goes at");
     if (recapFile()?.channel !== "macos") throw new Error("the channel is in the file");
     await b.eval("document.getElementById('recap-settings').scrollIntoView()");
     await shoot("alerts-recap-settings");
@@ -3725,8 +3729,8 @@ await step("alerts-desktop-decide", async () => {
   const filters = ["held", "budget", "limits", "learning", "run_failed", "delivery", "system", "evals", "knowledge", "source", "disk", "deadline", "approval", "run_blocked", "limits", "budget"];
   for (const [n, [name, [d, text]]] of Object.entries(states).entries()) {
     const view = JSON.stringify({ ...off, desktop_decide: d });
-    await b.eval(`(() => { window.__real ??= window.fetch; window.fetch = (u, o) => (/\\/api\\/alerts\\/settings$/.test(String(u)) ? Promise.resolve(new Response(${JSON.stringify(view)}, { headers: { "content-type": "application/json" } })) : window.__real(u, o)); location.hash = "#/alerts?kind=${filters[n]}"; return true; })()`);
-    await b.until(`document.getElementById('channel-macos')?.textContent.includes(${JSON.stringify(text)})`, 8000);
+    await b.eval(`(() => { window.__real ??= window.fetch; window.fetch = (u, o) => (/\\/api\\/alerts\\/settings$/.test(String(u)) ? Promise.resolve(new Response(${lit(view)}, { headers: { "content-type": "application/json" } })) : window.__real(u, o)); location.hash = "#/alerts?kind=${filters[n]}"; return true; })()`);
+    await b.until(`document.getElementById('channel-macos')?.textContent.includes(${lit(text)})`, 8000);
     const disabled = d.state === "no_actions" || d.state === "unavailable" || (!!d.verify_first?.length && !d.on);
     await expect(() => b.eval(`(() => { const sw = document.querySelector('#channel-macos [data-decide]'); if (document.getElementById('channel-macos').textContent.includes('<time')) return false; return ${d.state === "macos" || d.state === "off" ? "!sw" : `!!sw && sw.disabled === ${disabled} && sw.checked === ${d.on}`}; })()`), `${name}: the switch is drawn as this state says`);
     if (d.on) {
@@ -3745,7 +3749,7 @@ await step("alerts-desktop-decide", async () => {
     if (name === "alerts-desktop-decide-off") {
       // The switch is clicked: the server refuses (patched here), the page says why and the switch goes back.
       const reason = "approving from notifications is not available here: test reason";
-      await b.eval(`(() => { const prev = window.fetch; window.fetch = (u, o) => (/\\/api\\/alerts\\/macos\\/decide$/.test(String(u)) && o && o.method === "PUT" ? Promise.resolve(new Response(JSON.stringify({ error: ${JSON.stringify(reason)} }), { status: 422, headers: { "content-type": "application/json" } })) : prev(u, o)); return true; })()`);
+      await b.eval(`(() => { const prev = window.fetch; window.fetch = (u, o) => (/\\/api\\/alerts\\/macos\\/decide$/.test(String(u)) && o && o.method === "PUT" ? Promise.resolve(new Response(JSON.stringify({ error: ${lit(reason)} }), { status: 422, headers: { "content-type": "application/json" } })) : prev(u, o)); return true; })()`);
       await b.click("#channel-macos [data-decide]");
       await expect(() => b.eval(`[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Not saved:') && t.textContent.includes('test reason'))`), "a refused switch says why");
       await expect(() => b.eval("document.querySelector('#channel-macos [data-decide]')?.checked === false"), "and the switch is back off");
@@ -3758,17 +3762,17 @@ await step("alerts-desktop-decide", async () => {
 });
 // Secrets are typed masked, each with its own Show / Hide (T03-F006, #88); an id stays plain text.
 await step("alerts-setup-secrets", async () => {
-  const typeOf = (sel) => b.eval(`document.querySelector(${JSON.stringify(sel)}).type`);
+  const typeOf = (sel) => b.eval(`document.querySelector(${lit(sel)}).type`);
   const toggle = '.dialog .field:has(input[name=token]) .secret-toggle';
   await b.click('[data-setup="telegram"]');
   await b.until("document.querySelector('.dialog input[name=token]')");
   await b.type("123456:example-not-a-real-token", ".dialog input[name=token]");
   await b.type("-100123456", ".dialog input[name=chat]");
   await expect(async () => (await typeOf(".dialog input[name=token]")) === "password" && (await typeOf(".dialog input[name=chat]")) === "text", "the bot token is masked, the chat id is plain");
-  await expect(() => b.eval(`document.querySelector(${JSON.stringify(toggle)}).textContent === 'Show' && document.querySelector('.dialog input[name=token]').autocomplete === 'off'`), "a Show button, autocomplete off");
+  await expect(() => b.eval(`document.querySelector(${lit(toggle)}).textContent === 'Show' && document.querySelector('.dialog input[name=token]').autocomplete === 'off'`), "a Show button, autocomplete off");
   await shoot("alerts-setup-telegram");
   await b.click(toggle);
-  await expect(() => b.eval(`document.querySelector('.dialog input[name=token]').type === 'text' && document.querySelector(${JSON.stringify(toggle)}).textContent === 'Hide' && document.querySelector(${JSON.stringify(toggle)}).getAttribute('aria-label').startsWith('Hide ') && document.querySelector('.dialog input[name=token]').value === '123456:example-not-a-real-token'`), "Show reveals what was typed");
+  await expect(() => b.eval(`document.querySelector('.dialog input[name=token]').type === 'text' && document.querySelector(${lit(toggle)}).textContent === 'Hide' && document.querySelector(${lit(toggle)}).getAttribute('aria-label').startsWith('Hide ') && document.querySelector('.dialog input[name=token]').value === '123456:example-not-a-real-token'`), "Show reveals what was typed");
   await shoot("alerts-setup-telegram-reveal");
   await b.click(toggle);
   await expect(async () => (await typeOf(".dialog input[name=token]")) === "password", "Hide masks it again");
@@ -4352,7 +4356,7 @@ await step("verify-auto", async () => {
   const run = await api("GET", `/runs/${id}`);
   await expect(async () => /failed its safety check/.test(run.error || ""), `the usual reason: ${run.error}`);
   const rows = (await api("GET", "/needs")).filter((n) => n.kind === "verify_failed");
-  await expect(async () => rows.length === 1 && rows[0].key === "verify:codex", `one Inbox row: ${JSON.stringify(rows.map((r) => r.key))}`);
+  await expect(async () => rows.length === 1 && rows[0].key === "verify:codex", `one Inbox row: ${lit(rows.map((r) => r.key))}`);
   await go(`#/runs/${id}`);
   await shoot("runs-blocked-verify");
   await go("#/agents");
@@ -4487,7 +4491,7 @@ await step("runs-retry-timeout", async () => {
   const last = (await rateRuns()).find((r) => r.context?.auto_retry?.attempt === 2);
   const forged = { ...(await api("GET", `/runs/${last.id}`)), stop: { kind: "timeout", limit_secs: 7200 } };
   await go("#/runs?automation=rate-check");
-  await b.eval(`(() => { const real = window.fetch; window.fetch = (u, o) => (/\\/api\\/runs\\/${last.id}$/.test(String(u)) ? Promise.resolve(new Response(${JSON.stringify(JSON.stringify(forged))}, { headers: { "content-type": "application/json" } })) : real(u, o)); location.hash = "#/runs/${last.id}?automation=rate-check"; return true; })()`);
+  await b.eval(`(() => { const real = window.fetch; window.fetch = (u, o) => (/\\/api\\/runs\\/${last.id}$/.test(String(u)) ? Promise.resolve(new Response(${lit(JSON.stringify(forged))}, { headers: { "content-type": "application/json" } })) : real(u, o)); location.hash = "#/runs/${last.id}?automation=rate-check"; return true; })()`);
   await expect(() => b.eval("document.body.textContent.includes('Timed out after 2 h') && !!document.querySelector('[data-raise]') && document.body.textContent.includes('after 2 automatic retries')"), "the timeout alert and its button stay, beside the retry chain");
   await shoot("runs-retry-timeout");
 });
@@ -4529,7 +4533,7 @@ await step("runs-retry-gave-way", async () => {
 // Away mode (#71): the switch on Settings and Today, the banner on every page, and the one list on return.
 // The Away form says when part of what waits could not be read (#88), and the empty state only when all was read. The store
 // of the walk's home reads fine, so the answer is changed for these pages: what the server sends when a read fails.
-const awayAs = (deadlines, unread) => answerChanged("/api/away", `(j) => { j.deadlines = ${JSON.stringify(deadlines)}.map((d) => ({ ...d, at: new Date(Date.now() + 2 * 86400000).toISOString() })); j.unread = ${JSON.stringify(unread)}; }`);
+const awayAs = (deadlines, unread) => answerChanged("/api/away", `(j) => { j.deadlines = ${lit(deadlines)}.map((d) => ({ ...d, at: new Date(Date.now() + 2 * 86400000).toISOString() })); j.unread = ${lit(unread)}; }`);
 const ONE_DEADLINE = [{ draft: "walk-d1", automation: "pr-review", subject: "Reply to the security report" }];
 await step("settings-away-no-deadlines", async () => {
   await withPageScript(awayAs([], []), async () => {
@@ -4707,7 +4711,7 @@ const fixallReady = async () => {
 };
 // Click the first enabled match: a button a running request locked is waited for, never clicked in vain.
 const fixallClick = async (selector) => {
-  await b.until(`[...document.querySelectorAll(${JSON.stringify(selector)})].some((e) => !e.disabled)`, FX);
+  await b.until(`[...document.querySelectorAll(${lit(selector)})].some((e) => !e.disabled)`, FX);
   await b.click(`${selector}:not([disabled])`);
 };
 // No request of the page's is still running: its buttons are enabled again.
@@ -4770,7 +4774,7 @@ await fixallStep("fixall-page", async () => {
   await expect(() => b.eval("document.getElementById('fixall-card').textContent.includes('What counts as safe')"), "what counts as safe is explained");
   // The Left out fold names each reason; a file name that looks like markup stays text and runs nothing.
   await b.eval("document.querySelectorAll('#fixall-card details').forEach((d) => { d.open = true; }); true");
-  await expect(() => b.eval(`document.getElementById('fixall-card').textContent.includes('Left out (') && document.getElementById('fixall-card').textContent.includes(${JSON.stringify(`${XSS}.md`)})`), "the Left out fold names the markup-looking file as text");
+  await expect(() => b.eval(`document.getElementById('fixall-card').textContent.includes('Left out (') && document.getElementById('fixall-card').textContent.includes(${lit(`${XSS}.md`)})`), "the Left out fold names the markup-looking file as text");
   await noInjection("the page");
   await shoot("fixall-page");
 });
@@ -4877,7 +4881,7 @@ await fixallStep("fixall-nothing", async () => {
 // #88 ui-1: the states the medium tier drew on the designs branch, each named like its mockup state. Their data is made through
 // the API or, where the app has no way to make 1000 of something, seeded into (and removed from) the demo's database.
 // An answer the real server cannot be made to give (a state file that is not writable) is put in its place in the browser only.
-const answerWith = (pattern, status, body, method = "") => b.eval(`(() => { window.__fetch1 ||= window.fetch; window.fetch = (u, o) => (new RegExp(${JSON.stringify(pattern)}).test(String(u)) && (!${JSON.stringify(method)} || o?.method === ${JSON.stringify(method)}) ? Promise.resolve(new Response(${JSON.stringify(JSON.stringify(body))}, { status: ${status}, headers: { "content-type": "application/json" } })) : window.__fetch1(u, o)); return true; })()`);
+const answerWith = (pattern, status, body, method = "") => b.eval(`(() => { window.__fetch1 ||= window.fetch; window.fetch = (u, o) => (new RegExp(${lit(pattern)}).test(String(u)) && (!${lit(method)} || o?.method === ${lit(method)}) ? Promise.resolve(new Response(${lit(JSON.stringify(body))}, { status: ${status}, headers: { "content-type": "application/json" } })) : window.__fetch1(u, o)); return true; })()`);
 const answerOff = () => b.eval("(() => { if (window.__fetch1) window.fetch = window.__fetch1; return true; })()");
 await step("diff-long-line", async () => {
   await openChange("[long-line] Post a summary to the team channel.");
@@ -5055,7 +5059,7 @@ const ISSUE_FILES = (extra = "") => ({
   "skills/triage-issue/SKILL.md": "---\nname: Triage an issue\ndescription: Decide if an issue is a duplicate, a question or a bug.\n---\nRead the issue, then look for the same words in Project docs.\n",
 });
 const ISSUE = (extra = "") => bundleOf("issue-watch", ISSUE_FILES(extra), ISSUE_MORE);
-const reviewOf = (text, name = "issue-watch.hangar.yaml") => b.eval(`import('/import.js').then((m) => { m.importText(${JSON.stringify(text)}, ${JSON.stringify(name)}, (id) => { if (id) location.hash = '#/automations/' + id; }); return true; })`);
+const reviewOf = (text, name = "issue-watch.hangar.yaml") => b.eval(`import('/import.js').then((m) => { m.importText(${lit(text)}, ${lit(name)}, (id) => { if (id) location.hash = '#/automations/' + id; }); return true; })`);
 const reviewOpen = () => expect(() => b.eval("!!document.querySelector('.dialog .imp-sec')"), "the review is drawn");
 
 await step("export-dialog", async () => {
@@ -5164,7 +5168,7 @@ const clashOff = () => {
 };
 const tickRuns = (all) => b.eval(`(() => { for (const c of document.querySelectorAll('.dialog .imp-run input[type=checkbox]')) { if (${all} ? !c.checked : false) c.click(); } return true; })()`);
 const setRun = async (index, on) => { await b.eval(`(() => { const c = document.querySelectorAll('.dialog .imp-run input[type=checkbox]')[${index}]; if (c && c.checked !== ${on}) c.click(); return true; })()`); await sleep(500); };
-const summaryHas = (t) => expect(() => b.eval(`document.querySelector('.dialog [data-imp-sum]')?.textContent.includes(${JSON.stringify(t)})`), `the summary says ${t}`);
+const summaryHas = (t) => expect(() => b.eval(`document.querySelector('.dialog [data-imp-sum]')?.textContent.includes(${lit(t)})`), `the summary says ${t}`);
 
 await step("review", async () => {
   await go("#/automations");
@@ -5322,7 +5326,7 @@ const writtenAt = (hours = 1) => new Date(Date.now() - hours * 3600e3).toISOStri
 const pageOpen = async (id, state, expected) => {
   await go("#/inbox");
   await go(`#/inbox/${id}`);
-  if (expected) await expect(() => b.eval(`document.body.textContent.includes(${JSON.stringify(expected)})`), `says ${expected}`);
+  if (expected) await expect(() => b.eval(`document.body.textContent.includes(${lit(expected)})`), `says ${expected}`);
   await shoot(`pages-${state}`);
 };
 await step("pages-setup", async () => {
