@@ -4,7 +4,7 @@ Installing Hangar, trying it offline, starting your own home, the command line, 
 
 ## Install
 
-One command installs the release binary for your Mac (Apple silicon or Intel) or Linux x86_64 into `~/.local/bin`. The Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later; not Alpine/musl): the installer checks this before it downloads anything and, on an older system, points to the source install. Linux ARM64 (such as a Raspberry Pi 4 or 5 on a 64-bit system) has a release build from v0.1.2 on; v0.1.1 and earlier have none, so for those versions use the source install below:
+One command installs the release binary for your Mac (Apple silicon or Intel) or Linux (x86_64, and ARM64 from v0.1.2 on) into `~/.local/bin`. The Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later; not Alpine/musl): the installer checks this before it downloads anything and, on an older system, points to the source install. Linux ARM64 (such as a Raspberry Pi 4 or 5 on a 64-bit system) has a release build from v0.1.2 on; v0.1.1 and earlier have none, so for those versions use the source install below:
 
 ```sh
 curl -fsSL https://github.com/hangar-ops/hangar/releases/latest/download/install.sh | sh
