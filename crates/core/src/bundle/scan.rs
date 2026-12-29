@@ -467,7 +467,7 @@ mod tests {
             "sk-ant-api03-abcdefghijklmnopqrstuvwx",
             "xoxb-123456789012-abcdefghij",
             concat!("AKIA", "ABCDEFGHIJKLMNOP"),
-            "AIzaSyA-abcdefghijklmnopqrstuvwxyz01234",
+            concat!("AIza", "SyA-abcdefghijklmnopqrstuvwxyz01234"),
             concat!("glpat", "-abcdefghij0123456789"),
             concat!("eyJhbGciOiJIUzI1NiJ9", ".eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "abcdefghijklmnopqrstuvwx"),
         ] {
