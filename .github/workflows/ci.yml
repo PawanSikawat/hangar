@@ -17,7 +17,9 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A pull request's older run is cancelled by its next push. On main every commit is checked to the end: a
+  # docs-only merge must not cancel the macOS job of the code commit before it (it skips that job itself).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
